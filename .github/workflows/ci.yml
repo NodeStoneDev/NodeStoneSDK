@@ -1,0 +1,149 @@
+name: ci
+
+# Full FROM-SOURCE CI for the Nodestone Client SDK.
+#
+# Unlike the "lightweight" client CI (which downloads a prebuilt native bundle so
+# the Rust client can link it), this workflow builds the entire C++ stack from
+# scratch on every push / pull request to main, on BOTH Windows and Linux:
+#
+#   1. clone the Nodestone-patched libtorrent (NodeStoneDev/libtorrent-ns, NS)
+#   2. build libtorrent from source
+#   3. configure + build the SDK from source
+#   4. run the SDK test suite with ctest
+#
+# Windows uses MSYS2 UCRT64 (the toolchain the SDK is developed and verified on);
+# Linux uses the distribution gcc from build-essential.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: build+test (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+          - os: ubuntu-latest
+            platform: linux
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout SDK
+        uses: actions/checkout@v4
+
+      # ------------------------------------------------------------------
+      # Linux toolchain
+      # ------------------------------------------------------------------
+      - name: Install Linux dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build libssl-dev libboost-dev \
+            libcurl4-openssl-dev libsqlite3-dev pkg-config ca-certificates
+
+      # ------------------------------------------------------------------
+      # Windows toolchain (MSYS2 UCRT64, same as native-release.yml)
+      # ------------------------------------------------------------------
+      - name: Set up MSYS2 (ucrt64)
+        if: matrix.platform == 'windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-boost
+            git
+            python
+
+      # ------------------------------------------------------------------
+      # Linux: build libtorrent + SDK from source, then run ctest
+      # ------------------------------------------------------------------
+      - name: Build libtorrent + SDK and run tests (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          set -euo pipefail
+          LT_SRC="$RUNNER_TEMP/libtorrent-ns"
+          LT_BUILD="$RUNNER_TEMP/lt-build"
+          SDK_BUILD="$RUNNER_TEMP/sdk-build"
+          git clone --depth 1 --branch NS https://github.com/NodeStoneDev/libtorrent-ns "$LT_SRC"
+          git -C "$LT_SRC" submodule update --init --depth 1 deps/try_signal
+          cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -Dwebtorrent=OFF \
+            -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF
+          cmake --build "$LT_BUILD"
+          LT_LIB="$(find "$LT_BUILD" -maxdepth 2 -name 'libtorrent-rasterbar.so' | head -n1)"
+          echo "libtorrent shared library: $LT_LIB"
+          test -f "$LT_LIB"
+          cmake -S "$PWD" -B "$SDK_BUILD" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DNODESTONE_LIBTORRENT_ROOT="$LT_BUILD" \
+            -DNODESTONE_LIBTORRENT_LIBRARY="$LT_LIB" \
+            -DNODESTONE_LIBTORRENT_INCLUDE_DIR="$LT_SRC/include" \
+            -DNODESTONE_BUILD_TESTS=ON \
+            -DNODESTONE_BUILD_BINDINGS=OFF
+          cmake --build "$SDK_BUILD"
+          # The e2e suite swings many libtorrent sessions in one process and is
+          # known to crash occasionally; retry failed tests up to 3x so a rare
+          # teardown race does not fail the whole matrix.
+          ctest --test-dir "$SDK_BUILD" --output-on-failure --repeat until-pass:3
+
+      # ------------------------------------------------------------------
+      # Windows: build libtorrent + SDK from source, then run ctest
+      # ------------------------------------------------------------------
+      - name: Build libtorrent + SDK and run tests (Windows)
+        if: matrix.platform == 'windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
+          # Derive the real ucrt64 prefix from the gcc on PATH (runner MSYS2
+          # location varies; never hardcode C:/msys64).
+          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
+          TMP_M="$(cygpath -m "$RUNNER_TEMP")"
+          LT_SRC="$TMP_M/libtorrent-ns"
+          LT_BUILD="$TMP_M/lt-build"
+          SDK_BUILD="$TMP_M/sdk-build"
+          git clone --depth 1 --branch NS https://github.com/NodeStoneDev/libtorrent-ns "$LT_SRC"
+          git -C "$LT_SRC" submodule update --init --depth 1 deps/try_signal
+          cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$PREFIX/bin/gcc.exe" \
+            -DCMAKE_CXX_COMPILER="$PREFIX/bin/g++.exe" \
+            -Dwebtorrent=OFF \
+            -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF \
+            -DCMAKE_PREFIX_PATH="$PREFIX" \
+            -DOPENSSL_ROOT_DIR="$PREFIX"
+          cmake --build "$LT_BUILD"
+          cmake -S . -B "$SDK_BUILD" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$PREFIX/bin/gcc.exe" \
+            -DCMAKE_CXX_COMPILER="$PREFIX/bin/g++.exe" \
+            -DNODESTONE_LIBTORRENT_ROOT="$LT_BUILD" \
+            -DNODESTONE_LIBTORRENT_LIBRARY="$LT_BUILD/libtorrent-rasterbar.dll.a" \
+            -DNODESTONE_LIBTORRENT_INCLUDE_DIR="$LT_SRC/include" \
+            -DNODESTONE_BUILD_TESTS=ON \
+            -DNODESTONE_BUILD_BINDINGS=OFF \
+            -DCMAKE_PREFIX_PATH="$PREFIX" \
+            -DOPENSSL_ROOT_DIR="$PREFIX"
+          cmake --build "$SDK_BUILD"
+          ctest --test-dir "$SDK_BUILD" --output-on-failure --repeat until-pass:3

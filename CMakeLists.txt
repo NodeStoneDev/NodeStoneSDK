@@ -57,6 +57,12 @@ include(GNUInstallDirs)
 find_package(OpenSSL REQUIRED)
 find_package(CURL REQUIRED)
 find_package(SQLite3 REQUIRED)
+# SQLite3::SQLite3 exists only in CMake >= 4.3 (the rewritten FindSQLite3).
+# Older CMake (e.g. Ubuntu runners ship 3.22/3.28) provides only the
+# deprecated SQLite::SQLite3 target, so bridge it for portability.
+if(NOT TARGET SQLite3::SQLite3 AND TARGET SQLite::SQLite3)
+    add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
+endif()
 
 # libtorrent: the caller points at a build tree (or an install prefix).
 #
