@@ -435,6 +435,43 @@ NS_C_API int nodestone_client_service_seed(NodestoneClient* client, const char* 
 NS_C_API int nodestone_client_stop_seed(NodestoneClient* client, const char* torrenthash,
                                         NodestoneError* out_error);
 
+/* ------------------------------------------------------------------------- */
+/* Manifest listing                                                           */
+/* ------------------------------------------------------------------------- */
+
+/** One torrent the current manifest publishes. Mirrors `nodestone::TorrentListing`. */
+typedef struct NodestoneTorrentListing {
+    /* 64 lowercase hex characters. Owned by the result. */
+    const char* torrenthash;
+    /* Human-readable display name (magnet `dn`), or "". Owned by the result. */
+    const char* name;
+    /* "integrated" | "url" | "magnetic" | "raw_file". Owned by the result. */
+    const char* delivery_kind;
+    /* First .torrent URL, or "". Owned by the result. */
+    const char* torrent_url;
+    /* Magnet link, or "". Owned by the result. */
+    const char* magnet;
+    /* Payload size in bytes, or -1 when not expanded yet. */
+    long long total_size;
+} NodestoneTorrentListing;
+
+/** A full listing, released with `nodestone_torrent_listing_free()`. */
+typedef struct NodestoneTorrentListingResult {
+    NodestoneTorrentListing* torrents;
+    size_t count;
+} NodestoneTorrentListingResult;
+
+/** Releases every string and the array inside a listing result. */
+NS_C_API void nodestone_torrent_listing_free(NodestoneTorrentListingResult* result);
+
+/**
+ * Lists every torrent the manifest publishes (fetching/verifying it first if
+ * needed). The listing is derived from the signature-verified manifest.
+ */
+NS_C_API int nodestone_client_list_torrents(NodestoneClient* client,
+                                            NodestoneTorrentListingResult* out_result,
+                                            NodestoneError* out_error);
+
 /** Deletes cached torrents that the current manifest no longer references. */
 NS_C_API int nodestone_client_prune(NodestoneClient* client, NodestoneError* out_error);
 

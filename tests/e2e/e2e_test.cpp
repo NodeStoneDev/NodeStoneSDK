@@ -1046,10 +1046,66 @@ NSTEST_CASE(e2e, seed_torrent_rechecks_disk_and_reaches_seeding)
     NSTEST_CHECK_THROWS(client->seedStatus(hash), Error, "not in the session");
 }
 
+// `listTorrents()` is what a launcher uses to show "which versions can I get"
+// and to pick the newest one. It must reflect the signature-verified manifest —
+// every published torrent, delivered by URL or inline, with the display name
+// pulled from the magnet link — and must not require resolving any of them.
+NSTEST_CASE(e2e, lists_every_published_torrent_from_the_verified_manifest)
+{
+    World& w = world();
+
+    // One URL-delivered torrent carrying a display name in its magnet, and one
+    // inline raw file (so both delivery kinds appear in the listing).
+    nlohmann::json const url_delivery = nlohmann::json{
+        {"url", {"http://127.0.0.1:1/torrents/x.torrent"}},
+        {"magnetic", "magnet:?xt=urn:btmh:1220" + w.torrent.torrenthash +
+                         "&dn=minecraft-1.21-full&tr=http%3A%2F%2F127.0.0.1%3A1%2Fannounce"}};
+
+    std::string const manifest = make_manifest(
+        1,
+        {{w.torrent.torrenthash, url_delivery},
+         {w.raw_file_hash, integrated_raw_file_delivery(w.raw_file_body)}},
+        {{w.nsfid_by_url[w.jar_url], w.torrent.torrenthash},
+         {w.raw_file_nsfid, w.raw_file_hash}});
+
+    Sandbox sandbox("listing", w.publish("listing", manifest, w.trusted_comment(1)));
+
+    // Listing before any explicit refresh must fetch and verify the manifest.
+    std::vector<TorrentListing> const listing = sandbox.client->listTorrents();
+    NSTEST_CHECK_EQ(listing.size(), std::size_t(2));
+
+    // Sorted by hash, so the two known hashes appear in that order.
+    std::string const first = std::min(w.torrent.torrenthash, w.raw_file_hash);
+    std::string const second = std::max(w.torrent.torrenthash, w.raw_file_hash);
+    NSTEST_CHECK_EQ(listing[0].torrenthash, first);
+    NSTEST_CHECK_EQ(listing[1].torrenthash, second);
+
+    bool saw_url = false;
+    bool saw_raw = false;
+    for (TorrentListing const& t : listing)
+    {
+        if (t.torrenthash == w.torrent.torrenthash)
+        {
+            NSTEST_CHECK_EQ(t.delivery_kind, std::string("url"));
+            NSTEST_CHECK_EQ(t.name, std::string("minecraft-1.21-full"));
+            NSTEST_CHECK(!t.torrent_url.empty());
+            NSTEST_CHECK_EQ(t.magnet.substr(0, 8), std::string("magnet:?"));
+            NSTEST_CHECK_EQ(t.total_size, -1LL);
+            saw_url = true;
+        }
+        else if (t.torrenthash == w.raw_file_hash)
+        {
+            NSTEST_CHECK_EQ(t.delivery_kind, std::string("raw_file"));
+            saw_raw = true;
+        }
+    }
+    NSTEST_CHECK(saw_url);
+    NSTEST_CHECK(saw_raw);
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
-
 int main(int argc, char** argv)
 {
     int const rc = nstest::run_all(argc, argv);

@@ -794,6 +794,68 @@ extern "C" NS_C_API int nodestone_client_stop_seed(NodestoneClient* client,
     });
 }
 
+/* ------------------------------------------------------------------------- */
+/* Manifest listing                                                           */
+/* ------------------------------------------------------------------------- */
+
+extern "C" NS_C_API void nodestone_torrent_listing_free(
+    NodestoneTorrentListingResult* result)
+{
+    if (result == nullptr) return;
+    if (result->torrents != nullptr)
+    {
+        for (std::size_t i = 0; i < result->count; ++i)
+        {
+            delete[] const_cast<char*>(result->torrents[i].torrenthash);
+            delete[] const_cast<char*>(result->torrents[i].name);
+            delete[] const_cast<char*>(result->torrents[i].delivery_kind);
+            delete[] const_cast<char*>(result->torrents[i].torrent_url);
+            delete[] const_cast<char*>(result->torrents[i].magnet);
+        }
+        delete[] result->torrents;
+    }
+    result->torrents = nullptr;
+    result->count = 0;
+}
+
+extern "C" NS_C_API int nodestone_client_list_torrents(
+    NodestoneClient* client, NodestoneTorrentListingResult* out_result, NodestoneError* out_error)
+{
+    if (client == nullptr || out_result == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and out_result are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    out_result->torrents = nullptr;
+    out_result->count = 0;
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        std::vector<TorrentListing> const listing = handle->client->listTorrents();
+        if (listing.empty()) return NS_OK;
+
+        auto* out = new (std::nothrow) NodestoneTorrentListing[listing.size()];
+        if (out == nullptr)
+        {
+            set_error(out_error, NS_ERROR_INTERNAL, "out of memory");
+            return NS_ERROR_INTERNAL;
+        }
+        for (std::size_t i = 0; i < listing.size(); ++i)
+        {
+            NodestoneTorrentListing& target = out[i];
+            std::memset(&target, 0, sizeof(target));
+            target.torrenthash = duplicate(listing[i].torrenthash);
+            target.name = duplicate(listing[i].name);
+            target.delivery_kind = duplicate(listing[i].delivery_kind);
+            target.torrent_url = duplicate(listing[i].torrent_url);
+            target.magnet = duplicate(listing[i].magnet);
+            target.total_size = listing[i].total_size;
+        }
+        out_result->torrents = out;
+        out_result->count = listing.size();
+        return NS_OK;
+    });
+}
+
 extern "C" NS_C_API int nodestone_client_prune(NodestoneClient* client, NodestoneError* out_error)
 {
     if (client == nullptr)

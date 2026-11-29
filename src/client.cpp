@@ -1118,6 +1118,93 @@ void Client::stopSeed(std::string const& torrenthash)
 }
 
 // ---------------------------------------------------------------------------
+// Manifest listing
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/** Pulls the `dn` (display name) out of a magnet link, percent-decoded. */
+std::string magnet_display_name(std::string const& magnet)
+{
+    std::string const key = "dn=";
+    auto const at = magnet.find(key);
+    if (at == std::string::npos) return {};
+    std::size_t start = at + key.size();
+    std::size_t end = magnet.find('&', start);
+    std::string raw = magnet.substr(start, end == std::string::npos ? std::string::npos : end - start);
+    // Percent-decode; display names are plain ASCII in practice but a stray
+    // %20 should not leak into the listing.
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i)
+    {
+        if (raw[i] == '%' && i + 2 < raw.size())
+        {
+            auto hex = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            int const hi = hex(raw[i + 1]);
+            int const lo = hex(raw[i + 2]);
+            if (hi >= 0 && lo >= 0)
+            {
+                out.push_back(static_cast<char>(hi * 16 + lo));
+                i += 2;
+                continue;
+            }
+        }
+        if (raw[i] == '+') { out.push_back(' '); continue; }
+        out.push_back(raw[i]);
+    }
+    return out;
+}
+
+} // namespace
+
+std::vector<TorrentListing> Client::listTorrents()
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    d.require_running();
+
+    if (!d.manifest) d.fetch_manifest();
+
+    std::vector<TorrentListing> out;
+    if (!d.manifest) return out;
+    out.reserve(d.manifest->torrents.size());
+
+    for (auto const& [hash, entry] : d.manifest->torrents)
+    {
+        TorrentListing listing;
+        listing.torrenthash = hash;
+
+        Delivery const& delivery = entry.delivery;
+        switch (delivery.kind)
+        {
+        case Delivery::Kind::Integrated:
+            listing.delivery_kind =
+                delivery.integrated_type == "raw_file" ? "raw_file" : "integrated";
+            break;
+        case Delivery::Kind::Url: listing.delivery_kind = "url"; break;
+        case Delivery::Kind::Magnetic: listing.delivery_kind = "magnetic"; break;
+        }
+
+        if (!delivery.urls.empty()) listing.torrent_url = delivery.urls.front();
+        listing.magnet = delivery.magnet;
+        listing.name = magnet_display_name(delivery.magnet);
+        listing.total_size = -1;
+
+        out.push_back(std::move(listing));
+    }
+
+    d.emit(0, "listed " + std::to_string(out.size()) + " torrents from manifest revision " +
+                  std::to_string(d.manifest->revision));
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // Housekeeping
 // ---------------------------------------------------------------------------
 

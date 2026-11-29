@@ -201,6 +201,37 @@ struct NS_API SeedStatus {
     int num_complete = 0;
 };
 
+/**
+ * One torrent the current manifest publishes.
+ *
+ * A launcher uses this to show "which versions can I download" and to pick the
+ * newest one without having to re-implement the (signature-verified) manifest
+ * parser. The listing is derived from the manifest the client already fetched
+ * and verified, so it never exposes unverified data.
+ */
+struct NS_API TorrentListing {
+    /** 64 lowercase hex characters: the BitTorrent v2 info-hash. */
+    std::string torrenthash;
+    /**
+     * A human-readable name, e.g. "minecraft-1.21-full". Taken from the magnet
+     * link's `dn` (`display name`) parameter when the manifest carries one;
+     * empty otherwise.
+     */
+    std::string name;
+    /**
+     * How the torrent is delivered: "integrated" (inline payload in the
+     * manifest), "url" (fetched from `torrent_url`), "magnetic" (only a magnet
+     * link is published) or "raw_file" (an inline single file, not a torrent).
+     */
+    std::string delivery_kind;
+    /** The first `.torrent` URL, or empty when none is published. */
+    std::string torrent_url;
+    /** The magnet link, or empty when none is published. */
+    std::string magnet;
+    /** Size of the torrent payload in bytes, or -1 when not yet known. */
+    std::int64_t total_size = -1;
+};
+
 using ProgressCallback = std::function<void(Progress const&)>;
 using LogCallback = std::function<void(int level, std::string const& message)>;
 
@@ -375,6 +406,20 @@ public:
 
     /** Stops seeding a torrent and removes it from the session (files are kept). */
     void stopSeed(std::string const& torrenthash);
+
+    // -- manifest listing -------------------------------------------------
+
+    /**
+     * Lists every torrent the current manifest publishes.
+     *
+     * Uses the manifest already loaded by `refreshManifest()`; if none is
+     * loaded yet it refreshes first. The result is verified data — the manifest
+     * it comes from passed the minisign/namespace checks — and is sorted by
+     * torrent hash for stable output. `total_size` is -1: sizes are only known
+     * once a torrent has been resolved and expanded, which this listing
+     * deliberately does not trigger.
+     */
+    std::vector<TorrentListing> listTorrents();
 
     // -- housekeeping -----------------------------------------------------
 

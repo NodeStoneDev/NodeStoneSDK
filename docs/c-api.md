@@ -69,6 +69,22 @@ if (nodestone_client_refresh_manifest(client, &revision, &error) != NS_OK) { /* 
 
 `nodestone_client_local_revision(client)` 返回缓存的修订版本或 `-1`，且从不报告错误。
 
+### 列出清单中的全部种子
+
+```c
+NodestoneTorrentListingResult listing;
+if (nodestone_client_list_torrents(client, &listing, &error) == NS_OK) {
+    for (size_t i = 0; i < listing.count; ++i) {
+        /* torrenthash / name / delivery_kind / torrent_url / magnet / total_size */
+        printf("%s  %s  (%s)\n", listing.torrents[i].torrenthash,
+               listing.torrents[i].name, listing.torrents[i].delivery_kind);
+    }
+    nodestone_torrent_listing_free(&listing);
+}
+```
+
+`nodestone_client_list_torrents()` 返回当前清单发布的每一个种子，数据来自已经过 minisign/命名空间校验的清单（尚未加载时会先拉取并校验），因此不会暴露未经验证的数据。`delivery_kind` 为 `integrated`（清单内联的 .torrent）、`url`（从 `torrent_url` 拉取）、`magnetic`（仅发布 magnet）或 `raw_file`（内联单个原始文件，不是种子）。`name` 取自 magnet 链接的 `dn`（显示名），没有则为空。`total_size` 为 `-1`：只有真正解析并展开某个种子后才知道大小，本接口刻意不触发展开。结果按 torrenthash 排序，用 `nodestone_torrent_listing_free()` 释放。
+
 ## 解析
 
 ```c
