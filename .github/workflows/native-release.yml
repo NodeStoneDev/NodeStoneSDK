@@ -184,7 +184,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          export PATH="$MINGW_PREFIX/bin:$PATH"
+          # gh lives at C:/Program Files/GitHub CLI on hosted runners; the minimal
+          # msys2 PATH does not include it.
+          export PATH="/c/Program Files/GitHub CLI:$MINGW_PREFIX/bin:$PATH"
           gh release create "$GITHUB_REF_NAME" \
             --title "Nodestone native bundle $GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
