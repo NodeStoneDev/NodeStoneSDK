@@ -47,7 +47,11 @@ jobs:
 
       - name: Build patched libtorrent
         run: |
-          export PATH=/c/msys64/ucrt64/bin:$PATH
+          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
+          # Derive the real ucrt64 prefix from the gcc that is actually on PATH,
+          # so this works regardless of where setup-msys2 installed MSYS2.
+          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
+          echo "ucrt64 prefix: $PREFIX"
           git clone --depth 1 --branch NS https://github.com/NodeStoneDev/libtorrent-ns /c/build/libtorrent-ns
           cd /c/build/libtorrent-ns
           # Only try_signal is needed; webtorrent (libdatachannel) is disabled and
@@ -55,31 +59,36 @@ jobs:
           git submodule update --init --depth 1 deps/try_signal
           cmake -S . -B /c/build/lt-ucrt -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=C:/msys64/ucrt64/bin/g++.exe \
+            -DCMAKE_C_COMPILER="$PREFIX/bin/gcc.exe" \
+            -DCMAKE_CXX_COMPILER="$PREFIX/bin/g++.exe" \
             -Dwebtorrent=OFF \
             -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF \
-            -DCMAKE_PREFIX_PATH="C:/msys64/ucrt64" \
-            -DOPENSSL_ROOT_DIR="C:/msys64/ucrt64"
+            -DCMAKE_PREFIX_PATH="$PREFIX" \
+            -DOPENSSL_ROOT_DIR="$PREFIX"
           cmake --build /c/build/lt-ucrt
 
       - name: Build SDK
         run: |
-          export PATH=/c/msys64/ucrt64/bin:$PATH
+          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
+          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
           cmake -S . -B /c/build/nodestone-sdk -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=C:/msys64/ucrt64/bin/g++.exe \
+            -DCMAKE_C_COMPILER="$PREFIX/bin/gcc.exe" \
+            -DCMAKE_CXX_COMPILER="$PREFIX/bin/g++.exe" \
             -DNODESTONE_LIBTORRENT_ROOT=C:/build/lt-ucrt \
             -DNODESTONE_LIBTORRENT_LIBRARY=C:/build/lt-ucrt/libtorrent-rasterbar.dll.a \
             -DNODESTONE_LIBTORRENT_INCLUDE_DIR=C:/build/libtorrent-ns/include \
             -DNODESTONE_BUILD_TESTS=OFF \
             -DNODESTONE_BUILD_BINDINGS=OFF \
-            -DCMAKE_PREFIX_PATH="C:/msys64/ucrt64" \
-            -DOPENSSL_ROOT_DIR=C:/msys64/ucrt64
+            -DCMAKE_PREFIX_PATH="$PREFIX" \
+            -DOPENSSL_ROOT_DIR="$PREFIX"
           cmake --build /c/build/nodestone-sdk
 
       - name: Assemble native bundle
         run: |
-          export PATH=/c/msys64/ucrt64/bin:$PATH
+          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
+          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
+          SYSTEMBIN="$(cygpath -m "$MINGW_PREFIX/bin")"
           DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-x64"
           mkdir -p "$DEST/include/nodestone" "$DEST/lib" "$DEST/bin"
           cp include/nodestone/*.h "$DEST/include/nodestone/"
@@ -87,10 +96,10 @@ jobs:
           cp /c/build/nodestone-sdk/nodestone.dll "$DEST/bin/"
 
           # Compute the transitive non-system DLL closure starting from the core DLLs.
-          python - "$DEST/bin" /c/build/lt-ucrt /c/msys64/ucrt64/bin <<'PY'
+          python - "$DEST/bin" /c/build/lt-ucrt "$SYSTEMBIN" <<'PY'
           import subprocess, os, sys, shutil
           dest, lt, msysu = sys.argv[1:4]
-          objdump = shutil.which("objdump") or r"C:/msys64/ucrt64/bin/objdump.exe"
+          objdump = shutil.which("objdump") or os.path.join(msysu, "objdump.exe")
           search = [dest, lt, msysu, r"C:/Windows/System32", r"C:/Windows"]
           system = {
               "kernel32.dll","ntdll.dll","msvcrt.dll","user32.dll","advapi32.dll","gdi32.dll",
@@ -145,7 +154,7 @@ jobs:
               raise SystemExit("unresolved non-system DLLs: " + ", ".join(sorted(missing)))
           PY
 
-          cp /c/msys64/ucrt64/etc/ssl/certs/ca-bundle.crt "$DEST/bin/ca-bundle.crt"
+          cp "$PREFIX/etc/ssl/certs/ca-bundle.crt" "$DEST/bin/ca-bundle.crt"
 
           if [[ "$GITHUB_REF_NAME" == native-v* ]]; then
             VERSION="${GITHUB_REF_NAME#native-v}"
@@ -175,7 +184,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          export PATH=/c/msys64/ucrt64/bin:$PATH
+          export PATH="$MINGW_PREFIX/bin:$PATH"
           gh release create "$GITHUB_REF_NAME" \
             --title "Nodestone native bundle $GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
