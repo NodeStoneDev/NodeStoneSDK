@@ -283,17 +283,18 @@ jobs:
           # this is normally absent; keep it best-effort for completeness).
           find "$SDK_BUILD" -maxdepth 1 -name 'libnodestone.a' -exec cp {} "$DEST/lib/" \; || true
 
-          # Genuine runtime closure: walk ldd over the seeds and copy every
-          # non-glibc resolved .so into lib/ so the tarball is self-contained.
+          # Genuine, self-contained runtime closure.
+          #
+          # Walk ldd over the seed libraries, copy every non-glibc resolved .so
+          # into lib/, AND recreate each library's SONAME symlink (e.g.
+          # libcurl.so.4 -> libcurl.so.4.7.0, libstdc++.so.6 ->
+          # libstdc++.so.6.0.30). The SONAME is what DT_NEEDED entries reference,
+          # so without the symlink dynamic linking fails at runtime even though
+          # the real file is present.
           export LD_LIBRARY_PATH="$LT_BUILD:$SDK_BUILD:$DEST/lib:${LD_LIBRARY_PATH:-}"
           python3 - "$DEST/lib" <<'PY'
           import subprocess, os, sys, shutil
           dest = sys.argv[1]
-          seeds = []
-          for f in sorted(os.listdir(dest)):
-              p = os.path.join(dest, f)
-              if os.path.isfile(p) and (f.endswith(".so") or ".so." in f):
-                  seeds.append(os.path.realpath(p))
           # glibc / dynamic loader: NOT bundled. Everything else is.
           SYSTEM = {
               "libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2",
@@ -301,6 +302,20 @@ jobs:
               "libanl.so.1", "libmvec.so.1", "ld-linux-x86-64.so.2",
               "linux-vdso.so.1",
           }
+          def soname(path):
+              # Prefer readelf -d; fall back to objdump -p.
+              try:
+                  out = subprocess.run(["readelf", "-d", path], capture_output=True, text=True).stdout
+                  for line in out.splitlines():
+                      if "(SONAME)" in line:
+                          return line.split("[")[1].split("]")[0].strip()
+              except Exception:
+                  pass
+              out = subprocess.run(["objdump", "-p", path], capture_output=True, text=True).stdout
+              for line in out.splitlines():
+                  if "SONAME" in line:
+                      return line.split()[-1].strip()
+              return None
           def deps(path):
               out = subprocess.run(["ldd", path], capture_output=True, text=True)
               res = []
@@ -318,36 +333,131 @@ jobs:
                       if p and os.path.exists(p):
                           res.append(os.path.realpath(p))
               return res
+
+          # Seed with the libs already placed in lib/ (libnodestone, libtorrent).
+          seeds = []
+          for f in sorted(os.listdir(dest)):
+              p = os.path.join(dest, f)
+              if os.path.isfile(p) and (f.endswith(".so") or ".so." in f):
+                  seeds.append(os.path.realpath(p))
+
+          # BFS the dependency graph, collecting every non-glibc library once.
           queue = list(seeds)
           visited = set(seeds)
-          copied = []
+          libs = {}   # realpath -> set of basenames it is referenced by
           while queue:
               cur = queue.pop()
+              so = soname(cur)
+              bn = os.path.basename(cur)
+              # both the SONAME and the real filename are valid references
+              refs = libs.setdefault(cur, set())
+              if so:
+                  refs.add(so)
+              refs.add(bn)
               for p in deps(cur):
                   if p in visited:
                       continue
                   visited.add(p)
-                  name = os.path.basename(p)
-                  if name in SYSTEM:
+                  if os.path.basename(p) in SYSTEM:
                       continue
-                  tgt = os.path.join(dest, name)
-                  if not os.path.exists(tgt):
-                      shutil.copy2(p, tgt)
-                      copied.append(name)
                   queue.append(p)
-          print("bundled %d transitive libraries:" % len(copied))
-          for n in sorted(copied):
-              print("  +", n)
+
+          # Copy every collected real file into lib/ (skip ones already there,
+          # e.g. the seed libnodestone/libtorrent files).
+          copied = []
+          for real in libs:
+              if os.path.dirname(real) == os.path.abspath(dest):
+                  continue
+              tgt = os.path.join(dest, os.path.basename(real))
+              if not os.path.exists(tgt):
+                  shutil.copy2(real, tgt)
+                  copied.append(os.path.basename(real))
+
+          # Create each SONAME / reference-name symlink -> real basename.
+          links = []
+          real_basenames = {os.path.basename(r): r for r in libs}
+          for real, names in libs.items():
+              rbn = os.path.basename(real)
+              for nm in names:
+                  if nm == rbn:
+                      continue
+                  lk = os.path.join(dest, nm)
+                  if os.path.islink(lk) or os.path.exists(lk):
+                      continue
+                  os.symlink(rbn, lk)
+                  links.append(nm)
+          print("bundled %d transitive libraries, %d SONAME symlinks:" % (len(copied), len(links)))
+          for n in sorted(links):
+              print("  link", n, "->", os.path.basename(os.path.realpath(os.path.join(dest, n))))
           PY
 
-          # Make the tree relocatable: give every bundled object an $ORIGIN rpath
-          # so the loader finds siblings in the same lib/ dir.
+          # Make the tree relocatable: give every real bundled object an $ORIGIN
+          # rpath so the loader finds its siblings in the same lib/ dir. This must
+          # skip symlinks and operate on real files only (patchelf would otherwise
+          # rewrite a symlink target and corrupt the layout).
           find "$DEST/lib" -type f -name '*.so*' -exec patchelf --set-rpath '$ORIGIN' --force-rpath {} \;
+
+          # ------------------------------------------------------------------
+          # Structural gate (independent of the runner's system libraries):
+          # every DT_NEEDED name of every shipped ELF must be satisfiable by a
+          # real file OR symlink inside lib/, unless it is a glibc component.
+          # ------------------------------------------------------------------
+          python3 - "$DEST/lib" <<'PY'
+          import subprocess, os, sys, re
+          dest = sys.argv[1]
+          GLIBC = {
+              "libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2",
+              "librt.so.1", "libresolv.so.2", "libutil.so.1", "libnsl.so.1",
+              "libanl.so.1", "libmvec.so.1", "ld-linux-x86-64.so.2",
+          }
+          present = set(os.listdir(dest))
+          problems = []
+          for f in sorted(present):
+              p = os.path.join(dest, f)
+              if not (os.path.isfile(p) or os.path.islink(p)):
+                  continue
+              if not (f.endswith(".so") or ".so." in f):
+                  continue
+              try:
+                  out = subprocess.run(["readelf", "-d", p], capture_output=True, text=True).stdout
+              except Exception:
+                  continue
+              for line in out.splitlines():
+                  m = re.search(r"\(NEEDED\).*\[(.+?)\]", line)
+                  if not m:
+                      continue
+                  need = m.group(1).strip()
+                  if need in GLIBC:
+                      continue
+                  if need not in present:
+                      problems.append("%s: NEEDED %s unresolved in bundle" % (f, need))
+          # Also require each real library's SONAME to exist as an entry.
+          for f in sorted(present):
+              p = os.path.join(dest, f)
+              if not os.path.isfile(p) or os.path.islink(p):
+                  continue
+              if not (f.endswith(".so") or ".so." in f):
+                  continue
+              out = subprocess.run(["readelf", "-d", p], capture_output=True, text=True).stdout
+              so = None
+              for line in out.splitlines():
+                  mm = re.search(r"\(SONAME\).*\[(.+?)\]", line)
+                  if mm:
+                      so = mm.group(1).strip()
+              if so and so != f and so not in present:
+                  problems.append("%s: SONAME %s has no sibling" % (f, so))
+          if problems:
+              print("BUNDLE STRUCTURE ERRORS:")
+              for pr in problems:
+                  print("  " + pr)
+              sys.exit(1)
+          print("bundle structure OK: all DT_NEEDED names (non-glibc) resolve inside lib/")
+          PY
+
           echo "--- linkage sanity (should resolve everything except glibc) ---"
-          LD_LIBRARY_PATH="$DEST/lib" ldd "$DEST/lib/libnodestone.so" | sed -n '1,40p'
-          # Gate: the bundled closure must resolve every non-glibc dependency.
-          if LD_LIBRARY_PATH="$DEST/lib" ldd "$DEST/lib/libnodestone.so" "$DEST/lib/libtorrent-rasterbar.so" | grep -q 'not found'; then
-            echo "ERROR: unresolved shared-library dependency after closure walk:" >&2
+          LD_LIBRARY_PATH="$DEST/lib" ldd "$DEST/lib/libnodestone.so" | sed -n '1,60p'
+          if LD_LIBRARY_PATH="$DEST/lib" ldd "$DEST/lib/libnodestone.so" "$DEST/lib/libtorrent-rasterbar.so" 2>/dev/null | grep -q 'not found'; then
+            echo "ERROR: unresolved shared-library dependency:" >&2
             LD_LIBRARY_PATH="$DEST/lib" ldd "$DEST/lib/libnodestone.so" "$DEST/lib/libtorrent-rasterbar.so" | grep 'not found' >&2
             exit 1
           fi
