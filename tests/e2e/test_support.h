@@ -1,0 +1,134 @@
+/*
+ * Nodestone Client SDK — support code for the end-to-end test.
+ * Copyright (c) Nodestone contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Two things the e2e test needs that a real deployment would get from the
+ * outside world:
+ *
+ *   - an HTTP origin to download from, so the SDK's web seeds and manifest
+ *     fetching have somewhere to talk to. Several independent servers are used
+ *     so the test can tell "official source" apart from "mirror" and prove that
+ *     each file was requested from the host it belongs to.
+ *
+ *   - a minisign key pair, so `latest.json` can actually be signed and the
+ *     client's verification path is the real one rather than a bypass.
+ *
+ * Everything here is deliberately independent of the SDK's own helpers: the
+ * test must not pass because the code under test agrees with itself.
+ */
+
+#ifndef NODESTONE_TEST_SUPPORT_H
+#define NODESTONE_TEST_SUPPORT_H
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace nodestone_test {
+
+// ---------------------------------------------------------------------------
+// A tiny HTTP/1.1 origin server
+// ---------------------------------------------------------------------------
+
+/**
+ * Serves a directory over HTTP on 127.0.0.1, on an ephemeral port.
+ *
+ * Supports single `Range` requests (web seeds issue those) and closes the
+ * connection after one response, so no keep-alive state has to be maintained.
+ * Every request path is recorded, which is how the test inspects the URLs the
+ * SDK actually produced.
+ */
+class HttpServer {
+public:
+    HttpServer();
+    ~HttpServer();
+    HttpServer(HttpServer const&) = delete;
+    HttpServer& operator=(HttpServer const&) = delete;
+
+    /** Binds an ephemeral port and starts serving `root`. Throws on failure. */
+    void start(std::string root);
+    void stop();
+
+    int port() const { return m_port; }
+    /** The origin, e.g. `http://127.0.0.1:54321`, with no trailing slash. */
+    std::string base() const;
+
+    /** Snapshot of the request paths seen so far, in arrival order. */
+    std::vector<std::string> request_log() const;
+    void clear_log();
+    bool saw_path(std::string const& path) const;
+    int count_path(std::string const& path) const;
+
+private:
+    void accept_loop();
+    void handle_connection(std::uintptr_t socket_handle);
+    void record(std::string const& path);
+
+    std::string m_root;
+    int m_port = 0;
+    std::uintptr_t m_listener = static_cast<std::uintptr_t>(-1);
+    std::atomic<bool> m_stopping{false};
+    std::thread m_thread;
+    std::vector<std::string> m_log;
+    mutable std::mutex m_mutex;
+};
+
+// ---------------------------------------------------------------------------
+// Ed25519 + minisign
+// ---------------------------------------------------------------------------
+
+/** An Ed25519 key pair, in the shapes minisign uses. */
+struct Ed25519Key {
+    /** Base64 "RW..." public key, i.e. base64(alg || key_id || public key). */
+    std::string public_key_b64;
+    /** The 32 raw public key bytes. */
+    std::string raw_public;
+    /** The 32 raw secret key bytes. */
+    std::string raw_private;
+    /** The 8-byte key id minisign writes into both key and signature. */
+    std::string key_id;
+};
+
+/** Generates a fresh key pair. Throws on failure. */
+Ed25519Key generate_key();
+
+/**
+ * Produces a `.minisig` file body, exactly as `minisign -S` would:
+ *
+ *   untrusted comment: <text>
+ *   base64(alg || key_id || signature over BLAKE2b-512(message))
+ *   trusted comment: <trusted_comment>
+ *   base64(signature over (signature || trusted_comment))
+ *
+ * The caller supplies the trusted comment because that is where the protocol
+ * puts the namespace.
+ */
+std::string minisign_sign(std::string const& message, Ed25519Key const& key,
+                          std::string const& trusted_comment);
+
+// ---------------------------------------------------------------------------
+// Small filesystem and encoding helpers
+// ---------------------------------------------------------------------------
+
+std::string base64_encode(std::string const& bytes);
+std::string url_encode_path_segment(std::string const& segment);
+
+void write_file(std::string const& path, std::string const& bytes);
+std::string read_file(std::string const& path);
+bool file_exists(std::string const& path);
+void remove_tree(std::string const& path);
+void make_dirs(std::string const& path);
+
+/**
+ * Deterministic pseudo-random payload, so a corrupted download is detectable
+ * without shipping fixture files in the repository.
+ */
+std::string make_blob(std::uint32_t seed, std::size_t size);
+
+} // namespace nodestone_test
+
+#endif /* NODESTONE_TEST_SUPPORT_H */

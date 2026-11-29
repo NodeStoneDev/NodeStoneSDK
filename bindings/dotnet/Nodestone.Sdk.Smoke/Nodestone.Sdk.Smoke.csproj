@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Nodestone Client SDK — .NET binding smoke test.
+    Copyright (c) Nodestone contributors
+    SPDX-License-Identifier: Apache-2.0
+
+    A net8.0 exe that exercises everything which does not need the network: load
+    the native library, read the three version strings, create a client backed by
+    a temp directory, read its local revision, and dispose. Loading the real
+    nodestone.dll is part of the test — a binding that only compiles is not
+    verified.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Nodestone.Sdk.Smoke</RootNamespace>
+    <AssemblyName>Nodestone.Sdk.Smoke</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <!-- Roll forward so a machine with only .NET 10 installed can still run it. -->
+    <RollForward>LatestMajor</RollForward>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Nodestone.Sdk\Nodestone.Sdk.csproj" />
+  </ItemGroup>
+
+  <!--
+    Optional: set NODESTONE_NATIVE_DIR to a directory containing nodestone.dll and
+    it is copied next to the built exe, which is where the loader looks first.
+    Left undefined, the exe can still find the library through
+    NATIVE_DLL_SEARCH_DIRECTORIES or the system PATH.
+  -->
+  <ItemGroup Condition="'$(NODESTONE_NATIVE_DIR)' != ''">
+    <None Include="$(NODESTONE_NATIVE_DIR)\nodestone.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

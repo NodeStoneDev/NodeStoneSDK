@@ -1,2 +1,178 @@
-# NodeStoneBT
-NodeStone 的 BT 子系统
+# Nodestone 客户端 SDK
+
+**Nodestone 指南针协议（NCP）v0.10.0** 的客户端实现，面向 Minecraft：Java 版启动器。
+
+该 SDK 将整个下载路径隐藏在少数几个调用之后：你交给它 Mojang 的**原始** URL，它会根据一个已签名的清单来决定每个文件位于哪个 BitTorrent v2 种子中，仅通过该种子的 HTTP Web 种子（源站加上打包者声明的任意镜像）获取你所请求的分片，并依据种子的 Merkle 树对每一个字节进行校验。
+
+它是一个具有稳定 C ABI 的 C++17 库，并附带 Java（JNI）和 .NET（P/Invoke）绑定。
+
+```
+launcher ──► Nodestone SDK ──► signed latest.json  (manifest)
+                    │
+                    ├──► .torrent  (BitTorrent v2, BEP-52)
+                    │
+                    └──► HTTP web seeds:  origin host  +  ns-mirrors
+```
+
+## 它解决了什么问题
+
+原版启动器一次一个 HTTPS 请求地下载库和资源。Nodestone 将其替换为 BitTorrent v2 种子，这些种子携带一棵**以原始主机名为键的文件树**，因此单个种子就能描述分布在 `libraries.minecraft.net`、`piston-data.mojang.com`、`resources.download.minecraft.net` 等主机上的文件。SDK 读取该文件树，将每个叶子节点还原为启动器本应请求的 URL，并通过引擎的 Range 请求进行下载——这意味着分块传输、镜像回退和 Merkle 校验全部免费获得。
+
+该协议的两条硬性规则记录在
+[`include/nodestone/client.h`](include/nodestone/client.h) 中，并由测试强制执行：
+
+1. **交给 SDK 的是 Mojang 的官方 URL**，绝不是镜像 URL。选择镜像
+   是 SDK 的职责，由 `info["ns-mirrors"]` 驱动。
+2. **在下载某个游戏版本的任何文件之前，先通过 SDK 请求该版本的
+   `<version>.json` 和 `<asset_index>.json`。** 正是这两个文件触发大型版本种子的获取与展开，从而使得来自同一种子的众多小文件能够被解析。
+
+## 目录结构
+
+| 路径 | 内容 |
+| --- | --- |
+| `include/nodestone/` | 公共头文件：`client.h`（C++）、`types.h`、`c_api.h`（C ABI）、`export.h` |
+| `src/` | 实现；`internal.h` 是各翻译单元之间的私有契约 |
+| `bindings/java/` | Java API + JNI 胶水代码，打包为 `nodestone-sdk.jar` |
+| `bindings/dotnet/` | 基于 C ABI 的 `netstandard2.0` 托管库，外加一个 `net8.0` 冒烟控制台程序 |
+| `tests/` | 白盒单元测试，以及一套运行本地清单源和镜像的端到端测试 |
+| `cmake/patches/` | SDK 所需的小型 libtorrent 补丁（见下文） |
+| `docs/` | 构建说明、libtorrent 补丁理由、启动器集成、C API 参考 |
+
+## libtorrent 补丁
+
+SDK 通过 **libtorrent** 使用 BitTorrent v2，但原版 libtorrent 并不知道
+`info["ns-schemes"]` / `info["ns-mirrors"]`，而且它会在每个 Web 种子请求路径前
+加上 `info["name"]`。这两点对 Nodestone 来说都是错的：文件的
+Web 种子 URL 必须是 `<scheme><host>/<escaped-subpath>` 或
+`<mirror-prefix>/<escaped-subpath>`，并跳过种子名称。
+
+`cmake/patches/libtorrent-nodestone-webseed.patch` 在五个文件中用约 350 行代码
+教会 libtorrent 恰好做到这一点。它刻意保持小巧且增量式：
+解析器记录两个额外的键，种子为每个（主机，scheme/镜像）注入一个临时 Web 种子
+并附带每文件路径映射，Web 对等连接使用该映射而非默认路径。原版种子的行为
+不发生任何改变。
+
+完整演练见 [`docs/libtorrent-patch.md`](docs/libtorrent-patch.md)，构建说明中
+说明了如何应用该补丁。
+
+> 没有该补丁，SDK 仍能构建并仍能使用 NCP，但 Nodestone
+> 种子只能通过 BitTorrent 对等节点访问——永远无法使用其 HTTP Web
+> 种子，而带宽正来自那里。构建时检测到未打补丁的库会打印警告。
+
+## 快速开始（C++）
+
+```cpp
+#include <nodestone/client.h>
+
+using namespace nodestone;
+
+auto provider = Provider::minecraft();               // 命名空间 + 源 + 公钥
+auto client = Client::create(provider,
+                             "C:/launcher/.nodestone-cache",   // 缓存目录
+                             "C:/launcher/game");              // 下载目录
+
+client->refreshManifest();                            // 校验并缓存 latest.json
+
+// 始终先请求版本清单和资源索引：它们会展开
+// 大型版本种子。
+std::string version_json = client->getFile(version_json_url);
+std::string asset_index  = client->getFile(asset_index_url);
+
+// 然后批量处理其余所有内容。
+BatchResult result = client->fetchFiles({
+    "https://piston-data.mojang.com/v1/objects/....jar",
+    "https://libraries.minecraft.net/com/mojang/logging/1.1.1/logging-1.1.1.jar",
+    /* ... */
+});
+
+for (auto const& [nsfid, file] : result.files)
+    std::printf("%s -> %s\n", file.orig_url.c_str(), file.local_path.c_str());
+for (auto const& [nsfid, code] : result.failures)
+    std::fprintf(stderr, "%s failed: %s\n", nsfid.c_str(), error_code_name(code));
+```
+
+`getFile()` 回答“这个文件会存放在哪里？”——它解析 URL，在尚未发生的情况下
+获取并展开所属种子，并返回路径而不下载文件本身。使用 `getFiles()` 映射
+资源索引，然后使用 `downloadFiles()`（或 `fetchFiles()`）仅获取缺失的内容。
+分步启动器演练见
+[`docs/launcher-integration.md`](docs/launcher-integration.md)。
+
+## 快速开始（C）
+
+```c
+#include <nodestone/c_api.h>
+
+NodestoneProvider provider = {
+    .namespace_id  = "minecraft",
+    .urls          = (const char*[]){ "https://compass.nodestone.asxz.one" },
+    .url_count     = 1,
+    .minisign_keys = (const char*[]){ "RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk" },
+    .key_count     = 1,
+};
+
+NodestoneOptions options;
+nodestone_options_init(&options);
+
+NodestoneError error;
+NodestoneClient* client = nodestone_client_create(&provider, cache_dir, download_dir,
+                                                  &options, &error);
+if (!client) { /* 检查 error.code / error.message */ }
+```
+
+每个入口点在成功时返回 `0` 或一个 `NS_ERROR_*` 代码，并在失败时填充
+`NodestoneError`。库返回的字符串通过
+`nodestone_string_free()` 释放。见 [`docs/c-api.md`](docs/c-api.md)。
+
+## Java 和 .NET
+
+两个绑定都镜像 C++ API 形态，并从同一 CMake 树构建：
+
+```bash
+# Java：在 nodestone-sdk.jar 旁生成 nodestone_jni.dll（或 .so）
+cmake --build <build> --target nodestone_jni jar
+
+# .NET：生成 Nodestone.Sdk.dll（netstandard2.0）
+cmake --build <build> --target nodestone_dotnet
+```
+
+两者都附带一个冒烟测试，在不触及网络的情况下演练原生库：
+
+```bash
+cmake --build <build> --target nodestone_dotnet_smoke && ./Nodestone.Sdk.Smoke.exe
+java -Dnodestone.jni.path=<build>/bindings/java/nodestone_jni.dll \
+     -cp <classes> io.nodestone.sdk.SmokeTest
+```
+
+见 [`bindings/java/README.md`](bindings/java/README.md) 和
+[`bindings/dotnet/README.md`](bindings/dotnet/README.md)。
+
+## 构建
+
+完整说明——包括如何构建和修补 libtorrent——见
+[`docs/building.md`](docs/building.md)。在 Windows/MSYS2 上的简版说明：
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DNODESTONE_LIBTORRENT_ROOT=C:/build/lt-base \
+  -DNODESTONE_LIBTORRENT_LIBRARY=C:/build/lt-base/libtorrent-rasterbar.dll.a \
+  -DNODESTONE_LIBTORRENT_INCLUDE_DIR=D:/path/to/libtorrent-ns/include \
+  -DCMAKE_PREFIX_PATH=C:/msys64/mingw64 -DOPENSSL_ROOT_DIR=C:/msys64/mingw64
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+## 测试
+
+* `nodestone_unit_tests` —— 37 个白盒用例，覆盖 URL 规范化、base64、
+  SHA-256、minisign 解析、清单校验和 SQLite 缓存。
+* `nodestone_e2e_tests` —— 17 个用例，在回环地址上搭建**真实的 HTTP 源和
+  镜像**，构建已签名的 v2 种子，并端到端驱动公共 API：清单校验、篡改拒绝、
+  回滚拒绝、通过 Web 种子进行镜像路由下载、显式 `target_path` 放置、
+  进度与取消、原始文件交付、完整性失败以及缓存清理。
+
+端到端套件断言：文件树主机是选择服务器的依据，且种子名称永远不会出现在
+Web 种子请求路径中——即补丁确实在发挥作用。
+
+## 许可证
+
+Apache-2.0。见 [`LICENSE`](LICENSE)。

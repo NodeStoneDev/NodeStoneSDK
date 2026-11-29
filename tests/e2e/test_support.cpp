@@ -1,0 +1,679 @@
+/*
+ * Nodestone Client SDK — support code for the end-to-end test.
+ * Copyright (c) Nodestone contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "test_support.h"
+
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+#ifdef _WIN32
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#  include <windows.h>
+#  define NS_SOCK SOCKET
+#  define NS_INVALID INVALID_SOCKET
+#  define NS_CLOSE closesocket
+#else
+#  include <arpa/inet.h>
+#  include <netinet/in.h>
+#  include <sys/socket.h>
+#  include <unistd.h>
+#  define NS_SOCK int
+#  define NS_INVALID (-1)
+#  define NS_CLOSE ::close
+#endif
+
+namespace nodestone_test {
+namespace {
+
+void throw_system_error(char const* what)
+{
+    throw std::runtime_error(std::string(what));
+}
+
+#ifdef _WIN32
+/** Windows needs Winsock started exactly once per process. */
+void ensure_winsock()
+{
+    static std::once_flag once;
+    std::call_once(once, [] {
+        WSADATA data;
+        if (WSAStartup(MAKEWORD(2, 2), &data) != 0)
+            throw std::runtime_error("WSAStartup failed");
+    });
+}
+#endif
+
+/** Base64 with the standard alphabet; minisign uses it for keys and signatures. */
+char const kBase64Chars[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+std::string base64_raw(std::string const& bytes)
+{
+    std::string out;
+    out.reserve(((bytes.size() + 2) / 3) * 4);
+    std::size_t i = 0;
+    auto const* data = reinterpret_cast<unsigned char const*>(bytes.data());
+
+    while (i + 2 < bytes.size())
+    {
+        unsigned const v = (unsigned(data[i]) << 16) | (unsigned(data[i + 1]) << 8)
+            | unsigned(data[i + 2]);
+        out += kBase64Chars[(v >> 18) & 0x3F];
+        out += kBase64Chars[(v >> 12) & 0x3F];
+        out += kBase64Chars[(v >> 6) & 0x3F];
+        out += kBase64Chars[v & 0x3F];
+        i += 3;
+    }
+
+    std::size_t const rest = bytes.size() - i;
+    if (rest == 1)
+    {
+        unsigned const v = unsigned(data[i]) << 16;
+        out += kBase64Chars[(v >> 18) & 0x3F];
+        out += kBase64Chars[(v >> 12) & 0x3F];
+        out += "==";
+    }
+    else if (rest == 2)
+    {
+        unsigned const v = (unsigned(data[i]) << 16) | (unsigned(data[i + 1]) << 8);
+        out += kBase64Chars[(v >> 18) & 0x3F];
+        out += kBase64Chars[(v >> 12) & 0x3F];
+        out += kBase64Chars[(v >> 6) & 0x3F];
+        out += '=';
+    }
+    return out;
+}
+
+/** Ed25519 sign over a raw 32-byte secret key. Returns 64 raw bytes. */
+std::string ed25519_sign(std::string const& message, std::string const& private_key)
+{
+    EVP_PKEY* key = EVP_PKEY_new_raw_private_key(
+        EVP_PKEY_ED25519, nullptr,
+        reinterpret_cast<unsigned char const*>(private_key.data()), private_key.size());
+    if (key == nullptr) throw_system_error("EVP_PKEY_new_raw_private_key failed");
+
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    std::string signature(64, '\0');
+    std::size_t signature_size = signature.size();
+    bool ok = ctx != nullptr
+        && EVP_DigestSignInit(ctx, nullptr, nullptr, nullptr, key) == 1
+        && EVP_DigestSign(ctx, reinterpret_cast<unsigned char*>(&signature[0]),
+                          &signature_size,
+                          reinterpret_cast<unsigned char const*>(message.data()),
+                          message.size())
+            == 1;
+
+    if (ctx) EVP_MD_CTX_free(ctx);
+    EVP_PKEY_free(key);
+    if (!ok || signature_size != 64) throw_system_error("Ed25519 signing failed");
+    return signature;
+}
+
+/** BLAKE2b-512, which is what minisign's legacy "Ed" algorithm pre-hashes with. */
+std::string blake2b512(std::string const& bytes)
+{
+    std::string digest(64, '\0');
+    unsigned int length = 0;
+
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    bool ok = ctx != nullptr
+        && EVP_DigestInit_ex(ctx, EVP_blake2b512(), nullptr) == 1
+        && EVP_DigestUpdate(ctx, bytes.data(), bytes.size()) == 1
+        && EVP_DigestFinal_ex(ctx, reinterpret_cast<unsigned char*>(&digest[0]), &length)
+            == 1;
+
+    if (ctx) EVP_MD_CTX_free(ctx);
+    if (!ok || length != 64) throw_system_error("BLAKE2b-512 failed");
+    return digest;
+}
+
+std::string read_whole_file(std::string const& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot open " + path);
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    return buffer.str();
+}
+
+/** Splits `Range: bytes=a-b` into [first, last], or [0,-1] when absent. */
+void parse_range_header(std::string const& request, long long& first, long long& last)
+{
+    first = 0;
+    last = -1;
+
+    std::string lower(request);
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+
+    std::size_t const at = lower.find("range:");
+    if (at == std::string::npos) return;
+
+    std::size_t eq = request.find('=', at);
+    if (eq == std::string::npos) return;
+    ++eq;
+
+    std::size_t const dash = request.find('-', eq);
+    if (dash == std::string::npos) return;
+
+    try
+    {
+        first = std::stoll(request.substr(eq, dash - eq));
+    }
+    catch (...)
+    {
+        first = 0;
+        return;
+    }
+
+    std::size_t const end = request.find_first_of("\r\n", dash + 1);
+    std::string const tail = request.substr(dash + 1, end == std::string::npos
+            ? std::string::npos
+            : end - dash - 1);
+    if (!tail.empty())
+    {
+        try
+        {
+            last = std::stoll(tail);
+        }
+        catch (...)
+        {
+            last = -1;
+        }
+    }
+}
+
+/** Percent-decodes a request target, rejecting anything that escapes the root. */
+bool decode_target(std::string const& target, std::string& relative)
+{
+    relative.clear();
+    std::size_t const query = target.find('?');
+    std::string const path = target.substr(0, query == std::string::npos ? target.size()
+                                                                        : query);
+
+    for (std::size_t i = 0; i < path.size(); ++i)
+    {
+        char const c = path[i];
+        if (c == '%' && i + 2 < path.size())
+        {
+            auto hex = [](char h) -> int {
+                if (h >= '0' && h <= '9') return h - '0';
+                if (h >= 'a' && h <= 'f') return h - 'a' + 10;
+                if (h >= 'A' && h <= 'F') return h - 'A' + 10;
+                return -1;
+            };
+            int const hi = hex(path[i + 1]);
+            int const lo = hex(path[i + 2]);
+            if (hi < 0 || lo < 0) return false;
+            relative += static_cast<char>((hi << 4) | lo);
+            i += 2;
+        }
+        else
+        {
+            relative += c;
+        }
+    }
+
+    // The server only ever serves files below `root`, so a traversal attempt is
+    // a 404 rather than a chance to read the host filesystem.
+    if (relative.find("..") != std::string::npos) return false;
+    while (!relative.empty() && relative.front() == '/') relative.erase(relative.begin());
+    return true;
+}
+
+std::string http_date()
+{
+    return "Sat, 01 Jan 2000 00:00:00 GMT";
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// HttpServer
+// ---------------------------------------------------------------------------
+
+HttpServer::HttpServer() = default;
+
+HttpServer::~HttpServer()
+{
+    try
+    {
+        stop();
+    }
+    catch (...)
+    {
+    }
+}
+
+void HttpServer::start(std::string root)
+{
+#ifdef _WIN32
+    ensure_winsock();
+#endif
+
+    m_root = std::move(root);
+
+    NS_SOCK listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == NS_INVALID) throw_system_error("socket() failed");
+
+    int yes = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR,
+               reinterpret_cast<char const*>(&yes), sizeof(yes));
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    // Bind to the wildcard on loopback: the test distinguishes file-tree origin
+    // hosts by address (127.0.0.1 vs 127.0.0.2), and on every platform the
+    // whole 127.0.0.0/8 block is loopback, so both must reach this listener.
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = 0; // ephemeral
+
+    if (::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
+    {
+        NS_CLOSE(listener);
+        throw_system_error("bind() failed");
+    }
+    if (::listen(listener, 16) != 0)
+    {
+        NS_CLOSE(listener);
+        throw_system_error("listen() failed");
+    }
+
+    sockaddr_in bound{};
+#ifdef _WIN32
+    int length = sizeof(bound);
+#else
+    socklen_t length = sizeof(bound);
+#endif
+    if (getsockname(listener, reinterpret_cast<sockaddr*>(&bound), &length) != 0)
+    {
+        NS_CLOSE(listener);
+        throw_system_error("getsockname() failed");
+    }
+
+    m_port = ntohs(bound.sin_port);
+    m_listener = static_cast<std::uintptr_t>(listener);
+    m_stopping = false;
+
+    m_thread = std::thread([this] { accept_loop(); });
+}
+
+void HttpServer::stop()
+{
+    if (m_listener == static_cast<std::uintptr_t>(-1))
+    {
+        if (m_thread.joinable()) m_thread.join();
+        return;
+    }
+
+    // The accept loop polls with a 100 ms select() timeout, so it notices
+    // m_stopping on its own. Join first, then close the socket from this thread
+    // only, so no other thread is ever touching it.
+    m_stopping = true;
+    if (m_thread.joinable()) m_thread.join();
+
+    NS_SOCK listener = static_cast<NS_SOCK>(m_listener);
+    m_listener = static_cast<std::uintptr_t>(-1);
+    NS_CLOSE(listener);
+}
+
+std::string HttpServer::base() const
+{
+    return "http://127.0.0.1:" + std::to_string(m_port);
+}
+
+void HttpServer::accept_loop()
+{
+    for (;;)
+    {
+        if (m_stopping) return;
+        NS_SOCK listener = static_cast<NS_SOCK>(m_listener);
+        if (listener == NS_INVALID) return;
+
+        // Closing a socket that another thread is blocked in accept() on is not
+        // portable (Windows in particular may abort the whole process), so poll
+        // with select() instead: the short timeout lets the loop notice
+        // m_stopping and exit cleanly.
+        fd_set read_set;
+        FD_ZERO(&read_set);
+        FD_SET(listener, &read_set);
+        timeval timeout{};
+        timeout.tv_sec = 0;
+        timeout.tv_usec = 100 * 1000;
+        int const ready = ::select(static_cast<int>(listener) + 1, &read_set, nullptr, nullptr, &timeout);
+        if (ready <= 0) continue;
+
+        sockaddr_in peer{};
+#ifdef _WIN32
+        int length = sizeof(peer);
+#else
+        socklen_t length = sizeof(peer);
+#endif
+        NS_SOCK client = ::accept(listener, reinterpret_cast<sockaddr*>(&peer), &length);
+        if (client == NS_INVALID)
+        {
+            if (m_stopping) return;
+            continue;
+        }
+
+        // One connection at a time keeps the request log strictly ordered, which
+        // makes the assertions about "which host served which file" exact.
+        try
+        {
+            handle_connection(static_cast<std::uintptr_t>(client));
+        }
+        catch (...)
+        {
+            // A malformed or abruptly closed request must not escape the accept
+            // thread: an exception crossing a thread boundary calls
+            // std::terminate and takes the whole test process down (fatal app
+            // exit in libstdc++). Swallow it and keep serving.
+            NS_CLOSE(client);
+        }
+    }
+}
+
+void HttpServer::handle_connection(std::uintptr_t socket_handle)
+{
+    NS_SOCK client = static_cast<NS_SOCK>(socket_handle);
+
+    std::string request;
+    char buffer[8192];
+    while (request.find("\r\n\r\n") == std::string::npos)
+    {
+        int const got = ::recv(client, buffer, sizeof(buffer), 0);
+        if (got <= 0) break;
+        request.append(buffer, static_cast<std::size_t>(got));
+        if (request.size() > 65536) break;
+    }
+
+    auto respond = [&](std::string const& head, std::string const& body) {
+        std::string payload = head + body;
+        std::size_t sent = 0;
+        while (sent < payload.size())
+        {
+            int const wrote = ::send(client, payload.data() + sent,
+                                     static_cast<int>(payload.size() - sent), 0);
+            if (wrote <= 0) break;
+            sent += static_cast<std::size_t>(wrote);
+        }
+    };
+
+    if (request.compare(0, 3, "GET") != 0)
+    {
+        respond("HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n"
+                "Connection: close\r\n\r\n", {});
+        NS_CLOSE(client);
+        return;
+    }
+
+    std::size_t const first_space = request.find(' ');
+    std::size_t const second_space = request.find(' ', first_space + 1);
+    std::string const target =
+        request.substr(first_space + 1, second_space - first_space - 1);
+
+    record(target);
+
+    std::string relative;
+    if (!decode_target(target, relative))
+    {
+        respond("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", {});
+        NS_CLOSE(client);
+        return;
+    }
+
+#ifdef _WIN32
+    std::string const separator = "\\";
+#else
+    std::string const separator = "/";
+#endif
+    std::string file_path = m_root;
+    // `m_root` has no trailing separator, so insert one between it and the
+    // request path or the first element would be glued onto the root name.
+    if (!file_path.empty() && file_path.back() != '/' && file_path.back() != '\\')
+        file_path += separator;
+    for (char& c : relative)
+    {
+        if (c == '/') file_path += separator;
+        else file_path += c;
+    }
+
+    std::string body;
+    try
+    {
+        body = read_whole_file(file_path);
+    }
+    catch (...)
+    {
+        respond("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", {});
+        NS_CLOSE(client);
+        return;
+    }
+
+    long long first = 0;
+    long long last = -1;
+    parse_range_header(request, first, last);
+
+    long long const total = static_cast<long long>(body.size());
+    bool const partial = last >= 0 || first > 0;
+
+    if (first < 0 || first > total || (last >= 0 && last < first))
+    {
+        respond("HTTP/1.1 416 Range Not Satisfiable\r\n"
+                "Content-Range: bytes */" + std::to_string(total) + "\r\n"
+                "Content-Length: 0\r\nConnection: close\r\n\r\n", {});
+        NS_CLOSE(client);
+        return;
+    }
+
+    if (last < 0 || last >= total) last = total - 1;
+    std::string const slice = body.substr(static_cast<std::size_t>(first),
+                                          static_cast<std::size_t>(last - first + 1));
+
+    std::ostringstream head;
+    if (partial)
+    {
+        head << "HTTP/1.1 206 Partial Content\r\n"
+             << "Content-Range: bytes " << first << '-' << last << '/' << total << "\r\n";
+    }
+    else
+    {
+        head << "HTTP/1.1 200 OK\r\n";
+    }
+    head << "Content-Type: application/octet-stream\r\n"
+         << "Accept-Ranges: bytes\r\n"
+         << "Content-Length: " << slice.size() << "\r\n"
+         << "Date: " << http_date() << "\r\n"
+         << "Connection: close\r\n\r\n";
+
+    respond(head.str(), slice);
+    NS_CLOSE(client);
+}
+
+void HttpServer::record(std::string const& path)
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    m_log.push_back(path);
+}
+
+std::vector<std::string> HttpServer::request_log() const
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    return m_log;
+}
+
+void HttpServer::clear_log()
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    m_log.clear();
+}
+
+bool HttpServer::saw_path(std::string const& path) const
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    return std::find(m_log.begin(), m_log.end(), path) != m_log.end();
+}
+
+int HttpServer::count_path(std::string const& path) const
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    return static_cast<int>(std::count(m_log.begin(), m_log.end(), path));
+}
+
+// ---------------------------------------------------------------------------
+// Keys and signatures
+// ---------------------------------------------------------------------------
+
+Ed25519Key generate_key()
+{
+    Ed25519Key key;
+
+    EVP_PKEY* raw = EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519");
+    if (raw == nullptr) throw_system_error("EVP_PKEY_Q_keygen(ED25519) failed");
+
+    std::string public_key(32, '\0');
+    std::string private_key(32, '\0');
+    std::size_t public_size = public_key.size();
+    std::size_t private_size = private_key.size();
+
+    bool const ok =
+        EVP_PKEY_get_raw_public_key(raw, reinterpret_cast<unsigned char*>(&public_key[0]),
+                                   &public_size)
+            == 1
+        && EVP_PKEY_get_raw_private_key(raw, reinterpret_cast<unsigned char*>(&private_key[0]),
+                                        &private_size)
+            == 1;
+    EVP_PKEY_free(raw);
+    if (!ok || public_size != 32 || private_size != 32)
+        throw_system_error("cannot extract the Ed25519 key material");
+
+    key.raw_public = public_key;
+    key.raw_private = private_key;
+
+    // minisign's key id is a random 8-byte value; nothing verifies it, but the
+    // signature format has a slot for it and the SDK parses it strictly.
+    key.key_id.assign(8, '\0');
+    if (RAND_bytes(reinterpret_cast<unsigned char*>(&key.key_id[0]), 8) != 1)
+        throw_system_error("RAND_bytes failed");
+
+    key.public_key_b64 = base64_raw("Ed" + key.key_id + key.raw_public);
+    return key;
+}
+
+std::string minisign_sign(std::string const& message, Ed25519Key const& key,
+                          std::string const& trusted_comment)
+{
+    // The legacy ("Ed") algorithm signs the BLAKE2b-512 digest of the message,
+    // which is what minisign produces by default and what the SDK expects.
+    std::string const signature = ed25519_sign(blake2b512(message), key.raw_private);
+    std::string const global = ed25519_sign(signature + trusted_comment, key.raw_private);
+
+    std::string out;
+    out += "untrusted comment: signature from NodestoneSDK test key\n";
+    out += base64_raw("Ed" + key.key_id + signature);
+    out += "\n";
+    out += "trusted comment: " + trusted_comment + "\n";
+    out += base64_raw(global);
+    out += "\n";
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem and encoding helpers
+// ---------------------------------------------------------------------------
+
+std::string base64_encode(std::string const& bytes)
+{
+    return base64_raw(bytes);
+}
+
+std::string url_encode_path_segment(std::string const& segment)
+{
+    static char const* hex = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : segment)
+    {
+        bool const unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~';
+        if (unreserved)
+        {
+            out += static_cast<char>(c);
+        }
+        else
+        {
+            out += '%';
+            out += hex[(c >> 4) & 0xF];
+            out += hex[c & 0xF];
+        }
+    }
+    return out;
+}
+
+void write_file(std::string const& path, std::string const& bytes)
+{
+    make_dirs(path.substr(0, path.find_last_of("/\\")));
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) throw std::runtime_error("cannot write " + path);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if (!out) throw std::runtime_error("short write to " + path);
+}
+
+std::string read_file(std::string const& path)
+{
+    return read_whole_file(path);
+}
+
+bool file_exists(std::string const& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    return static_cast<bool>(in);
+}
+
+void remove_tree(std::string const& path)
+{
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+}
+
+void make_dirs(std::string const& path)
+{
+    if (path.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(path, ec);
+}
+
+std::string make_blob(std::uint32_t seed, std::size_t size)
+{
+    // xorshift32 keeps the fixture reproducible across compilers, which matters
+    // because the info-hash of the generated torrent is asserted on.
+    std::string out;
+    out.resize(size);
+    std::uint32_t state = seed == 0 ? 0x9E3779B9u : seed;
+    for (std::size_t i = 0; i < size; ++i)
+    {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        out[i] = static_cast<char>(state & 0xFF);
+    }
+    return out;
+}
+
+} // namespace nodestone_test

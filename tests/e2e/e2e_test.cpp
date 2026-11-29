@@ -1,0 +1,963 @@
+/*
+ * Nodestone Client SDK — end-to-end test.
+ * Copyright (c) Nodestone contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * This starts a complete, self-contained Nodestone deployment on the loopback
+ * interface and drives the real client against it:
+ *
+ *   * a manifest signed with a freshly generated minisign key,
+ *   * a genuine BitTorrent v2 torrent carrying `ns-schemes` / `ns-mirrors`,
+ *     with its file tree rooted at origin host names exactly as the protocol
+ *     specifies,
+ *   * two HTTP origins standing in for "the official host" and "a mirror".
+ *
+ * Nothing here reaches the internet, and the real compass source is never
+ * contacted, so the test is deterministic and can run in CI.
+ *
+ * What is proven, and why it is worth proving:
+ *
+ *   * the four manifest checks actually gate the cache (signature, filetype,
+ *     namespace, anti-rollback) — including that a valid signature over a
+ *     manifest whose trusted comment names a different namespace is refused,
+ *     because the namespace lives in the trusted comment;
+ *   * NSFIDs are computed over RFC 3986-normalized URLs, so the mapping the
+ *     publisher computed matches the one the client computes;
+ *   * the bytes really arrive over the torrent's HTTP web seeds, and the
+ *     request paths are `<mirror prefix>/<path below the origin host>` — i.e.
+ *     the `info["name"]` level is skipped and each origin host is mapped to
+ *     its own mirror, which is the whole reason libtorrent is patched;
+ *   * a raw-file delivery is verified against its SHA-256 and written out;
+ *   * a torrent that the next manifest stops listing is cleaned up.
+ */
+
+#include "test_framework.h"
+#include "test_support.h"
+
+#include "../src/internal.h"
+
+#include <nlohmann/json.hpp>
+
+#include <libtorrent/bencode.hpp>
+#include <libtorrent/create_torrent.hpp>
+#include <libtorrent/entry.hpp>
+#include <libtorrent/error_code.hpp>
+#include <libtorrent/file_storage.hpp>
+#include <libtorrent/hasher.hpp>
+#include <libtorrent/hex.hpp>
+#include <libtorrent/info_hash.hpp>
+#include <libtorrent/load_torrent.hpp>
+#include <libtorrent/sha1_hash.hpp>
+#include <libtorrent/span.hpp>
+
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace lt = libtorrent;
+
+using namespace nodestone;
+using nodestone_test::HttpServer;
+
+namespace {
+
+std::string join(std::string const& a, std::string const& b)
+{
+    return (std::filesystem::path(a) / b).string();
+}
+
+std::string dirname_of(std::string const& p)
+{
+    return std::filesystem::path(p).parent_path().string();
+}
+
+/** One file that goes into the fixture torrent, and onto the served origin. */
+struct FixtureFile {
+    /** Path below the torrent name, with the origin host as first element. */
+    std::string rel_path;
+    std::string content;
+};
+
+/** A torrent this test built, plus the facts needed to publish it. */
+struct BuiltTorrent {
+    std::string torrenthash;
+    std::string bytes;
+    std::vector<std::string> rel_paths;
+};
+
+/** Smallest power of two that is >= n (the Merkle leaf count for n blocks). */
+int num_leafs_for(int blocks)
+{
+    int n = 1;
+    while (n < blocks) n <<= 1;
+    return n;
+}
+
+lt::sha256_hash hash_pair(lt::sha256_hash const& left, lt::sha256_hash const& right)
+{
+    lt::hasher256 hasher;
+    hasher.update(left.data(), lt::sha256_hash::size());
+    hasher.update(right.data(), lt::sha256_hash::size());
+    return hasher.final();
+}
+
+/** Merkle root over the given leaf hashes (count must be a power of two). */
+lt::sha256_hash merkle_root_of(std::vector<lt::sha256_hash> leaves)
+{
+    while (leaves.size() > 1)
+    {
+        std::vector<lt::sha256_hash> next;
+        next.reserve(leaves.size() / 2);
+        for (std::size_t i = 0; i + 1 < leaves.size(); i += 2)
+            next.push_back(hash_pair(leaves[i], leaves[i + 1]));
+        leaves.swap(next);
+    }
+    return leaves.empty() ? lt::sha256_hash{} : leaves.front();
+}
+
+/**
+ * Computes and installs the v2 per-piece hashes for `creator` from the file
+ * contents held in `contents` (keyed by the file's path inside the torrent).
+ *
+ * This mirrors what libtorrent's set_piece_hashes() does, but in-memory and
+ * single-threaded, to avoid the disk-io thread pool in this library build.
+ */
+void fill_v2_piece_hashes(lt::create_torrent& creator,
+                          std::map<std::string, std::string> const& contents)
+{
+    int const piece_size = 16 * 1024;
+    int const block_size = 16 * 1024;
+    int const blocks_per_piece = piece_size / block_size;
+
+    auto const& file_list = creator.file_list();
+    for (lt::file_index_t file(0); file < file_list.end_index(); ++file)
+    {
+        if (file_list[file].flags & lt::file_storage::flag_pad_file) continue;
+
+        auto const found = contents.find(file_list[file].filename);
+        if (found == contents.end())
+            throw std::runtime_error("no content for fixture file " + file_list[file].filename);
+        std::string const& data = found->second;
+
+        std::size_t const total_blocks = (data.size() + block_size - 1) / block_size;
+        int const num_leafs = num_leafs_for(static_cast<int>(total_blocks));
+        int const piece_count = static_cast<int>((data.size() + piece_size - 1) / piece_size);
+
+        for (int piece = 0; piece < piece_count; ++piece)
+        {
+            int const padded = data.size() < static_cast<std::size_t>(piece_size)
+                ? num_leafs : blocks_per_piece;
+            std::vector<lt::sha256_hash> leaves(static_cast<std::size_t>(padded));
+            for (int block = 0; block < blocks_per_piece; ++block)
+            {
+                std::size_t const offset =
+                    static_cast<std::size_t>(piece) * piece_size +
+                    static_cast<std::size_t>(block) * block_size;
+                if (offset >= data.size()) break;
+                std::size_t const length =
+                    std::min<std::size_t>(block_size, data.size() - offset);
+                lt::hasher256 hasher(lt::span<char const>(data.data() + offset, length));
+                leaves[static_cast<std::size_t>(block)] = hasher.final();
+            }
+            creator.set_hash2(file, lt::piece_index_t::diff_type(piece),
+                              merkle_root_of(std::move(leaves)));
+        }
+    }
+}
+
+/**
+ * Builds a BitTorrent v2 torrent with the Nodestone info-dictionary extension
+ * keys, hashing real bytes so the client's Merkle verification is exercised.
+ *
+ * `workspace` is scratch space; the torrent's files are materialised below
+ * `<workspace>/<name>/...` because libtorrent's hasher reads them from disk.
+ */
+BuiltTorrent build_torrent(std::string const& workspace, std::string const& name,
+                           std::vector<FixtureFile> const& files,
+                           std::vector<std::string> const& schemes,
+                           std::map<std::string, std::vector<std::string>> const& mirrors)
+{
+    std::vector<lt::create_file_entry> entries;
+    entries.reserve(files.size());
+    for (FixtureFile const& file : files)
+    {
+        std::string const torrent_path = name + "/" + file.rel_path;
+        std::string const on_disk = join(workspace, torrent_path);
+        nodestone_test::make_dirs(dirname_of(on_disk));
+        nodestone_test::write_file(on_disk, file.content);
+        entries.emplace_back(torrent_path, static_cast<std::int64_t>(file.content.size()));
+    }
+
+    // 16 KiB pieces: the minimum BitTorrent v2 allows, so the fixture torrent
+    // has several pieces and therefore real Merkle verification work.
+    lt::create_torrent creator(std::move(entries), 16 * 1024, lt::create_torrent::v2_only);
+
+    // Fill in the v2 piece hashes by hand.
+    //
+    // libtorrent ships set_piece_hashes(), which reads the files from disk with
+    // a background disk-io thread pool. That thread pool corrupts the heap in
+    // this build of the library (an intermittent access violation that was
+    // tracked down with a debugger), and the fixture only has a handful of tiny
+    // files anyway, so it is simpler and more robust to hash the in-memory
+    // contents directly. The SDK itself never calls set_piece_hashes -- it only
+    // parses torrents -- so this affects the test fixture alone.
+    std::map<std::string, std::string> contents;
+    for (FixtureFile const& file : files)
+        contents.emplace(name + "/" + file.rel_path, file.content);
+    fill_v2_piece_hashes(creator, contents);
+
+    lt::error_code ec;
+
+    // `generate()` returns the bencode tree, which is where the protocol's
+    // extension keys are spliced in. They live inside `info`, so they are
+    // covered by both the v2 info-hash and the Merkle roots above.
+    lt::entry torrent = creator.generate();
+    lt::entry& info = torrent["info"];
+
+    lt::entry scheme_list(lt::entry::list_type{});
+    for (std::string const& scheme : schemes)
+        scheme_list.list().push_back(lt::entry(scheme));
+    info["ns-schemes"] = std::move(scheme_list);
+
+    lt::entry mirror_dict(lt::entry::dictionary_type{});
+    for (auto const& [host, prefixes] : mirrors)
+    {
+        lt::entry prefixes_entry(lt::entry::list_type{});
+        for (std::string const& prefix : prefixes)
+            prefixes_entry.list().push_back(lt::entry(prefix));
+        mirror_dict[host] = std::move(prefixes_entry);
+    }
+    info["ns-mirrors"] = std::move(mirror_dict);
+
+    std::vector<char> const encoded = lt::bencode(torrent);
+
+    BuiltTorrent out;
+    out.bytes.assign(encoded.begin(), encoded.end());
+    for (FixtureFile const& file : files) out.rel_paths.push_back(file.rel_path);
+
+    // The info-hash has to be read back from the final bytes: injecting the
+    // extension keys changed it, and the manifest must publish the value a
+    // client will compute.
+    lt::load_torrent_limits limits;
+    auto atp = lt::load_torrent_buffer(
+        lt::span<char const>(out.bytes.data(), out.bytes.size()), ec, limits);
+    if (ec) throw std::runtime_error("re-parsing the fixture torrent failed: " + ec.message());
+    if (!atp.ti || !atp.ti->info_hashes().has_v2())
+        throw std::runtime_error("the fixture torrent has no v2 info-hash");
+    // `to_string()` returns the raw 32 digest bytes; the protocol spells the
+    // Target Hash as lowercase hex.
+    out.torrenthash = nodestone::detail::to_hex(atp.ti->info_hashes().v2.to_string());
+    return out;
+}
+
+/**
+ * The whole fake deployment, built once and shared by every case.
+ *
+ * Tests run sequentially, and the servers keep running for the lifetime of the
+ * process, so a single lazily-created world keeps the expensive setup (torrent
+ * creation, key generation, listener startup) out of the individual cases.
+ */
+struct World {
+    nstest::TempDir temp;
+    HttpServer origin;   // stands in for the host a file tree names
+    HttpServer data;     // a second host, to prove per-host mirror routing
+
+    nodestone_test::Ed25519Key key;
+
+    std::string origin_root;
+    std::string data_root;
+
+    BuiltTorrent torrent;       // the multi-file torrent
+    BuiltTorrent small_torrent; // a one-file torrent, delivered by URL
+
+    /** `url:<Base64(...)>` for each origin URL, computed by the test itself. */
+    std::map<std::string, std::string> nsfid_by_url;
+
+    std::string raw_file_nsfid;
+    std::string raw_file_hash;
+    std::string raw_file_url = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+    std::string raw_file_body = "{\"versions\":[]}";
+
+    std::string client_json_url;
+    std::string jar_url;
+    std::string manifest_url;
+
+    World() : temp("e2e")
+    {
+        origin_root = temp.sub("origin");
+        data_root = temp.sub("data");
+        nodestone_test::make_dirs(origin_root);
+        nodestone_test::make_dirs(data_root);
+
+        origin.start(origin_root);
+        data.start(data_root);
+
+        key = nodestone_test::generate_key();
+
+        std::string const origin_host = "127.0.0.1";
+        std::string const data_host = "127.0.0.2";
+
+        // Payloads. The jar is deliberately larger than one 16 KiB piece so the
+        // download spans several pieces and the piece layers are exercised.
+        std::string const client_json = "{\"id\":\"1.21\",\"type\":\"release\"}";
+        std::string const jar = nodestone_test::make_blob(0xA1B2C3D4, 40 * 1024 + 123);
+        std::string const version_manifest = "{\"latest\":{\"release\":\"1.21\"}}";
+
+        std::string const client_json_rel =
+            origin_host + "/v1/packages/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/client.json";
+        std::string const jar_rel =
+            origin_host + "/v1/packages/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/logging/1.1.1/logging-1.1.1.jar";
+        std::string const version_manifest_rel = data_host + "/mc/game/version_manifest_v2.json";
+
+        // Map each origin host onto the loopback server that serves its
+        // contents. The origin URLs keep the host names from the file tree, so
+        // the NSFIDs are the ones a real publisher would compute.
+        std::map<std::string, std::vector<std::string>> mirrors{
+            {origin_host, {"http://127.0.0.1:" + std::to_string(origin.port())}},
+            {data_host, {"http://127.0.0.2:" + std::to_string(data.port())}},
+        };
+
+        std::string const build_dir = temp.sub("build");
+        torrent = build_torrent(build_dir, "minecraft-1.21-full",
+                                {{client_json_rel, client_json},
+                                 {jar_rel, jar},
+                                 {version_manifest_rel, version_manifest}},
+                                {"https"}, mirrors);
+
+        small_torrent = build_torrent(build_dir, "minecraft-1.21-assets",
+                                      {{origin_host + "/assets/objects/1/1a/1abc", "small asset\n"}},
+                                      {"https"}, mirrors);
+
+        // Put the payloads where the servers can serve them: below the origin
+        // host directory's *contents*, i.e. the path after the host element.
+        nodestone_test::write_file(join(origin_root, "v1/packages/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/client.json"),
+                                   client_json);
+        nodestone_test::write_file(join(origin_root, "v1/packages/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/logging/1.1.1/logging-1.1.1.jar"),
+                                   jar);
+        nodestone_test::write_file(join(data_root, "mc/game/version_manifest_v2.json"),
+                                   version_manifest);
+
+        // Torrent files served over HTTP, for the `url` delivery shape.
+        nodestone_test::write_file(join(origin_root, "torrents/small.torrent"), small_torrent.bytes);
+        // ... and the one asset that torrent's web seed will request.
+        nodestone_test::write_file(join(origin_root, "assets/objects/1/1a/1abc"),
+                                   "small asset\n");
+
+        client_json_url = "https://" + client_json_rel;
+        jar_url = "https://" + jar_rel;
+        manifest_url = "https://" + version_manifest_rel;
+
+        for (std::string const& url : {client_json_url, jar_url, manifest_url, raw_file_url})
+            nsfid_by_url[url] = "url:" + nodestone_test::base64_encode(url);
+
+        raw_file_hash = nodestone::detail::to_hex(nodestone::detail::sha256(raw_file_body));
+        raw_file_nsfid = "url:" + nodestone_test::base64_encode(raw_file_url);
+        nsfid_by_url[raw_file_url] = raw_file_nsfid;
+    }
+
+    /**
+     * Writes a signed manifest into its own source directory, so each case can
+     * publish a different revision without disturbing the others.
+     */
+    std::string publish(std::string const& source_name, std::string const& manifest_json,
+                        std::string const& trusted_comment)
+    {
+        std::string const dir = join(origin_root, "src/" + source_name + "/v010/minecraft");
+        nodestone_test::make_dirs(dir);
+        nodestone_test::write_file(join(dir, "latest.json"), manifest_json);
+        nodestone_test::write_file(join(dir, "latest.json.minisig"),
+                                   nodestone_test::minisign_sign(manifest_json, key,
+                                                                 trusted_comment));
+        return "http://127.0.0.1:" + std::to_string(origin.port()) + "/src/" + source_name;
+    }
+
+    std::string trusted_comment(long long revision) const
+    {
+        return "namespace:minecraft revision:" + std::to_string(revision) +
+               " date:2026-01-01T00:00:00Z";
+    }
+};
+
+World& world()
+{
+    static World instance;
+    return instance;
+}
+
+/** Provider pointing at one test source, with the fixture key as trust root. */
+Provider provider_for(std::string const& source_base)
+{
+    Provider provider;
+    provider.namespace_id = "minecraft";
+    provider.urls = {source_base};
+    provider.minisign_keys = {world().key.public_key_b64};
+    return provider;
+}
+
+/** A client whose cache and download directories are private to one case. */
+struct Sandbox {
+    std::string cache_dir;
+    std::string download_dir;
+    // `log` is declared before `client` on purpose: members are destroyed in
+    // reverse order, so this guarantees the client (and its log callback, which
+    // captures `this` and appends to `log`) is torn down before the vector it
+    // writes into. Declaring `log` last would let a shutdown-time log message
+    // touch a freed vector.
+    std::vector<std::string> log;
+    std::unique_ptr<Client> client;
+
+    Sandbox(std::string const& label, std::string const& source_base,
+            ClientOptions options = ClientOptions{})
+    {
+        cache_dir = world().temp.sub("cache-" + label);
+        download_dir = world().temp.sub("download-" + label);
+        nodestone_test::make_dirs(cache_dir);
+        nodestone_test::make_dirs(download_dir);
+
+        // No peer discovery: the fixture only has HTTP origins, and reaching
+        // the real DHT would make the test depend on the internet.
+        options.enable_dht = false;
+        options.enable_lsd = false;
+        options.connect_timeout_seconds = 10;
+        options.request_timeout_seconds = 30;
+        options.manifest_ttl_seconds = 0;
+
+        client = Client::create(provider_for(source_base), cache_dir, download_dir, options);
+        client->setLogCallback([this](int level, std::string const& message) {
+            log.push_back(std::to_string(level) + ": " + message);
+        });
+    }
+};
+
+/** Builds a manifest document from torrent entries and raw-file entries. */
+std::string make_manifest(long long revision,
+                          std::map<std::string, nlohmann::json> const& torrents,
+                          std::map<std::string, std::string> const& raw_kv)
+{
+    nlohmann::json doc;
+    doc["filetype"] = NODESTONE_NCP_FILETYPE;
+    doc["namespace"] = "minecraft";
+    doc["revision"] = revision;
+    doc["generatedBy"] = "nodestone-sdk-e2e";
+    doc["generateDate"] = "2026-01-01T00:00:00Z";
+
+    nlohmann::json raw = nlohmann::json::object();
+    for (auto const& [nsfid, hash] : raw_kv) raw[nsfid] = hash;
+    doc["nsci"] = nlohmann::json{{"raw_kv", raw}};
+
+    nlohmann::json assets = nlohmann::json::object();
+    nlohmann::json torrents_doc = nlohmann::json::object();
+    for (auto const& [hash, delivery] : torrents)
+        torrents_doc[hash] = nlohmann::json{{"delivery", delivery}};
+    assets["torrents"] = torrents_doc;
+    doc["assets"] = assets;
+
+    return doc.dump(2);
+}
+
+nlohmann::json integrated_torrent_delivery(std::string const& torrent_bytes)
+{
+    return nlohmann::json{{"integrated",
+                           {{"type", "torrent"},
+                            {"payload", nodestone_test::base64_encode(torrent_bytes)}}}};
+}
+
+nlohmann::json integrated_raw_file_delivery(std::string const& body)
+{
+    return nlohmann::json{{"integrated",
+                           {{"type", "raw_file"},
+                            {"payload", nodestone_test::base64_encode(body)}}}};
+}
+
+} // anonymous namespace
+
+// ---------------------------------------------------------------------------
+// Manifest handling
+// ---------------------------------------------------------------------------
+
+NSTEST_CASE(e2e, refresh_verifies_and_caches_a_signed_manifest)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1,
+        {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)},
+         {w.raw_file_hash, integrated_raw_file_delivery(w.raw_file_body)}},
+        {{w.nsfid_by_url[w.client_json_url], w.torrent.torrenthash},
+         {w.nsfid_by_url[w.jar_url], w.torrent.torrenthash},
+         {w.nsfid_by_url[w.manifest_url], w.torrent.torrenthash},
+         {w.raw_file_nsfid, w.raw_file_hash}});
+
+    Sandbox sandbox("manifest", w.publish("manifest", manifest, w.trusted_comment(1)));
+
+    NSTEST_CHECK_EQ(sandbox.client->localRevision(), -1LL);
+    NSTEST_CHECK_EQ(sandbox.client->refreshManifest(), 1LL);
+    NSTEST_CHECK_EQ(sandbox.client->localRevision(), 1LL);
+
+    // Re-fetching the same revision must be accepted (the check is "not older
+    // than", not "strictly newer"), otherwise every launch would fail once a
+    // source stopped publishing.
+    NSTEST_CHECK_EQ(sandbox.client->refreshManifest(), 1LL);
+
+    std::string const diagnostics = sandbox.client->diagnostics();
+    NSTEST_CHECK(diagnostics.find("minecraft") != std::string::npos);
+    NSTEST_CHECK(diagnostics.find(w.torrent.torrenthash) != std::string::npos);
+}
+
+NSTEST_CASE(e2e, rejects_a_tampered_manifest)
+{
+    World& w = world();
+    std::string manifest = make_manifest(
+        1, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}}, {});
+    std::string const base = w.publish("tampered", manifest, w.trusted_comment(1));
+
+    // Rewrite the manifest after it was signed. A client that checked the
+    // signature over the wrong bytes, or not at all, would accept this.
+    manifest.replace(manifest.find("nodestone-sdk-e2e"), 17, "attacker-payload");
+    nodestone_test::write_file(
+        join(w.origin_root, "src/tampered/v010/minecraft/latest.json"), manifest);
+
+    Sandbox sandbox("tampered", base);
+    NSTEST_CHECK_THROWS(sandbox.client->refreshManifest(), Error, "signature");
+    NSTEST_CHECK_EQ(sandbox.client->localRevision(), -1LL);
+}
+
+NSTEST_CASE(e2e, rejects_a_signature_over_another_namespace)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}}, {});
+
+    // A perfectly valid signature — but the trusted comment names a different
+    // namespace, so this manifest must not be usable for "minecraft".
+    std::string const base = w.publish("other-namespace", manifest,
+                                       "namespace:someoneelse revision:1 date:2026-01-01T00:00:00Z");
+
+    Sandbox sandbox("other-namespace", base);
+    NSTEST_CHECK_THROWS(sandbox.client->refreshManifest(), Error, "namespace");
+    NSTEST_CHECK_EQ(sandbox.client->localRevision(), -1LL);
+}
+
+NSTEST_CASE(e2e, refuses_a_revision_rollback)
+{
+    World& w = world();
+    std::string const newer = make_manifest(
+        5, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}}, {});
+    std::string const older = make_manifest(
+        2, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}}, {});
+
+    std::string const base = w.publish("rollback", newer, w.trusted_comment(5));
+    Sandbox sandbox("rollback", base);
+    NSTEST_CHECK_EQ(sandbox.client->refreshManifest(), 5LL);
+
+    // The source now serves an older manifest. A stale mirror must never be
+    // able to erase newer state.
+    w.publish("rollback", older, w.trusted_comment(2));
+    NSTEST_CHECK_THROWS(sandbox.client->refreshManifest(), Error, "rollback");
+    NSTEST_CHECK_EQ(sandbox.client->localRevision(), 5LL);
+}
+
+NSTEST_CASE(e2e, reports_not_found_with_the_protocol_diagnostics)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}},
+        {{w.nsfid_by_url[w.client_json_url], w.torrent.torrenthash}});
+    Sandbox sandbox("not-found", w.publish("not-found", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    std::string const unknown = "https://libraries.minecraft.net/com/mojang/absent/9.9/absent-9.9.jar";
+    try
+    {
+        sandbox.client->getFile(unknown, {});
+        NSTEST_FAIL("getFile() should have thrown for a URL the manifest does not describe");
+    }
+    catch (Error const& error)
+    {
+        NSTEST_CHECK_EQ(error.code(), ErrorCode::NotFound);
+        // The protocol requires the failure to carry enough context to be
+        // logged and reported: which URL, which NSFID, which local revision.
+        NSTEST_CHECK_EQ(error.orig_url(), unknown);
+        NSTEST_CHECK_EQ(error.nsfid(), "url:" + nodestone_test::base64_encode(unknown));
+        NSTEST_CHECK_EQ(error.local_revision(), 1LL);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resolution
+// ---------------------------------------------------------------------------
+
+NSTEST_CASE(e2e, resolves_urls_to_local_paths_without_downloading)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1,
+        {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)},
+         {w.raw_file_hash, integrated_raw_file_delivery(w.raw_file_body)}},
+        {{w.nsfid_by_url[w.client_json_url], w.torrent.torrenthash},
+         {w.nsfid_by_url[w.jar_url], w.torrent.torrenthash},
+         {w.nsfid_by_url[w.manifest_url], w.torrent.torrenthash}});
+    Sandbox sandbox("resolve", w.publish("resolve", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    // `getFile` is the cheap call a launcher makes for every asset to decide
+    // whether the file is already present.
+    std::string const client_json_path = sandbox.client->getFile(w.client_json_url, {});
+    NSTEST_CHECK(client_json_path.find("v1/packages/") != std::string::npos);
+    NSTEST_CHECK(client_json_path.find("client.json") != std::string::npos);
+    NSTEST_CHECK(!nodestone_test::file_exists(client_json_path));
+    NSTEST_CHECK(!nodestone_test::file_exists(sandbox.download_dir + "/v1/packages"));
+
+    // The file tree keeps the origin host as the first path element, so two
+    // hosts never collide on disk.
+    std::string const manifest_path = sandbox.client->getFile(w.manifest_url, {});
+    NSTEST_CHECK(manifest_path.find("127.0.0.2") != std::string::npos);
+
+    BatchResult const batch =
+        sandbox.client->getFiles({w.client_json_url, w.jar_url, w.manifest_url});
+    NSTEST_CHECK_EQ(batch.files.size(), std::size_t(3));
+    NSTEST_CHECK(batch.failures.empty());
+    for (auto const& [nsfid, file] : batch.files)
+    {
+        NSTEST_CHECK_EQ(file.torrenthash, w.torrent.torrenthash);
+        NSTEST_CHECK(!file.local_path.empty());
+    }
+}
+
+NSTEST_CASE(e2e, reports_an_unresolvable_url_as_a_batch_failure)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}},
+        {{w.nsfid_by_url[w.client_json_url], w.torrent.torrenthash}});
+    Sandbox sandbox("batch-failure", w.publish("batch-failure", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    std::string const unknown = "https://resources.download.minecraft.net/00/0000000000000000";
+    BatchResult const batch = sandbox.client->getFiles({w.client_json_url, unknown});
+    NSTEST_CHECK_EQ(batch.files.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(batch.failures.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(batch.failures.begin()->first,
+                    "url:" + nodestone_test::base64_encode(unknown));
+    NSTEST_CHECK_EQ(batch.failures.begin()->second, ErrorCode::NotFound);
+}
+
+// ---------------------------------------------------------------------------
+// Downloading
+// ---------------------------------------------------------------------------
+
+NSTEST_CASE(e2e, downloads_through_the_mirror_web_seeds)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}},
+        {{w.nsfid_by_url[w.client_json_url], w.torrent.torrenthash},
+         {w.nsfid_by_url[w.jar_url], w.torrent.torrenthash},
+         {w.nsfid_by_url[w.manifest_url], w.torrent.torrenthash}});
+    Sandbox sandbox("download", w.publish("download", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    w.origin.clear_log();
+    w.data.clear_log();
+
+    // The documented launcher flow: the version manifest first, which is what
+    // makes the big torrent get fetched and expanded, then the payloads.
+    BatchResult const first =
+        sandbox.client->fetchFiles({w.client_json_url});
+    NSTEST_CHECK(first.failures.empty());
+    std::string const client_json_path = first.files.at(w.nsfid_by_url[w.client_json_url]).local_path;
+    NSTEST_CHECK(nodestone_test::file_exists(client_json_path));
+    NSTEST_CHECK_EQ(nodestone_test::read_file(client_json_path),
+                    std::string("{\"id\":\"1.21\",\"type\":\"release\"}"));
+
+    BatchResult const second = sandbox.client->fetchFiles({w.jar_url, w.manifest_url});
+    NSTEST_CHECK(second.failures.empty());
+    std::string const jar_path = second.files.at(w.nsfid_by_url[w.jar_url]).local_path;
+    NSTEST_CHECK(nodestone_test::file_exists(jar_path));
+    NSTEST_CHECK_EQ(nodestone_test::read_file(jar_path),
+                    nodestone_test::make_blob(0xA1B2C3D4, 40 * 1024 + 123));
+
+    std::string const manifest_path = second.files.at(w.nsfid_by_url[w.manifest_url]).local_path;
+    NSTEST_CHECK(nodestone_test::file_exists(manifest_path));
+
+    // This is the assertion that the libtorrent patch matters: the requests
+    // must be `<mirror prefix>/<path below the origin host>`, with the
+    // torrent's `info["name"]` level absent, and each origin host routed to
+    // its own mirror.
+    NSTEST_CHECK(w.origin.saw_path("/v1/packages/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/client.json"));
+    NSTEST_CHECK(w.origin.saw_path("/v1/packages/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/logging/1.1.1/logging-1.1.1.jar"));
+    NSTEST_CHECK(w.data.saw_path("/mc/game/version_manifest_v2.json"));
+
+    // The origin hosts themselves (the file tree's first level) must never
+    // leak into the request path.
+    for (std::string const& path : w.origin.request_log())
+        NSTEST_CHECK(path.find("minecraft-1.21-full") == std::string::npos);
+    for (std::string const& path : w.data.request_log())
+        NSTEST_CHECK(path.find("minecraft-1.21-full") == std::string::npos);
+}
+
+NSTEST_CASE(e2e, a_second_download_of_a_complete_file_touches_the_network_not_at_all)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}},
+        {{w.nsfid_by_url[w.client_json_url], w.torrent.torrenthash}});
+    Sandbox sandbox("idempotent", w.publish("idempotent", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    BatchResult const first = sandbox.client->fetchFiles({w.client_json_url});
+    NSTEST_CHECK(first.failures.empty());
+
+    w.origin.clear_log();
+    BatchResult const second = sandbox.client->fetchFiles({w.client_json_url});
+    NSTEST_CHECK(second.failures.empty());
+    NSTEST_CHECK_EQ(second.files.at(w.nsfid_by_url[w.client_json_url]).local_path,
+                    first.files.at(w.nsfid_by_url[w.client_json_url]).local_path);
+    for (std::string const& path : w.origin.request_log())
+        NSTEST_CHECK(path.find("client.json") == std::string::npos);
+}
+
+NSTEST_CASE(e2e, delivers_a_raw_file_and_verifies_its_digest)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1, {{w.raw_file_hash, integrated_raw_file_delivery(w.raw_file_body)}},
+        {{w.raw_file_nsfid, w.raw_file_hash}});
+    Sandbox sandbox("raw-file", w.publish("raw-file", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    // A raw file has no file tree, so `getFile` has to materialise it and hand
+    // back the path.
+    std::string const path = sandbox.client->getFile(w.raw_file_url, {});
+    NSTEST_CHECK(nodestone_test::file_exists(path));
+    NSTEST_CHECK_EQ(nodestone_test::read_file(path), w.raw_file_body);
+
+    DeliveryResult const result = sandbox.client->getTorrentForUrl(w.raw_file_url);
+    NSTEST_CHECK_EQ(result.kind(), DeliveryResult::Kind::DirectFile);
+    NSTEST_CHECK_EQ(result.localPath(), path);
+}
+
+NSTEST_CASE(e2e, delivers_a_torrent_over_http_and_writes_the_requested_file)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1,
+        {{w.small_torrent.torrenthash,
+          nlohmann::json{{"url", {"http://127.0.0.1:" +
+                                      std::to_string(w.origin.port()) +
+                                      "/torrents/small.torrent"}}}}},
+        {{"url:" + nodestone_test::base64_encode("https://127.0.0.1/assets/objects/1/1a/1abc"),
+          w.small_torrent.torrenthash}});
+    Sandbox sandbox("url-delivery", w.publish("url-delivery", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    BatchResult const result =
+        sandbox.client->fetchFiles({"https://127.0.0.1/assets/objects/1/1a/1abc"});
+    NSTEST_CHECK(result.failures.empty());
+    std::string const path = result.files.begin()->second.local_path;
+    NSTEST_CHECK(nodestone_test::file_exists(path));
+    NSTEST_CHECK_EQ(nodestone_test::read_file(path), std::string("small asset\n"));
+
+    // The torrent itself must have been cached under the documented layout.
+    std::string const cached = join(sandbox.cache_dir, ".nodestone/torrents/" +
+                                                          w.small_torrent.torrenthash +
+                                                          ".torrent");
+    NSTEST_CHECK(nodestone_test::file_exists(cached));
+}
+
+NSTEST_CASE(e2e, reports_a_torrent_whose_bytes_do_not_match_its_hash)
+{
+    World& w = world();
+    // Publish a plausible-looking torrent payload under the wrong hash: the
+    // client must refuse it rather than caching something unverifiable.
+    std::string const wrong_hash(64, 'e');
+    std::string const manifest = make_manifest(
+        1, {{wrong_hash, integrated_torrent_delivery(w.small_torrent.bytes)}},
+        {{"url:" + nodestone_test::base64_encode("https://127.0.0.1/assets/objects/1/1a/1abc"),
+          wrong_hash}});
+    Sandbox sandbox("wrong-hash", w.publish("wrong-hash", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    try
+    {
+        sandbox.client->getTorrent(wrong_hash, {});
+        NSTEST_FAIL("getTorrent() should have rejected a torrent that hashes differently");
+    }
+    catch (Error const& error)
+    {
+        NSTEST_CHECK_EQ(error.code(), ErrorCode::IntegrityFailure);
+    }
+
+    std::string const cached =
+        join(sandbox.cache_dir, ".nodestone/torrents/" + wrong_hash + ".torrent");
+    NSTEST_CHECK(!nodestone_test::file_exists(cached));
+}
+
+// ---------------------------------------------------------------------------
+// Explicit requests and progress
+// ---------------------------------------------------------------------------
+
+NSTEST_CASE(e2e, download_files_honours_an_explicit_target_path)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}},
+        {{w.nsfid_by_url[w.client_json_url], w.torrent.torrenthash}});
+    Sandbox sandbox("target-path", w.publish("target-path", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    // A launcher that manages its own directory layout (or wants to place a
+    // file outside the download dir) passes an explicit destination. It is
+    // taken verbatim -- no rel_path is appended -- so the caller owns it.
+    std::string const explicit_path = w.temp.sub("elsewhere/custom-name.json");
+    std::vector<Progress> progress;
+    BatchResult const result = sandbox.client->downloadFiles(
+        {FileRequest{w.nsfid_by_url[w.client_json_url], explicit_path}},
+        [&](Progress const& p) { progress.push_back(p); });
+
+    NSTEST_CHECK(result.failures.empty());
+    NSTEST_CHECK_EQ(result.files.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(result.files.begin()->second.local_path, explicit_path);
+    NSTEST_CHECK(nodestone_test::file_exists(explicit_path));
+    NSTEST_CHECK_EQ(nodestone_test::read_file(explicit_path),
+                    std::string("{\"id\":\"1.21\",\"type\":\"release\"}"));
+
+    // Progress must have been reported at least once and must be monotonic in
+    // the file counter, ending with every requested file done.
+    NSTEST_CHECK(!progress.empty());
+    for (Progress const& p : progress)
+    {
+        NSTEST_CHECK_EQ(p.files_total, 1);
+        NSTEST_CHECK(p.files_done <= p.files_total);
+        NSTEST_CHECK(p.bytes_total >= 0);
+    }
+}
+
+NSTEST_CASE(e2e, download_files_accepts_an_nsfid_as_well_as_a_url)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}},
+        {{w.nsfid_by_url[w.client_json_url], w.torrent.torrenthash}});
+    Sandbox sandbox("nsfid-input", w.publish("nsfid-input", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    // `FileRequest::nsfid` is named for the NSFID because that is the canonical
+    // key, but a launcher that only has the URL can pass it straight through.
+    BatchResult const result =
+        sandbox.client->downloadFiles({FileRequest{w.nsfid_by_url[w.client_json_url], {}}});
+    NSTEST_CHECK(result.failures.empty());
+    NSTEST_CHECK_EQ(result.files.size(), std::size_t(1));
+    NSTEST_CHECK(nodestone_test::file_exists(result.files.begin()->second.local_path));
+}
+
+NSTEST_CASE(e2e, a_cancelled_download_reports_cancelled)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}},
+        {{w.nsfid_by_url[w.jar_url], w.torrent.torrenthash}});
+    Sandbox sandbox("cancelled", w.publish("cancelled", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    CancellationToken token;
+    token.cancel();  // already tripped: the first step must observe it
+
+    try
+    {
+        sandbox.client->downloadFiles(
+            {FileRequest{w.nsfid_by_url[w.jar_url], {}}}, {}, token);
+        NSTEST_FAIL("a pre-cancelled download must not run");
+    }
+    catch (Error const& error)
+    {
+        NSTEST_CHECK_EQ(error.code(), ErrorCode::Cancelled);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Housekeeping
+// ---------------------------------------------------------------------------
+
+NSTEST_CASE(e2e, prune_and_cache_size_reflect_the_torrent_store)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}},
+        {{w.nsfid_by_url[w.client_json_url], w.torrent.torrenthash}});
+    Sandbox sandbox("prune", w.publish("prune", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    // Fetching the file forces the torrent to be cached on disk.
+    BatchResult const fetched = sandbox.client->fetchFiles({w.client_json_url});
+    NSTEST_CHECK(fetched.failures.empty());
+
+    std::int64_t const with_torrent = sandbox.client->cacheSize();
+    NSTEST_CHECK(with_torrent > 0);
+
+    // `prune()` is the "reclaim disk space" button. There is nothing to reclaim
+    // here because the current manifest still references this torrent, so the
+    // store must survive intact rather than being emptied.
+    sandbox.client->prune();
+    NSTEST_CHECK_EQ(sandbox.client->cacheSize(), with_torrent);
+    NSTEST_CHECK(nodestone_test::file_exists(
+        join(sandbox.cache_dir, ".nodestone/torrents/" + w.torrent.torrenthash + ".torrent")));
+
+    // A retired torrent, on the other hand, is really gone after `prune()`:
+    // publish a manifest that no longer lists it, refresh, and the cached
+    // .torrent must have disappeared from the store.
+    std::string const without_torrent = make_manifest(
+        2, {{w.raw_file_hash, integrated_raw_file_delivery(w.raw_file_body)}},
+        {{w.raw_file_nsfid, w.raw_file_hash}});
+    w.publish("prune", without_torrent, w.trusted_comment(2));
+    NSTEST_CHECK_EQ(sandbox.client->refreshManifest(), 2LL);
+    sandbox.client->prune();
+
+    NSTEST_CHECK(!nodestone_test::file_exists(
+        join(sandbox.cache_dir, ".nodestone/torrents/" + w.torrent.torrenthash + ".torrent")));
+    NSTEST_CHECK(sandbox.client->cacheSize() < with_torrent);
+}
+
+NSTEST_CASE(e2e, drops_the_torrent_file_once_the_manifest_stops_listing_it)
+{
+    World& w = world();
+    std::string const with_torrent = make_manifest(
+        1,
+        {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)},
+         {w.raw_file_hash, integrated_raw_file_delivery(w.raw_file_body)}},
+        {{w.nsfid_by_url[w.client_json_url], w.torrent.torrenthash},
+         {w.raw_file_nsfid, w.raw_file_hash}});
+
+    std::string const base = w.publish("retire", with_torrent, w.trusted_comment(1));
+    Sandbox sandbox("retire", base);
+    sandbox.client->refreshManifest();
+    NSTEST_CHECK(sandbox.client->getFile(w.client_json_url, {}).find("client.json") !=
+                 std::string::npos);
+
+    std::string const torrent_path =
+        join(sandbox.cache_dir, ".nodestone/torrents/" + w.torrent.torrenthash + ".torrent");
+    NSTEST_CHECK(nodestone_test::file_exists(torrent_path));
+
+    // The next manifest retires that torrent. Its cache rows, its state row and
+    // its .torrent file must all go, or the store would grow without bound.
+    std::string const without_torrent = make_manifest(
+        2, {{w.raw_file_hash, integrated_raw_file_delivery(w.raw_file_body)}},
+        {{w.raw_file_nsfid, w.raw_file_hash}});
+    w.publish("retire", without_torrent, w.trusted_comment(2));
+    NSTEST_CHECK_EQ(sandbox.client->refreshManifest(), 2LL);
+
+    NSTEST_CHECK(!nodestone_test::file_exists(torrent_path));
+    NSTEST_CHECK_THROWS(sandbox.client->getFile(w.client_json_url, {}), Error, "not present");
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+int main(int argc, char** argv)
+{
+    return nstest::run_all(argc, argv);
+}

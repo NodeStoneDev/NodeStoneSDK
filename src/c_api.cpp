@@ -1,0 +1,758 @@
+/*
+ * Nodestone Client SDK — C ABI implementation.
+ * Copyright (c) Nodestone contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * This file is deliberately mechanical: every entry point translates its
+ * arguments into C++ types, calls the C++ API, and translates the outcome back.
+ * Keeping it mechanical is what makes the bindings (Java JNI, C# P/Invoke)
+ * thin and predictable.
+ */
+
+#include "nodestone/c_api.h"
+
+#include "internal.h"
+
+#include <algorithm>
+#include <cstring>
+#include <memory>
+#include <new>
+#include <string>
+
+namespace {
+
+using namespace nodestone;
+
+/** Copies `text` into a fixed-size, NUL-terminated UTF-8 field. */
+void copy_into(char* destination, std::size_t capacity, std::string const& text)
+{
+    if (capacity == 0) return;
+    std::size_t const length = std::min(text.size(), capacity - 1);
+    std::memcpy(destination, text.data(), length);
+    destination[length] = '\0';
+}
+
+/** Records a failure in the caller's error struct, when one was supplied. */
+void set_error(NodestoneError* out, int code, std::string const& message,
+               std::string const& orig_url = {}, std::string const& nsfid = {},
+               long long local_revision = -1)
+{
+    if (out == nullptr) return;
+    out->code = code;
+    copy_into(out->message, sizeof(out->message), message);
+    copy_into(out->orig_url, sizeof(out->orig_url), orig_url);
+    copy_into(out->nsfid, sizeof(out->nsfid), nsfid);
+    out->local_revision = local_revision;
+}
+
+void clear_error(NodestoneError* out)
+{
+    if (out == nullptr) return;
+    out->code = NS_OK;
+    out->message[0] = '\0';
+    out->orig_url[0] = '\0';
+    out->nsfid[0] = '\0';
+    out->local_revision = -1;
+}
+
+/** Runs `body`, converting every exception into a C status code. */
+template <typename Body>
+int guard(NodestoneError* out, Body&& body)
+{
+    clear_error(out);
+    try
+    {
+        return body();
+    }
+    catch (Error const& error)
+    {
+        set_error(out, static_cast<int>(error.code()), error.what(), error.orig_url(),
+                  error.nsfid(), error.local_revision());
+        return static_cast<int>(error.code());
+    }
+    catch (std::bad_alloc const&)
+    {
+        set_error(out, NS_ERROR_INTERNAL, "out of memory");
+        return NS_ERROR_INTERNAL;
+    }
+    catch (std::exception const& error)
+    {
+        set_error(out, NS_ERROR_INTERNAL, error.what());
+        return NS_ERROR_INTERNAL;
+    }
+    catch (...)
+    {
+        set_error(out, NS_ERROR_INTERNAL, "unknown error");
+        return NS_ERROR_INTERNAL;
+    }
+}
+
+/** A string the caller owns, allocated with new[] and freed by the SDK. */
+char* duplicate(std::string const& text)
+{
+    char* out = new (std::nothrow) char[text.size() + 1];
+    if (out == nullptr) return nullptr;
+    std::memcpy(out, text.data(), text.size());
+    out[text.size()] = '\0';
+    return out;
+}
+
+/**
+ * The C-facing client. The C++ `Client` cannot be exposed directly because the
+ * C ABI needs a place to hang the callbacks and the cancellation bridge.
+ */
+struct ClientHandle {
+    std::unique_ptr<Client> client;
+
+    NodestoneLogCallback log_callback = nullptr;
+    void* log_user = nullptr;
+
+    NodestoneProgressCallback progress_callback = nullptr;
+    void* progress_user = nullptr;
+
+    std::string last_text;
+};
+
+} // anonymous namespace
+
+/* ------------------------------------------------------------------------- */
+/* Errors                                                                     */
+/* ------------------------------------------------------------------------- */
+
+extern "C" NS_C_API const char* nodestone_error_code_name(int code)
+{
+    return nodestone::error_code_name(static_cast<ErrorCode>(code));
+}
+
+/* ------------------------------------------------------------------------- */
+/* Options                                                                    */
+/* ------------------------------------------------------------------------- */
+
+extern "C" NS_C_API void nodestone_options_init(NodestoneOptions* options)
+{
+    if (options == nullptr) return;
+    std::memset(options, 0, sizeof(*options));
+
+    ClientOptions const defaults;
+
+    options->manifest_ttl_seconds = defaults.manifest_ttl_seconds;
+    options->connect_timeout_seconds = defaults.connect_timeout_seconds;
+    options->request_timeout_seconds = defaults.request_timeout_seconds;
+    options->max_manifest_bytes = defaults.max_manifest_bytes;
+    options->max_torrent_bytes = defaults.max_torrent_bytes;
+    options->max_sources_to_try = defaults.max_sources_to_try;
+    options->session_state_path = nullptr; /* derive from cache_dir */
+    options->listen_port_start = defaults.listen_port_start;
+    options->listen_port_end = defaults.listen_port_end;
+    options->extra_trackers = nullptr;
+    options->extra_tracker_count = 0;
+    options->enable_dht = defaults.enable_dht ? 1 : 0;
+    options->enable_lsd = defaults.enable_lsd ? 1 : 0;
+    options->fail_fast = defaults.fail_fast ? 1 : 0;
+    options->user_agent = nullptr; /* derive from SDK version */
+    options->client_id = nullptr;
+}
+
+namespace {
+
+/**
+ * Turns the C options struct into the C++ one.
+ *
+ * A zero numeric field means "use the default" so that a caller who merely
+ * zero-initialised the struct still gets sane behaviour; `-1` is the explicit
+ * "off" for the boolean tri-states.
+ */
+ClientOptions to_client_options(NodestoneOptions const* in)
+{
+    ClientOptions out;
+    if (in == nullptr) return out;
+
+    if (in->manifest_ttl_seconds > 0) out.manifest_ttl_seconds = in->manifest_ttl_seconds;
+    if (in->connect_timeout_seconds > 0)
+        out.connect_timeout_seconds = in->connect_timeout_seconds;
+    if (in->request_timeout_seconds > 0)
+        out.request_timeout_seconds = in->request_timeout_seconds;
+    if (in->max_manifest_bytes > 0) out.max_manifest_bytes = in->max_manifest_bytes;
+    if (in->max_torrent_bytes > 0) out.max_torrent_bytes = in->max_torrent_bytes;
+    if (in->max_sources_to_try > 0) out.max_sources_to_try = in->max_sources_to_try;
+    if (in->session_state_path != nullptr) out.session_state_path = in->session_state_path;
+    if (in->listen_port_start > 0) out.listen_port_start = in->listen_port_start;
+    if (in->listen_port_end > 0) out.listen_port_end = in->listen_port_end;
+    if (in->enable_dht >= 0) out.enable_dht = in->enable_dht != 0;
+    if (in->enable_lsd >= 0) out.enable_lsd = in->enable_lsd != 0;
+    if (in->fail_fast >= 0) out.fail_fast = in->fail_fast != 0;
+    if (in->user_agent != nullptr) out.user_agent = in->user_agent;
+    if (in->client_id != nullptr) out.client_id = in->client_id;
+
+    for (std::size_t i = 0; i < in->extra_tracker_count; ++i)
+    {
+        if (in->extra_trackers == nullptr) break;
+        char const* tracker = in->extra_trackers[i];
+        if (tracker == nullptr || tracker[0] == '\0') continue;
+        out.extra_trackers.push_back(tracker);
+    }
+    return out;
+}
+
+Provider to_provider(NodestoneProvider const* in)
+{
+    if (in == nullptr)
+        throw Error(ErrorCode::InvalidArgument, "provider must not be null");
+
+    Provider out;
+    if (in->namespace_id != nullptr) out.namespace_id = in->namespace_id;
+    for (std::size_t i = 0; i < in->url_count; ++i)
+    {
+        if (in->urls == nullptr) break;
+        if (in->urls[i] == nullptr) continue;
+        out.urls.push_back(in->urls[i]);
+    }
+    for (std::size_t i = 0; i < in->key_count; ++i)
+    {
+        if (in->minisign_keys == nullptr) break;
+        if (in->minisign_keys[i] == nullptr) continue;
+        out.minisign_keys.push_back(in->minisign_keys[i]);
+    }
+    return out;
+}
+
+/**
+ * Fills a `NodestoneTorrentMeta` from the C++ one, transferring ownership.
+ *
+ * `torrent_file` is re-read to expose the per-file list, which the compact C++
+ * `TorrentMeta` deliberately does not carry. Re-reading is cheap (a few hundred
+ * kilobytes at most) and keeps the C surface self-describing.
+ */
+void fill_meta(NodestoneTorrentMeta& out, TorrentMeta const& meta)
+{
+    std::memset(&out, 0, sizeof(out));
+    out.torrenthash = duplicate(meta.torrenthash);
+    out.name = duplicate(meta.name);
+    out.torrent_file = duplicate(meta.torrent_file);
+    out.delivery_kind = duplicate(meta.delivery_kind);
+    out.file_count = meta.file_count;
+    out.real_file_count = meta.real_file_count;
+    out.total_size = meta.total_size;
+    out.from_cache = meta.from_cache ? 1 : 0;
+
+    if (meta.torrent_file.empty()) return;
+
+    std::vector<nodestone::detail::TorrentFileEntry> files;
+    try
+    {
+        nodestone::detail::TorrentEngine reader;
+        files = reader.inspect(meta.torrent_file).files;
+    }
+    catch (Error const&)
+    {
+        // The files are a convenience; a truncated listing must not fail the
+        // whole call when the torrent itself resolved fine.
+        return;
+    }
+
+    if (files.empty()) return;
+
+    out.files = new (std::nothrow) NodestoneTorrentFile[files.size()];
+    if (out.files == nullptr) return;
+    out.file_array_size = files.size();
+
+    for (std::size_t i = 0; i < files.size(); ++i)
+    {
+        NodestoneTorrentFile& target = out.files[i];
+        std::memset(&target, 0, sizeof(target));
+        target.file_index = files[i].file_index;
+        target.size = files[i].size;
+        target.pad_file = files[i].pad_file ? 1 : 0;
+        target.rel_path = duplicate(files[i].rel_path);
+        if (!files[i].orig_urls.empty()) target.orig_url = duplicate(files[i].orig_urls.front());
+        if (!files[i].nsfids.empty()) target.nsfid = duplicate(files[i].nsfids.front());
+    }
+}
+
+} // anonymous namespace
+
+/* ------------------------------------------------------------------------- */
+/* Result types                                                               */
+/* ------------------------------------------------------------------------- */
+
+extern "C" NS_C_API void nodestone_torrent_meta_free(NodestoneTorrentMeta* meta)
+{
+    if (meta == nullptr) return;
+    delete[] const_cast<char*>(meta->torrenthash);
+    delete[] const_cast<char*>(meta->name);
+    delete[] const_cast<char*>(meta->torrent_file);
+    delete[] const_cast<char*>(meta->delivery_kind);
+    for (std::size_t i = 0; i < meta->file_array_size; ++i)
+    {
+        delete[] const_cast<char*>(meta->files[i].rel_path);
+        delete[] const_cast<char*>(meta->files[i].orig_url);
+        delete[] const_cast<char*>(meta->files[i].nsfid);
+    }
+    delete[] meta->files;
+    std::memset(meta, 0, sizeof(*meta));
+}
+
+extern "C" NS_C_API void nodestone_delivery_result_free(NodestoneDeliveryResult* result)
+{
+    if (result == nullptr) return;
+    nodestone_torrent_meta_free(&result->torrent);
+    delete[] result->local_path;
+    std::memset(result, 0, sizeof(*result));
+}
+
+extern "C" NS_C_API void nodestone_batch_result_free(NodestoneBatchResult* result)
+{
+    if (result == nullptr) return;
+    for (std::size_t i = 0; i < result->file_count; ++i)
+    {
+        delete[] const_cast<char*>(result->files[i].nsfid);
+        delete[] const_cast<char*>(result->files[i].local_path);
+        delete[] const_cast<char*>(result->files[i].orig_url);
+        delete[] const_cast<char*>(result->files[i].torrenthash);
+    }
+    delete[] result->files;
+    for (std::size_t i = 0; i < result->failure_count; ++i)
+        delete[] const_cast<char*>(result->failed_nsfids[i]);
+    delete[] result->failed_nsfids;
+    delete[] result->failed_codes;
+    std::memset(result, 0, sizeof(*result));
+}
+
+namespace {
+
+/** Converts a C++ batch into the C one, transferring ownership of the strings. */
+int fill_batch(NodestoneBatchResult& out, BatchResult const& batch)
+{
+    std::memset(&out, 0, sizeof(out));
+
+    if (!batch.files.empty())
+    {
+        out.files = new (std::nothrow) NodestoneFileResult[batch.files.size()];
+        if (out.files == nullptr) return NS_ERROR_INTERNAL;
+        out.file_count = batch.files.size();
+        std::size_t index = 0;
+        for (auto const& entry : batch.files)
+        {
+            NodestoneFileResult& target = out.files[index++];
+            std::memset(&target, 0, sizeof(target));
+            target.nsfid = duplicate(entry.first);
+            target.local_path = duplicate(entry.second.local_path);
+            target.orig_url = duplicate(entry.second.orig_url);
+            target.torrenthash = duplicate(entry.second.torrenthash);
+        }
+    }
+
+    if (!batch.failures.empty())
+    {
+        out.failed_nsfids = new (std::nothrow) char const*[batch.failures.size()];
+        out.failed_codes = new (std::nothrow) int[batch.failures.size()];
+        if (out.failed_nsfids == nullptr || out.failed_codes == nullptr) return NS_ERROR_INTERNAL;
+        out.failure_count = batch.failures.size();
+        std::size_t index = 0;
+        for (auto const& entry : batch.failures)
+        {
+            out.failed_nsfids[index] = duplicate(entry.first);
+            out.failed_codes[index] = static_cast<int>(entry.second);
+            ++index;
+        }
+    }
+    return NS_OK;
+}
+
+/**
+ * Bridges the C progress callback (which may return non-zero to abort) and the
+ * `int const*` cancel flag into the C++ cancellation token.
+ */
+ProgressCallback make_progress_callback(ClientHandle& handle, CancellationToken const& cancel,
+                                        int const* cancel_flag)
+{
+    return [&handle, cancel, cancel_flag](Progress const& progress) {
+        if (cancel_flag != nullptr && *cancel_flag != 0) cancel.cancel();
+        if (handle.progress_callback == nullptr) return;
+        NodestoneProgress converted;
+        converted.files_done = progress.files_done;
+        converted.files_total = progress.files_total;
+        converted.bytes_done = progress.bytes_done;
+        converted.bytes_total = progress.bytes_total;
+        converted.current_nsfid = progress.current_nsfid.c_str();
+        converted.rate = progress.rate;
+        if (handle.progress_callback(&converted, handle.progress_user) != 0) cancel.cancel();
+    };
+}
+
+} // anonymous namespace
+
+/* ------------------------------------------------------------------------- */
+/* Client                                                                     */
+/* ------------------------------------------------------------------------- */
+
+extern "C" NS_C_API NodestoneClient* nodestone_client_create(const NodestoneProvider* provider,
+                                                             const char* cache_dir,
+                                                             const char* download_dir,
+                                                             const NodestoneOptions* options,
+                                                             NodestoneError* out_error)
+{
+    clear_error(out_error);
+    try
+    {
+        if (cache_dir == nullptr || download_dir == nullptr)
+            throw Error(ErrorCode::InvalidArgument,
+                        "cache_dir and download_dir must not be null");
+
+        Provider const cpp_provider = to_provider(provider);
+        ClientOptions const cpp_options = to_client_options(options);
+
+        std::unique_ptr<ClientHandle> handle(new ClientHandle());
+        handle->client = Client::create(cpp_provider, cache_dir, download_dir, cpp_options);
+        return reinterpret_cast<NodestoneClient*>(handle.release());
+    }
+    catch (Error const& error)
+    {
+        set_error(out_error, static_cast<int>(error.code()), error.what(), error.orig_url(),
+                  error.nsfid(), error.local_revision());
+    }
+    catch (std::exception const& error)
+    {
+        set_error(out_error, NS_ERROR_INTERNAL, error.what());
+    }
+    catch (...)
+    {
+        set_error(out_error, NS_ERROR_INTERNAL, "unknown error during client creation");
+    }
+    return nullptr;
+}
+
+extern "C" NS_C_API void nodestone_client_destroy(NodestoneClient* client)
+{
+    if (client == nullptr) return;
+    delete reinterpret_cast<ClientHandle*>(client);
+}
+
+extern "C" NS_C_API int nodestone_client_refresh_manifest(NodestoneClient* client,
+                                                          long long* out_revision,
+                                                          NodestoneError* out_error)
+{
+    if (client == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client must not be null");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        long long const revision = handle->client->refreshManifest();
+        if (out_revision != nullptr) *out_revision = revision;
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API long long nodestone_client_local_revision(NodestoneClient* client)
+{
+    if (client == nullptr) return -1;
+    return reinterpret_cast<ClientHandle*>(client)->client->localRevision();
+}
+
+extern "C" NS_C_API int nodestone_client_get_torrent_for_url(NodestoneClient* client,
+                                                             const char* orig_url,
+                                                             NodestoneDeliveryResult* out_result,
+                                                             NodestoneError* out_error)
+{
+    if (client == nullptr || orig_url == nullptr || out_result == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client, url and result are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    std::memset(out_result, 0, sizeof(*out_result));
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        DeliveryResult result = handle->client->getTorrentForUrl(orig_url);
+        if (result.kind() == DeliveryResult::Kind::DirectFile)
+        {
+            out_result->kind = 1;
+            out_result->local_path = duplicate(result.localPath());
+            return NS_OK;
+        }
+        out_result->kind = 0;
+        std::memset(&out_result->torrent, 0, sizeof(out_result->torrent));
+        fill_meta(out_result->torrent, result.torrent());
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API int nodestone_client_get_torrent(NodestoneClient* client,
+                                                     const char* torrenthash,
+                                                     const char* target_path,
+                                                     NodestoneDeliveryResult* out_result,
+                                                     NodestoneError* out_error)
+{
+    if (client == nullptr || torrenthash == nullptr || out_result == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT,
+                  "client, torrenthash and result are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    std::memset(out_result, 0, sizeof(*out_result));
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        DeliveryResult result = handle->client->getTorrent(
+            torrenthash, target_path == nullptr ? std::string() : std::string(target_path));
+        if (result.kind() == DeliveryResult::Kind::DirectFile)
+        {
+            out_result->kind = 1;
+            out_result->local_path = duplicate(result.localPath());
+            return NS_OK;
+        }
+        out_result->kind = 0;
+        std::memset(&out_result->torrent, 0, sizeof(out_result->torrent));
+        fill_meta(out_result->torrent, result.torrent());
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API int nodestone_client_get_file(NodestoneClient* client, const char* orig_url,
+                                                  const char* target_path,
+                                                  char** out_local_path,
+                                                  NodestoneError* out_error)
+{
+    if (client == nullptr || orig_url == nullptr || out_local_path == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT,
+                  "client, url and out_local_path are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    *out_local_path = nullptr;
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        std::string const path = handle->client->getFile(
+            orig_url, target_path == nullptr ? std::string() : std::string(target_path));
+        *out_local_path = duplicate(path);
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API int nodestone_client_get_files(NodestoneClient* client,
+                                                   const char** orig_urls, size_t url_count,
+                                                   NodestoneBatchResult* out_result,
+                                                   NodestoneError* out_error)
+{
+    if (client == nullptr || out_result == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and result are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    std::memset(out_result, 0, sizeof(*out_result));
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        std::vector<std::string> urls;
+        urls.reserve(url_count);
+        for (std::size_t i = 0; i < url_count; ++i)
+        {
+            if (orig_urls == nullptr || orig_urls[i] == nullptr) continue;
+            urls.push_back(orig_urls[i]);
+        }
+        return fill_batch(*out_result, handle->client->getFiles(urls));
+    });
+}
+
+extern "C" NS_C_API int nodestone_client_download_files(NodestoneClient* client,
+                                                        const NodestoneFileRequest* requests,
+                                                        size_t request_count,
+                                                        NodestoneProgressCallback on_progress,
+                                                        void* progress_user,
+                                                        const int* cancel_flag,
+                                                        NodestoneBatchResult* out_result,
+                                                        NodestoneError* out_error)
+{
+    if (client == nullptr || out_result == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and result are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    std::memset(out_result, 0, sizeof(*out_result));
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+
+    handle->progress_callback = on_progress;
+    handle->progress_user = progress_user;
+
+    return guard(out_error, [&] {
+        std::vector<FileRequest> converted;
+        converted.reserve(request_count);
+        for (std::size_t i = 0; i < request_count; ++i)
+        {
+            if (requests == nullptr || requests[i].nsfid_or_url == nullptr) continue;
+            FileRequest request;
+            request.nsfid = requests[i].nsfid_or_url;
+            if (requests[i].target_path != nullptr) request.target_path = requests[i].target_path;
+            converted.push_back(std::move(request));
+        }
+
+        CancellationToken cancel;
+        ProgressCallback const progress = make_progress_callback(*handle, cancel, cancel_flag);
+        BatchResult const batch = handle->client->downloadFiles(converted, progress, cancel);
+
+        handle->progress_callback = nullptr;
+        handle->progress_user = nullptr;
+
+        // `fail_fast` throws on the first failure; a partial batch still has to
+        // be reported, so the callback is only cleared after the call returns.
+        return fill_batch(*out_result, batch);
+    });
+}
+
+extern "C" NS_C_API int nodestone_client_fetch_files(NodestoneClient* client,
+                                                     const char** orig_urls, size_t url_count,
+                                                     NodestoneProgressCallback on_progress,
+                                                     void* progress_user, const int* cancel_flag,
+                                                     NodestoneBatchResult* out_result,
+                                                     NodestoneError* out_error)
+{
+    if (client == nullptr || out_result == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and result are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    std::memset(out_result, 0, sizeof(*out_result));
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+
+    handle->progress_callback = on_progress;
+    handle->progress_user = progress_user;
+
+    return guard(out_error, [&] {
+        std::vector<std::string> urls;
+        urls.reserve(url_count);
+        for (std::size_t i = 0; i < url_count; ++i)
+        {
+            if (orig_urls == nullptr || orig_urls[i] == nullptr) continue;
+            urls.push_back(orig_urls[i]);
+        }
+
+        CancellationToken cancel;
+        ProgressCallback const progress = make_progress_callback(*handle, cancel, cancel_flag);
+        BatchResult const batch = handle->client->fetchFiles(urls, progress, cancel);
+
+        handle->progress_callback = nullptr;
+        handle->progress_user = nullptr;
+
+        return fill_batch(*out_result, batch);
+    });
+}
+
+extern "C" NS_C_API int nodestone_client_prune(NodestoneClient* client, NodestoneError* out_error)
+{
+    if (client == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client must not be null");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        handle->client->prune();
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API long long nodestone_client_cache_size(NodestoneClient* client)
+{
+    if (client == nullptr) return -1;
+    return reinterpret_cast<ClientHandle*>(client)->client->cacheSize();
+}
+
+extern "C" NS_C_API void nodestone_client_shutdown(NodestoneClient* client)
+{
+    if (client == nullptr) return;
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    try
+    {
+        handle->client->shutdown();
+    }
+    catch (...)
+    {
+        // Shutdown is best-effort by definition.
+    }
+}
+
+extern "C" NS_C_API void nodestone_client_set_log_callback(NodestoneClient* client,
+                                                           NodestoneLogCallback callback,
+                                                           void* user)
+{
+    if (client == nullptr) return;
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    handle->log_callback = callback;
+    handle->log_user = user;
+
+    if (callback == nullptr)
+    {
+        handle->client->setLogCallback({});
+        return;
+    }
+    // The lambda captures the handle, and the handle outlives the client only
+    // as long as it does not dangle; `~Client()` runs inside
+    // `nodestone_client_destroy()` before the handle is freed, so this is safe.
+    handle->client->setLogCallback([handle](int level, std::string const& message) {
+        if (handle->log_callback == nullptr) return;
+        handle->log_callback(level, message.c_str(), handle->log_user);
+    });
+}
+
+extern "C" NS_C_API int nodestone_client_diagnostics(NodestoneClient* client, char** out_text,
+                                                     NodestoneError* out_error)
+{
+    if (client == nullptr || out_text == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and out_text are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    *out_text = nullptr;
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        *out_text = duplicate(handle->client->diagnostics());
+        return NS_OK;
+    });
+}
+
+/* ------------------------------------------------------------------------- */
+/* Utilities                                                                  */
+/* ------------------------------------------------------------------------- */
+
+extern "C" NS_C_API const char* nodestone_sdk_version(void)
+{
+    return NODESTONE_SDK_VERSION_STRING;
+}
+
+extern "C" NS_C_API const char* nodestone_ncp_version(void)
+{
+    return NODESTONE_NCP_VERSION;
+}
+
+extern "C" NS_C_API const char* nodestone_libtorrent_version(void)
+{
+    // Static storage: initialised once, on first use.
+    static std::string const version = nodestone::detail::TorrentEngine::libtorrent_version();
+    return version.c_str();
+}
+
+extern "C" NS_C_API int nodestone_nsfid_for_url(const char* orig_url, char** out_nsfid,
+                                                NodestoneError* out_error)
+{
+    if (orig_url == nullptr || out_nsfid == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "url and out_nsfid are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    *out_nsfid = nullptr;
+    return guard(out_error, [&] {
+        std::string const normalized = nodestone::detail::normalize_url(
+            nodestone::detail::trim(orig_url));
+        if (normalized.empty())
+            throw Error(ErrorCode::InvalidArgument, "empty URL");
+        nodestone::detail::UrlParts parts;
+        if (!nodestone::detail::split_url(normalized, parts))
+            throw Error(ErrorCode::InvalidArgument, "not an absolute URL: " + std::string(orig_url));
+        *out_nsfid = duplicate("url:" + nodestone::detail::base64_encode(normalized));
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API void nodestone_string_free(char* text)
+{
+    delete[] text;
+}

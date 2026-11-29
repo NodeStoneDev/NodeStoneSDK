@@ -1,0 +1,335 @@
+/*
+ * Nodestone Client SDK — public C++ API.
+ * Copyright (c) Nodestone contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * This is the interface a Minecraft: Java Edition launcher talks to. The flow
+ * a launcher goes through is:
+ *
+ *   1. Build a Provider from the constants the launcher was compiled with
+ *      (namespace, manifest sources, minisign public keys).
+ *   2. Client::create() with a cache directory and a download directory.
+ *   3. client->refreshManifest() once per launch (or let the SDK do it on
+ *      demand).
+ *   4. client->getFile(url) / client->getFiles(urls) for everything the
+ *      launcher needs to download, passing Mojang's ORIGINAL URLs.
+ *   5. client->downloadFiles(requests) to fetch the bytes.
+ *
+ * Two rules the SDK cannot enforce for the launcher, and which the protocol
+ * requires:
+ *
+ *   - URLs handed to the SDK must be the official Mojang ones, never a mirror
+ *     URL. The SDK itself decides which mirror to use.
+ *   - Before downloading any file belonging to a game version, the launcher
+ *     must first request that version's `<version>.json` and
+ *     `<asset_index>.json` through the SDK. Those two files are what cause the
+ *     large version torrent to be fetched and expanded, so smaller files from
+ *     the same torrent can then be resolved.
+ */
+
+#ifndef NODESTONE_CLIENT_H
+#define NODESTONE_CLIENT_H
+
+#include "nodestone/export.h"
+#include "nodestone/types.h"
+
+#include <atomic>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace nodestone {
+
+// ---------------------------------------------------------------------------
+// Provider
+// ---------------------------------------------------------------------------
+
+/**
+ * The static description of one Nodestone-manifest publisher.
+ *
+ * A launcher ships these constants. They are the trust root: the namespace
+ * pins which manifest may be used, and the public keys pin who may sign it.
+ */
+struct NS_API Provider {
+    /**
+     * The manifest namespace to use, e.g. "minecraft". Every fetched manifest
+     * must declare exactly this value, otherwise it is rejected.
+     */
+    std::string namespace_id;
+
+    /**
+     * Ordered list of manifest base URLs, e.g.
+     * "https://compass.nodestone.asxz.one". The SDK requests
+     * `<base>/v010/<namespace>/latest.json` from each in turn until one
+     * verifies.
+     */
+    std::vector<std::string> urls;
+
+    /**
+     * Base64 minisign public keys ("RW..."), any one of which may sign the
+     * manifest. Rotating a key means shipping a release that lists both the
+     * old and the new key.
+     */
+    std::vector<std::string> minisign_keys;
+
+    /** The provider used for the official Minecraft namespace. */
+    static Provider minecraft();
+};
+
+// ---------------------------------------------------------------------------
+// Options
+// ---------------------------------------------------------------------------
+
+/**
+ * Tuning knobs. The defaults are what a launcher should use; they exist so
+ * that tests can shrink timeouts and so that a self-hosted deployment can be
+ * tuned without forking the SDK.
+ */
+struct NS_API ClientOptions {
+    /** How long a fetched manifest stays authoritative, in seconds. */
+    int manifest_ttl_seconds = 60;
+
+    /** Per-source HTTP connect timeout and total timeout, in seconds. */
+    int connect_timeout_seconds = 10;
+    int request_timeout_seconds = 60;
+
+    /** Largest `latest.json` the SDK will accept, in bytes. */
+    std::int64_t max_manifest_bytes = 32 * 1024 * 1024;
+
+    /** Largest .torrent the SDK will accept, in bytes. */
+    std::int64_t max_torrent_bytes = 32 * 1024 * 1024;
+
+    /** How many manifest sources to try before giving up. */
+    int max_sources_to_try = 4;
+
+    /** Directory holding the libtorrent session's own state (resume data). */
+    std::string session_state_path;
+
+    /** TCP port for the BitTorrent peer listener; 0 picks an ephemeral one. */
+    int listen_port_start = 6881;
+    int listen_port_end = 6891;
+
+    /**
+     * Extra trackers appended to every torrent the SDK adds. Nodestone
+     * torrents are designed to work without trackers (they are web-seed
+     * driven), but peer exchange and a DHT bootstrap improve throughput.
+     */
+    std::vector<std::string> extra_trackers;
+
+    /** Whether the BitTorrent DHT may be used to find peers. */
+    bool enable_dht = true;
+    /** Whether LSD (local peer discovery) may be used. */
+    bool enable_lsd = false;
+
+    /**
+     * When true, a failed file download fails the whole `downloadFiles()`
+     * call. When false, per-file failures are collected in `BatchResult`.
+     */
+    bool fail_fast = true;
+
+    /** User agent for manifest and .torrent fetches. */
+    std::string user_agent = "NodestoneSDK/0.1.0";
+
+    /** Overrides the SDK version string reported in diagnostics. */
+    std::string client_id;
+};
+
+// ---------------------------------------------------------------------------
+// Cancellation and progress
+// ---------------------------------------------------------------------------
+
+/**
+ * A cooperative cancellation flag. Copyable so a caller can hand a copy to a
+ * worker thread and still cancel from the UI thread.
+ */
+class NS_API CancellationToken {
+public:
+    CancellationToken() : m_flag(std::make_shared<std::atomic<bool>>(false)) {}
+    void cancel() const { m_flag->store(true); }
+    bool cancelled() const { return m_flag->load(); }
+
+private:
+    std::shared_ptr<std::atomic<bool>> m_flag;
+};
+
+/** Progress of a batch download. */
+struct NS_API Progress {
+    /** Files completed so far, and the total the batch asked for. */
+    int files_done = 0;
+    int files_total = 0;
+    /** Bytes downloaded so far, and the batch's total expected payload. */
+    std::int64_t bytes_done = 0;
+    std::int64_t bytes_total = 0;
+    /** The file currently being transferred, for a status line. */
+    std::string current_nsfid;
+    /** Downloads per second, smoothed. */
+    double rate = 0.0;
+};
+
+using ProgressCallback = std::function<void(Progress const&)>;
+using LogCallback = std::function<void(int level, std::string const& message)>;
+
+// ---------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------
+
+/**
+ * The SDK handle. One Client per cache directory; the object is thread-safe
+ * but its batch calls are serialised, so a launcher should use one Client and
+ * one worker thread.
+ *
+ * Lifetime: `create()` starts a libtorrent session that runs a background
+ * thread until the Client is destroyed. Call `shutdown()` before process exit
+ * to flush session state deterministically.
+ */
+class NS_API Client {
+public:
+    /**
+     * Creates the client.
+     *
+     * @param provider  namespace, sources and public keys.
+     * @param cache_dir where `.nodestone/` lives (database and torrent files).
+     * @param download_dir where resolved files are written.
+     * @param options   tuning; see ClientOptions.
+     *
+     * @throws Error on invalid arguments or if the cache cannot be opened.
+     */
+    static std::unique_ptr<Client> create(Provider const& provider,
+                                          std::string const& cache_dir,
+                                          std::string const& download_dir,
+                                          ClientOptions const& options = ClientOptions{});
+
+    ~Client();
+    Client(Client const&) = delete;
+    Client& operator=(Client const&) = delete;
+
+    // -- manifest ---------------------------------------------------------
+
+    /**
+     * Fetches and verifies `latest.json`, replacing the cached state.
+     *
+     * Applies all four protocol checks (signature, filetype, namespace, and
+     * the anti-rollback revision comparison) against every configured source
+     * until one passes. A source that fails any check is abandoned and the
+     * next is tried; when every source fails, Error(NoUsableSource) is
+     * thrown.
+     *
+     * @return the revision that is now in effect.
+     */
+    long long refreshManifest();
+
+    /** The revision currently cached locally, or -1 when nothing is cached. */
+    long long localRevision() const;
+
+    // -- resolution -------------------------------------------------------
+
+    /**
+     * Resolves one Mojang-original URL to a torrent entry.
+     *
+     * This does not download the file. It is the call to use when a launcher
+     * only wants the torrent (for example to pre-fetch a whole game version).
+     *
+     * @param orig_url  an official URL, e.g.
+     *                  "https://piston-meta.mojang.com/v1/packages/....json"
+     */
+    DeliveryResult getTorrentForUrl(std::string const& orig_url);
+
+    /**
+     * Resolves a torrent hash from the current manifest.
+     *
+     * When `target_path` is given and the entry turns out to be a raw file,
+     * the file is written there.
+     */
+    DeliveryResult getTorrent(std::string const& torrenthash,
+                              std::string const& target_path = {});
+
+    /**
+     * Looks up which local file a Mojang-original URL maps to.
+     *
+     * Returns the path the file will occupy — the file is not necessarily
+     * downloaded yet; use `downloadFiles()` for that. This is the cheap call a
+     * launcher makes for every entry of an asset index to decide whether the
+     * file already exists.
+     *
+     * @throws Error(NotFound) when the URL is not in the manifest. The error
+     *         carries `orig_url`, `nsfid` and `local_revision`; the protocol
+     *         explicitly forbids falling back to plain HTTP here.
+     */
+    std::string getFile(std::string const& orig_url, std::string const& target_path = {});
+
+    /**
+     * Batch form of `getFile()`. Resolves every URL, then returns the mapping.
+     *
+     * URLs that are not in the manifest are reported in the returned map's
+     * `failures`; the call itself only throws for SDK-level problems.
+     */
+    BatchResult getFiles(std::vector<std::string> const& orig_urls);
+
+    // -- download ---------------------------------------------------------
+
+    /**
+     * Downloads a set of resolved files.
+     *
+     * Files are grouped by torrent so that each torrent's file priorities are
+     * set once, with everything not needed marked `dont_download`. Pieces come
+     * from the torrent's HTTP web seeds (the origin plus any mirrors declared
+     * in the torrent) and, when available, from BitTorrent peers.
+     *
+     * Both the `.json` prerequisites and the asset payloads can be passed in
+     * one call; the SDK orders them internally.
+     *
+     * @throws Error(Cancelled) when `cancel` trips.
+     * @throws Error(DownloadFailed) when `options.fail_fast` is set and any
+     *         file fails.
+     */
+    BatchResult downloadFiles(std::vector<FileRequest> const& requests,
+                              ProgressCallback const& on_progress = {},
+                              CancellationToken const& cancel = CancellationToken{});
+
+    /**
+     * Convenience wrapper: resolve and download every URL in one call.
+     *
+     * Use this for the "download the whole game" path. Use the two-step form
+     * when the launcher wants to show progress per manifest section.
+     */
+    BatchResult fetchFiles(std::vector<std::string> const& orig_urls,
+                           ProgressCallback const& on_progress = {},
+                           CancellationToken const& cancel = CancellationToken{});
+
+    // -- housekeeping -----------------------------------------------------
+
+    /**
+     * Removes torrents and cache rows that are no longer referenced by the
+     * current manifest. The SDK does this automatically after every manifest
+     * refresh; this exposes it for a "reclaim disk space" button.
+     */
+    void prune();
+
+    /** Total bytes currently occupied by the SDK's torrent store. */
+    std::int64_t cacheSize() const;
+
+    /**
+     * Stops the libtorrent session and flushes resume data.
+     *
+     * After this call the client is unusable; the destructor calls it if
+     * needed.
+     */
+    void shutdown();
+
+    /** Installs a sink for human-readable diagnostics (level: 0=info, 1=warn, 2=error). */
+    void setLogCallback(LogCallback callback);
+
+    /** Diagnostic snapshot, suitable for a bug report. */
+    std::string diagnostics() const;
+
+private:
+    Client();
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
+} // namespace nodestone
+
+#endif /* NODESTONE_CLIENT_H */

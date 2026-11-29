@@ -1,0 +1,666 @@
+/*
+ * Nodestone Client SDK — the libtorrent session.
+ *
+ * The whole point of this file is to stay small. All Nodestone-specific
+ * behaviour (reading `info["ns-schemes"]` / `info["ns-mirrors"]`, skipping the
+ * `info["name"]` path level, and pinning each file's request path) lives inside
+ * the patched libtorrent, so this wrapper only has to:
+ *
+ *   * open a session that can actually do network I/O,
+ *   * add a torrent and restrict it to the files the caller asked for,
+ *   * wait for exactly those files,
+ *   * turn the v2 file tree back into origin URLs so NSFIDs can be computed.
+ *
+ * Copyright (c) Nodestone contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "internal.h"
+
+#include <libtorrent/add_torrent_params.hpp>
+#include <libtorrent/alert.hpp>
+#include <libtorrent/alert_types.hpp>
+#include <libtorrent/download_priority.hpp>
+#include <libtorrent/error_code.hpp>
+#include <libtorrent/file_storage.hpp>
+#include <libtorrent/fwd.hpp>
+#include <libtorrent/hex.hpp>
+#include <libtorrent/info_hash.hpp>
+#include <libtorrent/load_torrent.hpp>
+#include <libtorrent/magnet_uri.hpp>
+#include <libtorrent/session.hpp>
+#include <libtorrent/session_params.hpp>
+#include <libtorrent/settings_pack.hpp>
+#include <libtorrent/sha1_hash.hpp>
+#include <libtorrent/span.hpp>
+#include <libtorrent/torrent_flags.hpp>
+#include <libtorrent/torrent_handle.hpp>
+#include <libtorrent/torrent_info.hpp>
+#include <libtorrent/torrent_status.hpp>
+#include <libtorrent/version.hpp>
+#include <libtorrent/write_resume_data.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <thread>
+
+namespace nodestone {
+namespace detail {
+namespace {
+
+namespace lt = libtorrent;
+
+/** The protocol's default when `info["ns-schemes"]` is absent. */
+char const* const kDefaultScheme = "https";
+
+/**
+ * Normalizes a scheme the way the reference implementation does: trim, strip
+ * trailing ':' and '/', lowercase, and fall back to HTTPS for anything that is
+ * not explicitly http or https.
+ */
+std::string normalize_ns_scheme(std::string_view raw)
+{
+    std::string s = ascii_lower(trim(raw));
+    while (!s.empty() && (s.back() == ':' || s.back() == '/')) s.pop_back();
+    if (s.empty()) return kDefaultScheme;
+    if (s != "http" && s != "https") return kDefaultScheme;
+    return s;
+}
+
+/**
+ * Rebuilds the origin URL of one file from its raw file tree path.
+ *
+ * The first path element is the origin host (`<host>[:<port>]`); the rest is
+ * the URL path, percent-encoded per RFC 3986 with only the unreserved set left
+ * literal — exactly what `urllib.parse.quote(segment, safe="-._~")` does in the
+ * reference implementation, and what the packer used to derive the NSFIDs that
+ * the manifest publishes.
+ */
+std::string build_origin_url(std::string const& scheme, std::string const& host,
+                             std::vector<std::string> const& segments)
+{
+    std::string url = scheme;
+    url += "://";
+    url += host;
+    url += '/';
+    for (std::size_t i = 1; i < segments.size(); ++i)
+    {
+        if (i > 1) url += '/';
+        url += encode_path_segment(segments[i]);
+    }
+    return url;
+}
+
+/**
+ * Joins file tree segments with '/'. `segments[0]` is the origin host; with
+ * `skip_host` the directory between the host and the file is left out so the
+ * result is the URL path a server actually serves.
+ */
+std::string build_rel_path(std::vector<std::string> const& segments, bool skip_host)
+{
+    std::string out;
+    for (std::size_t i = skip_host ? 1 : 0; i < segments.size(); ++i)
+    {
+        if (!out.empty()) out += '/';
+        out += segments[i];
+    }
+    return out;
+}
+
+std::string nsfid_of(std::string const& orig_url)
+{
+    return "url:" + base64_encode(normalize_url(orig_url));
+}
+
+} // anonymous namespace
+
+// ---------------------------------------------------------------------------
+// Impl
+// ---------------------------------------------------------------------------
+
+struct TorrentEngine::Impl {
+    std::unique_ptr<lt::session> session;
+    std::string state_dir;
+    /**
+     * The listen port we asked libtorrent to bind. Kept so `stop()` can tell
+     * whether `start()` succeeded.
+     */
+    int listen_port = 0;
+    bool running = false;
+
+    /**
+     * Trackers every added torrent inherits. A Nodestone torrent is normally
+     * fetched from web seeds alone, but trackers let a swarm supply the
+     * metadata of a `magnetic` delivery, so they are merged in when present.
+     */
+    std::vector<std::string> extra_trackers;
+
+    /** Every torrent this engine added, by lower-case hex v2 info-hash. */
+    std::map<std::string, lt::torrent_handle> torrents;
+
+    lt::torrent_handle const* find(std::string const& torrenthash) const
+    {
+        auto const i = torrents.find(torrenthash);
+        if (i == torrents.end()) return nullptr;
+        if (!i->second.is_valid()) return nullptr;
+        return &i->second;
+    }
+};
+
+TorrentEngine::TorrentEngine() : m_impl(new Impl()) {}
+
+TorrentEngine::~TorrentEngine()
+{
+    try
+    {
+        stop();
+    }
+    catch (...)
+    {
+        // A destructor must not throw; a failing session shutdown is not
+        // something the caller can act on.
+    }
+}
+
+void TorrentEngine::start(ClientOptions const& options, std::string const& state_dir)
+{
+    stop();
+
+    make_directories(state_dir);
+    m_impl->state_dir = state_dir;
+    m_impl->listen_port = options.listen_port_start;
+    m_impl->extra_trackers = options.extra_trackers;
+
+    // A Nodestone client downloads via HTTP web seeds, and libtorrent disables
+    // *all* networking when listen_interfaces is empty — including outgoing
+    // HTTP. So a listen interface must always be configured, even though the
+    // listening port itself is irrelevant for web-seed downloads.
+    lt::settings_pack pack;
+    pack.set_str(lt::settings_pack::user_agent, options.user_agent);
+    pack.set_str(lt::settings_pack::listen_interfaces,
+                 "0.0.0.0:" + std::to_string(options.listen_port_start) + ",[::]:" +
+                     std::to_string(options.listen_port_start));
+    // If the configured port is taken (very common: 6881 is the first port any
+    // other torrent client grabs), let the OS pick one instead of running with
+    // no sockets at all.
+    pack.set_bool(lt::settings_pack::listen_system_port_fallback, true);
+    pack.set_int(lt::settings_pack::alert_mask,
+                 lt::alert_category::error | lt::alert_category::status |
+                     lt::alert_category::storage);
+    pack.set_bool(lt::settings_pack::enable_dht, options.enable_dht);
+    pack.set_bool(lt::settings_pack::enable_lsd, options.enable_lsd);
+    pack.set_bool(lt::settings_pack::allow_multiple_connections_per_ip, true);
+    pack.set_int(lt::settings_pack::connections_limit, 200);
+    pack.set_int(lt::settings_pack::active_limit, 40);
+
+    lt::session_params params(std::move(pack));
+    // Pick up where a previous run left off (DHT nodes, and the listen port).
+    std::string const state_file = join_path(state_dir, "session.state");
+    if (path_exists(state_file))
+    {
+        try
+        {
+            auto const buf = read_file(state_file);
+            if (!buf.empty())
+            {
+                lt::error_code ec;
+                lt::session_params restored = lt::read_session_params(
+                    lt::span<char const>(buf.data(), buf.size()),
+                    lt::save_state_flags_t::all());
+                if (!ec)
+                {
+                    // Settings are ours, not the previous run's: only inherit
+                    // the parts of the state that cannot hurt.
+                    restored.settings = params.settings;
+                    params = std::move(restored);
+                }
+            }
+        }
+        catch (Error const&)
+        {
+            // A corrupt or unreadable session state is not fatal; a fresh
+            // session works fine, it just re-bootstraps DHT.
+        }
+    }
+
+    m_impl->session.reset(new lt::session(std::move(params)));
+    m_impl->running = true;
+    m_impl->torrents.clear();
+}
+
+void TorrentEngine::stop()
+{
+    if (!m_impl->running) return;
+    m_impl->running = false;
+
+    // Torrent handles must all be gone before the session they point into is
+    // destroyed. Destroying the session first and dropping handles afterwards
+    // is a use-after-free (it shows up as a rare access violation on Windows).
+    m_impl->torrents.clear();
+
+    if (m_impl->session)
+    {
+        try
+        {
+            std::string const state_file = join_path(m_impl->state_dir, "session.state");
+            auto const buf = lt::write_session_params_buf(
+                m_impl->session->session_state(lt::save_state_flags_t::all()));
+            if (!buf.empty())
+            {
+                write_file_atomic(state_file,
+                                  std::string_view(buf.data(), buf.size()));
+            }
+        }
+        catch (...)
+        {
+            // Failing to persist session state only costs a DHT re-bootstrap.
+        }
+        // Destroying the session stops its threads.
+        m_impl->session.reset();
+    }
+}
+
+TorrentInspection TorrentEngine::inspect(std::string const& torrent_file) const
+{
+    std::string const bytes = read_file(torrent_file);
+
+    lt::error_code ec;
+    lt::load_torrent_limits limits;
+    auto atp = lt::load_torrent_buffer(
+        lt::span<char const>(bytes.data(), bytes.size()), ec, limits);
+    if (ec) throw Error(ErrorCode::TorrentInvalid, "cannot parse torrent " + torrent_file);
+    if (!atp.ti || !atp.ti->is_valid())
+        throw Error(ErrorCode::TorrentInvalid, "invalid torrent " + torrent_file);
+
+    TorrentInspection out;
+    if (!atp.ti->info_hashes().has_v2())
+        throw Error(ErrorCode::TorrentInvalid,
+                    "torrent " + torrent_file + " has no BitTorrent v2 info-hash");
+    out.torrenthash = to_hex(atp.ti->info_hashes().v2.to_string());
+    out.name = atp.ti->name();
+
+    lt::file_storage const& fs = atp.ti->layout();
+
+    // The raw (unsanitized, percent-decoded) file tree paths, one per file.
+    // The patched libtorrent collects them while parsing so that we never have
+    // to guess at a file's URL from its on-disk name.
+    auto const& file_paths = atp.ti->ns_file_paths();
+
+    std::vector<std::string> schemes;
+    for (auto const& raw : atp.ti->ns_schemes())
+    {
+        std::string const s = normalize_ns_scheme(raw);
+        if (std::find(schemes.begin(), schemes.end(), s) == schemes.end())
+            schemes.push_back(s);
+    }
+    if (schemes.empty()) schemes.push_back(kDefaultScheme);
+
+    // `ns_file_paths` is dense — one entry per leaf of the file tree — while
+    // `file_storage` interleaves synthesised pad files between them, so the two
+    // must be matched with a separate cursor rather than by file index.
+    std::size_t ns_index = 0;
+    for (lt::file_index_t const i : fs.file_range())
+    {
+        TorrentFileEntry entry;
+        entry.file_index = int(static_cast<int>(i));
+        entry.size = fs.file_size(i);
+        entry.pad_file = fs.pad_file_at(i);
+        entry.local_path = fs.file_path(i);
+        out.total_size += entry.size;
+
+        if (entry.pad_file) continue;
+        if (ns_index >= file_paths.size()) break;
+        std::vector<std::string> const& segments = file_paths[ns_index];
+        ++ns_index;
+
+        if (segments.size() >= 2)
+        {
+            // `rel_path` keeps the origin host as its first element, so two
+            // hosts that publish the same sub-path never collide on disk.
+            entry.rel_path = build_rel_path(segments, /*skip_host=*/false);
+            std::string const host = ascii_lower(trim(segments[0]));
+            if (!host.empty())
+            {
+                for (auto const& scheme : schemes)
+                {
+                    std::string const url = build_origin_url(scheme, host, segments);
+                    entry.orig_urls.push_back(url);
+                    entry.nsfids.push_back(nsfid_of(url));
+                }
+            }
+        }
+        out.files.push_back(std::move(entry));
+    }
+
+    return out;
+}
+
+void TorrentEngine::add(std::string const& torrenthash, std::string const& torrent_file,
+                        std::string const& save_path, std::vector<WantedFile> const& wanted)
+{
+    if (!m_impl->running || !m_impl->session)
+        throw Error(ErrorCode::NotInitialised, "torrent engine is not running");
+
+    m_impl->torrents.erase(torrenthash);
+
+    std::string const bytes = read_file(torrent_file);
+    lt::error_code ec;
+    lt::load_torrent_limits limits;
+    auto atp = lt::load_torrent_buffer(
+        lt::span<char const>(bytes.data(), bytes.size()), ec, limits);
+    if (ec) throw Error(ErrorCode::TorrentInvalid, "cannot parse torrent " + torrent_file);
+    if (!atp.ti || !atp.ti->is_valid())
+        throw Error(ErrorCode::TorrentInvalid, "invalid torrent " + torrent_file);
+
+    make_directories(save_path);
+    atp.save_path = save_path;
+
+    // Default flags are `paused | auto_managed | update_subscribe |
+    // apply_ip_filter | need_save_resume`; a library user drives the torrent
+    // itself, so it must not be auto-managed and must not start paused.
+    atp.flags &= ~lt::torrent_flags::paused;
+    atp.flags &= ~lt::torrent_flags::auto_managed;
+
+    int const num_files = atp.ti->num_files();
+
+    // Only the requested files are fetched; everything else stays at
+    // `dont_download` so no bandwidth is spent on content nobody asked for.
+    std::vector<lt::download_priority_t> priorities(
+        std::size_t(num_files), lt::download_priority_t(lt::dont_download));
+    for (WantedFile const& file : wanted)
+    {
+        if (file.file_index < 0 || file.file_index >= num_files) continue;
+        priorities[std::size_t(file.file_index)] =
+            lt::download_priority_t(lt::default_priority);
+        if (!file.target_path.empty())
+        {
+            // An absolute destination bypasses the torrent's own layout, so
+            // the payload lands exactly where the launcher wants it (usually a
+            // content-addressed cache path).
+            atp.renamed_files[lt::file_index_t(file.file_index)] = file.target_path;
+            make_directories(parent_path(file.target_path));
+        }
+    }
+    atp.file_priorities = priorities;
+
+    for (auto const& tracker : m_impl->extra_trackers)
+    {
+        if (tracker.empty()) continue;
+        atp.trackers.push_back(tracker);
+        atp.tracker_tiers.push_back(0);
+    }
+
+    lt::torrent_handle handle = m_impl->session->add_torrent(std::move(atp), ec);
+    if (ec)
+    {
+        throw Error(ErrorCode::TorrentUnavailable,
+                    "cannot add torrent " + torrenthash + ": " + ec.message());
+    }
+
+    m_impl->torrents[torrenthash] = handle;
+}
+
+void TorrentEngine::prioritize(std::string const& torrenthash,
+                               std::vector<WantedFile> const& wanted)
+{
+    lt::torrent_handle const* handle = m_impl->find(torrenthash);
+    if (handle == nullptr) return;
+
+    auto const ti = handle->torrent_file();
+    if (!ti) return;
+
+    int const num_files = ti->num_files();
+    std::vector<lt::download_priority_t> priorities(
+        std::size_t(num_files), lt::download_priority_t(lt::dont_download));
+    for (WantedFile const& file : wanted)
+    {
+        if (file.file_index < 0 || file.file_index >= num_files) continue;
+        priorities[std::size_t(file.file_index)] =
+            lt::download_priority_t(lt::default_priority);
+        if (!file.target_path.empty())
+        {
+            // `prioritize_files()` only changes priorities, so a file added to a
+            // torrent that is already in the session still needs its destination
+            // set explicitly — otherwise libtorrent writes it under the torrent's
+            // own layout instead of the requested path.
+            make_directories(parent_path(file.target_path));
+            handle->rename_file(lt::file_index_t(file.file_index), file.target_path);
+        }
+    }
+    handle->prioritize_files(priorities);
+}
+
+std::string TorrentEngine::fetch_torrent_from_magnet(std::string const& magnet,
+                                                     int timeout_seconds,
+                                                     CancellationToken const& cancel)
+{
+    if (!m_impl->running || !m_impl->session)
+        throw Error(ErrorCode::NotInitialised, "torrent engine is not running");
+
+    lt::error_code ec;
+    lt::add_torrent_params atp = lt::parse_magnet_uri(magnet, ec);
+    if (ec) throw Error(ErrorCode::TorrentUnavailable, "invalid magnet link: " + ec.message());
+
+    // The metadata download must not write anything, and it does not need a
+    // save path to succeed.
+    atp.save_path = m_impl->state_dir;
+    atp.flags &= ~lt::torrent_flags::paused;
+    atp.flags &= ~lt::torrent_flags::auto_managed;
+
+    lt::torrent_handle handle = m_impl->session->add_torrent(std::move(atp), ec);
+    if (ec)
+        throw Error(ErrorCode::TorrentUnavailable, "cannot add magnet: " + ec.message());
+
+    using clock = std::chrono::steady_clock;
+    auto const started = clock::now();
+
+    // Phase 1: wait for the info-dictionary to arrive over ut_metadata (BEP 9).
+    for (;;)
+    {
+        if (cancel.cancelled())
+        {
+            m_impl->session->remove_torrent(handle);
+            throw Error(ErrorCode::Cancelled, "magnet metadata fetch cancelled");
+        }
+        if (clock::now() - started > std::chrono::seconds(timeout_seconds))
+        {
+            m_impl->session->remove_torrent(handle);
+            throw Error(ErrorCode::TorrentUnavailable,
+                        "timed out waiting for torrent metadata from the swarm");
+        }
+        lt::torrent_status const st = handle.status();
+        if (st.errc)
+        {
+            m_impl->session->remove_torrent(handle);
+            throw Error(ErrorCode::TorrentUnavailable,
+                        "magnet metadata download failed: " + st.errc.message());
+        }
+        if (st.has_metadata) break;
+
+        std::vector<lt::alert*> alerts;
+        m_impl->session->pop_alerts(&alerts);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    // Phase 2: ask libtorrent to hand back everything it knows, which — for a
+    // v2 torrent — already includes the merkle trees reconstructed from the
+    // verified metadata, so `write_torrent_file()` can emit the piece layers.
+    handle.save_resume_data();
+
+    std::string result;
+    bool saved = false;
+    auto const save_deadline = clock::now() + std::chrono::seconds(30);
+    while (!saved)
+    {
+        if (clock::now() > save_deadline)
+        {
+            m_impl->session->remove_torrent(handle);
+            throw Error(ErrorCode::TorrentUnavailable,
+                        "timed out assembling a .torrent from swarm metadata");
+        }
+
+        std::vector<lt::alert*> alerts;
+        m_impl->session->pop_alerts(&alerts);
+        for (lt::alert* alert : alerts)
+        {
+            auto const* resume = lt::alert_cast<lt::save_resume_data_alert>(alert);
+            if (resume == nullptr) continue;
+            if (!(resume->handle.info_hashes() == handle.info_hashes())) continue;
+            if (!resume->params.ti) continue;
+            std::vector<char> const buf =
+                lt::write_torrent_file_buf(resume->params, lt::write_torrent_flags_t{});
+            result.assign(buf.data(), buf.size());
+            saved = true;
+            break;
+        }
+        if (!saved) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    m_impl->session->remove_torrent(handle);
+    return result;
+}
+
+std::string TorrentEngine::libtorrent_version()
+{
+    return lt::version();
+}
+
+void TorrentEngine::wait_for(std::string const& torrenthash,
+                             std::vector<int> const& wanted_files,
+                             ProgressCallback const& on_progress,
+                             CancellationToken const& cancel,
+                             std::string const& current_nsfid,
+                             std::int64_t expected_total)
+{
+    lt::torrent_handle const* found = m_impl->find(torrenthash);
+    if (found == nullptr)
+        throw Error(ErrorCode::TorrentUnavailable, "torrent is not in the session");
+    lt::torrent_handle handle = *found;
+
+    // Complete means "every file this call asked for is on disk". `total_wanted`
+    // cannot be used: it also counts files a previous `downloadFiles()` call left
+    // at a download priority, so a torrent reused across batches would never
+    // look finished.
+
+    using clock = std::chrono::steady_clock;
+    auto const started = clock::now();
+    auto last_change = started;
+    std::int64_t last_bytes = -1;
+
+    for (;;)
+    {
+        if (cancel.cancelled())
+            throw Error(ErrorCode::Cancelled, "download cancelled");
+
+        lt::torrent_status const st =
+            handle.status(lt::torrent_handle::query_name | lt::torrent_handle::query_accurate_download_counters);
+
+        if (st.errc)
+        {
+            // A storage error means the file cannot be written; a peer error is
+            // usually transient and shows up as a plain stall instead.
+            throw Error(ErrorCode::DownloadFailed,
+                        "torrent " + torrenthash + ": " + st.errc.message());
+        }
+        if (!st.has_metadata)
+        {
+            // We always hand libtorrent a full .torrent, so this only happens
+            // if the metadata is somehow unusable.
+            throw Error(ErrorCode::TorrentInvalid,
+                        "torrent " + torrenthash + " has no usable metadata");
+        }
+
+        std::int64_t const total = st.total_wanted > 0 ? st.total_wanted : expected_total;
+        std::int64_t const done = st.total_wanted_done;
+
+        Progress progress;
+        progress.bytes_done = done;
+        progress.bytes_total = total;
+        progress.rate = double(st.download_payload_rate);
+        progress.current_nsfid = current_nsfid;
+        if (on_progress) on_progress(progress);
+
+        // Done when every requested file is complete on disk. Byte counters are
+        // not enough: a torrent shared between batches still has other files
+        // marked, and `total_wanted_done` can lag a piece behind.
+        bool complete = false;
+        if (!wanted_files.empty())
+        {
+            std::vector<std::int64_t> file_progress;
+            handle.file_progress(file_progress, lt::torrent_handle::piece_granularity);
+            auto const ti = handle.torrent_file();
+            if (ti && !file_progress.empty())
+            {
+                complete = true;
+                for (int const index : wanted_files)
+                {
+                    if (index < 0) continue;
+                    lt::file_index_t const i(index);
+                    std::size_t const slot = std::size_t(index);
+                    if (slot >= file_progress.size() ||
+                        file_progress[slot] < ti->layout().file_size(i))
+                    {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+        }
+        else
+        {
+            complete = st.state == lt::torrent_status::seeding ||
+                       st.state == lt::torrent_status::finished ||
+                       (total > 0 && done >= total);
+        }
+        if (complete) return;
+
+        // Detect a download that is making no progress at all — no bytes and no
+        // connected peers — and give up rather than block the caller forever.
+        if (done != last_bytes)
+        {
+            last_bytes = done;
+            last_change = clock::now();
+        }
+        else if (st.num_peers == 0 && st.download_payload_rate == 0 &&
+                 clock::now() - last_change > std::chrono::seconds(180))
+        {
+            throw Error(ErrorCode::DownloadFailed,
+                        "torrent " + torrenthash +
+                            ": no progress and no connected peers for 180s");
+        }
+
+        // Drain alerts so the queue cannot grow without bound during a long
+        // download. The interesting ones (storage errors) also surface through
+        // `torrent_status::errc`, which the check above already reads.
+        std::vector<lt::alert*> alerts;
+        m_impl->session->pop_alerts(&alerts);
+        for (lt::alert* alert : alerts)
+        {
+            if (auto const* error = lt::alert_cast<lt::torrent_error_alert>(alert))
+            {
+                if (error->error)
+                {
+                    throw Error(ErrorCode::DownloadFailed,
+                                "torrent " + torrenthash + ": " + error->error.message());
+                }
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
+
+void TorrentEngine::remove(std::string const& torrenthash)
+{
+    auto const i = m_impl->torrents.find(torrenthash);
+    if (i == m_impl->torrents.end()) return;
+    if (m_impl->session && i->second.is_valid())
+    {
+        // The payload on disk is the whole point of the cache, so never ask
+        // libtorrent to delete files.
+        m_impl->session->remove_torrent(i->second);
+    }
+    m_impl->torrents.erase(i);
+}
+
+} // namespace detail
+} // namespace nodestone

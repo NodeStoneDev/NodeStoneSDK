@@ -1,0 +1,441 @@
+/*
+ * Nodestone Client SDK — internal declarations shared by the implementation
+ * translation units. Not installed, not part of the public API.
+ *
+ * Copyright (c) Nodestone contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#ifndef NODESTONE_INTERNAL_H
+#define NODESTONE_INTERNAL_H
+
+#include "nodestone/client.h"
+#include "nodestone/types.h"
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace nodestone {
+namespace detail {
+
+// ---------------------------------------------------------------------------
+// util
+// ---------------------------------------------------------------------------
+
+/** Lowercase hex encoding of arbitrary bytes. */
+std::string to_hex(std::uint8_t const* data, std::size_t size);
+inline std::string to_hex(std::string const& bytes)
+{
+    return to_hex(reinterpret_cast<std::uint8_t const*>(bytes.data()), bytes.size());
+}
+
+/** Decodes lowercase or uppercase hex. Returns false on malformed input. */
+bool from_hex(std::string_view hex, std::string& out);
+
+std::string base64_encode(std::string_view bytes);
+/** Accepts both standard and URL-safe alphabets, with or without padding. */
+bool base64_decode(std::string_view text, std::string& out);
+
+/** Raw SHA-256 of a byte range. */
+std::string sha256(std::string_view bytes);
+/** Streaming SHA-256, for hashing files without loading them. */
+class Sha256Stream {
+public:
+    Sha256Stream();
+    ~Sha256Stream();
+    Sha256Stream(Sha256Stream const&) = delete;
+    Sha256Stream& operator=(Sha256Stream const&) = delete;
+
+    void update(void const* data, std::size_t size);
+    std::string final();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
+/** Lowercases ASCII in place. */
+std::string ascii_lower(std::string s);
+bool starts_with(std::string_view s, std::string_view prefix);
+bool ends_with(std::string_view s, std::string_view suffix);
+std::string_view trim_view(std::string_view s);
+std::string trim(std::string_view s);
+
+/** Reads a whole file into a string. Throws Error(StorageFailure). */
+std::string read_file(std::string const& path);
+/** Writes a file atomically (tmp file + rename). Throws Error(StorageFailure). */
+void write_file_atomic(std::string const& path, std::string_view bytes);
+/** Creates a directory and all missing parents. */
+void make_directories(std::string const& path);
+bool path_exists(std::string const& path);
+bool is_directory(std::string const& path);
+std::int64_t file_size(std::string const& path);
+std::vector<std::string> list_directory(std::string const& path);
+
+/** Joins path fragments with the platform separator. */
+std::string join_path(std::string const& a, std::string const& b);
+/** Returns the parent directory of a path, or "" if there is none. */
+std::string parent_path(std::string const& path);
+/** Returns the final component of a path. */
+std::string file_name(std::string const& path);
+/** Strips a leading "./" and normalizes separators to '/'. */
+std::string to_posix_path(std::string path);
+
+/** Current time as seconds since the Unix epoch. */
+std::int64_t now_seconds();
+
+// ---------------------------------------------------------------------------
+// url
+// ---------------------------------------------------------------------------
+
+/**
+ * RFC 3986 §6.2.2 syntax- and scheme-based normalization, as required for
+ * computing NSFIDs. Specifically: lowercase the scheme and host, drop a
+ * default port, uppercase percent-encoding triplets, decode percent-encoded
+ * unreserved characters, remove dot segments, and turn an empty path into "/".
+ *
+ * The result is what must be fed into `url:<Base64(...)>`.
+ */
+std::string normalize_url(std::string const& url);
+
+/** Percent-encodes a single path element using RFC 3986's unreserved set. */
+std::string encode_path_segment(std::string_view segment);
+
+/** Splits a URL into scheme://host[:port] and the path+query. */
+struct UrlParts {
+    std::string scheme;   // "https"
+    std::string host;     // lowercase, no port
+    int port = -1;        // -1 when absent
+    std::string path;     // begins with '/'
+};
+bool split_url(std::string const& url, UrlParts& out);
+
+/** The directory portion of a URL's path, without a trailing slash. */
+std::string url_directory(std::string const& url);
+
+// ---------------------------------------------------------------------------
+// minisign
+// ---------------------------------------------------------------------------
+
+/**
+ * The decoded form of the signature file that accompanies `latest.json`:
+ *
+ *   untrusted comment: ...
+ *   <base64: 2-byte algorithm || 8-byte key id || 64-byte signature>
+ *   trusted comment: ...
+ *   <base64: 64-byte signature over (signature || trusted comment)>
+ */
+struct MinisignSignature {
+    std::string algorithm;         // "Ed" or "ED"
+    std::string key_id;            // 8 raw bytes
+    std::string signature;         // 64 raw bytes
+    std::string trusted_comment;   // may be empty
+    std::string global_signature;  // 64 raw bytes, may be empty
+};
+
+/** Parses a .minisig file's text. Throws Error(SignatureFailure). */
+MinisignSignature parse_minisign_signature(std::string const& text);
+
+/** Decodes a base64 public key string ("RW...") into its 32 raw key bytes. */
+bool decode_minisign_public_key(std::string_view base64_key, std::string& key_id,
+                                std::string& public_key);
+
+/**
+ * Verifies `signature` over `message` with `public_key`.
+ *
+ * When the signature carries a trusted comment, the comment's own signature is
+ * verified too, so a forged comment cannot be spliced onto a valid signature.
+ */
+bool verify_minisign(std::string_view message, MinisignSignature const& signature,
+                     std::string const& public_key);
+
+// ---------------------------------------------------------------------------
+// http
+// ---------------------------------------------------------------------------
+
+struct HttpResponse {
+    long status = 0;
+    std::string body;
+    std::string effective_url;
+};
+
+/**
+ * A minimal blocking HTTP client. Redirects are followed, the response is size
+ * capped, and a non-2xx status is reported through `status` rather than an
+ * exception so callers can distinguish "404 on one mirror" from "offline".
+ */
+class HttpClient {
+public:
+    HttpClient();
+    ~HttpClient();
+    HttpClient(HttpClient const&) = delete;
+    HttpClient& operator=(HttpClient const&) = delete;
+
+    /** Sets the user agent and per-request timeouts. */
+    void configure(std::string user_agent, int connect_timeout_seconds,
+                   int total_timeout_seconds, std::int64_t max_body_bytes);
+
+    /** Performs a GET. Throws Error(SourceUnreachable) on transport failure. */
+    HttpResponse get(std::string const& url);
+
+    /**
+     * Downloads `url` into `target_path`, reporting progress. The file is
+     * written atomically. Returns false when the server answered non-2xx.
+     */
+    bool download_to_file(std::string const& url, std::string const& target_path,
+                          std::function<bool(std::int64_t, std::int64_t)> const& on_progress);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
+// ---------------------------------------------------------------------------
+// manifest
+// ---------------------------------------------------------------------------
+
+/** One `assets.torrents[hash].delivery` variant. */
+struct Delivery {
+    enum class Kind { Integrated, Url, Magnetic };
+    Kind kind = Kind::Integrated;
+    /** "torrent" or "raw_file"; only meaningful for Kind::Integrated. */
+    std::string integrated_type;
+    /** Decoded `integrated.payload`. */
+    std::string payload;
+    /** Candidate .torrent URLs. */
+    std::vector<std::string> urls;
+    /** The full magnet link. */
+    std::string magnet;
+};
+
+struct TorrentEntry {
+    std::string torrenthash;
+    Delivery delivery;
+};
+
+/** The parsed and verified content of a `latest.json`. */
+struct Manifest {
+    std::string filetype;
+    std::string namespace_id;
+    long long revision = 0;
+    std::string generated_by;
+    std::string generate_date;
+
+    /** NSFID -> torrenthash, as published. */
+    std::map<std::string, std::string> raw_kv;
+    /** torrenthash -> entry. */
+    std::map<std::string, TorrentEntry> torrents;
+
+    /** The source URL this manifest came from, for diagnostics. */
+    std::string source_url;
+};
+
+/** Parses `latest.json`. Throws Error(ManifestRejected) on malformed input. */
+Manifest parse_manifest(std::string const& json);
+
+// ---------------------------------------------------------------------------
+// store (SQLite)
+// ---------------------------------------------------------------------------
+
+/** The cached NSFID -> torrent mapping, plus the expansion state. */
+struct NsciRow {
+    std::string nsfid;
+    std::string torrenthash;
+    std::string rel_path;
+    std::string orig_url;
+};
+
+/**
+ * The `.nodestone` on-disk state: a SQLite database plus the torrent files.
+ *
+ * All writes that must stay consistent (updating `nsci_cache` while flipping
+ * `torrents_state.is_expanded`) are issued inside a single transaction.
+ */
+class Store {
+public:
+    /** Opens (creating if needed) `<root>/cache/nsci.db`. */
+    explicit Store(std::string root);
+    ~Store();
+    Store(Store const&) = delete;
+    Store& operator=(Store const&) = delete;
+
+    std::string const& root() const { return m_root; }
+    std::string torrents_dir() const;
+    std::string torrent_path(std::string const& torrenthash) const;
+
+    // -- meta_state -------------------------------------------------------
+    std::optional<std::string> get_meta(std::string const& key);
+    void set_meta(std::string const& key, std::string const& value);
+    /** The cached manifest revision, or -1 when nothing is cached yet. */
+    long long get_revision();
+    /** Writes the revision plus the time it was fetched. */
+    void set_revision(long long revision);
+
+    // -- torrents_state ---------------------------------------------------
+    bool is_expanded(std::string const& torrenthash);
+    void mark_expanded(std::string const& torrenthash);
+    /** Every torrenthash with `is_expanded == 0`. */
+    std::vector<std::string> unexpanded_torrents();
+
+    /** Every torrenthash the store still knows about, expanded or not. */
+    std::vector<std::string> torrent_hashes();
+
+    // -- nsci_cache -------------------------------------------------------
+    std::optional<NsciRow> lookup(std::string const& nsfid);
+
+    /**
+     * Applies a freshly fetched manifest: replaces the `raw_kv` mapping, drops
+     * every cache row and torrent state that is no longer referenced, and
+     * records the new revision — all in one transaction.
+     *
+     * Returns the torrent hashes whose on-disk `.torrent` files became
+     * unreferenced, so the caller can delete them asynchronously.
+     */
+    std::vector<std::string> apply_manifest(Manifest const& manifest);
+
+    /**
+     * Records the files an expanded torrent contributes. `rows` are written
+     * and the torrent is flagged as expanded in the same transaction.
+     */
+    void record_expansion(std::string const& torrenthash, std::vector<NsciRow> const& rows);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+    std::string m_root;
+};
+
+// ---------------------------------------------------------------------------
+// torrent engine (libtorrent)
+// ---------------------------------------------------------------------------
+
+/** One file, as recovered from an expanded BitTorrent v2 file tree. */
+struct TorrentFileEntry {
+    int file_index = -1;
+    /**
+     * The raw file tree path below the torrent, i.e. `<host>/<sub/path>`,
+     * stored exactly as the packer wrote it (percent-decoded, unsanitized).
+     * This is what `nsci_cache.rel_path` holds.
+     */
+    std::string rel_path;
+    /**
+     * The origin URL of this file, one per entry of `info["ns-schemes"]`
+     * (defaulting to HTTPS). These are the URLs whose NSFIDs index this file.
+     */
+    std::vector<std::string> orig_urls;
+    /** `url:<Base64(normalize_url(orig_url))>`, parallel to `orig_urls`. */
+    std::vector<std::string> nsfids;
+    std::int64_t size = 0;
+    /** True for BEP 47 padding files, which carry no payload. */
+    bool pad_file = false;
+    /** Where this file lives on disk under the save path ("" for pad files). */
+    std::string local_path;
+};
+
+/** What `TorrentEngine::inspect()` recovered from a .torrent file. */
+struct TorrentInspection {
+    /** Lowercase hex v2 info-hash; the protocol's "torrenthash"/Target Hash. */
+    std::string torrenthash;
+    std::string name;
+    /** Every file in the torrent, including pad files. */
+    std::vector<TorrentFileEntry> files;
+    std::int64_t total_size = 0;
+};
+
+/** One file the caller wants from a torrent, and where it should land. */
+struct WantedFile {
+    int file_index = -1;
+    /**
+     * Absolute destination. When empty, the file keeps the layout the torrent
+     * itself describes, under the session's save path.
+     */
+    std::string target_path;
+};
+
+/**
+ * A single libtorrent session shared by one `Client`.
+ *
+ * The engine is a thin, deliberately small wrapper: it adds torrents, restricts
+ * them to the files the caller actually asked for, waits for completion, and
+ * reports progress. All of the NCP-specific URL construction lives inside the
+ * patched libtorrent (see `docs/libtorrent-patch.md`), so nothing here has to
+ * know about `ns-schemes` or `ns-mirrors`.
+ */
+class TorrentEngine {
+public:
+    TorrentEngine();
+    ~TorrentEngine();
+    TorrentEngine(TorrentEngine const&) = delete;
+    TorrentEngine& operator=(TorrentEngine const&) = delete;
+
+    /**
+     * Starts the session and binds a listen port in
+     * [`options.listen_port_start`, `options.listen_port_end`].
+     *
+     * A Nodestone client talks HTTP to web seeds, so the session needs a
+     * *valid* listen interface — an empty `listen_interfaces` would disable
+     * networking entirely. The port is only used for peer connections.
+     */
+    void start(ClientOptions const& options, std::string const& state_dir);
+    /** Pauses, saves session state, and destroys the session. Idempotent. */
+    void stop();
+
+    /** Reads a .torrent file's v2 info-hash and file tree without adding it. */
+    TorrentInspection inspect(std::string const& torrent_file) const;
+
+    /**
+     * Adds `torrent_file` to the session, saving payload under `save_path`,
+     * with only `wanted` files at download priority. Files carrying a
+     * `target_path` are written exactly there.
+     */
+    void add(std::string const& torrenthash, std::string const& torrent_file,
+             std::string const& save_path, std::vector<WantedFile> const& wanted);
+
+    /** Adjusts which files of an already-added torrent are wanted. */
+    void prioritize(std::string const& torrenthash, std::vector<WantedFile> const& wanted);
+
+    /**
+     * Blocks until every wanted file of `torrenthash` is complete.
+     *
+     * `on_progress` is invoked periodically and may return false to abort, in
+     * which case Error(Cancelled) is thrown. Throws Error(DownloadFailed) or
+     * Error(TorrentInvalid) if the torrent cannot make progress.
+     */
+    void wait_for(std::string const& torrenthash, std::vector<int> const& wanted_files,
+                  ProgressCallback const& on_progress,
+                  CancellationToken const& cancel, std::string const& current_nsfid,
+                  std::int64_t expected_total);
+
+    /**
+     * Resolves a magnet link into a complete `.torrent` and returns its bytes.
+     *
+     * This is the last-resort delivery path: the swarm has to hand over the
+     * metadata dictionary first, from which libtorrent can then synthesise a
+     * torrent file (including the `piece layers` a v2 torrent needs). Throws
+     * Error(TorrentUnavailable) if the metadata never arrives.
+     */
+    std::string fetch_torrent_from_magnet(std::string const& magnet, int timeout_seconds,
+                                          CancellationToken const& cancel);
+
+    /** The libtorrent version this SDK was built against. */
+    static std::string libtorrent_version();
+
+    /** Removes a torrent from the session. Unknown hashes are ignored. */
+    void remove(std::string const& torrenthash);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
+} // namespace detail
+} // namespace nodestone
+
+#endif /* NODESTONE_INTERNAL_H */

@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Nodestone Client SDK — .NET binding.
+    Copyright (c) Nodestone contributors
+    SPDX-License-Identifier: Apache-2.0
+
+    netstandard2.0 is a deliberate choice: a single managed assembly then loads
+    from .NET Framework 4.7.2+ launchers (what most Minecraft launchers still
+    are) and from .NET 6/8 launchers, without shipping two builds.
+
+    AllowUnsafeBlocks is intentionally NOT enabled. Every piece of marshalling in
+    this binding goes through Marshal/IntPtr, so no `fixed` buffers or pointer
+    arithmetic are needed — see NativeMethods.cs for the rationale.
+  -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <!-- Nullable reference types are enabled project-wide, not per-file, so the
+         annotations are consistent across the public surface. -->
+    <Nullable>enable</Nullable>
+    <RootNamespace>Nodestone</RootNamespace>
+    <AssemblyName>Nodestone.Sdk</AssemblyName>
+
+    <Version>0.1.0</Version>
+    <AssemblyVersion>0.1.0.0</AssemblyVersion>
+    <FileVersion>0.1.0.0</FileVersion>
+    <Authors>Nodestone contributors</Authors>
+    <Copyright>Copyright (c) Nodestone contributors</Copyright>
+    <Description>Nodestone Compass Protocol (NCP) client SDK — managed binding over nodestone.dll.</Description>
+    <PackageId>Nodestone.Sdk</PackageId>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <IsPackable>false</IsPackable>
+    <Deterministic>true</Deterministic>
+
+    <!-- The XML documentation file is not generated (it would need to be shipped
+         next to the assembly to be useful); the <summary> docs still show up in
+         IntelliSense when the source is consumed directly or as a project
+         reference. -->
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+</Project>

@@ -1,0 +1,4 @@
+# Nodestone Client SDK — .NET binding build output.
+# Keeps `dotnet build` artifacts out of the source tree.
+bin/
+obj/

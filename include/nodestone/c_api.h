@@ -1,0 +1,416 @@
+/*
+ * Nodestone Client SDK — C ABI.
+ * Copyright (c) Nodestone contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * A flat, C89-compatible surface over the C++ API, meant for launchers written
+ * in C#, Java (via JNI), Rust, Go, or C. Everything here maps onto exactly one
+ * C++ call.
+ *
+ * Conventions
+ * -----------
+ *  - Every function returns `NodestoneErrorCode` as an int. 0 (NS_OK) means
+ *    success; anything else is an error, and `NodestoneError*` is filled in.
+ *  - `NodestoneError*` may be NULL when the caller does not care about detail.
+ *  - Handles are opaque pointers. Free them with the matching `_destroy()`.
+ *  - Strings returned to the caller are owned by the caller and must be
+ *    released with `nodestone_string_free()`, unless documented otherwise.
+ *  - All inputs are treated as UTF-8 (on Windows, paths are converted to wide
+ *    characters internally, so `C:\游戏\缓存` works).
+ */
+
+#ifndef NODESTONE_C_API_H
+#define NODESTONE_C_API_H
+
+#include <stddef.h>
+
+#if defined(_WIN32) || defined(__CYGWIN__)
+#  if defined(NODESTONE_STATIC)
+#    define NS_C_API
+#  elif defined(NODESTONE_BUILDING)
+#    define NS_C_API __declspec(dllexport)
+#  else
+#    define NS_C_API __declspec(dllimport)
+#  endif
+#else
+#  define NS_C_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ------------------------------------------------------------------------- */
+/* Error codes                                                                */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Mirrors nodestone::ErrorCode. Values are part of the ABI and never change.
+ */
+enum NodestoneErrorCode {
+    NS_OK = 0,
+
+    NS_ERROR_INVALID_ARGUMENT = 1,
+    NS_ERROR_NOT_INITIALISED = 2,
+
+    NS_ERROR_SOURCE_UNREACHABLE = 10,
+    NS_ERROR_MANIFEST_REJECTED = 11,
+    NS_ERROR_NO_USABLE_SOURCE = 12,
+    NS_ERROR_REVISION_ROLLBACK = 13,
+    NS_ERROR_INTEGRITY_FAILURE = 14,
+
+    NS_ERROR_NOT_FOUND = 20,
+
+    NS_ERROR_TORRENT_UNAVAILABLE = 30,
+    NS_ERROR_TORRENT_INVALID = 31,
+    NS_ERROR_DOWNLOAD_FAILED = 32,
+    NS_ERROR_CANCELLED = 33,
+
+    NS_ERROR_STORAGE_FAILURE = 40,
+    NS_ERROR_SIGNATURE_FAILURE = 41,
+
+    NS_ERROR_INTERNAL = 99
+};
+
+/* Buffer sizes inside NodestoneError, exposed so callers can size their own. */
+#define NS_ERROR_MESSAGE_CAPACITY 1024
+#define NS_ERROR_URL_CAPACITY 1024
+#define NS_ERROR_NSFID_CAPACITY 2048
+
+/**
+ * The detail of a failed call. `orig_url` and `nsfid` are only meaningful for
+ * `NS_ERROR_NOT_FOUND` and the torrent failures.
+ *
+ * Filled in only on failure and only when the caller passes a non-NULL
+ * pointer; the previous contents are always overwritten.
+ */
+typedef struct NodestoneError {
+    int code;                                /* NodestoneErrorCode value */
+    char message[NS_ERROR_MESSAGE_CAPACITY]; /* NUL-terminated, UTF-8 */
+    char orig_url[NS_ERROR_URL_CAPACITY];
+    char nsfid[NS_ERROR_NSFID_CAPACITY];
+    long long local_revision; /* -1 when unknown */
+} NodestoneError;
+
+/** Stable human-readable name of an error code, e.g. "NotFound". */
+NS_C_API const char* nodestone_error_code_name(int code);
+
+/* ------------------------------------------------------------------------- */
+/* Provider and options                                                       */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The trust root: which namespace may be used, where the manifest may be
+ * fetched from, and who may have signed it.
+ *
+ * All pointers are borrowed for the duration of `nodestone_client_create()`
+ * only; the SDK copies out of them, so the caller may release them afterwards.
+ */
+typedef struct NodestoneProvider {
+    /* e.g. "minecraft". Mandatory. */
+    const char* namespace_id;
+    /* Ordered manifest base URLs; any one may fail over. At least one. */
+    const char** urls;
+    size_t url_count;
+    /* Base64 minisign public keys ("RW..."). At least one. */
+    const char** minisign_keys;
+    size_t key_count;
+} NodestoneProvider;
+
+/**
+ * Tuning. Always initialise with `nodestone_options_init()` and then override
+ * individual fields; that keeps this struct forward-compatible, because a zero
+ * field means "use the default" for every numeric knob and NULL means "use the
+ * default" for every string.
+ */
+typedef struct NodestoneOptions {
+    /* 0 = default (60). */
+    int manifest_ttl_seconds;
+    /* 0 = default (10 / 60). */
+    int connect_timeout_seconds;
+    int request_timeout_seconds;
+    /* 0 = default (32 MiB each). */
+    long long max_manifest_bytes;
+    long long max_torrent_bytes;
+    /* 0 = default (4). */
+    int max_sources_to_try;
+    /* NULL = default (`<cache_dir>/.nodestone/session`). */
+    const char* session_state_path;
+    /* 0 = default (6881); 0 for both = default range. */
+    int listen_port_start;
+    int listen_port_end;
+    /* NULL-terminated list of extra trackers, or NULL for none. */
+    const char** extra_trackers;
+    size_t extra_tracker_count;
+    /* -1 = default. 0 = disabled, 1 = enabled. */
+    int enable_dht;
+    int enable_lsd;
+    /* -1 = default (enabled). */
+    int fail_fast;
+    /* NULL = default ("NodestoneSDK/<version>"). */
+    const char* user_agent;
+    /* NULL = default. */
+    const char* client_id;
+} NodestoneOptions;
+
+/** Fills `options` with the documented defaults. */
+NS_C_API void nodestone_options_init(NodestoneOptions* options);
+
+/* ------------------------------------------------------------------------- */
+/* Result types                                                               */
+/* ------------------------------------------------------------------------- */
+
+/** One mapped file inside a torrent. */
+typedef struct NodestoneTorrentFile {
+    int file_index;
+    long long size;
+    /* 1 when this is a BEP 47 padding file. */
+    int pad_file;
+    /*
+     * `<host>/<sub/path>` exactly as the file tree carries it — this is what
+     * the SDK's `nsci_cache.rel_path` holds and what the torrent indexes.
+     * Owned by the result; released with `nodestone_torrent_meta_free()`.
+     */
+    const char* rel_path;
+    /* The origin URL for the torrent's first scheme, or NULL. */
+    const char* orig_url;
+    /* The `url:<Base64>` NSFID for that URL, or NULL. */
+    const char* nsfid;
+} NodestoneTorrentFile;
+
+/**
+ * A resolved torrent entry. Always released with
+ * `nodestone_torrent_meta_free()`, which frees the file array and every string
+ * inside it.
+ */
+typedef struct NodestoneTorrentMeta {
+    /* 64 lowercase hex characters. */
+    const char* torrenthash;
+    /* `info["name"]`, e.g. "minecraft-1.21-full". */
+    const char* name;
+    /* Local path of the .torrent file. */
+    const char* torrent_file;
+    /* "integrated", "url", "magnetic" or "cache". */
+    const char* delivery_kind;
+    int file_count;
+    int real_file_count;
+    long long total_size;
+    /* Non-zero when the torrent was already expanded locally. */
+    int from_cache;
+
+    NodestoneTorrentFile* files;
+    size_t file_array_size;
+} NodestoneTorrentMeta;
+
+/** Releases everything inside a `NodestoneTorrentMeta` returned by the SDK. */
+NS_C_API void nodestone_torrent_meta_free(NodestoneTorrentMeta* meta);
+
+/**
+ * The result of a torrent lookup: either a torrent or a single file.
+ *
+ * A manifest entry names a torrent or one raw file, so the caller must check
+ * `kind` before touching either member.
+ */
+typedef struct NodestoneDeliveryResult {
+    /* 0 = torrent, 1 = direct file. */
+    int kind;
+    NodestoneTorrentMeta torrent; /* valid when kind == 0 */
+    char* local_path;             /* valid when kind == 1; owned by caller */
+} NodestoneDeliveryResult;
+
+/** Releases whatever a `NodestoneDeliveryResult` holds. */
+NS_C_API void nodestone_delivery_result_free(NodestoneDeliveryResult* result);
+
+/** One requested file. */
+typedef struct NodestoneFileRequest {
+    /* An NSFID or an origin URL; both are accepted. */
+    const char* nsfid_or_url;
+    /* Absolute destination, or NULL to derive it from the URL path. */
+    const char* target_path;
+} NodestoneFileRequest;
+
+/** One successfully delivered file. */
+typedef struct NodestoneFileResult {
+    /* Owned by the batch; valid until `nodestone_batch_result_free()`. */
+    const char* nsfid;
+    const char* local_path;
+    const char* orig_url;
+    const char* torrenthash;
+} NodestoneFileResult;
+
+/**
+ * The outcome of a batch. Files that failed appear in `failures` rather than
+ * aborting the whole batch, so a launcher can still start when one optional
+ * file is missing.
+ */
+typedef struct NodestoneBatchResult {
+    NodestoneFileResult* files;
+    size_t file_count;
+
+    /* Parallel arrays: the NSFID that failed and its NodestoneErrorCode. */
+    const char** failed_nsfids;
+    int* failed_codes;
+    size_t failure_count;
+} NodestoneBatchResult;
+
+/** Releases a batch result. Safe on a zeroed struct. */
+NS_C_API void nodestone_batch_result_free(NodestoneBatchResult* result);
+
+/** Progress of a batch download. */
+typedef struct NodestoneProgress {
+    int files_done;
+    int files_total;
+    long long bytes_done;
+    long long bytes_total;
+    /* Owned by the callback invocation; copy it if you need to keep it. */
+    const char* current_nsfid;
+    double rate;
+} NodestoneProgress;
+
+/**
+ * Progress callback. Return 0 to continue, non-zero to abort the download
+ * (which surfaces as NS_ERROR_CANCELLED).
+ */
+typedef int (*NodestoneProgressCallback)(const NodestoneProgress* progress, void* user);
+
+/** Log levels passed to `NodestoneLogCallback`. */
+enum NodestoneLogLevel {
+    NS_LOG_INFO = 0,
+    NS_LOG_WARNING = 1,
+    NS_LOG_ERROR = 2
+};
+
+typedef void (*NodestoneLogCallback)(int level, const char* message, void* user);
+
+/* ------------------------------------------------------------------------- */
+/* Client                                                                     */
+/* ------------------------------------------------------------------------- */
+
+/** Opaque client handle. */
+typedef struct NodestoneClient NodestoneClient;
+
+/**
+ * Creates a client.
+ *
+ * @param provider      namespace, sources and public keys (borrowed).
+ * @param cache_dir     where `.nodestone/` is created (borrowed, UTF-8).
+ * @param download_dir  where resolved files are written (borrowed, UTF-8).
+ * @param options       tuning, or NULL for defaults (borrowed).
+ * @param out_error     receives failure detail, or NULL.
+ * @return a handle, or NULL when `out_error->code` explains why.
+ */
+NS_C_API NodestoneClient* nodestone_client_create(const NodestoneProvider* provider,
+                                                  const char* cache_dir,
+                                                  const char* download_dir,
+                                                  const NodestoneOptions* options,
+                                                  NodestoneError* out_error);
+
+/** Stops the BitTorrent session and releases the handle. NULL is a no-op. */
+NS_C_API void nodestone_client_destroy(NodestoneClient* client);
+
+/** Fetches and verifies `latest.json`. On success `out_revision` gets the new revision. */
+NS_C_API int nodestone_client_refresh_manifest(NodestoneClient* client, long long* out_revision,
+                                               NodestoneError* out_error);
+
+/** The revision currently cached, or -1. Does not report errors. */
+NS_C_API long long nodestone_client_local_revision(NodestoneClient* client);
+
+/** Resolves an origin URL to a torrent or an inline file. */
+NS_C_API int nodestone_client_get_torrent_for_url(NodestoneClient* client, const char* orig_url,
+                                                  NodestoneDeliveryResult* out_result,
+                                                  NodestoneError* out_error);
+
+/** Resolves a 64-hex Target Hash. `target_path` may be NULL. */
+NS_C_API int nodestone_client_get_torrent(NodestoneClient* client, const char* torrenthash,
+                                         const char* target_path,
+                                         NodestoneDeliveryResult* out_result,
+                                         NodestoneError* out_error);
+
+/**
+ * Resolves one origin URL to the local path it occupies.
+ *
+ * The file is *not* necessarily downloaded; use
+ * `nodestone_client_download_files()` for that. The returned string is owned
+ * by the caller (release with `nodestone_string_free`).
+ */
+NS_C_API int nodestone_client_get_file(NodestoneClient* client, const char* orig_url,
+                                       const char* target_path, char** out_local_path,
+                                       NodestoneError* out_error);
+
+/**
+ * Resolves many origin URLs at once. The returned batch has no failures for
+ * URLs that resolved; unresolved URLs land in `failures`.
+ */
+NS_C_API int nodestone_client_get_files(NodestoneClient* client, const char** orig_urls,
+                                        size_t url_count, NodestoneBatchResult* out_result,
+                                        NodestoneError* out_error);
+
+/**
+ * Downloads a set of resolved files, grouped by torrent internally.
+ *
+ * `on_progress` may be NULL. `cancel_flag` may be NULL; otherwise the download
+ * stops as soon as `*cancel_flag` becomes non-zero (read from any thread).
+ */
+NS_C_API int nodestone_client_download_files(NodestoneClient* client,
+                                             const NodestoneFileRequest* requests,
+                                             size_t request_count,
+                                             NodestoneProgressCallback on_progress,
+                                             void* progress_user,
+                                             const int* cancel_flag,
+                                             NodestoneBatchResult* out_result,
+                                             NodestoneError* out_error);
+
+/** Resolves and downloads in one call. */
+NS_C_API int nodestone_client_fetch_files(NodestoneClient* client, const char** orig_urls,
+                                          size_t url_count, NodestoneProgressCallback on_progress,
+                                          void* progress_user, const int* cancel_flag,
+                                          NodestoneBatchResult* out_result,
+                                          NodestoneError* out_error);
+
+/** Deletes cached torrents that the current manifest no longer references. */
+NS_C_API int nodestone_client_prune(NodestoneClient* client, NodestoneError* out_error);
+
+/** Bytes currently occupied by the SDK's state directory. */
+NS_C_API long long nodestone_client_cache_size(NodestoneClient* client);
+
+/** Stops the session. The handle stays valid for `_destroy()`. */
+NS_C_API void nodestone_client_shutdown(NodestoneClient* client);
+
+/** Installs a diagnostic sink, or removes it with NULL. */
+NS_C_API void nodestone_client_set_log_callback(NodestoneClient* client,
+                                                NodestoneLogCallback callback, void* user);
+
+/** A diagnostic snapshot owned by the caller. */
+NS_C_API int nodestone_client_diagnostics(NodestoneClient* client, char** out_text,
+                                          NodestoneError* out_error);
+
+/* ------------------------------------------------------------------------- */
+/* Utilities                                                                  */
+/* ------------------------------------------------------------------------- */
+
+/** The SDK version, e.g. "0.1.0". Static storage. */
+NS_C_API const char* nodestone_sdk_version(void);
+
+/** The NCP revision this SDK implements, e.g. "v0.10". Static storage. */
+NS_C_API const char* nodestone_ncp_version(void);
+
+/** The libtorrent version this SDK was built against. Static storage. */
+NS_C_API const char* nodestone_libtorrent_version(void);
+
+/**
+ * Computes the NSFID for an origin URL: `url:<Base64(normalize_url(url))>`.
+ *
+ * Exposed so a launcher can pre-compute keys for its own bookkeeping. The
+ * result is owned by the caller.
+ */
+NS_C_API int nodestone_nsfid_for_url(const char* orig_url, char** out_nsfid,
+                                     NodestoneError* out_error);
+
+/** Releases a string the SDK handed back. NULL is a no-op. */
+NS_C_API void nodestone_string_free(char* text);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* NODESTONE_C_API_H */

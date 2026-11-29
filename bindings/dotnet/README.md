@@ -1,0 +1,184 @@
+<!--
+  Nodestone Client SDK — .NET binding documentation.
+  Copyright (c) Nodestone contributors
+  SPDX-License-Identifier: Apache-2.0
+-->
+
+# Nodestone Client SDK — .NET binding
+
+Managed C# wrapper over the Nodestone Client SDK's C ABI (`nodestone.dll`).
+Targets **`netstandard2.0`**, so the same assembly loads from launchers on
+.NET Framework 4.7.2+ and from .NET 6 / 7 / 8 applications.
+
+```
+dotnet/
+├── Nodestone.Sdk/            # the binding (netstandard2.0 class library)
+├── Nodestone.Sdk.Smoke/      # console smoke test (net8.0)
+├── CMakeLists.txt            # optional CMake hook (see "Building via CMake")
+└── README.md
+```
+
+## Requirements
+
+* The .NET SDK (any 6.0+ SDK can build a `netstandard2.0` library; the smoke
+  project needs a `net8.0` runtime or a newer one via `RollForward`).
+* The native `nodestone` shared library:
+  * Windows — `nodestone.dll`
+  * Linux — `libnodestone.so`
+  * macOS — `libnodestone.dylib`
+
+  It is produced by the main C++ build (see the SDK root `CMakeLists.txt`).
+
+## Building
+
+```bash
+# from this directory
+dotnet build Nodestone.Sdk/Nodestone.Sdk.csproj -c Release
+dotnet build Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release
+```
+
+The first build restores `NETStandard.Library.Ref` from NuGet; on an offline
+machine run `dotnet restore` once while connected, then build with
+`--no-restore`.
+
+## Making the native library loadable
+
+The managed assembly P/Invokes the library by its bare name (`[DllImport("nodestone")]`),
+so the OS loader must be able to find `nodestone.dll` / `libnodestone.so` /
+`libnodestone.dylib`. Three ways, in order of convenience:
+
+1. **Copy it next to the managed output.** Place `nodestone.dll` beside
+   `Nodestone.Sdk.dll` in the application's output directory. This is what the
+   smoke project does: set `NODESTONE_NATIVE_DIR` to the directory that
+   contains the native binary and the build copies it into `bin/<cfg>/<tfm>/`.
+
+   ```bash
+   NODESTONE_NATIVE_DIR=/path/to/native/build dotnet build Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj
+   ```
+
+2. **Point the runtime at a directory.** On .NET Core / .NET 5+ set
+   `NATIVE_DLL_SEARCH_DIRECTORIES` (or the individual
+   `DOTNET_`/`CORECLR_` probing variables) to the folder holding the native
+   library:
+
+   ```bash
+   NATIVE_DLL_SEARCH_DIRECTORIES=/path/to/native/build dotnet run ...
+   ```
+
+   In `*.runtimeconfig.json` you can also add it under
+   `configProperties.NATIVE_DLL_SEARCH_DIRECTORIES`.
+
+3. **Put it on the OS search path** (`PATH` on Windows, `LD_LIBRARY_PATH` /
+   `DYLD_LIBRARY_PATH` on Linux/macOS) or install it into a system location.
+
+If the library cannot be found you get a `DllNotFoundException` naming
+`nodestone`; if it is found but a symbol is missing, an
+`EntryPointNotFoundException`. The smoke test maps a load failure to exit code
+`2` with a hint.
+
+## Minimal usage
+
+```csharp
+using Nodestone;
+
+// 1. Pick a provider. Minecraft() is the built-in preset
+//    (namespace "minecraft", compass.nodestone.asxz.one, baked-in signing key).
+Provider provider = Provider.Minecraft();
+
+// 2. Create a client. cacheDir stores manifests/.torrents, downloadDir is where
+//    files land. Both directories are created by the caller.
+NodestoneOptions options = new NodestoneOptions
+{
+    ManifestTtlSeconds = 300,
+    EnableLsd = false,                 // false -> explicitly disabled (-1 to native)
+    ExtraTrackers = new[] { "udp://tracker.example:6969" },
+};
+
+using NodestoneClient client = NodestoneClient.Create(
+    provider, cacheDir: "./cache", downloadDir: "./downloads", options);
+
+// 3. Fetch a file by origin URL. Returns the local path it was written to.
+string path = client.GetFile("https://piston-meta.mojang.com/.../1.21.json");
+
+// 4. Batches: DownloadFiles takes explicit (nsfid|url, targetPath) requests and
+//    reports byte-level progress.
+BatchResult batch = client.DownloadFiles(
+    new[]
+    {
+        new FileRequest("url:AAAA...", "assets/a.json"),
+        new FileRequest("https://example/asset.bin"),   // path derived by SDK
+    },
+    (sender, e) =>
+    {
+        Console.WriteLine($"{e.Progress.FilesDone}/{e.Progress.FilesTotal} " +
+                          $"{e.Progress.Fraction:P0} @ {e.Progress.Rate:F0} B/s");
+        return true;             // return false or set e.Cancel = true to abort
+    });
+
+foreach (FileResult f in batch.Files)
+    Console.WriteLine($"{f.Nsfid} -> {f.LocalPath}");
+foreach (var kv in batch.Failures)
+    Console.WriteLine($"FAILED {kv.Key}: {kv.Value}");
+```
+
+### Key types
+
+| Type | Purpose |
+| --- | --- |
+| `Provider` | Trust root: namespace id, manifest source URLs, minisign public keys. `Provider.Minecraft()` is the built-in preset. |
+| `NodestoneOptions` | Optional tuning. Every numeric property is nullable: leave it `null` (or 0) for the SDK default; set a `bool?` to `false` to explicitly disable a feature (`-1` on the wire). |
+| `NodestoneClient` | `IDisposable` session. `Create`, `RefreshManifest`, `LocalRevision`, `GetTorrentForUrl`, `GetTorrent`, `GetFile`, `GetFiles`, `DownloadFiles`, `FetchFiles`, `Prune`, `CacheSize`, `Diagnostics`, `Shutdown`, `SetLogCallback`. |
+| `TorrentMeta` / `TorrentFile` | Parsed `.torrent` metadata and its file list. |
+| `DeliveryResult` | Union: `Kind` is `Torrent` (has `Torrent`) or `DirectFile` (has `LocalPath`). |
+| `BatchResult` | `Files` written plus `Failures` (`Nsfid → ErrorCode`). |
+| `Progress` / `ProgressEventArgs` / `ProgressCallback` | Download progress; return `false` or set `Cancel` to abort. |
+| `CancellationFlag` | An unmanaged cancellation flag you can flip from another thread and pass to `DownloadFiles`/`FetchFiles`. |
+| `NodestoneSdk` | Static `SdkVersion`, `NcpVersion`, `LibtorrentVersion`, `NsfidForUrl(url)`. |
+| `NodestoneException` | Thrown on any non-zero native status; carries `Code`, `OrigUrl`, `Nsfid`, `LocalRevision`. |
+
+> The static entry-point class is `NodestoneSdk`, not `Nodestone`: a type named
+> `Nodestone` inside the namespace `Nodestone` would be shadowed by the
+> namespace at the call site (`Nodestone.SdkVersion` would not compile from the
+> global namespace). `NodestoneSdk.SdkVersion` reads naturally and always
+> resolves.
+
+## Ownership and threading
+
+* Every string returned by native code is freed with `nodestone_string_free`;
+  every `NodestoneTorrentMeta` / `NodestoneDeliveryResult` / `NodestoneBatchResult`
+  with its matching `nodestone_*_free`. The binding copies everything into fully
+  managed objects **before** freeing, and does so in `try`/`finally`, so a throw
+  in the middle of decoding cannot leak.
+* `NodestoneClient` keeps the managed log and progress delegates in private
+  fields for its whole lifetime. Native code stores a raw function pointer, which
+  the GC cannot see; holding the delegate roots the thunk so it is never
+  collected while native code can still call it.
+* All strings cross the boundary as **UTF-8** bytes. The binding allocates inputs
+  with `Marshal.AllocHGlobal` and frees them in `finally`; it deliberately avoids
+  `ByValTStr`/`CharSet.Ansi` and `PtrToStringAnsi`, which would decode through the
+  Windows ANSI code page and corrupt non-ASCII paths. See the class-level comment
+  in `NativeMethods.cs` and `NodestoneOptions.cs` for the full rationale.
+* `Dispose()` is idempotent and zeroes the native handle before destroying it, so
+  a double dispose (or a dispose racing a call) throws
+  `ObjectDisposedException` instead of touching freed memory. `Shutdown()` may be
+  called before `Dispose()` without double-shutting-down the native client.
+
+## Building via CMake (optional)
+
+`CMakeLists.txt` hooks the binding into the main SDK build *without* making the
+.NET SDK a hard requirement: it runs `find_program(DOTNET_EXECUTABLE dotnet)`
+and simply returns (with a `STATUS` message) when no `dotnet` is present, so a
+machine that only wants the C++ library still configures and builds cleanly.
+
+When `dotnet` is found it adds two custom targets. They are custom (not `ALL`)
+targets, so they never run on a plain `cmake --build` — you ask for them by
+name:
+
+```bash
+cmake --build . --target nodestone_dotnet        # builds Nodestone.Sdk
+cmake --build . --target nodestone_dotnet_smoke  # builds + references the smoke project
+```
+
+Both invoke `dotnet build` with the configuration derived from
+`CMAKE_BUILD_TYPE` (`Release` for Release/RelWithDebInfo/MinSizeRel, `Debug`
+otherwise).

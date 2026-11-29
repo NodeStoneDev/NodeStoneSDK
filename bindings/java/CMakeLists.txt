@@ -1,0 +1,177 @@
+#
+# Nodestone Client SDK — Java (JNI) binding.
+# Copyright (c) Nodestone contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Produces `nodestone_jni` (nodestone_jni.dll on Windows), the native half of
+# io.nodestone.sdk. It is a thin translation layer: all protocol logic stays in
+# the SDK library it links against.
+#
+# The Java sources are compiled by a `javac` target rather than by CMake, and
+# the `jar` target that packages them is optional — a machine can build the DLL
+# without a JDK on PATH as long as the JNI headers are reachable.
+#
+
+# ---------------------------------------------------------------------------
+# Locate the JDK
+# ---------------------------------------------------------------------------
+#
+# bindings/CMakeLists.txt has already probed for JNI and only adds this
+# directory when it succeeded, so the discovery here is a plain lookup; the
+# REQUIRED is a guard against being included some other way.
+find_package(JNI REQUIRED)
+
+# JAVA_HOME, when set, is where `javac` and `jar` are looked for below.
+if(DEFINED ENV{JAVA_HOME})
+    file(TO_CMAKE_PATH "$ENV{JAVA_HOME}" NODESTONE_JAVA_HOME_HINT)
+else()
+    set(NODESTONE_JAVA_HOME_HINT "")
+endif()
+
+message(STATUS "Java JNI includes : ${JNI_INCLUDE_DIRS}")
+message(STATUS "Java JNI libraries: ${JNI_LIBRARIES}")
+
+# ---------------------------------------------------------------------------
+# The JVM import library
+# ---------------------------------------------------------------------------
+
+# Newer CMake exports JNI::JVM; older ones only provide JNI_LIBRARIES, in which
+# the jvm library is listed alongside jawt. Prefer the imported target and fall
+# back to picking the AWT-free member, because a JNI library has no reason to
+# depend on the AWT.
+if(TARGET JNI::JVM)
+    set(NODESTONE_JVM_LIBRARY JNI::JVM)
+else()
+    set(NODESTONE_JVM_LIBRARY "")
+    foreach(_jni_library IN LISTS JNI_LIBRARIES)
+        get_filename_component(_jni_name "${_jni_library}" NAME_WE)
+        string(TOLOWER "${_jni_name}" _jni_name)
+        if(_jni_name MATCHES "^jvm$")
+            set(NODESTONE_JVM_LIBRARY "${_jni_library}")
+        endif()
+    endforeach()
+    if(NOT NODESTONE_JVM_LIBRARY)
+        # Last resort: the first entry, so the configure still succeeds with a
+        # useful link error later rather than failing here with none.
+        list(GET JNI_LIBRARIES 0 NODESTONE_JVM_LIBRARY)
+    endif()
+    message(STATUS "Java JVM library  : ${NODESTONE_JVM_LIBRARY}")
+endif()
+
+# ---------------------------------------------------------------------------
+# The native library
+# ---------------------------------------------------------------------------
+
+add_library(nodestone_jni SHARED
+    src/main/native/nodestone_jni.cpp)
+
+# The SDK's compile definitions (TORRENT_ABI_VERSION, the OpenSSL/Boost switches)
+# are PUBLIC on Nodestone::SDK and must be identical here, or the c_api.h
+# structures would be laid out against different libtorrent headers than the
+# ones the DLL was compiled with.
+target_link_libraries(nodestone_jni PRIVATE
+    Nodestone::SDK
+    ${NODESTONE_JVM_LIBRARY})
+
+target_include_directories(nodestone_jni PRIVATE ${JNI_INCLUDE_DIRS})
+
+# The SDK sets a hidden visibility preset; the JNI entry points carry
+# JNIEXPORT, but saying so here keeps the exports visible under any toolchain.
+set_target_properties(nodestone_jni PROPERTIES
+    OUTPUT_NAME "nodestone_jni"
+    CXX_VISIBILITY_PRESET default
+    VISIBILITY_INLINES_HIDDEN OFF)
+
+if(WIN32)
+    # MinGW's default is `lib<nodestone_jni>.dll`, which System.loadLibrary()
+    # would never find: it maps "nodestone_jni" to nodestone_jni.dll on Windows
+    # and does not consider a `lib` prefix. MSVC already produces the bare name,
+    # so this only changes anything for the GNU toolchain.
+    set_target_properties(nodestone_jni PROPERTIES PREFIX "")
+endif()
+
+if(MSVC)
+    target_compile_options(nodestone_jni PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(nodestone_jni PRIVATE -Wall -Wextra)
+endif()
+
+# A JNI library is loaded into an existing process, so it must not pull in a
+# C++ runtime copy of its own beyond what the SDK already needs; on MinGW the
+# static variant avoids a second libstdc++ in the launcher's address space.
+#
+# The whole MinGW runtime is linked statically. Left dynamic, libwinpthread and
+# libstdc++ become hard dependencies of this DLL, and the JVM's loader does not
+# search the MinGW bin directory, so System.load() fails with the very
+# unhelpful "Can't find dependent libraries" even though the file exists right
+# next to the DLL. `-static` — rather than -static-libgcc/-static-libstdc++
+# plus -Bstatic -lwinpthread, which the driver resolves back to the import
+# library — is the form that actually yields a self-contained DLL here.
+if(MINGW)
+    target_link_options(nodestone_jni PRIVATE -static)
+endif()
+
+# The Java side resolves the SDK DLL from the same directory as this one, so
+# keep them together when both are built from this tree. Only a shared SDK has
+# a runtime file to copy: with a static SDK the code is already linked into
+# nodestone_jni, and an INTERFACE target has no file at all.
+if(WIN32 AND TARGET nodestone)
+    get_target_property(_nodestone_type nodestone TYPE)
+    if(_nodestone_type STREQUAL "SHARED_LIBRARY")
+        add_custom_command(TARGET nodestone_jni POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:nodestone>"
+                    "$<TARGET_FILE_DIR:nodestone_jni>"
+            COMMENT "Copying the SDK library next to nodestone_jni")
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# The Java sources (optional: only when a JDK toolchain is present)
+# ---------------------------------------------------------------------------
+
+find_package(Java COMPONENTS Development QUIET)
+
+if(Java_JAVAC_EXECUTABLE)
+    set(NODESTONE_JAVA_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/main/java")
+    set(NODESTONE_JAVA_CLASSES_DIR "${CMAKE_CURRENT_BINARY_DIR}/classes")
+
+    file(GLOB_RECURSE NODESTONE_JAVA_SOURCES CONFIGURE_DEPENDS
+        "${NODESTONE_JAVA_SOURCE_DIR}/*.java")
+
+    add_custom_target(nodestone_java_classes
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${NODESTONE_JAVA_CLASSES_DIR}"
+        COMMAND "${Java_JAVAC_EXECUTABLE}" -d "${NODESTONE_JAVA_CLASSES_DIR}"
+                ${NODESTONE_JAVA_SOURCES}
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        COMMENT "Compiling io.nodestone.sdk"
+        VERBATIM)
+    add_dependencies(nodestone_jni nodestone_java_classes)
+
+    # -----------------------------------------------------------------------
+    # Packaging (best effort)
+    # -----------------------------------------------------------------------
+    #
+    # A jar is a convenience for trying the binding out, not a deliverable: the
+    # project deliberately has no pom.xml, so this target is skipped rather
+    # than fatal when `jar` is not on PATH.
+    find_program(NODESTONE_JAR_EXECUTABLE NAMES jar
+        HINTS "${JAVA_HOME_HINT}/bin"
+        DOC "The JDK's jar tool, used by the optional `jar` target")
+
+    if(NODESTONE_JAR_EXECUTABLE)
+        set(NODESTONE_JAVA_JAR "${CMAKE_CURRENT_BINARY_DIR}/nodestone-sdk.jar")
+        add_custom_target(jar
+            COMMAND "${NODESTONE_JAR_EXECUTABLE}" --create
+                    --file "${NODESTONE_JAVA_JAR}"
+                    -C "${NODESTONE_JAVA_CLASSES_DIR}" .
+            DEPENDS nodestone_java_classes
+            COMMENT "Packaging ${NODESTONE_JAVA_JAR}"
+            VERBATIM)
+    else()
+        message(STATUS "jar not found — the optional `jar` target is disabled")
+    endif()
+else()
+    message(STATUS "javac not found — the Java sources will not be compiled "
+                   "(the native library can still be built)")
+endif()
