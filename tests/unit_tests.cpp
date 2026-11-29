@@ -179,9 +179,9 @@ NSTEST_CASE(util, base64_decode_accepts_url_safe_and_unpadded_input)
     std::string decoded;
     // "??>" encodes to "Pz8+" in the standard alphabet and "Pz8-" url-safe.
     NSTEST_CHECK(base64_decode("Pz8-", decoded));
-    NSTEST_CHECK_EQ(decoded, std::string("??>"));
+    NSTEST_CHECK_EQ(decoded, std::string("?\?>"));
     NSTEST_CHECK(base64_decode("Pz8+", decoded));
-    NSTEST_CHECK_EQ(decoded, std::string("??>"));
+    NSTEST_CHECK_EQ(decoded, std::string("?\?>"));
     // Three characters carry only two bytes; the final one cannot be
     // reconstructed without padding, which is the documented behaviour.
     NSTEST_CHECK(base64_decode("Pz8", decoded));

@@ -6,7 +6,7 @@
 2. **它只服务列在种子顶层（`url-list`）或传给 `add_torrent_params::url_seeds` 的 Web 种子。** Nodestone 将镜像列表保留在 info 字典*内部*，位于 `info["ns-mirrors"]` 中，将 scheme 列表保留在 `info["ns-schemes"]` 中，因为它们是已签名种子标识的一部分，客户端不得重新计算。
 3. **它每个 Web 种子只有一个 URL。** Nodestone 希望同一个文件有多个源：官方主机加上任意镜像，并行请求或作为回退。
 
-补丁恰好教会 libtorrent 这三件事，仅此而已。它是**五个文件中 350 行插入、7 行删除**，全部为增量式：原版种子的行为与之前完全一致。
+补丁恰好教会 libtorrent 这三件事，仅此而已。它是**六个文件中 377 行插入、8 行删除**，全部为增量式：原版种子的行为与之前完全一致。其中五个文件是 WebSeed 拼接本身，第六个（`src/session_impl.cpp`）是 Windows 上的 TLS 证书定位修正，见下文。
 
 补丁文件位于
 [`cmake/patches/libtorrent-nodestone-webseed.patch`](../cmake/patches/libtorrent-nodestone-webseed.patch)。
@@ -70,6 +70,23 @@ std::map<file_index_t, std::string> ns_paths;  // 文件索引 -> 已编码路�
 
 因为路径已由 `ns_escape_subpath()` 进行了百分号编码，所以**不得**再次转义——那会将 `%` 变成 `%25`。
 
+### `src/session_impl.cpp`
+
+这一处与 NCP 协议无关，是**运行时环境的修正**，但没有它，Nodestone 种子在 Windows 上完全无法下载。
+
+libtorrent 在 `session_impl::start_session()` 里做两件事来决定 HTTPS Web 种子信任哪些根证书：
+
+* `SSL_CTX_set_default_verify_paths()` —— 走 TLS 后端编译期烧进去的路径。MSYS2 的 OpenSSL 把它编译成 `/mingw64/etc/ssl/certs/ca-bundle.crt`，这个路径在 Windows 上会按**当前盘符**解析，于是变成 `D:/.../etc/ssl/certs/ca-bundle.crt` 之类，几乎必然不存在。
+* 在 Windows 上再尝试 `CertOpenSystemStoreA(0, "ROOT")` 导入系统证书库。实测在 libtorrent 的启动路径里这个调用会返回 `NULL`（`GetLastError() == 5`，拒绝访问），导入的 `X509_STORE` 是空的——而随后的 `SSL_CTX_set_cert_store()` 又用这个空 store **替换**掉上下文原有的证书库。
+
+两者叠加的结果是：会话没有任何可信根证书，所有 HTTPS Web 种子在握手阶段就 `certificate verify failed`，而 `libtorrent` 2.1 的 `settings_pack` 并没有可以注入 CA 的选项，客户端无从补救。
+
+补丁在 Windows 证书库块**之后**读取环境变量 `NODESTONE_CA_BUNDLE`、`CURL_CA_BUNDLE`、`SSL_CERT_FILE`（按顺序取第一个非空的），对命中的路径调用 `m_ssl_ctx.load_verify_file()`。
+
+顺序至关重要：如果把加载放在 `SSL_CTX_set_cert_store()` **之前**，那个空 store 会把刚装进去的证书全部丢弃，日志里会看到"已加载"但握手依旧失败。
+
+另外 `abort_stage2()` 里的 `m_disk_thread->abort(false)` 改成了 `abort(true)`：默认的 `false` 意味着磁盘 I/O 线程被 detach 而不是 join，会话析构返回时它们可能还活着，进程内反复创建/销毁会话（例如一次下载多个版本）时偶发在退出阶段崩溃。
+
 ## 为什么不复用现有的重定向机制？
 
 `web_seed_t::redirects` 已经将 `file_index_t` 映射到替换路径，理论上 SDK 可以预先填充它而不是添加 `ns_paths`。没有这样做的两个原因：
@@ -92,4 +109,4 @@ std::map<file_index_t, std::string> ns_paths;  // 文件索引 -> 已编码路�
 
 ## 上游化
 
-该变更刻意保持最小且自包含。它有可能作为通用的“每文件 Web 种子 URL 模板”功能上游化，但 Nodestone 特定的键名（`ns-schemes`、`ns-mirrors`）使其目前仍是本地补丁。如果你变基到更新的 libtorrent，接触点恰好是上述五个文件；唯一脆弱的编辑是 `aux_/torrent.hpp` 中的 `_GLIBCXX_DEBUG` 移动赋值，它必须与 `web_seed_t` 的字段保持同步。
+该变更刻意保持最小且自包含。它有可能作为通用的“每文件 Web 种子 URL 模板”功能上游化，但 Nodestone 特定的键名（`ns-schemes`、`ns-mirrors`）使其目前仍是本地补丁。如果你变基到更新的 libtorrent，接触点恰好是上述六个文件；唯一脆弱的编辑是 `aux_/torrent.hpp` 中的 `_GLIBCXX_DEBUG` 移动赋值，它必须与 `web_seed_t` 的字段保持同步。

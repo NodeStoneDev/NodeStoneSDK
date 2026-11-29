@@ -167,6 +167,14 @@ struct HttpResponse {
 };
 
 /**
+ * Path of the CA certificate bundle this SDK will trust, or an empty string
+ * when none could be found. libcurl and libtorrent both need it explicitly on
+ * Windows because the path compiled into the MSYS2 binaries is resolved against
+ * the current drive and therefore almost always wrong.
+ */
+std::string const& ca_bundle_path();
+
+/**
  * A minimal blocking HTTP client. Redirects are followed, the response is size
  * capped, and a non-2xx status is reported through `status` rather than an
  * exception so callers can distinguish "404 on one mirror" from "offline".

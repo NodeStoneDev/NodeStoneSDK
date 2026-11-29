@@ -351,7 +351,12 @@ long long Client::Impl::fetch_manifest()
 
     if (saw_rollback)
         throw Error(ErrorCode::RevisionRollback, last_message, {}, {}, local_revision);
-    throw Error(ErrorCode::NoUsableSource,
+    // Report the reason the last source was rejected rather than a blanket
+    // NoUsableSource: a caller that sees SignatureFailure knows to check its
+    // key list, while ManifestRejected points at the publisher. A rollout that
+    // hit several different problems still ends up with the last one, and the
+    // message carries the detail either way.
+    throw Error(last_code,
                 last_message.empty() ? "no manifest source is configured" : last_message, {},
                 {}, local_revision);
 }
@@ -611,11 +616,19 @@ DeliveryResult Client::getTorrentForUrl(std::string const& orig_url)
 
     std::string const nsfid = Impl::nsfid_of(orig_url);
     NsciRow const row = d.resolve(nsfid);
-    return getTorrent(row.torrenthash, {});
+    std::string const orig = row.orig_url.empty() ? Impl::orig_url_of(nsfid) : row.orig_url;
+    return getTorrentFrom(row.torrenthash, {}, orig);
 }
 
 DeliveryResult Client::getTorrent(std::string const& torrenthash,
                                   std::string const& target_path)
+{
+    return getTorrentFrom(torrenthash, target_path, {});
+}
+
+DeliveryResult Client::getTorrentFrom(std::string const& torrenthash,
+                                      std::string const& target_path,
+                                      std::string const& orig_url)
 {
     Impl& d = *m_impl;
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
@@ -631,7 +644,7 @@ DeliveryResult Client::getTorrent(std::string const& torrenthash,
         if (!d.store->is_expanded(torrenthash)) refreshManifest();
     }
 
-    Obtained const obtained = d.obtain(torrenthash, target_path, {});
+    Obtained const obtained = d.obtain(torrenthash, target_path, orig_url);
 
     if (obtained.direct_file)
         return DeliveryResult::makeDirectFile(obtained.local_path);
@@ -660,10 +673,17 @@ std::string Client::getFile(std::string const& orig_url, std::string const& targ
     std::string const nsfid = Impl::nsfid_of(orig_url);
     NsciRow row = d.resolve(nsfid);
 
+    // `nsci_cache.orig_url` is still NULL for an entry that has never been
+    // expanded (the manifest only carries the NSFID -> hash mapping), so fall
+    // back to decoding it from the NSFID. Without this a raw file would be
+    // named "download.bin" instead of after its URL.
+    std::string const effective_orig_url = row.orig_url.empty() ? Impl::orig_url_of(nsfid)
+                                                               : row.orig_url;
+
     // `getFile` reports where a file *would* live without fetching its bytes,
     // but the path comes from the torrent's file tree, so the torrent has to be
     // obtained (added + expanded) first. `obtain` never downloads file content.
-    Obtained const obtained = d.obtain(row.torrenthash, target_path, row.orig_url);
+    Obtained const obtained = d.obtain(row.torrenthash, target_path, effective_orig_url);
     if (obtained.direct_file) return obtained.local_path;
 
     // Expansion filled in the rel_path; read it back for an accurate location.
@@ -685,12 +705,14 @@ BatchResult Client::getFiles(std::vector<std::string> const& orig_urls)
         {
             nsfid = Impl::nsfid_of(url);
             NsciRow row = d.resolve(nsfid);
+            std::string const orig = row.orig_url.empty() ? Impl::orig_url_of(nsfid)
+                                                         : row.orig_url;
             // The rel_path only exists once the torrent has been expanded; do
             // that here (no file bytes are transferred) so the reported paths
             // match what `downloadFiles` will later produce.
-            Obtained const obtained = d.obtain(row.torrenthash, {}, row.orig_url);
+            Obtained const obtained = d.obtain(row.torrenthash, {}, orig);
             FileResult file;
-            file.orig_url = row.orig_url.empty() ? normalize_url(url) : row.orig_url;
+            file.orig_url = orig;
             file.torrenthash = row.torrenthash;
             if (obtained.direct_file)
             {
@@ -1047,6 +1069,9 @@ void Client::shutdown()
     if (d.shut_down) return;
     d.shut_down = true;
     d.added.clear();
+    // Client::create can fail before the engine exists and the destructor then
+    // unwinds through here, so the engine has to be checked rather than assumed.
+    if (!d.engine) return;
     try
     {
         d.engine->stop();

@@ -9,9 +9,19 @@
 #include <curl/curl.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <mutex>
+#include <string>
 #include <system_error>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace nodestone {
 namespace detail {
@@ -25,6 +35,119 @@ void global_curl_init()
     std::call_once(once, [] {
         if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
             throw Error(ErrorCode::InternalError, "curl_global_init failed");
+    });
+}
+
+/** Directory that holds the loaded module containing \c symbol, or empty. */
+std::string module_directory(void* symbol)
+{
+#ifdef _WIN32
+    HMODULE module = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                               | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(symbol), &module)
+        == 0)
+        return {};
+    wchar_t buffer[MAX_PATH] = {0};
+    DWORD const length = GetModuleFileNameW(module, buffer, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return {};
+    return std::filesystem::path(std::wstring(buffer, buffer + length)).parent_path().string();
+#else
+    (void)symbol;
+    return {};
+#endif
+}
+
+/** Directory that holds the running executable, or empty. */
+std::string executable_directory()
+{
+#ifdef _WIN32
+    wchar_t buffer[MAX_PATH] = {0};
+    DWORD const length = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return {};
+    return std::filesystem::path(std::wstring(buffer, buffer + length)).parent_path().string();
+#else
+    return {};
+#endif
+}
+
+std::string existing_file(std::string const& candidate)
+{
+    if (candidate.empty()) return {};
+    std::error_code ec;
+    return std::filesystem::is_regular_file(candidate, ec) ? candidate : std::string{};
+}
+
+std::string first_existing(std::vector<std::string> const& candidates)
+{
+    for (std::string const& candidate : candidates) {
+        if (std::string const found = existing_file(candidate); !found.empty()) return found;
+    }
+    return {};
+}
+
+/**
+ * Locates a CA certificate bundle.
+ *
+ * MSYS2's libcurl bakes a configure-time default of
+ * "/mingw64/etc/ssl/certs/ca-bundle.crt" into the binary. Windows resolves that
+ * against the current drive, so the value is wrong for anyone who is not
+ * running from the MSYS2 installation root and every TLS handshake dies with
+ * "error adding trust anchors from file".
+ *
+ * CURLSSLOPT_NATIVE_CA is not a usable fallback on this build: with the option
+ * set, and even with CURLOPT_CAINFO cleared first, libcurl 8.23.0 / OpenSSL
+ * 4.1.0 as shipped by MSYS2 still fails (CURLE_SSL_CACERT_BADFILE, then
+ * CURLE_PEER_FAILED_VERIFICATION). Both were measured, not assumed.
+ *
+ * The shipped runtime therefore carries its own bundle and this function finds
+ * it. Resolution order:
+ *   1. NODESTONE_CA_BUNDLE, then CURL_CA_BUNDLE, then SSL_CERT_FILE
+ *   2. conventional file names beside the loaded nodestone library, its parent
+ *      (so the example binary next to "nodestone.dll" also finds "runtime/"),
+ *      and beside the executable
+ *   3. the well-known MSYS2 / Git for Windows / Linux locations
+ */
+std::string locate_ca_bundle()
+{
+    for (char const* name : {"NODESTONE_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE"}) {
+        char const* value = std::getenv(name);
+        if (value == nullptr) continue;
+        if (std::string const found = existing_file(value); !found.empty()) return found;
+    }
+
+    constexpr char const* names[] = {
+        "ca-bundle.crt",
+        "cacert.pem",
+        "certs/ca-bundle.crt",
+        "etc/ssl/certs/ca-bundle.crt",
+    };
+
+    std::vector<std::string> candidates;
+    std::vector<std::string> directories;
+    for (std::string const& directory :
+         {module_directory(reinterpret_cast<void*>(&locate_ca_bundle)), executable_directory()}) {
+        if (directory.empty()) continue;
+        directories.push_back(directory);
+        // a launcher may lay the runtime out either beside or above the library
+        directories.push_back(join_path(parent_path(directory), "runtime"));
+    }
+    for (std::string const& directory : directories) {
+        for (char const* name : names) candidates.push_back(join_path(directory, name));
+    }
+    if (std::string const found = first_existing(candidates); !found.empty()) return found;
+
+    return first_existing({
+#ifdef _WIN32
+        "C:/msys64/mingw64/etc/ssl/certs/ca-bundle.crt",
+        "C:/Program Files/Git/mingw64/etc/ssl/certs/ca-bundle.crt",
+        "C:/Program Files/Git/mingw64/ssl/certs/ca-bundle.crt",
+        "C:/Program Files/curl/ca-bundle.crt",
+#else
+        "/etc/ssl/certs/ca-bundle.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+#endif
     });
 }
 
@@ -64,6 +187,12 @@ std::size_t write_to_file(char* ptr, std::size_t size, std::size_t nmemb, void* 
 
 } // namespace
 
+std::string const& ca_bundle_path()
+{
+    static std::string const path = locate_ca_bundle();
+    return path;
+}
+
 struct HttpClient::Impl {
     CURL* handle = nullptr;
     std::string user_agent = "NodestoneSDK/0.1.0";
@@ -98,6 +227,19 @@ struct HttpClient::Impl {
         curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(handle, CURLOPT_LOW_SPEED_LIMIT, 512L);
         curl_easy_setopt(handle, CURLOPT_LOW_SPEED_TIME, static_cast<long>(total_timeout));
+
+        // libcurl's built-in CA location cannot be trusted on Windows (see
+        // locate_ca_bundle above), so an explicit bundle always wins. Only when
+        // none can be found do we ask for the Windows certificate store, which
+        // is a best effort on this libcurl build.
+        if (std::string const& ca_bundle = ca_bundle_path(); !ca_bundle.empty()) {
+            curl_easy_setopt(handle, CURLOPT_CAINFO, ca_bundle.c_str());
+        } else {
+#if defined(_WIN32) && defined(CURLSSLOPT_NATIVE_CA)
+            curl_easy_setopt(handle, CURLOPT_SSL_OPTIONS,
+                             static_cast<long>(CURLSSLOPT_NATIVE_CA));
+#endif
+        }
     }
 };
 

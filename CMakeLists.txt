@@ -162,6 +162,18 @@ set(NODESTONE_LIBTORRENT_DEFINITIONS
 set(CMAKE_REQUIRED_INCLUDES
     "${NODESTONE_LIBTORRENT_INCLUDE_DIR}"
     "${NODESTONE_LIBTORRENT_DEPS_DIR}")
+# libtorrent's public headers include <boost/...> directly, so the probe needs
+# the same Boost include directories the real target gets. They are only
+# implicit when Boost happens to live on the compiler's default search path
+# (the MSYS2 mingw64 case); a Boost root passed through CMAKE_PREFIX_PATH is
+# not, and the probe would then fail to compile and wrongly report that the
+# patch is missing.
+if(TARGET Boost::headers)
+    get_target_property(_ns_boost_includes Boost::headers INTERFACE_INCLUDE_DIRECTORIES)
+    if(_ns_boost_includes)
+        list(APPEND CMAKE_REQUIRED_INCLUDES ${_ns_boost_includes})
+    endif()
+endif()
 # CMAKE_REQUIRED_DEFINITIONS wants compiler flags, i.e. an explicit -D prefix.
 set(_ns_probe_definitions "")
 foreach(_ns_def IN LISTS NODESTONE_LIBTORRENT_DEFINITIONS)

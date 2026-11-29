@@ -328,6 +328,16 @@ private:
     Client();
     struct Impl;
     std::unique_ptr<Impl> m_impl;
+
+    /**
+     * Shared body of `getTorrent()`. `orig_url` is only used to name a raw file
+     * that is delivered inline: a raw file has no file tree, so the URL is the
+     * only thing that says what the file is called. `getTorrentForUrl()` knows
+     * the URL; `getTorrent()` does not.
+     */
+    DeliveryResult getTorrentFrom(std::string const& torrenthash,
+                                 std::string const& target_path,
+                                 std::string const& orig_url);
 };
 
 } // namespace nodestone

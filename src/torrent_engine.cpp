@@ -42,6 +42,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <mutex>
+#include <system_error>
 #include <thread>
 
 namespace nodestone {
@@ -110,6 +114,21 @@ std::string build_rel_path(std::vector<std::string> const& segments, bool skip_h
 std::string nsfid_of(std::string const& orig_url)
 {
     return "url:" + base64_encode(normalize_url(orig_url));
+}
+
+/**
+ * libtorrent treats a rename destination as "relative to save_path" unless it
+ * is a complete path, so a caller-supplied relative destination would silently
+ * end up nested one level deeper (`<save_path>/<target_path>`). Resolving the
+ * destination against the current directory before handing it over keeps
+ * `downloadFiles()` writing exactly where it reports it will.
+ */
+std::string absolute_target(std::string const& path)
+{
+    std::error_code ec;
+    auto const resolved = std::filesystem::absolute(std::filesystem::path(path), ec);
+    if (ec) return path;
+    return resolved.string();
 }
 
 } // anonymous namespace
@@ -222,6 +241,27 @@ void TorrentEngine::start(ClientOptions const& options, std::string const& state
             // session works fine, it just re-bootstraps DHT.
         }
     }
+
+    // Publish the CA bundle this process resolved for libcurl, so the patched
+    // libtorrent picks the same trust anchors up when it opens its TLS
+    // sessions. Without this a launcher would have to export
+    // NODESTONE_CA_BUNDLE itself, and HTTPS web seeds would silently fall back
+    // to the mis-compiled default path of the MSYS2 TLS backend.
+    //
+    // This happens exactly once per process: _putenv_s mutates the CRT
+    // environment, and libtorrent's worker threads read it through getenv, so
+    // re-running it for every client would be a data race for no benefit.
+    static std::once_flag ca_bundle_published;
+    std::call_once(ca_bundle_published, [] {
+        std::string const& ca_bundle = ca_bundle_path();
+        if (ca_bundle.empty()) return;
+        if (std::getenv("NODESTONE_CA_BUNDLE") != nullptr) return;
+#ifdef _WIN32
+        _putenv_s("NODESTONE_CA_BUNDLE", ca_bundle.c_str());
+#else
+        ::setenv("NODESTONE_CA_BUNDLE", ca_bundle.c_str(), 0);
+#endif
+    });
 
     m_impl->session.reset(new lt::session(std::move(params)));
     m_impl->running = true;
@@ -377,8 +417,9 @@ void TorrentEngine::add(std::string const& torrenthash, std::string const& torre
             // An absolute destination bypasses the torrent's own layout, so
             // the payload lands exactly where the launcher wants it (usually a
             // content-addressed cache path).
-            atp.renamed_files[lt::file_index_t(file.file_index)] = file.target_path;
-            make_directories(parent_path(file.target_path));
+            std::string const destination = absolute_target(file.target_path);
+            atp.renamed_files[lt::file_index_t(file.file_index)] = destination;
+            make_directories(parent_path(destination));
         }
     }
     atp.file_priorities = priorities;
@@ -423,8 +464,9 @@ void TorrentEngine::prioritize(std::string const& torrenthash,
             // torrent that is already in the session still needs its destination
             // set explicitly — otherwise libtorrent writes it under the torrent's
             // own layout instead of the requested path.
-            make_directories(parent_path(file.target_path));
-            handle->rename_file(lt::file_index_t(file.file_index), file.target_path);
+            std::string const destination = absolute_target(file.target_path);
+            make_directories(parent_path(destination));
+            handle->rename_file(lt::file_index_t(file.file_index), destination);
         }
     }
     handle->prioritize_files(priorities);
@@ -612,7 +654,44 @@ void TorrentEngine::wait_for(std::string const& torrenthash,
                        st.state == lt::torrent_status::finished ||
                        (total > 0 && done >= total);
         }
-        if (complete) return;
+        if (complete)
+        {
+            // The piece counters above are in-memory: libtorrent can report a
+            // file as complete while its bytes are still sitting in the disk
+            // cache. The caller verifies the files right after this returns, so
+            // hand the data to the operating system first. Without this the
+            // download is "done" but the file does not exist yet.
+            handle.flush_cache();
+            auto const flush_deadline = clock::now() + std::chrono::seconds(60);
+            bool flushed = false;
+            while (!flushed && clock::now() < flush_deadline)
+            {
+                std::vector<lt::alert*> alerts;
+                m_impl->session->pop_alerts(&alerts);
+                for (lt::alert* alert : alerts)
+                {
+                    if (auto const* done_alert =
+                            lt::alert_cast<lt::cache_flushed_alert>(alert))
+                    {
+                        if (done_alert->handle.info_hashes() == handle.info_hashes())
+                            flushed = true;
+                    }
+                    else if (auto const* error =
+                                 lt::alert_cast<lt::torrent_error_alert>(alert))
+                    {
+                        if (error->error)
+                        {
+                            throw Error(ErrorCode::DownloadFailed,
+                                        "torrent " + torrenthash + ": " +
+                                            error->error.message());
+                        }
+                    }
+                }
+                if (!flushed)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            return;
+        }
 
         // Detect a download that is making no progress at all — no bytes and no
         // connected peers — and give up rather than block the caller forever.

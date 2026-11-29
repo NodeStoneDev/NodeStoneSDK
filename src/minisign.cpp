@@ -17,11 +17,17 @@
  * verifying that second signature is not optional: without it, a manifest
  * signed for another namespace could be replayed.
  *
- * The algorithm field is "Ed" for the pre-hashed (Blake2b-512) variant and
- * "ED" for the streaming variant. Both are Ed25519 signatures; they differ
- * only in what gets signed. The publisher of a Nodestone manifest uses the
- * legacy ("Ed") form, which minisign uses by default and which `minisign -S`
- * produces.
+ * The algorithm field selects what gets signed, and the two names are easy to
+ * get backwards:
+ *
+ *   "ED"  the signature covers BLAKE2b-512(message). Current minisign emits
+ *         this by default (`minisign -S`) and it is what the official Nodestone
+ *         manifest uses.
+ *   "Ed"  the legacy form that signs the message bytes directly
+ *         (`minisign -S -l`).
+ *
+ * Both are plain Ed25519 signatures; only the payload differs. This file
+ * supports both because a self-hosted publisher may use either.
  */
 
 #include "internal.h"
@@ -166,11 +172,14 @@ bool verify_minisign(std::string_view message, MinisignSignature const& signatur
 {
     std::string signed_payload;
 
-    if (signature.algorithm == "Ed") {
-        // the message is pre-hashed with Blake2b-512
+    if (signature.algorithm == "ED") {
+        // "ED" is the pre-hashed variant: the signature covers
+        // BLAKE2b-512(message). This is what current minisign emits by default
+        // (`minisign -S`), and what the official Nodestone manifest uses.
         if (!blake2b512(message, signed_payload)) return false;
     } else {
-        // "ED" signs the message bytes directly
+        // "Ed" is the legacy variant that signs the message bytes directly
+        // (`minisign -S -l`).
         signed_payload.assign(message.data(), message.size());
     }
 

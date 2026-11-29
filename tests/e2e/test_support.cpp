@@ -125,7 +125,7 @@ std::string ed25519_sign(std::string const& message, std::string const& private_
     return signature;
 }
 
-/** BLAKE2b-512, which is what minisign's legacy "Ed" algorithm pre-hashes with. */
+/** BLAKE2b-512, which is what minisign's default "ED" algorithm pre-hashes with. */
 std::string blake2b512(std::string const& bytes)
 {
     std::string digest(64, '\0');
@@ -573,6 +573,9 @@ Ed25519Key generate_key()
     if (RAND_bytes(reinterpret_cast<unsigned char*>(&key.key_id[0]), 8) != 1)
         throw_system_error("RAND_bytes failed");
 
+    // The public-key blob always carries "Ed" in real minisign files, even when
+    // signatures use the "ED" form; only the signature blob's algorithm field
+    // matters for verification.
     key.public_key_b64 = base64_raw("Ed" + key.key_id + key.raw_public);
     return key;
 }
@@ -580,14 +583,17 @@ Ed25519Key generate_key()
 std::string minisign_sign(std::string const& message, Ed25519Key const& key,
                           std::string const& trusted_comment)
 {
-    // The legacy ("Ed") algorithm signs the BLAKE2b-512 digest of the message,
-    // which is what minisign produces by default and what the SDK expects.
-    std::string const signature = ed25519_sign(blake2b512(message), key.raw_private);
+    // Reproduce exactly what `minisign -S` writes, which is what the official
+    // Nodestone publisher uses: algorithm "ED", signing the BLAKE2b-512 digest
+    // of the message, plus a global signature over
+    // (raw 64-byte signature || trusted comment without its prefix).
+    std::string const digest = blake2b512(message);
+    std::string const signature = ed25519_sign(digest, key.raw_private);
     std::string const global = ed25519_sign(signature + trusted_comment, key.raw_private);
 
     std::string out;
     out += "untrusted comment: signature from NodestoneSDK test key\n";
-    out += base64_raw("Ed" + key.key_id + signature);
+    out += base64_raw("ED" + key.key_id + signature);
     out += "\n";
     out += "trusted comment: " + trusted_comment + "\n";
     out += base64_raw(global);
