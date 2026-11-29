@@ -1009,6 +1009,115 @@ BatchResult Client::fetchFiles(std::vector<std::string> const& orig_urls,
 }
 
 // ---------------------------------------------------------------------------
+// Seeding
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/** Turns the engine's numeric classification into the public `state` string. */
+char const* seed_state_name(int state)
+{
+    switch (state)
+    {
+    case 0: return "checking";
+    case 1: return "downloading";
+    case 2: return "seeding";
+    case 3: return "finished";
+    case 4: return "stalled";
+    case 5: return "error";
+    default: return "unknown";
+    }
+}
+
+SeedStatus to_seed_status(detail::TorrentSeedState const& in)
+{
+    SeedStatus out;
+    out.torrenthash = in.torrenthash;
+    out.name = in.name;
+    out.state = seed_state_name(in.state);
+    out.progress = in.progress;
+    out.total_size = in.total_size;
+    out.total_done = in.total_done;
+    out.total_upload = in.total_upload;
+    out.total_download = in.total_download;
+    out.upload_rate = in.upload_rate;
+    out.download_rate = in.download_rate;
+    out.num_peers = in.num_peers;
+    out.num_seeds = in.num_seeds;
+    out.num_complete = in.num_complete;
+    return out;
+}
+
+} // anonymous namespace
+
+std::string Client::seedTorrent(std::string const& torrent_file, std::string const& save_path,
+                                std::string const& content_path)
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    d.require_running();
+
+    if (torrent_file.empty())
+        throw Error(ErrorCode::InvalidArgument, "torrent_file must not be empty");
+
+    // A NodeStone torrent flow gives the caller a .torrent path; a caller that
+    // only has the hash can hand us the cached copy by name too.
+    std::string path = torrent_file;
+    if (!path_exists(path) && torrent_file.size() == 64)
+    {
+        std::string const cached = d.store->torrent_path(torrent_file);
+        if (path_exists(cached)) path = cached;
+    }
+
+    std::string const hash = d.engine->seed(path, save_path, content_path);
+    d.added.insert(hash);
+    d.emit(0, "seeding torrent " + hash + " from " + path);
+    return hash;
+}
+
+SeedStatus Client::seedStatus(std::string const& torrenthash)
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    d.require_running();
+    return to_seed_status(d.engine->seed_status(torrenthash));
+}
+
+void Client::pauseSeed(std::string const& torrenthash)
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    d.require_running();
+    d.engine->pause_seed(torrenthash);
+}
+
+void Client::resumeSeed(std::string const& torrenthash)
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    d.require_running();
+    d.engine->resume_seed(torrenthash);
+}
+
+SeedStatus Client::serviceSeed(std::string const& torrenthash, int run_for_ms)
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    d.require_running();
+    return to_seed_status(d.engine->seed_service(torrenthash, run_for_ms));
+}
+
+void Client::stopSeed(std::string const& torrenthash)
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    d.require_running();
+    d.engine->remove(torrenthash);
+    d.added.erase(torrenthash);
+    d.emit(0, "stopped seeding torrent " + torrenthash);
+}
+
+// ---------------------------------------------------------------------------
 // Housekeeping
 // ---------------------------------------------------------------------------
 

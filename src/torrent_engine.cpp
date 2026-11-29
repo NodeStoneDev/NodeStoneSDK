@@ -741,5 +741,213 @@ void TorrentEngine::remove(std::string const& torrenthash)
     m_impl->torrents.erase(i);
 }
 
+// ---------------------------------------------------------------------------
+// Seeding
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/**
+ * Maps a libtorrent `torrent_status::state_t` plus its seeding flag onto the
+ * stable 0..5 classification the public `SeedStatus::state` string is derived
+ * from. Kept in one place so the mapping cannot drift between the C++ and C ABI.
+ */
+int classify_seed_state(lt::torrent_status const& st)
+{
+    if (st.errc) return 5;
+    switch (st.state)
+    {
+    case lt::torrent_status::checking_files:
+    case lt::torrent_status::checking_resume_data:
+        return 0;
+    case lt::torrent_status::seeding:
+        return 2;
+    case lt::torrent_status::finished:
+        return 3;
+    default:
+        break;
+    }
+    if (st.is_seeding) return 2;
+    if (st.progress >= 1.0f) return 3;
+    return 1;
+}
+
+} // anonymous namespace
+
+std::string TorrentEngine::seed(std::string const& torrent_file, std::string const& save_path,
+                                std::string const& content_path)
+{
+    if (!m_impl->running || !m_impl->session)
+        throw Error(ErrorCode::NotInitialised, "torrent engine is not running");
+
+    std::string const bytes = read_file(torrent_file);
+    lt::error_code ec;
+    lt::load_torrent_limits limits;
+    auto atp = lt::load_torrent_buffer(
+        lt::span<char const>(bytes.data(), bytes.size()), ec, limits);
+    if (ec) throw Error(ErrorCode::TorrentInvalid, "cannot parse torrent " + torrent_file);
+    if (!atp.ti || !atp.ti->is_valid())
+        throw Error(ErrorCode::TorrentInvalid, "invalid torrent " + torrent_file);
+    if (!atp.ti->info_hashes().has_v2())
+        throw Error(ErrorCode::TorrentInvalid,
+                    "torrent " + torrent_file + " has no BitTorrent v2 info-hash");
+
+    std::string const torrenthash = to_hex(atp.ti->info_hashes().v2.to_string());
+    if (m_impl->torrents.count(torrenthash) != 0) return torrenthash;
+
+    lt::file_storage const& fs = atp.ti->layout();
+    int const num_files = fs.num_files();
+
+    // A single-file torrent names its one file directly; a multi-file torrent
+    // nests every file under `info["name"]`. Distinguish them so `content_path`
+    // can mean "the file" or "the payload directory" without ambiguity.
+    bool const single_file =
+        num_files == 1 && std::string(fs.file_path(lt::file_index_t(0))).find_first_of("/\\") ==
+                              std::string::npos;
+
+    std::string effective_save;
+    if (!content_path.empty())
+    {
+        if (single_file)
+        {
+            // `content_path` is the payload file itself.
+            effective_save = parent_path(content_path);
+            atp.renamed_files[lt::file_index_t(0)] = absolute_target(content_path);
+        }
+        else
+        {
+            // `content_path` is the directory that plays the role of the
+            // torrent's root (normally equal to `info["name"]`). Rename every
+            // file under it explicitly, so seeding also works when the payload
+            // was laid out by this SDK's per-file rename scheme rather than by
+            // the torrent's own names.
+            effective_save = parent_path(content_path);
+            for (lt::file_index_t const i : fs.file_range())
+            {
+                if (fs.pad_file_at(i)) continue;
+                std::string const rel = fs.file_path(i);
+                // file_path() uses the platform separator, so split on either a
+                // forward slash or a backslash to strip the torrent's own
+                // top-level name component.
+                auto const slash = rel.find_first_of("/\\");
+                std::string const below =
+                    slash == std::string::npos ? rel : rel.substr(slash + 1);
+                std::string const target =
+                    below.empty() ? content_path : content_path + "/" + below;
+                atp.renamed_files[i] = absolute_target(target);
+            }
+        }
+    }
+    else
+    {
+        if (save_path.empty())
+            throw Error(ErrorCode::InvalidArgument,
+                        "seeding needs either a save_path or a content_path");
+        effective_save = save_path;
+    }
+
+    make_directories(effective_save);
+    atp.save_path = effective_save;
+
+    atp.flags &= ~lt::torrent_flags::paused;
+    atp.flags &= ~lt::torrent_flags::auto_managed;
+    // Do not set seed_mode: a real hash check proves the bytes are intact
+    // before we advertise them, which is what a responsible seeder must do.
+
+    // Every file is wanted; a seeder serves the whole torrent.
+    atp.file_priorities.assign(std::size_t(num_files),
+                               lt::download_priority_t(lt::default_priority));
+
+    for (auto const& tracker : m_impl->extra_trackers)
+    {
+        if (tracker.empty()) continue;
+        atp.trackers.push_back(tracker);
+        atp.tracker_tiers.push_back(0);
+    }
+
+    lt::torrent_handle handle = m_impl->session->add_torrent(std::move(atp), ec);
+    if (ec)
+        throw Error(ErrorCode::TorrentUnavailable,
+                    "cannot add torrent for seeding " + torrenthash + ": " + ec.message());
+
+    m_impl->torrents[torrenthash] = handle;
+    // Verify what is on disk against the torrent's hashes so the handle reaches
+    // the `seeding` state instead of claiming to have data it does not.
+    handle.force_recheck();
+    return torrenthash;
+}
+
+TorrentSeedState TorrentEngine::seed_status(std::string const& torrenthash)
+{
+    lt::torrent_handle const* found = m_impl->find(torrenthash);
+    if (found == nullptr)
+        throw Error(ErrorCode::TorrentUnavailable,
+                    "torrent is not in the session: " + torrenthash);
+
+    lt::torrent_status const st = found->status(
+        lt::torrent_handle::query_name |
+        lt::torrent_handle::query_accurate_download_counters);
+
+    TorrentSeedState out;
+    out.torrenthash = torrenthash;
+    out.name = st.name;
+    out.state = classify_seed_state(st);
+    out.progress = st.progress;
+    out.total_size = st.total_wanted > 0 ? st.total_wanted : st.total;
+    out.total_done = st.total_wanted_done;
+    out.total_upload = st.total_upload;
+    out.total_download = st.total_download;
+    out.upload_rate = double(st.upload_rate);
+    out.download_rate = double(st.download_rate);
+    out.num_peers = st.num_peers;
+    out.num_seeds = st.num_seeds;
+    out.num_complete = st.num_complete;
+    return out;
+}
+
+void TorrentEngine::pause_seed(std::string const& torrenthash)
+{
+    lt::torrent_handle const* found = m_impl->find(torrenthash);
+    if (found == nullptr) return;
+    found->pause();
+}
+
+void TorrentEngine::resume_seed(std::string const& torrenthash)
+{
+    lt::torrent_handle const* found = m_impl->find(torrenthash);
+    if (found == nullptr) return;
+    found->resume();
+    // A resumed torrent must not be re-adopted by the auto-manager, which could
+    // pause it again on its own schedule.
+    found->unset_flags(lt::torrent_flags::auto_managed);
+}
+
+TorrentSeedState TorrentEngine::seed_service(std::string const& torrenthash, int run_for_ms)
+{
+    lt::torrent_handle const* found = m_impl->find(torrenthash);
+    if (found == nullptr)
+        throw Error(ErrorCode::TorrentUnavailable,
+                    "torrent is not in the session: " + torrenthash);
+
+    // Drain pending alerts so the queue cannot grow without bound while a
+    // daemon keeps this torrent alive for hours.
+    std::vector<lt::alert*> alerts;
+    m_impl->session->pop_alerts(&alerts);
+
+    if (run_for_ms > 0)
+    {
+        using clock = std::chrono::steady_clock;
+        auto const deadline = clock::now() + std::chrono::milliseconds(run_for_ms);
+        while (clock::now() < deadline)
+        {
+            lt::torrent_status const st = found->status();
+            if (st.is_seeding || st.errc) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            m_impl->session->pop_alerts(&alerts);
+        }
+    }
+    return seed_status(torrenthash);
+}
+
 } // namespace detail
 } // namespace nodestone

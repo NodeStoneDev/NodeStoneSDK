@@ -4,7 +4,7 @@
 
 该 SDK 将整个下载路径隐藏在少数几个调用之后：你交给它 Mojang 的**原始** URL，它会根据一个已签名的清单来决定每个文件位于哪个 BitTorrent v2 种子中，仅通过该种子的 HTTP Web 种子（源站加上打包者声明的任意镜像）获取你所请求的分片，并依据种子的 Merkle 树对每一个字节进行校验。
 
-它是一个具有稳定 C ABI 的 C++17 库，并附带 Java（JNI）和 .NET（P/Invoke）绑定。
+它是一个具有稳定 C ABI 的 C++17 库，并附带 Java（JNI）和 .NET（P/Invoke）绑定。除了下载，它也能把磁盘上已有的载荷校验后作为 **BT v2 种子**对外做种（经 DHT / PEX），为客户端做成“下载即做种”的分发节点。
 
 ```
 launcher ──► Nodestone SDK ──► signed latest.json  (manifest)
@@ -96,6 +96,23 @@ for (auto const& [nsfid, code] : result.failures)
 资源索引，然后使用 `downloadFiles()`（或 `fetchFiles()`）仅获取缺失的内容。
 分步启动器演练见
 [`docs/launcher-integration.md`](docs/launcher-integration.md)。
+
+### 做种
+
+同一个客户端也能反过来做种：把磁盘上已有的载荷校验后对外提供服务（BT v2，
+经 DHT / PEX / `extra_trackers`）。`content_path` 直接指向载荷本身——单文件种子
+指向那个文件，多文件种子指向 payload 根目录，因此由本 SDK 按文件重命名布局的
+目录也能重新做种。守护进程用 `serviceSeed()` 循环推进，避免任何单次调用无限阻塞。
+
+```cpp
+std::string hash = client->seedTorrent("minecraft-1.21-full.torrent",
+                                       /*save_path=*/{}, "/data/minecraft-1.21-full");
+for (;;) {
+    SeedStatus st = client->serviceSeed(hash, 1000);
+    if (st.state == "seeding") break;   // 已校验通过并在对外做种
+}
+// pauseSeed / resumeSeed / stopSeed 控制生命周期
+```
 
 ## 快速开始（C）
 

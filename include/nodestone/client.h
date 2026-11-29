@@ -168,6 +168,39 @@ struct NS_API Progress {
     double rate = 0.0;
 };
 
+/**
+ * The live state of one torrent a client is seeding.
+ *
+ * `state` is a stable, human-readable classification: "checking" (hashing data
+ * that is already on disk), "downloading" (still completing), "seeding"
+ * (complete and serving peers), "finished" (complete but no peers yet),
+ * "stalled" (no connected peers and no progress) or "error".
+ */
+struct NS_API SeedStatus {
+    /** 64 lowercase hex characters: the BitTorrent v2 info-hash. */
+    std::string torrenthash;
+    /** `info["name"]`. */
+    std::string name;
+    /** "checking", "downloading", "seeding", "finished", "stalled" or "error". */
+    std::string state;
+    /** Completion in [0, 1]. */
+    float progress = 0.0f;
+    /** Payload size of the whole torrent, in bytes. */
+    std::int64_t total_size = 0;
+    /** Bytes already verified on disk. */
+    std::int64_t total_done = 0;
+    /** Bytes uploaded / downloaded since the torrent was added, in bytes. */
+    std::int64_t total_upload = 0;
+    std::int64_t total_download = 0;
+    /** Current upload / download payload rates, in bytes per second. */
+    double upload_rate = 0.0;
+    double download_rate = 0.0;
+    /** Connected peers, connected seeds, and peers that report being complete. */
+    int num_peers = 0;
+    int num_seeds = 0;
+    int num_complete = 0;
+};
+
 using ProgressCallback = std::function<void(Progress const&)>;
 using LogCallback = std::function<void(int level, std::string const& message)>;
 
@@ -297,6 +330,51 @@ public:
     BatchResult fetchFiles(std::vector<std::string> const& orig_urls,
                            ProgressCallback const& on_progress = {},
                            CancellationToken const& cancel = CancellationToken{});
+
+    // -- seeding ----------------------------------------------------------
+
+    /**
+     * Seeds one torrent that is already present on disk.
+     *
+     * This turns the client into a seeder: the torrent is added with every file
+     * wanted, the payload already on disk is hash-checked, and once complete the
+     * session serves the torrent to peers over the BitTorrent v2 swarm (DHT,
+     * PEX and any trackers configured in `ClientOptions`).
+     *
+     * @param torrent_file  the `.torrent` to seed (raw bytes, not a magnet).
+     * @param save_path     the directory whose torrent-layout children are the
+     *                      payload; used when `content_path` is empty.
+     * @param content_path  optional. The payload itself: the file, for a
+     *                      single-file torrent, or the root directory a
+     *                      multi-file torrent's files live under. When given, it
+     *                      wins over `save_path` and the on-disk names are taken
+     *                      from it, so a tree laid out by this SDK's per-file
+     *                      rename scheme can be re-seeded.
+     *
+     * @return the torrent's v2 info-hash (64 lowercase hex characters).
+     * @throws Error(TorrentInvalid) when the file is not a BT v2 torrent.
+     */
+    std::string seedTorrent(std::string const& torrent_file, std::string const& save_path = {},
+                            std::string const& content_path = {});
+
+    /** The live status of one torrent added via `seedTorrent()`. */
+    SeedStatus seedStatus(std::string const& torrenthash);
+
+    /** Stops serving a seeded torrent (pauses its files) but keeps it loaded. */
+    void pauseSeed(std::string const& torrenthash);
+
+    /** Resumes a paused seed. */
+    void resumeSeed(std::string const& torrenthash);
+
+    /**
+     * Advances a seeded torrent for at most `run_for_ms` milliseconds and
+     * returns its status. A daemon calls this in a loop so each torrent makes
+     * progress without any single call blocking indefinitely.
+     */
+    SeedStatus serviceSeed(std::string const& torrenthash, int run_for_ms = 1000);
+
+    /** Stops seeding a torrent and removes it from the session (files are kept). */
+    void stopSeed(std::string const& torrenthash);
 
     // -- housekeeping -----------------------------------------------------
 

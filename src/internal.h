@@ -368,6 +368,30 @@ struct WantedFile {
 };
 
 /**
+ * A snapshot of one torrent's seeding activity.
+ *
+ * `state` is a coarse, stable classification callers can switch on:
+ *   0 = checking (hashing existing data), 1 = downloading (still completing),
+ *   2 = seeding (complete, serving peers), 3 = finished (complete, idle),
+ *   4 = stalled (no peers / no progress), 5 = error.
+ */
+struct TorrentSeedState {
+    std::string torrenthash;
+    std::string name;
+    int state = 0;
+    float progress = 0.0f;
+    std::int64_t total_size = 0;
+    std::int64_t total_done = 0;
+    std::int64_t total_upload = 0;
+    std::int64_t total_download = 0;
+    double upload_rate = 0.0;
+    double download_rate = 0.0;
+    int num_peers = 0;
+    int num_seeds = 0;
+    int num_complete = 0;
+};
+
+/**
  * A single libtorrent session shared by one `Client`.
  *
  * The engine is a thin, deliberately small wrapper: it adds torrents, restricts
@@ -437,6 +461,44 @@ public:
 
     /** Removes a torrent from the session. Unknown hashes are ignored. */
     void remove(std::string const& torrenthash);
+
+    // -- seeding -----------------------------------------------------------
+
+    /**
+     * Adds `torrent_file` to the session as a seed: every file is wanted, the
+     * save path is either an explicit absolute directory (`save_path`) or the
+     * directory that already holds the payload (`content_path`), and the torrent
+     * is brought up to a fully-checked, complete state ready to serve peers.
+     *
+     * Unlike `add()`, nothing is restricted to a subset, so the whole torrent is
+     * verified against the bytes on disk and then uploaded. Trackers from the
+     * options and, when `options.enable_dht` is set, the DHT are both used so the
+     * seed can be discovered the same way any other client finds it.
+     *
+     * If `content_path` names the payload itself (the file, for a single-file
+     * torrent, or the directory for a multi-file one), the save path and the
+     * on-disk name are taken from it; otherwise `save_path` + the torrent's own
+     * name is assumed. Returns the v2 info-hash of the seeded torrent.
+     */
+    std::string seed(std::string const& torrent_file, std::string const& save_path,
+                     std::string const& content_path);
+
+    /** A status snapshot for one seeded torrent. Unknown hashes throw. */
+    TorrentSeedState seed_status(std::string const& torrenthash);
+
+    /** Pauses a seeded torrent so it stops serving peers but stays loaded. */
+    void pause_seed(std::string const& torrenthash);
+
+    /** Resumes a paused torrent and keeps the auto-manager from re-pausing it. */
+    void resume_seed(std::string const& torrenthash);
+
+    /**
+     * Performs one bounded service cycle: drains alerts and, when the torrent
+     * has not started seeding yet, waits up to `run_for_ms` for it to finish the
+     * initial hash check. Returns the resulting status. This is what a daemon
+     * ticks on so it never blocks the whole loop on a single torrent.
+     */
+    TorrentSeedState seed_service(std::string const& torrenthash, int run_for_ms);
 
 private:
     struct Impl;

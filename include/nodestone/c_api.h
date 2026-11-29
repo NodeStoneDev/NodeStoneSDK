@@ -367,6 +367,74 @@ NS_C_API int nodestone_client_fetch_files(NodestoneClient* client, const char** 
                                           NodestoneBatchResult* out_result,
                                           NodestoneError* out_error);
 
+/* ------------------------------------------------------------------------- */
+/* Seeding                                                                    */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The live state of one seeded torrent. Mirrors `nodestone::SeedStatus`.
+ *
+ * `state` is one of the static strings "checking", "downloading", "seeding",
+ * "finished", "stalled" or "error"; it never needs freeing.
+ */
+typedef struct NodestoneSeedStatus {
+    /* 64 lowercase hex characters. */
+    const char* torrenthash;
+    /* `info["name"]`. */
+    const char* name;
+    /* "checking" | "downloading" | "seeding" | "finished" | "stalled" | "error". */
+    const char* state;
+    float progress;
+    long long total_size;
+    long long total_done;
+    long long total_upload;
+    long long total_download;
+    double upload_rate;
+    double download_rate;
+    int num_peers;
+    int num_seeds;
+    int num_complete;
+} NodestoneSeedStatus;
+
+/**
+ * Seeds a torrent that is already present on disk and returns its v2
+ * info-hash. `save_path` and `content_path` may be NULL; when `content_path`
+ * is given it names the payload directly (a file for a single-file torrent, or
+ * the root directory of a multi-file torrent) and overrides `save_path`.
+ *
+ * On success the returned string is owned by the caller and must be released
+ * with `nodestone_string_free()`.
+ */
+NS_C_API int nodestone_client_seed_torrent(NodestoneClient* client, const char* torrent_file,
+                                           const char* save_path, const char* content_path,
+                                           char** out_torrenthash, NodestoneError* out_error);
+
+/** Fills `out_status` with the live state of a seeded torrent. */
+NS_C_API int nodestone_client_seed_status(NodestoneClient* client, const char* torrenthash,
+                                          NodestoneSeedStatus* out_status,
+                                          NodestoneError* out_error);
+
+/** Pauses serving a seeded torrent (keeps it loaded). */
+NS_C_API int nodestone_client_pause_seed(NodestoneClient* client, const char* torrenthash,
+                                         NodestoneError* out_error);
+
+/** Resumes a paused seed. */
+NS_C_API int nodestone_client_resume_seed(NodestoneClient* client, const char* torrenthash,
+                                          NodestoneError* out_error);
+
+/**
+ * Advances one seeded torrent for at most `run_for_ms` milliseconds (clamped to
+ * [0, 60000]) and writes its status to `out_status`. A daemon calls this in a
+ * loop so every torrent makes progress without blocking indefinitely.
+ */
+NS_C_API int nodestone_client_service_seed(NodestoneClient* client, const char* torrenthash,
+                                           int run_for_ms, NodestoneSeedStatus* out_status,
+                                           NodestoneError* out_error);
+
+/** Stops seeding a torrent and removes it from the session (payload is kept). */
+NS_C_API int nodestone_client_stop_seed(NodestoneClient* client, const char* torrenthash,
+                                        NodestoneError* out_error);
+
 /** Deletes cached torrents that the current manifest no longer references. */
 NS_C_API int nodestone_client_prune(NodestoneClient* client, NodestoneError* out_error);
 

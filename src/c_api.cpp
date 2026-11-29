@@ -111,7 +111,44 @@ struct ClientHandle {
     void* progress_user = nullptr;
 
     std::string last_text;
+
+    // Backing storage for the const char* fields of a NodestoneSeedStatus so a
+    // caller can read them until the next seed-status call on this client.
+    std::string seed_hash_text;
+    std::string seed_name_text;
 };
+
+/** Maps a state string to a static literal, so the C struct can point at it. */
+char const* seed_state_literal(std::string const& state)
+{
+    if (state == "checking") return "checking";
+    if (state == "downloading") return "downloading";
+    if (state == "seeding") return "seeding";
+    if (state == "finished") return "finished";
+    if (state == "stalled") return "stalled";
+    if (state == "error") return "error";
+    return "unknown";
+}
+
+/** Copies a C++ `SeedStatus` into the C struct, parking strings on `handle`. */
+void fill_seed_status(ClientHandle& handle, NodestoneSeedStatus& out, SeedStatus const& status)
+{
+    handle.seed_hash_text = status.torrenthash;
+    handle.seed_name_text = status.name;
+    out.torrenthash = handle.seed_hash_text.c_str();
+    out.name = handle.seed_name_text.c_str();
+    out.state = seed_state_literal(status.state);
+    out.progress = status.progress;
+    out.total_size = status.total_size;
+    out.total_done = status.total_done;
+    out.total_upload = status.total_upload;
+    out.total_download = status.total_download;
+    out.upload_rate = status.upload_rate;
+    out.download_rate = status.download_rate;
+    out.num_peers = status.num_peers;
+    out.num_seeds = status.num_seeds;
+    out.num_complete = status.num_complete;
+}
 
 } // anonymous namespace
 
@@ -633,6 +670,127 @@ extern "C" NS_C_API int nodestone_client_fetch_files(NodestoneClient* client,
         handle->progress_user = nullptr;
 
         return fill_batch(*out_result, batch);
+    });
+}
+
+/* ------------------------------------------------------------------------- */
+/* Seeding                                                                    */
+/* ------------------------------------------------------------------------- */
+
+extern "C" NS_C_API int nodestone_client_seed_torrent(NodestoneClient* client,
+                                                      const char* torrent_file,
+                                                      const char* save_path,
+                                                      const char* content_path,
+                                                      char** out_torrenthash,
+                                                      NodestoneError* out_error)
+{
+    if (client == nullptr || torrent_file == nullptr || out_torrenthash == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT,
+                  "client, torrent_file and out_torrenthash are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    *out_torrenthash = nullptr;
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        std::string const hash = handle->client->seedTorrent(
+            torrent_file, save_path != nullptr ? save_path : "",
+            content_path != nullptr ? content_path : "");
+        *out_torrenthash = duplicate(hash);
+        if (*out_torrenthash == nullptr)
+        {
+            set_error(out_error, NS_ERROR_INTERNAL, "out of memory");
+            return NS_ERROR_INTERNAL;
+        }
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API int nodestone_client_seed_status(NodestoneClient* client,
+                                                     const char* torrenthash,
+                                                     NodestoneSeedStatus* out_status,
+                                                     NodestoneError* out_error)
+{
+    if (client == nullptr || torrenthash == nullptr || out_status == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT,
+                  "client, torrenthash and out_status are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    std::memset(out_status, 0, sizeof(*out_status));
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        SeedStatus const status = handle->client->seedStatus(torrenthash);
+        fill_seed_status(*handle, *out_status, status);
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API int nodestone_client_pause_seed(NodestoneClient* client,
+                                                    const char* torrenthash,
+                                                    NodestoneError* out_error)
+{
+    if (client == nullptr || torrenthash == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and torrenthash are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        handle->client->pauseSeed(torrenthash);
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API int nodestone_client_resume_seed(NodestoneClient* client,
+                                                     const char* torrenthash,
+                                                     NodestoneError* out_error)
+{
+    if (client == nullptr || torrenthash == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and torrenthash are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        handle->client->resumeSeed(torrenthash);
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API int nodestone_client_service_seed(NodestoneClient* client,
+                                                      const char* torrenthash, int run_for_ms,
+                                                      NodestoneSeedStatus* out_status,
+                                                      NodestoneError* out_error)
+{
+    if (client == nullptr || torrenthash == nullptr || out_status == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT,
+                  "client, torrenthash and out_status are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    std::memset(out_status, 0, sizeof(*out_status));
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        SeedStatus const status = handle->client->serviceSeed(torrenthash, run_for_ms);
+        fill_seed_status(*handle, *out_status, status);
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API int nodestone_client_stop_seed(NodestoneClient* client,
+                                                   const char* torrenthash,
+                                                   NodestoneError* out_error)
+{
+    if (client == nullptr || torrenthash == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and torrenthash are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        handle->client->stopSeed(torrenthash);
+        return NS_OK;
     });
 }
 

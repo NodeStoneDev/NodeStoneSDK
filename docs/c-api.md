@@ -125,6 +125,37 @@ nodestone_client_download_files(client, requests, n, on_progress, NULL, NULL, &b
 
 从进度回调返回非零（或设置 `*cancel_flag`）会以 `NS_ERROR_CANCELLED` 中止下载。
 
+## 做种
+
+做种接口把客户端变成一个 BT v2 种子站：种子以“全部文件都想要”的方式加入会话，先对磁盘上已有的字节做一次真实哈希校验，校验通过后才会对外宣告 `seeding`（libtorrent 不会在没有真实数据时谎报 `seeding`），随后通过 DHT / PEX / `extra_trackers` 向对等体提供数据。
+
+```c
+char* hash = NULL;
+/* torrent_file 是 .torrent 路径；content_path 直接指向载荷本身：
+ * 单文件种子指向那个文件，多文件种子指向 payload 根目录。也可只给 save_path。 */
+int rc = nodestone_client_seed_torrent(client, "x.torrent",
+                                       NULL, "/data/minecraft-1.21-full",
+                                       &hash, &error);
+/* 守护进程循环推进每个种子，绝不无限阻塞： */
+NodestoneSeedStatus st;
+nodestone_client_service_seed(client, hash, 1000, &st, &error);
+if (strcmp(st.state, "seeding") == 0) { /* 已在校验并对外做种 */ }
+nodestone_client_pause_seed(client, hash, &error);   /* 暂停但仍加载 */
+nodestone_client_resume_seed(client, hash, &error);  /* 恢复 */
+nodestone_client_stop_seed(client, hash, &error);    /* 从会话移除，文件保留 */
+nodestone_string_free(hash);
+```
+
+| 调用 | 效果 |
+| --- | --- |
+| `nodestone_client_seed_torrent(client, torrent_file, save_path, content_path, &hash, &err)` | 加入并校验一个种子；返回其 v2 info-hash（拥有） |
+| `nodestone_client_seed_status(client, hash, &status, &err)` | 读取实时状态 |
+| `nodestone_client_service_seed(client, hash, run_for_ms, &status, &err)` | 推进该种子至多 `run_for_ms` 毫秒并读状态 |
+| `nodestone_client_pause_seed` / `nodestone_client_resume_seed` | 暂停 / 恢复做种 |
+| `nodestone_client_stop_seed(client, hash, &err)` | 停止做种并从会话移除（磁盘文件保留） |
+
+`NodestoneSeedStatus.state` 是以下静态字符串之一（无需释放）：`checking`（校验磁盘）、`downloading`（尚未完成）、`seeding`（已完成并对外做种）、`finished`（已完成但暂无对等体）、`stalled`（无对等体且无进展）、`error`。`NodestoneSeedStatus` 中的 `torrenthash` / `name` 指针在下一次对该 client 的种子状态调用前有效。
+
 ## 维护
 
 | 调用 | 效果 |

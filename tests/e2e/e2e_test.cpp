@@ -982,6 +982,71 @@ NSTEST_CASE(e2e, drops_the_torrent_file_once_the_manifest_stops_listing_it)
 }
 
 // ---------------------------------------------------------------------------
+// Seeding
+// ---------------------------------------------------------------------------
+
+// The seeding path turns the client into a seeder for a torrent whose payload is
+// already on disk: it adds the torrent with every file wanted, forces a real
+// hash check, and only then reports itself as `seeding`. Reaching that state is
+// itself the correctness proof — libtorrent refuses to claim `seeding` unless
+// the bytes on disk hash to the torrent's own hashes. This case exercises the
+// `content_path` form, where the payload is re-seeded from a directory laid out
+// independently of the torrent's own `info["name"]`, because that rename path is
+// where a wrong separator or a mis-stripped top-level component would silently
+// produce an empty-but-"finished" torrent.
+NSTEST_CASE(e2e, seed_torrent_rechecks_disk_and_reaches_seeding)
+{
+    World& w = world();
+
+    // The fixture torrent's payload was materialised by build_torrent() below
+    // `<build>/<name>/...`; that directory is what we hand back as content_path.
+    std::string const build_root = w.temp.sub("build");
+    std::string const payload_root = join(build_root, "minecraft-1.21-full");
+
+    std::string const torrent_dir = w.temp.sub("seed-torrents");
+    nodestone_test::make_dirs(torrent_dir);
+    std::string const torrent_file = join(torrent_dir, "fixture.torrent");
+    nodestone_test::write_file(torrent_file, w.torrent.bytes);
+
+    // A client whose cache/download dirs are private, with peer discovery off:
+    // seeding only needs a listening socket, not the internet.
+    std::string const cache_dir = w.temp.sub("cache-seed");
+    std::string const dl_dir = w.temp.sub("download-seed");
+    nodestone_test::make_dirs(cache_dir);
+    nodestone_test::make_dirs(dl_dir);
+    ClientOptions options;
+    options.enable_dht = false;
+    options.enable_lsd = false;
+    options.manifest_ttl_seconds = 0;
+    auto client = Client::create(provider_for("http://127.0.0.1:1/unused"), cache_dir, dl_dir, options);
+
+    std::string const hash = client->seedTorrent(torrent_file, {}, payload_root);
+    NSTEST_CHECK_EQ(hash, w.torrent.torrenthash);
+
+    // Service the torrent until it has verified the disk and begun seeding.
+    std::string state;
+    SeedStatus status;
+    for (int i = 0; i < 100; ++i)
+    {
+        status = client->serviceSeed(hash, 100);
+        state = status.state;
+        if (state == "seeding") break;
+    }
+    NSTEST_CHECK_EQ(state, std::string("seeding"));
+    NSTEST_CHECK_EQ(status.torrenthash, hash);
+    NSTEST_CHECK(status.progress >= 1.0f);
+    NSTEST_CHECK(status.total_size > 0);
+    NSTEST_CHECK_EQ(status.total_done, status.total_size);
+
+    // Pause/resume/stop are the daemon's control surface; none may throw for a
+    // torrent that is genuinely loaded.
+    client->pauseSeed(hash);
+    client->resumeSeed(hash);
+    client->stopSeed(hash);
+    NSTEST_CHECK_THROWS(client->seedStatus(hash), Error, "not in the session");
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
