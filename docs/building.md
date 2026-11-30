@@ -137,7 +137,10 @@ cmake --build /c/build/nodestone-sdk
 * `tests/nodestone_unit_tests.exe`、`tests/nodestone_e2e_tests.exe`。
 * `bindings/java/nodestone_jni.dll`，以及通过 `jar` 目标生成的 `nodestone-sdk.jar`。
 * `bindings/dotnet/Nodestone.Sdk/bin/.../Nodestone.Sdk.dll`，通过
-  `nodestone_dotnet` 目标生成。
+  `nodestone_dotnet` 目标生成。程序集版本由 CMake 以
+  `-p:NodestoneSdkVersion=${PROJECT_VERSION}` 传给 `dotnet build`，派生规则见
+  `bindings/dotnet/Directory.Build.props`；不经过 CMake 直接 `dotnet build`
+  时该属性为空，构建会给出警告而不是自己编一个版本号。
 
 ## 3. 运行测试
 
@@ -206,7 +209,8 @@ cmake --install /c/build/nodestone-sdk --prefix /some/prefix
 ```
 
 安装 `bin/nodestone.dll`（及其导入库 `lib/libnodestone.dll.a`）、
-`include/nodestone/` 下的四个公共头文件，以及
+`include/nodestone/` 下的五个公共头文件（其中 `nodestone_version.h` 是 CMake
+从 `project(NodestoneSDK VERSION ...)` 生成的，`export.h` 包含它），以及
 `lib/cmake/NodestoneSDK/` 下的 CMake 包配置。
 
 下游项目随后只需：

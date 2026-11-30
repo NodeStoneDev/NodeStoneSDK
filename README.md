@@ -30,7 +30,7 @@ launcher ──► Nodestone SDK ──► signed latest.json  (manifest)
 
 | 路径 | 内容 |
 | --- | --- |
-| `include/nodestone/` | 公共头文件：`client.h`（C++）、`types.h`、`c_api.h`（C ABI）、`export.h` |
+| `include/nodestone/` | 公共头文件：`client.h`（C++）、`types.h`、`c_api.h`（C ABI）、`export.h`（版本宏来自构建时生成的 `nodestone_version.h`） |
 | `src/` | 实现；`internal.h` 是各翻译单元之间的私有契约 |
 | `bindings/java/` | Java API + JNI 胶水代码，打包为 `nodestone-sdk.jar` |
 | `bindings/dotnet/` | 基于 C ABI 的 `netstandard2.0` 托管库，外加一个 `net8.0` 冒烟控制台程序 |
