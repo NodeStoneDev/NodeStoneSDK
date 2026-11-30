@@ -199,7 +199,7 @@ ctest --test-dir build --output-on-failure
 
 ## 测试
 
-* `nodestone_unit_tests` —— 44 个白盒用例，覆盖 URL 规范化、base64、
+* `nodestone_unit_tests` —— 47 个白盒用例，覆盖 URL 规范化、base64、
   SHA-256、minisign 解析、清单校验和 SQLite 缓存。
 * `nodestone_e2e_tests` —— 19 个用例，在回环地址上搭建**真实的 HTTP 源和
   镜像**，构建已签名的 v2 种子，并端到端驱动公共 API：清单校验、篡改拒绝、
