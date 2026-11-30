@@ -38,8 +38,10 @@ void global_curl_init()
     });
 }
 
+namespace fs = std::filesystem;
+
 /** Directory that holds the loaded module containing \c symbol, or empty. */
-std::string module_directory(void* symbol)
+fs::path module_directory(void* symbol)
 {
 #ifdef _WIN32
     HMODULE module = nullptr;
@@ -51,39 +53,149 @@ std::string module_directory(void* symbol)
     wchar_t buffer[MAX_PATH] = {0};
     DWORD const length = GetModuleFileNameW(module, buffer, MAX_PATH);
     if (length == 0 || length >= MAX_PATH) return {};
-    return std::filesystem::path(std::wstring(buffer, buffer + length)).parent_path().string();
+    return fs::path(std::wstring(buffer, buffer + length)).parent_path();
 #else
+    // On POSIX systems we cannot ask for "the shared object containing this
+    // address" without dladdr(), and the answer would be useless anyway: the
+    // release layout puts the library in `lib/` next to the bundle, not on top
+    // of it. Returning the empty path leaves the search to the executable
+    // below, which is where both the release archives and a launcher put it.
     (void)symbol;
     return {};
 #endif
 }
 
 /** Directory that holds the running executable, or empty. */
-std::string executable_directory()
+fs::path executable_directory()
 {
 #ifdef _WIN32
     wchar_t buffer[MAX_PATH] = {0};
     DWORD const length = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
     if (length == 0 || length >= MAX_PATH) return {};
-    return std::filesystem::path(std::wstring(buffer, buffer + length)).parent_path().string();
+    return fs::path(std::wstring(buffer, buffer + length)).parent_path();
 #else
-    return {};
+    // Linux: /proc/self/exe. Fall back to the current directory, which is what
+    // a launcher that does not want to depend on /proc would expect.
+    std::error_code ec;
+    fs::path exe = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec) return exe.parent_path();
+    fs::path cwd = fs::current_path(ec);
+    return ec ? fs::path{} : cwd;
 #endif
 }
 
-std::string existing_file(std::string const& candidate)
+bool is_readable_file(fs::path const& candidate)
 {
-    if (candidate.empty()) return {};
+    if (candidate.empty()) return false;
     std::error_code ec;
-    return std::filesystem::is_regular_file(candidate, ec) ? candidate : std::string{};
+    return fs::is_regular_file(candidate, ec);
 }
 
-std::string first_existing(std::vector<std::string> const& candidates)
+fs::path first_existing(std::vector<fs::path> const& candidates)
 {
-    for (std::string const& candidate : candidates) {
-        if (std::string const found = existing_file(candidate); !found.empty()) return found;
+    for (fs::path const& candidate : candidates) {
+        if (is_readable_file(candidate)) return candidate;
     }
     return {};
+}
+
+/** The file names a bundle is published under, relative to a search root. */
+std::vector<fs::path> bundle_relative_paths()
+{
+    std::vector<fs::path> out;
+    for (std::string const& name : ca_bundle_file_names()) out.emplace_back(name);
+    return out;
+}
+
+/**
+ * The per-machine locations a bundle may live at when the application did not
+ * ship one. These are the distribution defaults of the platforms the SDK
+ * supports, not developer-machine paths: MSYS2 (whose libcurl hard-codes a
+ * broken /mingw64/... prefix), schannel-aware Windows builds, and the Debian
+ * and RHEL bundle names on Unix.
+ */
+std::vector<fs::path> system_bundle_candidates()
+{
+    std::vector<fs::path> out;
+#ifdef _WIN32
+    // MSYS2 / MinGW-w64. The SDK is built against the UCRT64 environment, which
+    // is where its libcurl comes from; the other MSYS2 environments follow.
+    for (char const* root : {"C:/msys64/ucrt64", "C:/msys64/mingw64", "C:/msys64/clang64",
+                             "D:/msys64/ucrt64", "D:/msys64/mingw64", "D:/msys64/clang64"}) {
+        out.emplace_back(fs::path(root) / "etc/ssl/certs/ca-bundle.crt");
+        out.emplace_back(fs::path(root) / "ssl/certs/ca-bundle.crt");
+    }
+#else
+    // Debian/Ubuntu/Alpine: only /etc/ssl/certs/ca-certificates.crt carries the
+    // full set on these distributions.
+    out.emplace_back("/etc/ssl/certs/ca-certificates.crt");
+    // RHEL/Fedora/CentOS.
+    out.emplace_back("/etc/pki/tls/certs/ca-bundle.crt");
+    // Upstream OpenSSL, Alpine, and anything using the SSL_CERT_FILE default.
+    out.emplace_back("/etc/ssl/certs/ca-bundle.crt");
+    out.emplace_back("/etc/ssl/cert.pem");
+    // macOS: OpenSSL never reads the keychain, and Homebrew ships its own file.
+    out.emplace_back("/usr/local/etc/ca-certificates/cert.pem");
+    out.emplace_back("/opt/homebrew/etc/ca-certificates/cert.pem");
+#endif
+    return out;
+}
+
+/** Directories that are searched for a bundle published beside the binary. */
+std::vector<fs::path> application_bundle_directories(void* symbol)
+{
+    std::vector<fs::path> directories;
+    fs::path const module_dir = module_directory(symbol);
+    fs::path const exe_dir = executable_directory();
+    for (fs::path const& directory : {module_dir, exe_dir}) {
+        if (directory.empty()) continue;
+        directories.push_back(directory);
+        // A launcher may lay the runtime out either beside the library or in a
+        // `runtime/` sibling directory.
+        directories.push_back(directory.parent_path() / "runtime");
+        // The native release archives put the bundle one level up from `bin/`
+        // (Windows) or `lib/` (Linux), and the Rust and .NET bindings stage it
+        // next to the managed assemblies. Cover both.
+        directories.push_back(directory.parent_path());
+        // A Linux launcher runs from `<prefix>/bin` while the archive publishes
+        // the bundle as `<prefix>/lib/ca-bundle.crt`, which is two levels
+        // sideways rather than up. module_directory() cannot help there, so the
+        // conventional library directories are probed explicitly.
+        directories.push_back(directory.parent_path() / "lib");
+        directories.push_back(directory.parent_path() / "lib64");
+    }
+    return directories;
+}
+
+/**
+ * Probes every candidate and returns the first bundle that exists.
+ *
+ * Split out from locate_ca_bundle() so a test can drive the search with a
+ * private list of directories instead of mutating the process environment.
+ */
+fs::path resolve_ca_bundle(std::vector<fs::path> const& candidates)
+{
+    return first_existing(candidates);
+}
+
+/** Every file the search will consider, in resolution order. */
+std::vector<fs::path> ca_bundle_candidates(void* symbol)
+{
+    std::vector<fs::path> candidates;
+    for (fs::path const& directory : application_bundle_directories(symbol)) {
+        for (fs::path const& name : bundle_relative_paths()) candidates.push_back(directory / name);
+    }
+    for (fs::path const& candidate : system_bundle_candidates()) candidates.push_back(candidate);
+    return candidates;
+}
+
+/** Whether any source URL is https, i.e. whether TLS will be used at all. */
+bool any_https_source(std::vector<std::string> const& source_urls)
+{
+    for (std::string const& url : source_urls) {
+        if (starts_with(ascii_lower(url), "https://")) return true;
+    }
+    return false;
 }
 
 /**
@@ -106,49 +218,19 @@ std::string first_existing(std::vector<std::string> const& candidates)
  *   2. conventional file names beside the loaded nodestone library, its parent
  *      (so the example binary next to "nodestone.dll" also finds "runtime/"),
  *      and beside the executable
- *   3. the well-known MSYS2 / Git for Windows / Linux locations
+ *   3. the platform's own well-known locations
+ *
+ * An empty result is not a fallback situation: see ca_bundle_ok().
  */
-std::string locate_ca_bundle()
+fs::path locate_ca_bundle()
 {
     for (char const* name : {"NODESTONE_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE"}) {
         char const* value = std::getenv(name);
-        if (value == nullptr) continue;
-        if (std::string const found = existing_file(value); !found.empty()) return found;
+        if (value == nullptr || value[0] == '\0') continue;
+        if (fs::path const path(value); is_readable_file(path)) return path;
     }
 
-    constexpr char const* names[] = {
-        "ca-bundle.crt",
-        "cacert.pem",
-        "certs/ca-bundle.crt",
-        "etc/ssl/certs/ca-bundle.crt",
-    };
-
-    std::vector<std::string> candidates;
-    std::vector<std::string> directories;
-    for (std::string const& directory :
-         {module_directory(reinterpret_cast<void*>(&locate_ca_bundle)), executable_directory()}) {
-        if (directory.empty()) continue;
-        directories.push_back(directory);
-        // a launcher may lay the runtime out either beside or above the library
-        directories.push_back(join_path(parent_path(directory), "runtime"));
-    }
-    for (std::string const& directory : directories) {
-        for (char const* name : names) candidates.push_back(join_path(directory, name));
-    }
-    if (std::string const found = first_existing(candidates); !found.empty()) return found;
-
-    return first_existing({
-#ifdef _WIN32
-        "C:/msys64/mingw64/etc/ssl/certs/ca-bundle.crt",
-        "C:/Program Files/Git/mingw64/etc/ssl/certs/ca-bundle.crt",
-        "C:/Program Files/Git/mingw64/ssl/certs/ca-bundle.crt",
-        "C:/Program Files/curl/ca-bundle.crt",
-#else
-        "/etc/ssl/certs/ca-bundle.crt",
-        "/etc/pki/tls/certs/ca-bundle.crt",
-        "/etc/ssl/cert.pem",
-#endif
-    });
+    return resolve_ca_bundle(ca_bundle_candidates(reinterpret_cast<void*>(&locate_ca_bundle)));
 }
 
 std::size_t write_to_string(char* ptr, std::size_t size, std::size_t nmemb, void* userdata)
@@ -185,12 +267,83 @@ std::size_t write_to_file(char* ptr, std::size_t size, std::size_t nmemb, void* 
     return total;
 }
 
+/**
+ * Converts a path to the UTF-8 narrow form libcurl and libtorrent expect.
+ *
+ * Two properties matter. The bytes must be UTF-8, because `path::string()`
+ * narrows with the ANSI code page and silently mangles any non-ASCII directory
+ * ("C:\Users\张三\...") into a path that does not exist; libcurl converts
+ * CURLOPT_CAINFO from UTF-8 to UTF-16 itself, so UTF-8 is the correct wire
+ * format. And the separators are `/`, so the value is a valid URL-independent
+ * path on every platform and reads the same in diagnostics as it does in
+ * `NODESTONE_CA_BUNDLE`; Windows accepts forward slashes in every API the
+ * path reaches.
+ */
+std::string path_to_utf8(fs::path const& path)
+{
+#ifdef _WIN32
+    // In C++17 `u8string()` returns std::string holding exactly those bytes.
+    return path.generic_u8string();
+#else
+    return path.generic_string();
+#endif
+}
+
 } // namespace
 
 std::string const& ca_bundle_path()
 {
-    static std::string const path = locate_ca_bundle();
+    static std::string const path = path_to_utf8(locate_ca_bundle());
     return path;
+}
+
+std::vector<std::string> const& ca_bundle_file_names()
+{
+    static std::vector<std::string> const names = {
+        "ca-bundle.crt",
+        "cacert.pem",
+        "certs/ca-bundle.crt",
+        "etc/ssl/certs/ca-bundle.crt",
+    };
+    return names;
+}
+
+std::string ca_bundle_in_directories(std::vector<std::string> const& directories)
+{
+    std::vector<fs::path> candidates;
+    for (std::string const& directory : directories) {
+        if (directory.empty()) continue;
+        for (std::string const& name : ca_bundle_file_names())
+            candidates.push_back(fs::path(directory) / name);
+    }
+    return path_to_utf8(first_existing(candidates));
+}
+
+bool ca_bundle_ok(std::vector<std::string> const& source_urls, bool bundle_found)
+{
+    // A bundle that is present always satisfies the requirement; a missing one
+    // only matters when the session actually speaks TLS.
+    return bundle_found || !any_https_source(source_urls);
+}
+
+bool ca_bundle_ok(std::vector<std::string> const& source_urls)
+{
+    return ca_bundle_ok(source_urls, !ca_bundle_path().empty());
+}
+
+void require_ca_bundle(std::vector<std::string> const& source_urls, std::string const& bundle)
+{
+    if (ca_bundle_ok(source_urls, !bundle.empty())) return;
+    throw Error(ErrorCode::CaBundleMissing,
+                "no CA certificate bundle was found but the configured sources include an "
+                "https:// URL, so every TLS handshake would fail with a certificate error; "
+                "set NODESTONE_CA_BUNDLE, ship ca-bundle.crt next to the library, or use "
+                "http:// sources");
+}
+
+void require_ca_bundle(std::vector<std::string> const& source_urls)
+{
+    require_ca_bundle(source_urls, ca_bundle_path());
 }
 
 struct HttpClient::Impl {
@@ -229,16 +382,12 @@ struct HttpClient::Impl {
         curl_easy_setopt(handle, CURLOPT_LOW_SPEED_TIME, static_cast<long>(total_timeout));
 
         // libcurl's built-in CA location cannot be trusted on Windows (see
-        // locate_ca_bundle above), so an explicit bundle always wins. Only when
-        // none can be found do we ask for the Windows certificate store, which
-        // is a best effort on this libcurl build.
+        // locate_ca_bundle above), so an explicit bundle always wins. A missing
+        // bundle is not papered over here: Client::create() refuses to build a
+        // TLS-speaking session without one, and a plain-HTTP session never needs
+        // to verify anything.
         if (std::string const& ca_bundle = ca_bundle_path(); !ca_bundle.empty()) {
             curl_easy_setopt(handle, CURLOPT_CAINFO, ca_bundle.c_str());
-        } else {
-#if defined(_WIN32) && defined(CURLSSLOPT_NATIVE_CA)
-            curl_easy_setopt(handle, CURLOPT_SSL_OPTIONS,
-                             static_cast<long>(CURLSSLOPT_NATIVE_CA));
-#endif
         }
     }
 };

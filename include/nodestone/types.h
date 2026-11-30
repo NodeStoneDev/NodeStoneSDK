@@ -66,6 +66,15 @@ enum class ErrorCode : int {
     StorageFailure = 40,
     /** A signature could not be verified with any configured key. */
     SignatureFailure = 41,
+    /**
+     * An https source is configured but no CA certificate bundle was found.
+     *
+     * This is a packaging fault, not a network fault: without a bundle every
+     * TLS handshake fails with a certificate error, which is otherwise
+     * indistinguishable from the source being down. Set NODESTONE_CA_BUNDLE,
+     * ship `ca-bundle.crt` next to the library, or use plain HTTP sources.
+     */
+    CaBundleMissing = 42,
 
     /** Anything not covered above. */
     InternalError = 99,

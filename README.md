@@ -46,8 +46,9 @@ SDK 通过 **libtorrent** 使用 BitTorrent v2，但原版 libtorrent 并不知�
 Web 种子 URL 必须是 `<scheme><host>/<escaped-subpath>` 或
 `<mirror-prefix>/<escaped-subpath>`，并跳过种子名称。
 
-`cmake/patches/libtorrent-nodestone-webseed.patch` 在五个文件中用约 350 行代码
-教会 libtorrent 恰好做到这一点。它刻意保持小巧且增量式：
+`cmake/patches/libtorrent-nodestone-webseed.patch` 在六个文件中用约 400 行代码
+教会 libtorrent 恰好做到这一点（其中五个文件是 Web 种子路径拼接，第六个是
+Windows 上的 TLS 证书定位修正）。它刻意保持增量式：
 解析器记录两个额外的键，种子为每个（主机，scheme/镜像）注入一个临时 Web 种子
 并附带每文件路径映射，Web 对等连接使用该映射而非默认路径。原版种子的行为
 不发生任何改变。

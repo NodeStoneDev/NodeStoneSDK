@@ -66,6 +66,9 @@ namespace Nodestone
         /// <summary>A signature could not be verified with any configured key.</summary>
         SignatureFailure = 41,
 
+        /// <summary>An https source is configured but no CA certificate bundle was found.</summary>
+        CaBundleMissing = 42,
+
         /// <summary>Anything not covered above.</summary>
         Internal = 99,
     }

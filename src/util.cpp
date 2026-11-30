@@ -55,6 +55,7 @@ char const* error_code_name(ErrorCode code) noexcept
     case ErrorCode::Cancelled: return "Cancelled";
     case ErrorCode::StorageFailure: return "StorageFailure";
     case ErrorCode::SignatureFailure: return "SignatureFailure";
+    case ErrorCode::CaBundleMissing: return "CaBundleMissing";
     case ErrorCode::InternalError: return "InternalError";
     }
     return "Unknown";

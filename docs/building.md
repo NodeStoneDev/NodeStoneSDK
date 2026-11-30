@@ -238,11 +238,15 @@ OpenSSL、curl、SQLite3、MinGW C/C++ 运行时），或将它们保留在
 B 段下载走两条独立的 TLS 实现，两边都拿不到系统根证书，所以 SDK 显式
 定位一个 CA bundle：
 
-* **libcurl**（清单、`.torrent`、raw_file）：`HttpClient` 会依次查找
-  环境变量 `NODESTONE_CA_BUNDLE`、`CURL_CA_BUNDLE`、`SSL_CERT_FILE`，
-  再找 DLL/EXE 自身目录及其 `../runtime` 下的
-  `ca-bundle.crt`、`cacert.pem`、`certs/ca-bundle.crt`、
-  `etc/ssl/certs/ca-bundle.crt`，最后回落到常见安装位置。
+* **libcurl**（清单、`.torrent`、raw_file）：`HttpClient` 依次查找环境变量
+  `NODESTONE_CA_BUNDLE`、`CURL_CA_BUNDLE`、`SSL_CERT_FILE`；再找 DLL/EXE
+  自身目录、其 `../runtime` 兄弟目录及其**上一级目录**（覆盖 `bin/`、
+  `lib/` 的发布布局和平铺布局），文件名依次为 `ca-bundle.crt`、
+  `cacert.pem`、`certs/ca-bundle.crt`、`etc/ssl/certs/ca-bundle.crt`；
+  最后回落到平台默认位置（Windows 上是 MSYS2 各环境的
+  `etc/ssl/certs/ca-bundle.crt`，Unix 上是
+  `/etc/ssl/certs/ca-certificates.crt`、`/etc/pki/tls/certs/ca-bundle.crt`
+  等发行版路径）。
 * **libtorrent**（HTTPS Web 种子）：补丁在 `session_impl` 里读同样三个
   环境变量并 `load_verify_file()`。
 
@@ -250,6 +254,15 @@ B 段下载走两条独立的 TLS 实现，两边都拿不到系统根证书，�
 SDK 能找到 bundle，两段就都用它。**发行时请把 `ca-bundle.crt` 放在
 `nodestone.dll` 旁边**（本次验证用的是
 `/c/msys64/ucrt64/etc/ssl/certs/ca-bundle.crt`，185 KB）。
+
+找不到 bundle 时的行为是明确的，不会伪装成网络故障：如果配置的源里有
+任何 `https://` URL，`Client::create()` 直接抛
+`ErrorCode::CaBundleMissing`（C ABI 的 `NS_ERROR_CA_BUNDLE_MISSING`，值 42），
+消息里写明三条出路；纯 `http://` 的部署不需要 bundle，照常工作。没有这一
+检查的话，每个 https 源都会在握手上失败，被 `fetch_manifest()` 记成
+`SourceUnreachable`，最后报"所有源都不可达"——把打包错误读成网络故障。
+`diagnostics()` 里有一行 `ca bundle:`，报告实际用到的路径，或说明缺失是
+必需的（有 https 源）还是无所谓的（全 http）。
 
 `CURLSSLOPT_NATIVE_CA`（直接用 Windows 证书库）在 MSYS2 的 curl 8.22/8.23
 上实测无效（返回 `CURLE_SSL_CACERT_BADFILE` 或 `CURLE_SSL_PEER_CERTIFICATE`），
@@ -268,4 +281,5 @@ SDK 能找到 bundle，两段就都用它。**发行时请把 `ca-bundle.crt` �
 | 测试以 `-1073741515` 退出，`PATH` 正确，且 `objdump -p` 显示缺少 `libz-1.dll` | 旧 `mingw64` 线上的 `zlib` 包仅提供 `zlib1.dll`，但 curl/ssh2 导入 `libz-1.dll`（`ucrt64` 线无此问题） | `pacman -S mingw-w64-x86_64-zlib`，或将 `zlib1.dll` 复制为 `libz-1.dll` |
 | 进程退出阶段偶发 `0xC0000005`，栈里是 `tls_atexit.c` / `run_dtor_list` | `mingw64`（msvcrt）工具链的 `thread_local` 析构缺陷 | 改用 `ucrt64` 工具链重建（见第 0 节） |
 | `error adding trust anchors from file: <盘符>:/.../ca-bundle.crt`，或 HTTPS Web 种子 `certificate verify failed` | 找不到 CA bundle | 见第 6 节；把 `ca-bundle.crt` 放到 `nodestone.dll` 旁或设置 `NODESTONE_CA_BUNDLE` |
+| 创建客户端即抛 `CaBundleMissing`（42） | 源里有 `https://` 但没找到 CA bundle | 同上一行；`diagnostics()` 的 `ca bundle:` 行会说明当前路径 |
 | `SQLite::SQLite3` 目标缺失 | CMake ≥ 3.31 重命名了它 | CMake 已使用 `SQLite3::SQLite3` |

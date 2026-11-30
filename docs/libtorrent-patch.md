@@ -6,7 +6,7 @@
 2. **它只服务列在种子顶层（`url-list`）或传给 `add_torrent_params::url_seeds` 的 Web 种子。** Nodestone 将镜像列表保留在 info 字典*内部*，位于 `info["ns-mirrors"]` 中，将 scheme 列表保留在 `info["ns-schemes"]` 中，因为它们是已签名种子标识的一部分，客户端不得重新计算。
 3. **它每个 Web 种子只有一个 URL。** Nodestone 希望同一个文件有多个源：官方主机加上任意镜像，并行请求或作为回退。
 
-补丁恰好教会 libtorrent 这三件事，仅此而已。它是**六个文件中 377 行插入、8 行删除**，全部为增量式：原版种子的行为与之前完全一致。其中五个文件是 WebSeed 拼接本身，第六个（`src/session_impl.cpp`）是 Windows 上的 TLS 证书定位修正，见下文。
+补丁恰好教会 libtorrent 这三件事，再加上一处 TLS 证书定位的修正，仅此而已。它是**六个文件中 396 行插入、11 行删除**，全部为增量式：原版种子的行为与之前完全一致。其中五个文件是 WebSeed 拼接本身，第六个（`src/session_impl.cpp`）是 Windows 上的 TLS 证书定位修正，见下文。
 
 补丁文件位于
 [`cmake/patches/libtorrent-nodestone-webseed.patch`](../cmake/patches/libtorrent-nodestone-webseed.patch)。
@@ -77,13 +77,25 @@ std::map<file_index_t, std::string> ns_paths;  // 文件索引 -> 已编码路�
 libtorrent 在 `session_impl::start_session()` 里做两件事来决定 HTTPS Web 种子信任哪些根证书：
 
 * `SSL_CTX_set_default_verify_paths()` —— 走 TLS 后端编译期烧进去的路径。MSYS2 的 OpenSSL 把它编译成 `/mingw64/etc/ssl/certs/ca-bundle.crt`，这个路径在 Windows 上会按**当前盘符**解析，于是变成 `D:/.../etc/ssl/certs/ca-bundle.crt` 之类，几乎必然不存在。
-* 在 Windows 上再尝试 `CertOpenSystemStoreA(0, "ROOT")` 导入系统证书库。实测在 libtorrent 的启动路径里这个调用会返回 `NULL`（`GetLastError() == 5`，拒绝访问），导入的 `X509_STORE` 是空的——而随后的 `SSL_CTX_set_cert_store()` 又用这个空 store **替换**掉上下文原有的证书库。
+* 在 Windows 上再尝试 `CertOpenSystemStoreA(0, "ROOT")` 导入系统证书库。实测在 libtorrent 的启动路径里这个调用会返回 `NULL`（`GetLastError() == 5`，拒绝访问），导入的 `X509_STORE` 是空的。
 
 两者叠加的结果是：会话没有任何可信根证书，所有 HTTPS Web 种子在握手阶段就 `certificate verify failed`，而 `libtorrent` 2.1 的 `settings_pack` 并没有可以注入 CA 的选项，客户端无从补救。
 
-补丁在 Windows 证书库块**之后**读取环境变量 `NODESTONE_CA_BUNDLE`、`CURL_CA_BUNDLE`、`SSL_CERT_FILE`（按顺序取第一个非空的），对命中的路径调用 `m_ssl_ctx.load_verify_file()`。
+上游这里还有第二个缺陷，它把"默认路径不可用"放大成"一条根证书都没有"：那段代码**新建**一个 `X509_STORE`，导入系统证书库，然后无条件调用 `SSL_CTX_set_cert_store()`。这个函数会**替换**掉上下文原有的证书库，而那个库里正装着 `SSL_CTX_set_default_verify_paths()` 刚刚找到的证书。于是即使默认路径本身可用（例如用户已经设了 `SSL_CERT_FILE`），只要 `CertOpenSystemStoreA()` 失败，替换上去的空 store 就会把这些信任锚全部丢弃。
 
-顺序至关重要：如果把加载放在 `SSL_CTX_set_cert_store()` **之前**，那个空 store 会把刚装进去的证书全部丢弃，日志里会看到"已加载"但握手依旧失败。
+补丁把这一段改成向**上下文已有的** store 里导入：
+
+```cpp
+X509_STORE* store = SSL_CTX_get_cert_store(ssl_ctx);
+bool const own_store = store == nullptr;
+if (own_store) store = X509_STORE_new();
+if (store) { /* 原有的 CertOpenSystemStoreA 导入循环，逐字未改 */ }
+if (own_store && store) SSL_CTX_set_cert_store(ssl_ctx, store);
+```
+
+只有上下文原本没有 store 时才新建并安装（这种情形下 `set_cert_store()` 是必需的），否则就地追加。修好之后 `SSL_CTX_set_default_verify_paths()` 的结果不再被摧毁，OpenSSL 自带的 `SSL_CERT_FILE` / `SSL_CERT_DIR` 也就恢复了作用。
+
+补丁紧接着读取环境变量 `NODESTONE_CA_BUNDLE`、`CURL_CA_BUNDLE`、`SSL_CERT_FILE`（按顺序取第一个非空的），对命中的路径调用 `m_ssl_ctx.load_verify_file()`。这一块**不再是绕过上游缺陷的补丁**：它现在是一层显式的、与 TLS 后端无关的定位机制，用来覆盖上面"编译期路径在 Windows 上按盘符解析"的问题，因此不依赖任何执行顺序——`load_verify_file()` 追加到既有 store，失败时只设 `error_code` 而不动 store。
 
 另外 `abort_stage2()` 里的 `m_disk_thread->abort(false)` 改成了 `abort(true)`：默认的 `false` 意味着磁盘 I/O 线程被 detach 而不是 join，会话析构返回时它们可能还活着，进程内反复创建/销毁会话（例如一次下载多个版本）时偶发在退出阶段崩溃。
 

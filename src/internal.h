@@ -167,12 +167,44 @@ struct HttpResponse {
 };
 
 /**
- * Path of the CA certificate bundle this SDK will trust, or an empty string
- * when none could be found. libcurl and libtorrent both need it explicitly on
- * Windows because the path compiled into the MSYS2 binaries is resolved against
- * the current drive and therefore almost always wrong.
+ * Path of the CA certificate bundle this SDK will trust, as UTF-8, or an empty
+ * string when none could be found. libcurl and libtorrent both need it
+ * explicitly on Windows because the path compiled into the MSYS2 binaries is
+ * resolved against the current drive and therefore almost always wrong.
  */
 std::string const& ca_bundle_path();
+
+/**
+ * Whether a client with these manifest sources can be constructed.
+ *
+ * A plain-HTTP-only deployment verifies nothing and needs no bundle; a single
+ * https source makes the bundle mandatory, because the failure that follows a
+ * missing one is a certificate error that reads like a network outage.
+ */
+bool ca_bundle_ok(std::vector<std::string> const& source_urls);
+
+/** Same, with the "a bundle was found" fact passed in so tests can drive it. */
+bool ca_bundle_ok(std::vector<std::string> const& source_urls, bool bundle_found);
+
+/**
+ * Throws `ErrorCode::CaBundleMissing` when the session needs a bundle and none
+ * is available. `bundle` is the resolved path, empty when none was found.
+ */
+void require_ca_bundle(std::vector<std::string> const& source_urls,
+                       std::string const& bundle);
+
+/** Same, resolving the bundle first. Called by Client::create(). */
+void require_ca_bundle(std::vector<std::string> const& source_urls);
+
+/** The file names a bundle is published under, relative to a search root. */
+std::vector<std::string> const& ca_bundle_file_names();
+
+/**
+ * Probes `directories` for a bundle published under one of the known names and
+ * returns the first hit, or an empty string. Exposed so the search order can be
+ * tested without touching the process environment or the real installation.
+ */
+std::string ca_bundle_in_directories(std::vector<std::string> const& directories);
 
 /**
  * A minimal blocking HTTP client. Redirects are followed, the response is size

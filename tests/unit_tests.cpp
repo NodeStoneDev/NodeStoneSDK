@@ -17,6 +17,7 @@
 #include "test_framework.h"
 
 #include "../src/internal.h"
+#include "nodestone/c_api.h"
 
 #include <algorithm>
 #include <string>
@@ -593,6 +594,118 @@ NSTEST_CASE(util, trimming_handles_the_whitespace_a_json_parser_leaves)
     NSTEST_CHECK_EQ(trim("\r\n\t x \t\r\n"), std::string("x"));
     NSTEST_CHECK_EQ(trim(""), std::string(""));
     NSTEST_CHECK_EQ(trim("   "), std::string(""));
+}
+
+// ---------------------------------------------------------------------------
+// CA bundle resolution
+// ---------------------------------------------------------------------------
+
+// The bundle search is a list of probes against the filesystem, so it is
+// testable without environment variables or a real installation: build a
+// directory tree, then assert the search finds the file the way the release
+// layout puts it. Without these the search order can only be checked by
+// shipping a broken package and waiting for a bug report.
+
+NSTEST_CASE(ca_bundle, finds_a_bundle_published_next_to_the_library)
+{
+    nstest::TempDir temp("ca-bundle-beside");
+    write_file_atomic(join_path(temp.path(), "ca-bundle.crt"), "-----BEGIN CERTIFICATE-----\n");
+    NSTEST_CHECK_EQ(ca_bundle_in_directories({temp.path()}),
+                    to_posix_path(join_path(temp.path(), "ca-bundle.crt")));
+}
+
+NSTEST_CASE(ca_bundle, accepts_every_published_file_name)
+{
+    for (std::string const& name : ca_bundle_file_names()) {
+        nstest::TempDir temp("ca-bundle-name");
+        std::string const target = join_path(temp.path(), name);
+        make_directories(parent_path(target));
+        write_file_atomic(target, "-----BEGIN CERTIFICATE-----\n");
+        std::string const found = ca_bundle_in_directories({temp.path()});
+        NSTEST_CHECK_EQ(found, to_posix_path(target));
+        NSTEST_CHECK(!found.empty());
+    }
+}
+
+NSTEST_CASE(ca_bundle, reports_nothing_when_no_directory_holds_one)
+{
+    nstest::TempDir temp("ca-bundle-empty");
+    NSTEST_CHECK_EQ(ca_bundle_in_directories({temp.path()}), std::string());
+    NSTEST_CHECK_EQ(ca_bundle_in_directories({}), std::string());
+    // A missing directory must not be treated as a hit either.
+    NSTEST_CHECK_EQ(ca_bundle_in_directories({join_path(temp.path(), "absent")}), std::string());
+}
+
+NSTEST_CASE(ca_bundle, searches_directories_in_the_given_order)
+{
+    nstest::TempDir first("ca-bundle-order-a");
+    nstest::TempDir second("ca-bundle-order-b");
+    write_file_atomic(join_path(first.path(), "ca-bundle.crt"), "a\n");
+    write_file_atomic(join_path(second.path(), "ca-bundle.crt"), "b\n");
+    // The search stops at the first hit, so the caller controls precedence.
+    NSTEST_CHECK_EQ(ca_bundle_in_directories({first.path(), second.path()}),
+                    to_posix_path(join_path(first.path(), "ca-bundle.crt")));
+    NSTEST_CHECK_EQ(ca_bundle_in_directories({second.path(), first.path()}),
+                    to_posix_path(join_path(second.path(), "ca-bundle.crt")));
+    // A directory that exists but holds nothing is skipped, not fatal.
+    nstest::TempDir empty("ca-bundle-order-empty");
+    NSTEST_CHECK_EQ(ca_bundle_in_directories({empty.path(), second.path()}),
+                    to_posix_path(join_path(second.path(), "ca-bundle.crt")));
+}
+
+NSTEST_CASE(ca_bundle, required_only_when_a_source_speaks_https)
+{
+    std::vector<std::string> const http_only{"http://127.0.0.1:8080"};
+    std::vector<std::string> const mixed{"http://lan.local", "https://cdn.example.com"};
+    std::vector<std::string> const https_only{"https://cdn.example.com"};
+    std::vector<std::string> const scheme_in_upper_case{"HTTPS://cdn.example.com"};
+
+    // No bundle anywhere: only TLS-speaking sessions are refused.
+    NSTEST_CHECK(ca_bundle_ok(http_only, false));
+    NSTEST_CHECK(!ca_bundle_ok(mixed, false));
+    NSTEST_CHECK(!ca_bundle_ok(https_only, false));
+    // The scheme comparison is case-insensitive, as URL schemes are.
+    NSTEST_CHECK(!ca_bundle_ok(scheme_in_upper_case, false));
+
+    // A bundle that was found always satisfies the requirement.
+    NSTEST_CHECK(ca_bundle_ok(http_only, true));
+    NSTEST_CHECK(ca_bundle_ok(https_only, true));
+}
+
+NSTEST_CASE(ca_bundle, a_missing_bundle_is_a_named_error_not_a_network_failure)
+{
+    std::vector<std::string> const https_only{"https://cdn.example.com/a.latest.json"};
+    NSTEST_CHECK_THROWS(require_ca_bundle(https_only, std::string()), Error, "NODESTONE_CA_BUNDLE");
+
+    try {
+        require_ca_bundle(https_only, std::string());
+        NSTEST_CHECK(false);
+    } catch (Error const& error) {
+        NSTEST_CHECK_EQ(static_cast<int>(error.code()),
+                        static_cast<int>(ErrorCode::CaBundleMissing));
+        NSTEST_CHECK_EQ(std::string(error_code_name(error.code())), std::string("CaBundleMissing"));
+    }
+
+    // A plain-HTTP deployment and a resolved bundle both pass without throwing.
+    require_ca_bundle({"http://127.0.0.1:8080"}, std::string());
+    require_ca_bundle(https_only, std::string("C:/somewhere/ca-bundle.crt"));
+}
+
+NSTEST_CASE(ca_bundle, the_c_abi_and_cpp_error_codes_stay_in_step)
+{
+    // The C ABI mirrors enum ErrorCode, and every binding mirrors the C ABI.
+    // Nothing in the build checks that, so a code added on one side only would
+    // surface as a launcher matching the wrong number.
+    NSTEST_CHECK_EQ(static_cast<int>(NS_ERROR_CA_BUNDLE_MISSING),
+                    static_cast<int>(ErrorCode::CaBundleMissing));
+    NSTEST_CHECK_EQ(static_cast<int>(NS_ERROR_SIGNATURE_FAILURE),
+                    static_cast<int>(ErrorCode::SignatureFailure));
+    NSTEST_CHECK_EQ(static_cast<int>(NS_ERROR_STORAGE_FAILURE),
+                    static_cast<int>(ErrorCode::StorageFailure));
+    NSTEST_CHECK_EQ(std::string(error_code_name(ErrorCode::CaBundleMissing)),
+                    std::string("CaBundleMissing"));
+    NSTEST_CHECK_EQ(std::string(error_code_name(ErrorCode::InternalError)),
+                    std::string("InternalError"));
 }
 
 // ---------------------------------------------------------------------------
