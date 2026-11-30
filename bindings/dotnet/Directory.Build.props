@@ -1,0 +1,38 @@
+<Project>
+
+  <!--
+    Nodestone Client SDK — .NET binding versioning.
+    Copyright (c) Nodestone contributors
+    SPDX-License-Identifier: Apache-2.0
+
+    The SDK version has exactly one source of truth: the VERSION argument of
+    `project(NodestoneSDK ...)` in the top-level CMakeLists.txt. This file does
+    not carry a number of its own.
+
+    CMake passes the version down when it drives `dotnet build`:
+
+        dotnet build ... -p:NodestoneSdkVersion=0.2.0
+
+    `<Version>` takes that value and the two assembly attributes are derived
+    from it, a three-part version becoming a four-part one by appending `.0`.
+
+    A plain `dotnet build` in this directory (no CMake) leaves
+    NodestoneSdkVersion unset; the build then warns instead of inventing a
+    version, because a managed assembly stamped with a made-up number is
+    exactly the drift this arrangement exists to prevent.
+  -->
+  <PropertyGroup>
+    <Version Condition="'$(NodestoneSdkVersion)' != ''">$(NodestoneSdkVersion)</Version>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Version)' != ''">
+    <AssemblyVersion>$(Version).0</AssemblyVersion>
+    <FileVersion>$(Version).0</FileVersion>
+  </PropertyGroup>
+
+  <Target Name="NodestoneVersionCheck" BeforeTargets="BeforeBuild">
+    <Warning Condition="'$(NodestoneSdkVersion)' == ''"
+             Text="NodestoneSdkVersion is not set, so this assembly gets no SDK version. The version comes from `project(NodestoneSDK VERSION ...)` in the top-level CMakeLists.txt; build through CMake (`cmake --build &lt;build&gt; --target nodestone_dotnet`) or pass -p:NodestoneSdkVersion=&lt;version&gt;." />
+  </Target>
+
+</Project>

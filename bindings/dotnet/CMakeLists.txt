@@ -64,8 +64,9 @@ endif()
 add_custom_target(nodestone_dotnet
     COMMAND "${DOTNET_EXECUTABLE}" build "${NODESTONE_DOTNET_PROJECT}"
             --configuration "${NODESTONE_DOTNET_CONFIGURATION}"
+            "-p:NodestoneSdkVersion=${PROJECT_VERSION}"
     WORKING_DIRECTORY "${NODESTONE_DOTNET_SOURCE_DIR}"
-    COMMENT "Building the Nodestone .NET binding (${NODESTONE_DOTNET_CONFIGURATION})"
+    COMMENT "Building the Nodestone .NET binding (${NODESTONE_DOTNET_CONFIGURATION}, SDK ${PROJECT_VERSION})"
     VERBATIM
     USES_TERMINAL)
 
@@ -77,6 +78,7 @@ if(EXISTS "${NODESTONE_DOTNET_SMOKE_PROJECT}")
     add_custom_target(nodestone_dotnet_smoke
         COMMAND "${DOTNET_EXECUTABLE}" build "${NODESTONE_DOTNET_SMOKE_PROJECT}"
                 --configuration "${NODESTONE_DOTNET_CONFIGURATION}"
+                "-p:NodestoneSdkVersion=${PROJECT_VERSION}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         COMMENT "Building the Nodestone .NET binding smoke test"
         VERBATIM

@@ -30,7 +30,9 @@ namespace Nodestone
     /// </remarks>
     public static class NodestoneSdk
     {
-        /// <summary>The SDK version, e.g. <c>0.1.0</c>.</summary>
+        /// <summary>The SDK version the native library was built as, in
+        /// <c>major.minor.patch</c> form (e.g. <c>1.2.3</c>). It comes from the CMake
+        /// <c>project(... VERSION ...)</c> of the build that produced the DLL.</summary>
         public static string SdkVersion { get; } = ReadStatic(NativeMethods.nodestone_sdk_version);
 
         /// <summary>The Compass protocol (NCP) revision this SDK implements, e.g. <c>v0.10</c>.</summary>
