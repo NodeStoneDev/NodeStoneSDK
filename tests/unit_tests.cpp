@@ -20,6 +20,7 @@
 #include "nodestone/c_api.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -606,12 +607,24 @@ NSTEST_CASE(util, trimming_handles_the_whitespace_a_json_parser_leaves)
 // layout puts it. Without these the search order can only be checked by
 // shipping a broken package and waiting for a bug report.
 
+/**
+ * The exact form ca_bundle_in_directories() reports a hit in.
+ *
+ * Not to_posix_path(): that helper also strips the leading separator, because
+ * its job is producing the relative, URL-shaped paths an NSFID is built from.
+ * A bundle path is absolute and keeps its root, so "/tmp/x" must stay "/tmp/x".
+ */
+std::string as_reported(std::string const& path)
+{
+    return std::filesystem::path(path).generic_u8string();
+}
+
 NSTEST_CASE(ca_bundle, finds_a_bundle_published_next_to_the_library)
 {
     nstest::TempDir temp("ca-bundle-beside");
     write_file_atomic(join_path(temp.path(), "ca-bundle.crt"), "-----BEGIN CERTIFICATE-----\n");
     NSTEST_CHECK_EQ(ca_bundle_in_directories({temp.path()}),
-                    to_posix_path(join_path(temp.path(), "ca-bundle.crt")));
+                    as_reported(join_path(temp.path(), "ca-bundle.crt")));
 }
 
 NSTEST_CASE(ca_bundle, accepts_every_published_file_name)
@@ -622,7 +635,7 @@ NSTEST_CASE(ca_bundle, accepts_every_published_file_name)
         make_directories(parent_path(target));
         write_file_atomic(target, "-----BEGIN CERTIFICATE-----\n");
         std::string const found = ca_bundle_in_directories({temp.path()});
-        NSTEST_CHECK_EQ(found, to_posix_path(target));
+        NSTEST_CHECK_EQ(found, as_reported(target));
         NSTEST_CHECK(!found.empty());
     }
 }
@@ -644,13 +657,13 @@ NSTEST_CASE(ca_bundle, searches_directories_in_the_given_order)
     write_file_atomic(join_path(second.path(), "ca-bundle.crt"), "b\n");
     // The search stops at the first hit, so the caller controls precedence.
     NSTEST_CHECK_EQ(ca_bundle_in_directories({first.path(), second.path()}),
-                    to_posix_path(join_path(first.path(), "ca-bundle.crt")));
+                    as_reported(join_path(first.path(), "ca-bundle.crt")));
     NSTEST_CHECK_EQ(ca_bundle_in_directories({second.path(), first.path()}),
-                    to_posix_path(join_path(second.path(), "ca-bundle.crt")));
+                    as_reported(join_path(second.path(), "ca-bundle.crt")));
     // A directory that exists but holds nothing is skipped, not fatal.
     nstest::TempDir empty("ca-bundle-order-empty");
     NSTEST_CHECK_EQ(ca_bundle_in_directories({empty.path(), second.path()}),
-                    to_posix_path(join_path(second.path(), "ca-bundle.crt")));
+                    as_reported(join_path(second.path(), "ca-bundle.crt")));
 }
 
 NSTEST_CASE(ca_bundle, required_only_when_a_source_speaks_https)
