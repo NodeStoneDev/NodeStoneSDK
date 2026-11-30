@@ -73,10 +73,17 @@ PATH="/c/build/lt-ns-assert:/c/msys64/mingw64/bin:$PATH" /c/build/lt-ns-assert/t
 ```bash
 cd <checkout>/NodeStoneSDK
 # 1) 确认 main 上的 ci.yml 已经绿了
-# 2) 打带注释的签名 tag，版本号自增
+# 2) 把 CMakeLists.txt 里的 project(NodestoneSDK VERSION ...) 改成本次要发的版本号
+#    这是 SDK 版本唯一的写入点，tag 名只是它的镜像，两者必须一致
+# 3) 打带注释的签名 tag，版本号自增
 git tag -s native-v0.1.4 -m "native bundle v0.1.4: <一句话说明>"
 git push origin native-v0.1.4
 ```
+
+> 第 2 步不能忘。tag 只决定文件名和 `native.json` 里的 `sdk_version`，
+> 编译进 `.dll` / `.so` 的 `NODESTONE_SDK_VERSION_STRING` 完全来自
+> `project(... VERSION ...)`。漏改这一步，包会自称旧版本——这正是 0.1.0
+> 那次事故的成因。
 
 tag 触发 `native-release.yml`：两个平台 job 并发编译打包，`gh release view || gh release create`，再 `gh release upload --clobber` 各自上传，因此并发安全。资产：
 
@@ -125,16 +132,51 @@ tag 的说明里写上配套的 `native-v*`，这是发布记录里唯一能把�
 
 ## 3. 版本号写在哪
 
+### 3.1 SDK 自身：`CMakeLists.txt` 一处
+
+SDK 版本只有一个写入点：
+
+```cmake
+project(NodestoneSDK
+    VERSION 0.2.0          # <-- 唯一的真源
+    ...)
+```
+
+改这一个数字，其余全部自动跟随，**不要再手改任何别的地方**：
+
+| 位置 | 怎么来的 |
+| --- | --- |
+| `build/include/nodestone/nodestone_version.h` | `configure_file(cmake/nodestone_version.h.in)` 从 `PROJECT_VERSION*` 生成 |
+| `nodestone_sdk_version()`（C ABI） | 返回上面生成的 `NODESTONE_SDK_VERSION_STRING` |
+| 默认 User-Agent `NodestoneSDK/x.y.z` | `client.h` / `http.cpp` 用 `"NodestoneSDK/" NODESTONE_SDK_VERSION_STRING` 编译期拼接 |
+| 日志与 `Client::diagnostics()` | 同一个宏 |
+| `nodestone.dll` / `libnodestone.so.x.y.z`、SONAME `libnodestone.so.<major>` | 目标属性 `VERSION` / `SOVERSION` |
+| `NodestoneSDKConfigVersion.cmake` | `write_basic_package_version_file(... VERSION ${PROJECT_VERSION})` |
+| .NET 程序集的 `Version` / `AssemblyVersion` / `FileVersion` | CMake 以 `-p:NodestoneSdkVersion=${PROJECT_VERSION}` 传给 `dotnet build`，由 `bindings/dotnet/Directory.Build.props` 派生出 `x.y.z.0` |
+
+`include/nodestone/export.h` 里已经没有版本号：它 `#include "nodestone_version.h"`，
+生成的头与它一起安装，所以 `cmake --install` 出来的头文件树是自洽的
+（`include/nodestone/` 下共 5 个文件）。
+
+`native.json` 里的 `sdk_version` 仍然取自 tag 名而不是 `project VERSION`：
+两者一致要靠发版时把 tag 写对。发完 tag 后可以用一条命令核对：
+
+```bash
+grep -n 'VERSION [0-9]' CMakeLists.txt    # 与 release tag 的 native-v<x.y.z> 对齐
+```
+
+### 3.2 客户端层
+
 | 位置 | 值 | 谁来改 |
 | --- | --- | --- |
-| `.github/native-tag`（客户端仓库） | `native-v0.1.3` | 切原生包时手改，**唯一来源** |
-| `Cargo.toml` 的 `[workspace.package] version`（客户端） | `0.1.2` | 发版时手改 |
-| `CMakeLists.txt` 的 `project(NodestoneSDK VERSION ...)`（SDK） | `0.1.0` | 长期未动 |
-| `include/nodestone/export.h` 的 `NODESTONE_SDK_VERSION_STRING` | `"0.1.0"` | 与上面同步改 |
+| `.github/native-tag`（客户端仓库） | `native-v0.1.4` | 切原生包时手改，客户端侧**唯一来源** |
+| `Cargo.toml` 的 `[workspace.package] version` | `0.1.2` | 发版时手改 |
 | `native.json` 的 `sdk_version` | 取自 tag 名 | 自动 |
-| `NATIVE_TAG` 环境变量 | —— | 已删除，不要加回来 |
 
-这几个数字之间**没有**自动化的一致性检查。`nodestone --version` 打印的 `nodestone-cli` 来自 `CARGO_PKG_VERSION`，`sdk` 来自原生包里的 `NODESTONE_SDK_VERSION_STRING`，两者不同步时不会报错，只会显示不一致——发版前顺手跑一次 `nodestone version` 核对。
+`nodestone --version` 打印的 `nodestone-cli` 来自 `CARGO_PKG_VERSION`，而 `sdk`
+来自原生包里的 `NODESTONE_SDK_VERSION_STRING`（现在由 `project(... VERSION ...)`
+决定）。两者是两套独立版本号，不同步时不会报错——发版前顺手跑一次
+`nodestone version` 核对即可。
 
 ## 4. 发版后核对
 

@@ -59,7 +59,7 @@ if (!client) {
 nodestone_client_destroy(client);   // 同时调用 shutdown()；NULL 是空操作
 ```
 
-`nodestone_options_init()` 填充与 C++ `ClientOptions` 相同的默认值（60 秒清单 TTL、10 秒连接 / 60 秒请求超时、32 MiB 清单和种子上限、4 个源、端口 6881–6891、DHT 开启、LSD 关闭、快速失败开启、`NodestoneSDK/0.1.0` 用户代理）。只覆盖你关心的字段；整数中 `0` 表示“默认”，字符串中 `NULL` 表示“默认”，`-1` 显式禁用三态布尔值。
+`nodestone_options_init()` 填充与 C++ `ClientOptions` 相同的默认值（60 秒清单 TTL、10 秒连接 / 60 秒请求超时、32 MiB 清单和种子上限、4 个源、端口 6881–6891、DHT 开启、LSD 关闭、快速失败开启、`NodestoneSDK/<SDK 版本>` 用户代理（`<SDK 版本>` 即 `project(... VERSION ...)` 的值））。只覆盖你关心的字段；整数中 `0` 表示“默认”，字符串中 `NULL` 表示“默认”，`-1` 显式禁用三态布尔值。
 
 ## 清单
 
@@ -187,7 +187,7 @@ nodestone_string_free(hash);
 
 | 调用 | 返回 |
 | --- | --- |
-| `nodestone_sdk_version()` | `"0.1.0"`（静态） |
+| `nodestone_sdk_version()` | 构建时的 SDK 版本，形如 `"1.2.3"`（静态；由 CMake `project(... VERSION ...)` 决定） |
 | `nodestone_ncp_version()` | `"v0.10"`（静态） |
 | `nodestone_libtorrent_version()` | 例如 `"2.1.3.0"`（静态） |
 | `nodestone_nsfid_for_url(url, &out, &err)` | `url:<Base64(normalize_url(url))>`（拥有） |

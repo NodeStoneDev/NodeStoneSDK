@@ -505,7 +505,8 @@ NS_C_API int nodestone_client_diagnostics(NodestoneClient* client, char** out_te
 /* Utilities                                                                  */
 /* ------------------------------------------------------------------------- */
 
-/** The SDK version, e.g. "0.1.0". Static storage. */
+/** The SDK version this library was built as, "major.minor.patch" (e.g.
+ *  "1.2.3"). It is set by the CMake project VERSION. Static storage. */
 NS_C_API const char* nodestone_sdk_version(void);
 
 /** The NCP revision this SDK implements, e.g. "v0.10". Static storage. */

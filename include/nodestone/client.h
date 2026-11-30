@@ -163,8 +163,13 @@ struct NS_API ClientOptions {
      */
     bool fail_fast = true;
 
-    /** User agent for manifest and .torrent fetches. */
-    std::string user_agent = "NodestoneSDK/0.1.0";
+    /**
+     * User agent for manifest and .torrent fetches.
+     *
+     * Built from NODESTONE_SDK_VERSION_STRING by the preprocessor, so the
+     * default tracks the SDK version and stays a compile-time constant.
+     */
+    std::string user_agent = "NodestoneSDK/" NODESTONE_SDK_VERSION_STRING;
 
     /** Overrides the SDK version string reported in diagnostics. */
     std::string client_id;
