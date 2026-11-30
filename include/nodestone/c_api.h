@@ -145,6 +145,12 @@ typedef struct NodestoneOptions {
     /* -1 = default. 0 = disabled, 1 = enabled. */
     int enable_dht;
     int enable_lsd;
+    /*
+     * Max concurrent HTTP web-seed connections per torrent. 0 = default (32).
+     * Nodestone torrents are pure-HTTP and expose many URL seeds; raising this
+     * is the main lever on download throughput.
+     */
+    int max_web_seed_connections;
     /* -1 = default (enabled). */
     int fail_fast;
     /* NULL = default ("NodestoneSDK/<version>"). */

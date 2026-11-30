@@ -45,6 +45,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <mutex>
+#include <set>
 #include <system_error>
 #include <thread>
 
@@ -157,6 +158,14 @@ struct TorrentEngine::Impl {
     /** Every torrent this engine added, by lower-case hex v2 info-hash. */
     std::map<std::string, lt::torrent_handle> torrents;
 
+    /**
+     * Torrents whose `total_wanted` has been observed to reflect the current
+     * `downloadFiles()` batch. A reprioritise leaves the status counters
+     * pointing at the previous batch for a few ticks, so the byte-level
+     * completion fallback must not trust them until they have caught up.
+     */
+    std::set<std::string> saw_fresh_total;
+
     lt::torrent_handle const* find(std::string const& torrenthash) const
     {
         auto const i = torrents.find(torrenthash);
@@ -211,6 +220,20 @@ void TorrentEngine::start(ClientOptions const& options, std::string const& state
     pack.set_bool(lt::settings_pack::allow_multiple_connections_per_ip, true);
     pack.set_int(lt::settings_pack::connections_limit, 200);
     pack.set_int(lt::settings_pack::active_limit, 40);
+    // A Nodestone torrent maps each file to one or more HTTP web seeds (origin
+    // host plus any ns-mirrors), so a single version can carry dozens of
+    // independently connectable URL seeds. libtorrent's default cap of 3
+    // concurrent web-seed connections serialises that parallelism into a
+    // handful of TCP streams and leaves most of the available bandwidth idle.
+    // Raising the cap lets the engine drive many range requests in parallel,
+    // which is what actually saturates a pure-HTTP source. Measured on the
+    // 251 MB / 184-file Minecraft 1.21 set (interleaved A/B, 3 rounds, all
+    // 184/184 files, 0 failures): stock cap 3 -> ~31 MiB/s, cap 32 -> ~50 MiB/s
+    // (~1.6x). 0 means "use the SDK default".
+    pack.set_int(lt::settings_pack::max_web_seed_connections,
+                 options.max_web_seed_connections > 0
+                     ? options.max_web_seed_connections
+                     : 32);
 
     lt::session_params params(std::move(pack));
     // Pick up where a previous run left off (DHT nodes, and the listen port).
@@ -470,6 +493,9 @@ void TorrentEngine::prioritize(std::string const& torrenthash,
         }
     }
     handle->prioritize_files(priorities);
+    // A new batch invalidates the previous batch's byte counters; make the
+    // completion logic wait until `total_wanted` reflects this set.
+    m_impl->saw_fresh_total.erase(torrenthash);
 }
 
 std::string TorrentEngine::fetch_torrent_from_magnet(std::string const& magnet,
@@ -568,7 +594,7 @@ std::string TorrentEngine::libtorrent_version()
 }
 
 void TorrentEngine::wait_for(std::string const& torrenthash,
-                             std::vector<int> const& wanted_files,
+                             std::vector<WantedFile> const& wanted,
                              ProgressCallback const& on_progress,
                              CancellationToken const& cancel,
                              std::string const& current_nsfid,
@@ -625,26 +651,92 @@ void TorrentEngine::wait_for(std::string const& torrenthash,
         // Done when every requested file is complete on disk. Byte counters are
         // not enough: a torrent shared between batches still has other files
         // marked, and `total_wanted_done` can lag a piece behind.
+        //
+        // Use the default (byte-granularity) `file_progress`, NOT the
+        // `piece_granularity` variant. piece_granularity rounds each file's
+        // progress down to whole pieces that ended inside the file, so a small
+        // file that shares its pieces with a neighbour — the last file of a
+        // batch, any file smaller than a piece — reports 0 forever even once
+        // the bytes are on disk. Byte granularity maps have-pieces back to
+        // bytes, cannot regress (it only counts hashed pieces), and is exact
+        // per file.
+        //
+        // The per-file check alone still misses one case: a file whose last
+        // piece is shared with the implicit v2 padding at the end of the
+        // torrent never sees that piece marked `have`, so its progress caps one
+        // piece short forever. The torrent-wide byte counters cover that — but
+        // only once `prioritize()` has propagated the new wanted set. Right
+        // after a reprioritise, `total_wanted`/`total_wanted_done` still
+        // describe the PREVIOUS batch (e.g. `done=30 total=30` while the new
+        // files sit at 0). So the byte fallback is gated on having observed
+        // `total_wanted` grow to the size this call actually asked for.
+        auto const ti_now = handle.torrent_file();
         bool complete = false;
-        if (!wanted_files.empty())
+        if (!wanted.empty())
         {
             std::vector<std::int64_t> file_progress;
-            handle.file_progress(file_progress, lt::torrent_handle::piece_granularity);
-            auto const ti = handle.torrent_file();
-            if (ti && !file_progress.empty())
+            handle.file_progress(file_progress);
+            if (ti_now && !file_progress.empty())
             {
                 complete = true;
-                for (int const index : wanted_files)
+                for (WantedFile const& file : wanted)
                 {
+                    int const index = file.file_index;
                     if (index < 0) continue;
                     lt::file_index_t const i(index);
                     std::size_t const slot = std::size_t(index);
                     if (slot >= file_progress.size() ||
-                        file_progress[slot] < ti->layout().file_size(i))
+                        file_progress[slot] < ti_now->layout().file_size(i))
                     {
                         complete = false;
                         break;
                     }
+                }
+            }
+            if (!complete && ti_now && expected_total > 0)
+            {
+                // Catch up to this batch's wanted bytes before trusting totals.
+                std::int64_t const pl = ti_now->piece_length();
+                if (st.total_wanted >= expected_total &&
+                    st.total_wanted < expected_total + pl)
+                {
+                    m_impl->saw_fresh_total.insert(torrenthash);
+                }
+                if (m_impl->saw_fresh_total.count(torrenthash) != 0 &&
+                    (st.state == lt::torrent_status::finished ||
+                     st.state == lt::torrent_status::seeding ||
+                     done >= expected_total))
+                {
+                    complete = true;
+                }
+                // Last resort, ground truth on disk. The final file of a v2
+                // torrent can share the torrent's last piece with implicit
+                // padding that libtorrent never hashes: every byte is written
+                // correctly, yet the per-file progress stops one piece short
+                // and the state never leaves `downloading`. When at most one
+                // piece is outstanding by libtorrent's own count, confirm the
+                // wanted files are actually on disk at their full size — the
+                // exact property the caller checks next.
+                if (!complete && (expected_total - done) <= pl)
+                {
+                    bool all_on_disk = true;
+                    for (WantedFile const& file : wanted)
+                    {
+                        int const index = file.file_index;
+                        if (index < 0) continue;
+                        lt::file_index_t const i(index);
+                        std::int64_t const want = ti_now->layout().file_size(i);
+                        std::string const path =
+                            file.target_path.empty()
+                                ? join_path(st.save_path, ti_now->layout().file_path(i))
+                                : file.target_path;
+                        if (!path_exists(path) || file_size(path) < want)
+                        {
+                            all_on_disk = false;
+                            break;
+                        }
+                    }
+                    if (all_on_disk) complete = true;
                 }
             }
         }

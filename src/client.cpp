@@ -912,13 +912,9 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
                 d.engine->prioritize(hash, wanted);
             }
 
-            std::vector<int> wanted_indexes;
-            wanted_indexes.reserve(wanted.size());
-            for (WantedFile const& file : wanted) wanted_indexes.push_back(file.file_index);
-
             d.engine->wait_for(
                 hash,
-                wanted_indexes,
+                wanted,
                 [&](Progress const& inner) {
                     Progress progress;
                     progress.files_done = files_done;

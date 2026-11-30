@@ -440,7 +440,7 @@ public:
      * which case Error(Cancelled) is thrown. Throws Error(DownloadFailed) or
      * Error(TorrentInvalid) if the torrent cannot make progress.
      */
-    void wait_for(std::string const& torrenthash, std::vector<int> const& wanted_files,
+    void wait_for(std::string const& torrenthash, std::vector<WantedFile> const& wanted,
                   ProgressCallback const& on_progress,
                   CancellationToken const& cancel, std::string const& current_nsfid,
                   std::int64_t expected_total);

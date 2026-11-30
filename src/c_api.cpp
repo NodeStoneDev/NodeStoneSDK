@@ -185,6 +185,7 @@ extern "C" NS_C_API void nodestone_options_init(NodestoneOptions* options)
     options->extra_tracker_count = 0;
     options->enable_dht = defaults.enable_dht ? 1 : 0;
     options->enable_lsd = defaults.enable_lsd ? 1 : 0;
+    options->max_web_seed_connections = defaults.max_web_seed_connections;
     options->fail_fast = defaults.fail_fast ? 1 : 0;
     options->user_agent = nullptr; /* derive from SDK version */
     options->client_id = nullptr;
@@ -217,6 +218,8 @@ ClientOptions to_client_options(NodestoneOptions const* in)
     if (in->listen_port_end > 0) out.listen_port_end = in->listen_port_end;
     if (in->enable_dht >= 0) out.enable_dht = in->enable_dht != 0;
     if (in->enable_lsd >= 0) out.enable_lsd = in->enable_lsd != 0;
+    if (in->max_web_seed_connections > 0)
+        out.max_web_seed_connections = in->max_web_seed_connections;
     if (in->fail_fast >= 0) out.fail_fast = in->fail_fast != 0;
     if (in->user_agent != nullptr) out.user_agent = in->user_agent;
     if (in->client_id != nullptr) out.client_id = in->client_id;

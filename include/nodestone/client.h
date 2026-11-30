@@ -124,6 +124,20 @@ struct NS_API ClientOptions {
     bool enable_lsd = false;
 
     /**
+     * Maximum number of concurrent HTTP web-seed connections per torrent.
+     *
+     * Nodestone torrents are downloaded over pure-HTTP web seeds: every file
+     * is mapped to one or more URL seeds (its origin host plus any ns-mirrors
+     * configured for that host), so a single version can expose dozens of
+     * independently connectable seeds. libtorrent's stock default of 3 caps
+     * the engine to three TCP streams, which leaves most of a fast HTTP source
+     * idle. Raising this drives many parallel range requests and is the single
+     * biggest lever on pure-HTTP download throughput; 0 selects the SDK
+     * default (32).
+     */
+    int max_web_seed_connections = 32;
+
+    /**
      * When true, a failed file download fails the whole `downloadFiles()`
      * call. When false, per-file failures are collected in `BatchResult`.
      */
