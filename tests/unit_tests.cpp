@@ -722,6 +722,30 @@ NSTEST_CASE(ca_bundle, the_c_abi_and_cpp_error_codes_stay_in_step)
 }
 
 // ---------------------------------------------------------------------------
+// Version
+// ---------------------------------------------------------------------------
+
+NSTEST_CASE(version, the_component_macros_agree_with_the_version_string)
+{
+    // All four macros come from one generated header, which CMake fills in from
+    // `project(NodestoneSDK VERSION ...)`. They can only disagree if someone
+    // hand-edits the generated file or reintroduces a literal somewhere.
+    std::string const expected = std::to_string(NODESTONE_SDK_VERSION_MAJOR) + "."
+                               + std::to_string(NODESTONE_SDK_VERSION_MINOR) + "."
+                               + std::to_string(NODESTONE_SDK_VERSION_PATCH);
+    NSTEST_CHECK_EQ(std::string(NODESTONE_SDK_VERSION_STRING), expected);
+}
+
+NSTEST_CASE(version, the_default_user_agent_carries_the_sdk_version)
+{
+    // The UA is how a Nodestone source attributes traffic to an SDK release, so
+    // a default that drifts from the macros silently corrupts those statistics.
+    ClientOptions const options;
+    NSTEST_CHECK_EQ(options.user_agent,
+                    std::string("NodestoneSDK/" NODESTONE_SDK_VERSION_STRING));
+}
+
+// ---------------------------------------------------------------------------
 // entry point
 // ---------------------------------------------------------------------------
 

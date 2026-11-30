@@ -30,9 +30,34 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(NodestoneSDK
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Nodestone Compass Protocol (NCP) client SDK for Minecraft launchers"
     LANGUAGES CXX)
+
+# ---------------------------------------------------------------------------
+# SDK version — single source of truth
+# ---------------------------------------------------------------------------
+#
+# The VERSION above is the only place the SDK version is written down. Every
+# other occurrence is derived from it:
+#
+#   nodestone_version.h        generated right below, installed with the headers
+#   export.h                   includes the generated header
+#   client.h / http.cpp        default User-Agent, from NODESTONE_SDK_VERSION_STRING
+#   src/client.cpp, c_api.cpp  version reporting, from the same macros
+#   library file name, SONAME  VERSION / SOVERSION target properties
+#   NodestoneSDKConfigVersion  write_basic_package_version_file()
+#   .NET assembly version      passed to `dotnet build` from here
+#
+# Do not reintroduce a literal: bump the VERSION above and nothing else.
+message(STATUS "Nodestone SDK version: ${PROJECT_VERSION}")
+
+set(NODESTONE_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/include")
+file(MAKE_DIRECTORY "${NODESTONE_GENERATED_INCLUDE_DIR}/nodestone")
+configure_file(
+    cmake/nodestone_version.h.in
+    "${NODESTONE_GENERATED_INCLUDE_DIR}/nodestone/nodestone_version.h"
+    @ONLY)
 
 option(NODESTONE_BUILD_SHARED "Build the SDK as a shared library" ON)
 option(NODESTONE_BUILD_TESTS "Build the SDK's own test programs" ON)
@@ -240,7 +265,10 @@ set(NODESTONE_PUBLIC_HEADERS
     include/nodestone/export.h
     include/nodestone/types.h
     include/nodestone/client.h
-    include/nodestone/c_api.h)
+    include/nodestone/c_api.h
+    # Generated, not in the source tree: export.h includes it, so it is part of
+    # the installed public header set and must be listed here.
+    "${NODESTONE_GENERATED_INCLUDE_DIR}/nodestone/nodestone_version.h")
 
 if(NODESTONE_BUILD_SHARED)
     add_library(nodestone SHARED ${NODESTONE_SOURCES})
@@ -262,6 +290,7 @@ set_target_properties(nodestone PROPERTIES EXPORT_NAME SDK)
 target_include_directories(nodestone
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${NODESTONE_GENERATED_INCLUDE_DIR}>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src

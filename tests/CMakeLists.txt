@@ -38,6 +38,7 @@ add_library(nodestone_test_core STATIC ${NODESTONE_TEST_CORE_SOURCES})
 
 target_include_directories(nodestone_test_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${NODESTONE_GENERATED_INCLUDE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../src
     ${CMAKE_CURRENT_SOURCE_DIR}/../third_party
     ${NODESTONE_LIBTORRENT_INCLUDE_DIR}

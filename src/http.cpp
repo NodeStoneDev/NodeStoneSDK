@@ -348,7 +348,7 @@ void require_ca_bundle(std::vector<std::string> const& source_urls)
 
 struct HttpClient::Impl {
     CURL* handle = nullptr;
-    std::string user_agent = "NodestoneSDK/0.1.0";
+    std::string user_agent = "NodestoneSDK/" NODESTONE_SDK_VERSION_STRING;
     int connect_timeout = 10;
     int total_timeout = 60;
     std::int64_t max_body_bytes = 32 * 1024 * 1024;
