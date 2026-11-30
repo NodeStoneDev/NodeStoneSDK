@@ -254,6 +254,10 @@ if (web == nullptr) return;
 
 if (web->have_files.empty())
 {
+    // a web seed we're adding now only has the files we're
+    // explicitly marking. Starting from "none" means the seed is
+    // not considered interesting until at least one file is
+    // marked, so we must mark this one before returning.
     web->have_files.resize(fs.num_files(), false);
 }
 if (!web->have_files.get_bit(file))
@@ -263,6 +267,11 @@ if (!web->have_files.get_bit(file))
 }
 web->ns_paths[file] = rel_path;
 ```
+
+那段注释恰好暴露了问题：它假设这个种子是**"we're adding now"**（本次新建的），
+但代码从来没有验证过这一点——`add_web_seed()` 命中既有条目时同样返回一个非空
+指针，于是这个"新建"假设就落到了一个"早就存在、而且可能服务全部文件"的种子
+上面。
 
 **触发条件。** `add_web_seed()` 按**完整 URL 相等**去重
 （`include/libtorrent/web_seed_entry.hpp:48`，`bool operator==(...) const { return url == e.url; }`），
@@ -278,7 +287,7 @@ Web 种子，其 URL 与注入器要算出来的那个**逐字节相同**（例�
 "卡在 3/184"，而**没有任何能定位到这里的信号**：
 
 * 没有 alert，没有 stderr 输出，`have_files` 的变化不发生任何事件。
-* 唯一相关的日志是 `src/torrent.cpp:10736-10741` 里那条
+* 唯一相关的日志是 `src/torrent.cpp:10736-10742` 里那条
   `debug_log("added Nodestone web seeds: %d file mappings (%d hosts)", num_added, int(m_web_seeds.size()))`。
   它数的是**文件映射数**，不是种子数；而且降级恰恰会让 `num_added` 正常地加一
   （因为这次确实点亮了一个位）。所以这条日志在缺陷触发时打印的内容与正常情况

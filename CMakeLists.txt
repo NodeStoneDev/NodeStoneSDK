@@ -13,6 +13,7 @@
 #                settings_pack::ns_source_filter, none of which exist in a
 #                stock libtorrent. A stock build does not compile, which is
 #                what the probe below enforces.
+<<<<<<< HEAD
 #   Boost        HTTP, over Boost.Beast, plus the Boost.Asio types libtorrent's
 #                public headers already expose. Beast is header-only, so this
 #                adds no shared library of its own to the release bundle —
@@ -20,6 +21,10 @@
 #   OpenSSL      SHA-256 and Ed25519 + BLAKE2b, used for manifest signature
 #                verification and for content addressing, and the TLS stack
 #                under Beast.
+=======
+#   OpenSSL      SHA-256 and Ed25519 + BLAKE2b, used for manifest signature
+#                verification and for content addressing.
+>>>>>>> feat/single-truth
 #   HTTP client  the manifest, .torrent files and mirror probing go through the
 #                implementation in src/http.cpp. Which library backs it is that
 #                file's business and is deliberately not fixed here.
