@@ -37,7 +37,8 @@ fork 里的上游继承工作流（`linux.yml` / `windows.yml` / `macos.yml` / `
 
 ```bash
 cd <checkout>/libtorrent-ns           # remote: NodeStoneDev/libtorrent-ns
-# 在 NS 分支上直接提交，不要另开分支：SDK 与 CI 都只认 NS 的 tip
+# 在 NS 分支上直接提交，不要另开分支：锁文件指向的提交必须长期可解析
+# （不要求是 tip——但提交一旦被 force-push 掉，所有引用它的 tag 就再也复现不了）
 git commit -S -m "feat(ns): ..."
 git push origin NS
 ```
