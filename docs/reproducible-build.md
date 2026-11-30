@@ -418,7 +418,7 @@ uv tool run --python 3.12 jsonschema -i sbom.cdx.json <CycloneDX 1.5 schema>
 
 ### 5.1 Linux 的系统库版本没有锁定
 
-Linux job 用 `apt-get install` 装 `libssl-dev libcurl4-openssl-dev libsqlite3-dev libboost-dev`，**没有 pin 版本，也没有用容器镜像**。`ubuntu-22.04` runner 的 apt 源随时间更新，同一 commit 隔几个月重编，链接到的 OpenSSL/curl 版本可能已经变了。
+Linux job 用 `apt-get install` 装 `libssl-dev libboost-dev libsqlite3-dev`（Beast 之后不再需要 `libcurl4-openssl-dev`），**没有 pin 版本，也没有用容器镜像**。`ubuntu-22.04` runner 的 apt 源随时间更新，同一 commit 隔几个月重编，链接到的 OpenSSL 版本可能已经变了。
 
 结果：Linux 包在**同一镜像的同一时期**可复现，跨时间不可复现。
 
@@ -430,7 +430,7 @@ Linux job 用 `apt-get install` 装 `libssl-dev libcurl4-openssl-dev libsqlite3-
 
 ### 5.3 Windows 上的符号链接无法验证
 
-Linux bundle 的 `.so` 闭包依赖 SONAME 符号链接（`libcurl.so.4` → `libcurl.so.4.7.0`）。`pack.py` 的 `SYMTYPE` 分支**只能在 Linux 上验证**：Windows 上创建符号链接需要特权，实测 `ln -s` 报 `Operation not permitted`。
+Linux bundle 的 `.so` 闭包依赖 SONAME 符号链接（`libstdc++.so.6` → `libstdc++.so.6.0.30`）。`pack.py` 的 `SYMTYPE` 分支**只能在 Linux 上验证**：Windows 上创建符号链接需要特权，实测 `ln -s` 报 `Operation not permitted`。
 
 这意味着 Windows 本地跑 `verify-reproducible.sh --format tar.gz` 的结果不能当作 Linux CI 的结果。tar.gz 的确定性在 Linux 上实测过（见 3.5），但那条路径的本地可验证性缺失。
 
