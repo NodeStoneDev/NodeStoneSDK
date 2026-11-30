@@ -44,6 +44,12 @@ git push origin NS
 
 push 之后 `Nodestone` 工作流会自动起一次双平台构建 + 测试。要加自己的回归断言，直接改 `test/test_nodestone.cpp`：`test/CMakeLists.txt` 用 `file(GLOB test_*.cpp)` 收目标，新增文件不需要改 CMake。
 
+> 该工作流用 `-Ddeprecated-functions=OFF` 配置，即 `TORRENT_ABI_VERSION=100`，
+> 而 SDK 固定用 ABI 2。fork 的测试在 ABI 2 下**编译不过**
+> （`test/test_nodestone.cpp:263` 的 `p.ti = ti;`）。所以「CI 全绿」只意味着
+> 「在 ABI 100 下全绿」，别把它当成 SDK 语境下的保证。细节与复现见
+> [`libtorrent-patch.md`](libtorrent-patch.md) 的「已知限制 / 2」。
+
 本地最小复现（Windows / MSYS2）：
 
 ```bash
@@ -62,7 +68,7 @@ PATH="/c/build/lt-ns-assert:/c/msys64/mingw64/bin:$PATH" /c/build/lt-ns-assert/t
 
 三个坑：`ninja` 只在 `ucrt64/bin`（要显式给 `CMAKE_MAKE_PROGRAM`）；不指定 `CMAKE_PREFIX_PATH`/`OPENSSL_ROOT_DIR` 会找不到 OpenSSL；不加 PATH 直接跑 exe 会以 `-1073741515`（STATUS_DLL_NOT_FOUND）退出。
 
-`cmake/patches/libtorrent-nodestone-webseed.patch`（在 SDK 仓库里）是**同一套改动的参考副本**，自动化从不 apply 它。改了 fork 的接口（`ns_schemes()` / `ns_mirrors()` / `ns_file_paths()` / `has_ns_metadata()`）就要顺手同步这份 patch 与 `docs/libtorrent-patch.md` 的变基触点说明，否则下次有新人照着文档打补丁会对不上。
+fork 是 libtorrent 的唯一构建输入，SDK 仓库里没有补丁副本，自动化也从不 `git apply` 任何东西。所以改完 fork 只需要做两件事：把 `cmake/libtorrent-ns.lock` 里的提交号更新成刚 push 的那个，并对照 `docs/libtorrent-patch.md` 的变基触点清单确认那 8 个文件没有漂移。没有「顺手同步 patch」这种义务——那个副本已经删掉了，正是因为它永远同步不完。
 
 ### 2.2 SDK 层
 
