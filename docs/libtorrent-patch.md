@@ -226,6 +226,12 @@ store 的处理方式相反，这正是「已知限制 / 3」要讲的问题。
 用户只会看到"某些文件很慢"、"fork 的测试是绿的"或者"证书验证失败"，而
 这三句话都不足以定位。
 
+前三条的修复都已经写好，放在 `cmake/fork-pending/`（各自独立、带退出条件、
+不在构建链上），并且一起 apply 到锁文件 pin 的提交后以
+`-Ddeprecated-functions=ON`（即 SDK 实际使用的 `TORRENT_ABI_VERSION=2`）重编
+`test_nodestone` 验证过：**21 passed / 0 failed，连续三次**。所以下面每一条的
+"现状"描述的是**fork NS 分支**，不是这个仓库手里的东西。
+
 ### 1. `have_files` 的语义会静默降级一个「拥有全部文件」的 Web 种子
 
 **问题。** `have_files` 是一个 `typed_bitfield`，而它的**空**状态含义是
@@ -302,20 +308,23 @@ Web 种子，其 URL 与注入器要算出来的那个**逐字节相同**（例�
 网关地址与某个 `ns-mirrors` 前缀写成同一个字符串，本条就会触发——而"同一个
 字符串"恰恰是运营方最容易做出来的形态。
 
-**建议的修法方向**（本次只记录，不改代码）：
+**修复**：`cmake/fork-pending/libtorrent-have-files.patch`（已写好并验证）。
 
-* 最小改动是在 `attach()` 里区分两种"空"：只有当条目是**本次新建**的才
-  `resize(..., false)`，复用既有条目时**不**动它的 `have_files`，改用别的字段
-  （例如一个 `ns_owns_have_files` 标志，或干脆让 `add_web_seed` 支持一个
-  "新建否则返回 nullptr"的变体）表达归属。判据不能用"`have_files` 是否为空"，
-  因为空恰好是"全部"的意思——这正是缺陷的根源。
-* 更彻底的做法是给 `web_seed_t` 一个显式的 `have_all_files` 语义位，或让
-  `have_files` 用 `std::optional`/`boost::optional` 表示"未指定 = 全部"，
-  把"空位图 = 无文件"和"无位图 = 全部文件"分开。这需要改上游代码，适合与
-  上游化一起做。
-* 无论选哪条，都应当补一个回归测试：`url-list` 里放一个与注入 URL 相同的条目，
-  断言注入后该种子的 `have_files` 仍然能覆盖所有文件。注意断言"种子数量为 1"
-  **不够**——降级后数量仍然是 1，那样写的测试即使缺陷存在也会通过。
+取的是最小改动：在 `attach()` 里记录 `m_web_seeds.size()`，据此算出
+`created_here`，于是只有**本次新建**的条目才 `resize(..., false)` 与
+`set_bit()`；复用既有条目时只写 `ns_paths[file] = rel_path`，不动它的
+`have_files`。判据不能用"`have_files` 是否为空"，因为空恰好是"全部"的意思
+——这正是缺陷的根源，所以必须用容器尺寸的变化来判断归属。
+
+回归测试是 `ns_web_seeds_existing_url_seed_not_downgraded`：先
+`p.url_seeds.push_back("https://origin.example/")`，再断言注入后该种子仍然
+覆盖全部文件。注意只断言"种子数量为 1"**不够**——降级后数量仍然是 1，那样
+写的测试即使缺陷存在也会通过。
+
+留作上游化讨论的**更彻底方向**（本次不做）：给 `web_seed_t` 一个显式的
+`have_all_files` 语义位，或让 `have_files` 用 `std::optional` 表示
+"未指定 = 全部"，把"空位图 = 无文件"和"无位图 = 全部文件"分开。这需要改上游
+代码，适合与上游化一起做；`fork-pending` 那份补丁是与之兼容的过渡形态。
 
 ### 2. fork 的回归测试从未在 SDK 实际使用的 ABI 下编译过
 
@@ -370,8 +379,20 @@ test/test_nodestone.cpp:263:24: error: no match for 'operator=' (operand types a
 不在 `src/`），但它削弱了"fork 是唯一真相"这句话的证据强度：唯一一套针对
 NCP 行为的自动化断言，和真正出货的二进制不在同一个 ABI 下。
 
-修法是给 `test/test_nodestone.cpp` 的 `p.ti = ti;` 加上与上游一致的 ABI 分支
-（或在测试里不用 `shared_ptr<torrent_info const>` 形参）。本次不改 fork。
+**修复**：`cmake/fork-pending/libtorrent-abi2-test.patch`。给
+`test/test_nodestone.cpp` 的 `p.ti = ti;` 加上与上游一致的 ABI 分支：
+
+```cpp
+#if TORRENT_ABI_VERSION < 4
+        p.ti = std::const_pointer_cast<torrent_info>(ti);
+#else
+        p.ti = ti;
+#endif
+```
+
+apply 之后以 ABI 2 完整重编 `test_nodestone`，21 个用例全部通过。所以
+「fork 的测试全绿」现在可以不加限定语——前提是那三份 `fork-pending` 补丁
+已经 apply，这一点在 `fetch-libtorrent.sh` 里是强制的（apply 失败即 die）。
 
 ### 3. fork 未修 `SSL_CTX_set_cert_store()`：系统证书库导入会顶掉默认信任锚
 
