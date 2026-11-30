@@ -167,19 +167,23 @@ struct HttpResponse {
 };
 
 /**
- * Path of the CA certificate bundle this SDK will trust, as UTF-8, or an empty
- * string when none could be found. libcurl and libtorrent both need it
- * explicitly on Windows because the path compiled into the MSYS2 binaries is
- * resolved against the current drive and therefore almost always wrong.
+ * Path of an optional CA certificate bundle, as UTF-8, or an empty string when
+ * none was found.
+ *
+ * This is no longer required for TLS to work: verification starts at the
+ * operating system's trust store. The bundle is an additive override for
+ * deployments that pin their own roots, and it is what libtorrent is told to
+ * use on Windows, where the path compiled into the MSYS2 binaries is resolved
+ * against the current drive and is therefore almost always wrong.
  */
 std::string const& ca_bundle_path();
 
 /**
  * Whether a client with these manifest sources can be constructed.
  *
- * A plain-HTTP-only deployment verifies nothing and needs no bundle; a single
- * https source makes the bundle mandatory, because the failure that follows a
- * missing one is a certificate error that reads like a network outage.
+ * Always true. A missing bundle used to make https sources a hard error, on the
+ * theory that the failure that follows would read like a network outage; now
+ * that the system trust store supplies anchors, there is nothing to refuse.
  */
 bool ca_bundle_ok(std::vector<std::string> const& source_urls);
 
@@ -187,8 +191,12 @@ bool ca_bundle_ok(std::vector<std::string> const& source_urls);
 bool ca_bundle_ok(std::vector<std::string> const& source_urls, bool bundle_found);
 
 /**
- * Throws `ErrorCode::CaBundleMissing` when the session needs a bundle and none
- * is available. `bundle` is the resolved path, empty when none was found.
+ * Kept for source compatibility, and deliberately does nothing.
+ *
+ * It used to throw `ErrorCode::CaBundleMissing` when an https source had no
+ * bundle. The enum value stays because the C ABI, the Java and .NET bindings
+ * and older callers all bind the number 42; it is simply never produced now.
+ * `bundle` is the resolved path, empty when none was found.
  */
 void require_ca_bundle(std::vector<std::string> const& source_urls,
                        std::string const& bundle);
@@ -205,6 +213,16 @@ std::vector<std::string> const& ca_bundle_file_names();
  * tested without touching the process environment or the real installation.
  */
 std::string ca_bundle_in_directories(std::vector<std::string> const& directories);
+
+/**
+ * How many trust anchors TLS verification would start from.
+ *
+ * Verification begins at the operating system's trust store (see http.cpp), so
+ * this is normally well above zero even with no CA bundle on disk. Exposed for
+ * tests: a zero here means every https:// source is doomed to fail with a
+ * certificate error, which is a deployment fault worth naming precisely.
+ */
+int trust_anchor_count();
 
 /**
  * A minimal blocking HTTP client. Redirects are followed, the response is size

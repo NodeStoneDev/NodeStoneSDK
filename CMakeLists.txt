@@ -5,15 +5,29 @@
 #
 # The SDK is self-contained except for four third-party dependencies:
 #
-#   libtorrent   a Nodestone-patched libtorrent-rasterbar build (see
-#                docs/libtorrent-patch.md). A stock libtorrent will compile
-#                against this SDK but will not be able to use the
-#                `ns-schemes` / `ns-mirrors` web seeds inside a Nodestone
-#                torrent, so it would fall back to peers only.
+#   libtorrent   a Nodestone-patched libtorrent-rasterbar build, produced from
+#                the NodeStoneDev/libtorrent-ns fork (see
+#                docs/libtorrent-patch.md). That fork is the only supported
+#                source: the SDK calls ns_schemes() / ns_mirrors() /
+#                ns_file_paths() / has_ns_metadata() and sets
+#                settings_pack::ns_source_filter, none of which exist in a
+#                stock libtorrent. A stock build does not compile, which is
+#                what the probe below enforces.
+<<<<<<< HEAD
+#   Boost        HTTP, over Boost.Beast, plus the Boost.Asio types libtorrent's
+#                public headers already expose. Beast is header-only, so this
+#                adds no shared library of its own to the release bundle —
+#                which is exactly why the SDK no longer links libcurl.
+#   OpenSSL      SHA-256 and Ed25519 + BLAKE2b, used for manifest signature
+#                verification and for content addressing, and the TLS stack
+#                under Beast.
+=======
 #   OpenSSL      SHA-256 and Ed25519 + BLAKE2b, used for manifest signature
 #                verification and for content addressing.
-#   libcurl      HTTP. The manifest, .torrent files and mirror probing all go
-#                through it.
+>>>>>>> feat/single-truth
+#   HTTP client  the manifest, .torrent files and mirror probing go through the
+#                implementation in src/http.cpp. Which library backs it is that
+#                file's business and is deliberately not fixed here.
 #   SQLite       the `nsci_cache` index.
 #
 # nlohmann/json is vendored under third_party/, so the build works offline.
@@ -22,17 +36,42 @@
 #
 #   cmake -S . -B build -G Ninja
 #         -DCMAKE_BUILD_TYPE=Release
-#         -DCMAKE_PREFIX_PATH="C:/msys64/mingw64"
-#         -DOPENSSL_ROOT_DIR="C:/msys64/mingw64"
-#         -DNODESTONE_LIBTORRENT_ROOT="C:/build/lt-base"
+#         -DCMAKE_PREFIX_PATH="C:/msys64/ucrt64"
+#         -DOPENSSL_ROOT_DIR="C:/msys64/ucrt64"
+#         -DNODESTONE_LIBTORRENT_ROOT="C:/build/lt-ns"
 #
 
 cmake_minimum_required(VERSION 3.20)
 
 project(NodestoneSDK
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Nodestone Compass Protocol (NCP) client SDK for Minecraft launchers"
     LANGUAGES CXX)
+
+# ---------------------------------------------------------------------------
+# SDK version — single source of truth
+# ---------------------------------------------------------------------------
+#
+# The VERSION above is the only place the SDK version is written down. Every
+# other occurrence is derived from it:
+#
+#   nodestone_version.h        generated right below, installed with the headers
+#   export.h                   includes the generated header
+#   client.h / http.cpp        default User-Agent, from NODESTONE_SDK_VERSION_STRING
+#   src/client.cpp, c_api.cpp  version reporting, from the same macros
+#   library file name, SONAME  VERSION / SOVERSION target properties
+#   NodestoneSDKConfigVersion  write_basic_package_version_file()
+#   .NET assembly version      passed to `dotnet build` from here
+#
+# Do not reintroduce a literal: bump the VERSION above and nothing else.
+message(STATUS "Nodestone SDK version: ${PROJECT_VERSION}")
+
+set(NODESTONE_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/include")
+file(MAKE_DIRECTORY "${NODESTONE_GENERATED_INCLUDE_DIR}/nodestone")
+configure_file(
+    cmake/nodestone_version.h.in
+    "${NODESTONE_GENERATED_INCLUDE_DIR}/nodestone/nodestone_version.h"
+    @ONLY)
 
 option(NODESTONE_BUILD_SHARED "Build the SDK as a shared library" ON)
 option(NODESTONE_BUILD_TESTS "Build the SDK's own test programs" ON)
@@ -55,7 +94,6 @@ include(GNUInstallDirs)
 # ---------------------------------------------------------------------------
 
 find_package(OpenSSL REQUIRED)
-find_package(CURL REQUIRED)
 find_package(SQLite3 REQUIRED)
 # SQLite3::SQLite3 exists only in CMake >= 4.3 (the rewritten FindSQLite3).
 # Older CMake (e.g. Ubuntu runners ship 3.22/3.28) provides only the
@@ -73,18 +111,29 @@ set(NODESTONE_LIBTORRENT_ROOT "" CACHE PATH
     "Directory containing libtorrent-rasterbar (build tree or install prefix)")
 set(NODESTONE_LIBTORRENT_INCLUDE_DIR "" CACHE PATH
     "Directory containing libtorrent/session.hpp (override for build trees)")
-set(NODESTONE_LIBTORRENT_LIBRARY "" CACHE FILEPATH
-    "The libtorrent-rasterbar library to link against")
+# NOTE: NODESTONE_LIBTORRENT_LIBRARY is deliberately *not* declared as a cache
+# variable up front. find_library() treats an existing-but-empty cache entry as
+# an answer already given and silently skips the search, so an early
+# `set(... "" CACHE FILEPATH ...)` made `-DNODESTONE_LIBTORRENT_ROOT=...` alone
+# fail with "libtorrent library not found". The cache entry is created by
+# find_library() itself below, or by the caller passing -D explicitly.
+# NODESTONE_LIBTORRENT_INCLUDE_DIR is declared (so it shows up as an option) but
+# unset again right before find_path(), which has the same short-circuit.
 
 if(NOT NODESTONE_LIBTORRENT_ROOT AND NOT NODESTONE_LIBTORRENT_LIBRARY)
     message(FATAL_ERROR
         "NODESTONE_LIBTORRENT_ROOT is required.\n"
         "Point it at a libtorrent build or install prefix, e.g.\n"
-        "  -DNODESTONE_LIBTORRENT_ROOT=C:/build/lt-base\n"
+        "  -DNODESTONE_LIBTORRENT_ROOT=C:/build/lt-ns\n"
         "See docs/libtorrent-patch.md for how that build is produced.")
 endif()
 
 if(NOT NODESTONE_LIBTORRENT_INCLUDE_DIR AND NODESTONE_LIBTORRENT_ROOT)
+    # find_path()/find_library() treat an existing-but-empty cache entry as an
+    # answer already given and skip the search entirely, so the placeholder
+    # declared above would defeat both calls below. Drop it first; the calls
+    # re-create the entry with the value they found.
+    unset(NODESTONE_LIBTORRENT_INCLUDE_DIR CACHE)
     find_path(NODESTONE_LIBTORRENT_INCLUDE_DIR
         NAMES libtorrent/session.hpp
         HINTS "${NODESTONE_LIBTORRENT_ROOT}"
@@ -103,6 +152,7 @@ if(NOT NODESTONE_LIBTORRENT_INCLUDE_DIR)
 endif()
 
 if(NOT NODESTONE_LIBTORRENT_LIBRARY AND NODESTONE_LIBTORRENT_ROOT)
+    unset(NODESTONE_LIBTORRENT_LIBRARY CACHE)
     find_library(NODESTONE_LIBTORRENT_LIBRARY
         NAMES torrent-rasterbar libtorrent-rasterbar
         HINTS "${NODESTONE_LIBTORRENT_ROOT}"
@@ -127,20 +177,37 @@ endif()
 message(STATUS "libtorrent headers : ${NODESTONE_LIBTORRENT_INCLUDE_DIR}")
 message(STATUS "libtorrent library : ${NODESTONE_LIBTORRENT_LIBRARY}")
 
-# Boost is a libtorrent implementation detail, but its headers must be on the
-# include path because libtorrent's public headers use Boost.Asio types.
+# Boost is required, not incidental: libtorrent's public headers use Boost.Asio
+# types, and the SDK's own HTTP client is built on Boost.Beast. Only the headers
+# are needed (Beast is header-only), and they are normally already on the
+# compiler's default search path (MSYS2/Homebrew/system).
 #
-# Only the headers matter, and they are normally already on the compiler's
-# default search path (MSYS2/Homebrew/system). Boost is therefore looked up in
-# CONFIG mode only: CMake 3.30 removed the FindBoost module (policy CMP0167),
-# and a missing Boost package must not fail the build because the compiler may
-# well find the headers on its own.
-find_package(Boost CONFIG QUIET)
+# Looked up in CONFIG mode only: CMake 3.30 removed the FindBoost module
+# (policy CMP0167), and modern Boost ships BoostConfig.cmake. Failing loudly
+# here is the right outcome — without Beast the SDK cannot fetch a manifest.
+find_package(Boost CONFIG REQUIRED)
 
 # ---------------------------------------------------------------------------
-# The Nodestone patch is what makes a *stock* libtorrent able to serve
-# Nodestone torrents at all. Detect it so users get a clear warning instead of
-# a torrent that silently downloads nothing.
+# libtorrent must come from the NodeStoneDev/libtorrent-ns fork.
+#
+# The SDK does not merely *benefit* from the fork's NCP extensions, it does not
+# compile without them: src/torrent_engine.cpp calls torrent_info::ns_file_paths()
+# and ns_schemes() unconditionally and passes settings_pack::ns_source_filter to
+# the session. So the check below is a hard requirement, not a hint, and a
+# failure is FATAL_ERROR rather than a warning. Reporting "it builds but is
+# slower" used to be accurate for an older, smaller patch; it has not been true
+# since the SDK started reading the file tree's raw paths.
+#
+# Two probes, because the two things the SDK needs arrived at different times:
+#   * has_ns_metadata()/ns_*() on torrent_info -- the original web-seed support.
+#   * settings_pack::ns_source_filter         -- lets a caller pin the origin or
+#                                                the mirrors. A build from the
+#                                                old in-tree patch snapshot has
+#                                                the first and not the second,
+#                                                and used to pass this check
+#                                                while failing to compile.
+# Probing both means the error message names the actual problem: a stock
+# libtorrent, or a stale patched one.
 # ---------------------------------------------------------------------------
 
 include(CheckCXXSourceCompiles)
@@ -174,11 +241,9 @@ set(CMAKE_REQUIRED_INCLUDES
 # (the MSYS2 mingw64 case); a Boost root passed through CMAKE_PREFIX_PATH is
 # not, and the probe would then fail to compile and wrongly report that the
 # patch is missing.
-if(TARGET Boost::headers)
-    get_target_property(_ns_boost_includes Boost::headers INTERFACE_INCLUDE_DIRECTORIES)
-    if(_ns_boost_includes)
-        list(APPEND CMAKE_REQUIRED_INCLUDES ${_ns_boost_includes})
-    endif()
+get_target_property(_ns_boost_includes Boost::headers INTERFACE_INCLUDE_DIRECTORIES)
+if(_ns_boost_includes)
+    list(APPEND CMAKE_REQUIRED_INCLUDES ${_ns_boost_includes})
 endif()
 # CMAKE_REQUIRED_DEFINITIONS wants compiler flags, i.e. an explicit -D prefix.
 set(_ns_probe_definitions "")
@@ -203,22 +268,57 @@ int main() {
     }
     return 0;
 }
-]] NODESTONE_LIBTORRENT_IS_PATCHED)
+]] NODESTONE_LIBTORRENT_HAS_NS_METADATA)
+
+if(NODESTONE_LIBTORRENT_HAS_NS_METADATA)
+    # Second probe, in its own translation unit: ns_source_filter lives in
+    # settings_pack.hpp, which torrent_info.hpp does not include.
+    #
+    # This one must stay compile-only. Merely *naming* the enumerator needs no
+    # symbol, but constructing a settings_pack or calling set_int() would need
+    # the library to be linked into the probe, and settings_pack has
+    # out-of-line members (its vtable, set_int()). check_cxx_source_compiles()
+    # links, so an ODR use here fails with "undefined reference to vtable for
+    # libtorrent::settings_pack" even when the header is perfectly good. The
+    # enum value is a compile-time constant, so referencing it that way is
+    # exactly the check we want and nothing else.
+    check_cxx_source_compiles([[
+#include <libtorrent/settings_pack.hpp>
+int main() {
+    int const filter = int(libtorrent::settings_pack::ns_source_filter);
+    return filter < 0 ? 1 : 0;
+}
+]] NODESTONE_LIBTORRENT_HAS_NS_SOURCE_FILTER)
+endif()
+
 unset(CMAKE_REQUIRED_INCLUDES)
 unset(CMAKE_REQUIRED_DEFINITIONS)
 unset(CMAKE_REQUIRED_LIBRARIES)
 
-if(NODESTONE_LIBTORRENT_IS_PATCHED)
-    message(STATUS "libtorrent         : Nodestone patch detected (ns-schemes/ns-mirrors supported)")
+# One combined flag for anything downstream that wants it; the error message
+# below distinguishes the cases.
+if(NODESTONE_LIBTORRENT_HAS_NS_METADATA AND NODESTONE_LIBTORRENT_HAS_NS_SOURCE_FILTER)
+    set(NODESTONE_LIBTORRENT_IS_PATCHED TRUE)
 else()
-    message(WARNING
-        "The libtorrent at ${NODESTONE_LIBTORRENT_ROOT} does not carry the Nodestone "
-        "patch.\n"
-        "The SDK will build, but Nodestone torrents will only be reachable through "
-        "BitTorrent peers, never through their HTTP web seeds — which is where the "
-        "bandwidth comes from.\n"
-        "Apply cmake/patches/libtorrent-nodestone-webseed.patch and rebuild, then set "
-        "NODESTONE_LIBTORRENT_ROOT to that build. See docs/libtorrent-patch.md.")
+    set(NODESTONE_LIBTORRENT_IS_PATCHED FALSE)
+endif()
+
+# Kept as one literal per message(): CMake re-wraps message text and renders
+# every explicit newline as a paragraph break, so a sentence that trails off one
+# argument and resumes in the next would be joined without even a space. The
+# two-line command block is the one intentional newline; it comes out indented
+# and readable because it starts a fresh wrapped paragraph.
+set(_ns_lt_fix
+    " Build libtorrent from the NodeStoneDev/libtorrent-ns fork (branch NS) at the commit recorded in cmake/libtorrent-ns.lock, then configure and build it as described in docs/building.md section 1:\n  git clone --branch NS https://github.com/NodeStoneDev/libtorrent-ns\n  git -C libtorrent-ns checkout <commit from cmake/libtorrent-ns.lock>\nFinally point NODESTONE_LIBTORRENT_ROOT (plus NODESTONE_LIBTORRENT_INCLUDE_DIR when pointing at a build tree) at that result. Background: docs/libtorrent-patch.md.")
+
+if(NODESTONE_LIBTORRENT_IS_PATCHED)
+    message(STATUS "libtorrent         : Nodestone NCP extensions detected (ns-schemes/ns-mirrors, ns_source_filter)")
+elseif(NODESTONE_LIBTORRENT_HAS_NS_METADATA)
+    message(FATAL_ERROR
+        "The libtorrent headers at ${NODESTONE_LIBTORRENT_INCLUDE_DIR} carry the Nodestone web-seed metadata (ns_schemes/ns_mirrors/ns_file_paths) but not settings_pack::ns_source_filter, so they predate the SDK's current requirement. src/torrent_engine.cpp sets that setting unconditionally and would not compile against them. A tree patched with the retired in-tree patch snapshot fails exactly this way.${_ns_lt_fix}")
+else()
+    message(FATAL_ERROR
+        "The libtorrent headers at ${NODESTONE_LIBTORRENT_INCLUDE_DIR} do not carry the Nodestone NCP extensions, so this is a stock (or otherwise unpatched) libtorrent. The SDK cannot use it: src/torrent_engine.cpp calls torrent_info::ns_file_paths() and ns_schemes() unconditionally, and a stock libtorrent has neither, so linking would fail anyway. It would also never fetch a Nodestone torrent's HTTP web seeds, which is where the bandwidth comes from.${_ns_lt_fix}")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -240,7 +340,10 @@ set(NODESTONE_PUBLIC_HEADERS
     include/nodestone/export.h
     include/nodestone/types.h
     include/nodestone/client.h
-    include/nodestone/c_api.h)
+    include/nodestone/c_api.h
+    # Generated, not in the source tree: export.h includes it, so it is part of
+    # the installed public header set and must be listed here.
+    "${NODESTONE_GENERATED_INCLUDE_DIR}/nodestone/nodestone_version.h")
 
 if(NODESTONE_BUILD_SHARED)
     add_library(nodestone SHARED ${NODESTONE_SOURCES})
@@ -262,6 +365,7 @@ set_target_properties(nodestone PROPERTIES EXPORT_NAME SDK)
 target_include_directories(nodestone
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${NODESTONE_GENERATED_INCLUDE_DIR}>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -280,17 +384,21 @@ endif()
 target_link_libraries(nodestone
     PRIVATE
         OpenSSL::Crypto
-        CURL::libcurl
+        # Beast's TLS stream is a thin wrapper over OpenSSL's SSL_*, so the SSL
+        # library is now a direct dependency and not just something libtorrent
+        # happened to pull in.
+        OpenSSL::SSL
         SQLite3::SQLite3
         ${NODESTONE_LIBTORRENT_LIBRARY})
 if(WIN32)
     # libtorrent's headers pull in Winsock through Boost.Asio; the SDK's own
     # translation units end up referencing WSAStartup/WSACleanup.
-    target_link_libraries(nodestone PRIVATE ws2_32)
+    # crypt32 is where CertOpenSystemStore lives: the TLS client imports the
+    # certificates from the Windows ROOT store so that a machine without an
+    # MSYS2 installation still verifies public CAs.
+    target_link_libraries(nodestone PRIVATE ws2_32 crypt32)
 endif()
-if(TARGET Boost::headers)
-    target_link_libraries(nodestone PRIVATE Boost::headers)
-endif()
+target_link_libraries(nodestone PRIVATE Boost::headers)
 
 if(MSVC)
     target_compile_options(nodestone PRIVATE /W4 /permissive- /utf-8)

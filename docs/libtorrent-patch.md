@@ -6,11 +6,63 @@
 2. **它只服务列在种子顶层（`url-list`）或传给 `add_torrent_params::url_seeds` 的 Web 种子。** Nodestone 将镜像列表保留在 info 字典*内部*，位于 `info["ns-mirrors"]` 中，将 scheme 列表保留在 `info["ns-schemes"]` 中，因为它们是已签名种子标识的一部分，客户端不得重新计算。
 3. **它每个 Web 种子只有一个 URL。** Nodestone 希望同一个文件有多个源：官方主机加上任意镜像，并行请求或作为回退。
 
-补丁恰好教会 libtorrent 这三件事，再加上一处 TLS 证书定位的修正，仅此而已。它是**六个文件中 396 行插入、11 行删除**，全部为增量式：原版种子的行为与之前完全一致。其中五个文件是 WebSeed 拼接本身，第六个（`src/session_impl.cpp`）是 Windows 上的 TLS 证书定位修正，见下文。
+这些扩展**只存在于 fork 里**：它们构成了
+[`NodeStoneDev/libtorrent-ns`](https://github.com/NodeStoneDev/libtorrent-ns)
+的 `NS` 分支相对上游 `ed67c9f96`（"fix stringop warning"）的全部差异。
 
-补丁文件位于
-[`cmake/patches/libtorrent-nodestone-webseed.patch`](../cmake/patches/libtorrent-nodestone-webseed.patch)。
-如何应用见 [`building.md`](building.md) 第 1 节。
+## 唯一真相：fork
+
+**SDK 仓库里不再有补丁文件的副本。** 曾经有一份
+`cmake/patches/libtorrent-nodestone-webseed.patch`，作为「同一套改动的参考副本」
+存在，CI 和发布流程从不 `git apply` 它。它已经被删除，原因有三条，每一条都
+足以致命：
+
+* **它已经和 fork 不一致，而且是双向不一致。** 它缺少 `ns_source_filter`
+  （fork 的 `include/libtorrent/settings_pack.hpp` 加了 10 行、
+  `src/settings_pack.cpp` 加了 2 行删了 1 行）——而 SDK 的
+  `src/torrent_engine.cpp:236` 无条件设置这个选项，所以拿它打出来的树
+  **编译不过**。反过来，它多了一段 fork 没有的 `SSL_CTX_get_cert_store()`
+  改写（见下文「TLS 证书定位」），因为那段修正从未合入 fork。两份东西谁都
+  修不好另一份。
+* **没人验证它。** 没有任何工作流、脚本或测试 apply 过它，它唯一的消费者是
+  照着 `docs/building.md` 手工执行的读者——也就是说，它是专门为「走错路的人」
+  准备的一条错路。
+* **它给出了错误的心智模型。** 副本的存在让"改接口要顺手同步 patch"看起来
+  是一项必要义务（`docs/release-playbook.md` 曾经这么写），从而把真正的规则
+  ——**fork 是唯一构建输入，改它就行**——埋掉了。
+
+现在只剩一条规则：**要改 libtorrent 行为，就改 fork 的 `NS` 分支。** 构建时
+CMake 会探测头文件里是否存在这些接口，不存在就直接 `FATAL_ERROR` 并指向 fork
+（见下面「验证补丁是否生效」）。
+
+### fork 相对上游到底改了什么
+
+`git -C <libtorrent-ns> diff --stat ed67c9f96..HEAD`：
+
+```
+ .github/workflows/nodestone.yml      | 139 +++++++
+ include/libtorrent/aux_/torrent.hpp  |  16 +
+ include/libtorrent/settings_pack.hpp |  10 +
+ include/libtorrent/torrent_info.hpp  |  46 +++
+ src/session_impl.cpp                 |  28 +-
+ src/settings_pack.cpp                |   3 +-
+ src/torrent.cpp                      | 202 +++++++++
+ src/torrent_info.cpp                 |  80 +++-
+ src/web_peer_connection.cpp          |  23 +-
+ test/test_nodestone.cpp              | 770 +++++++++++++++++++++++++++++++++++
+ 10 files changed, 1308 insertions(+), 9 deletions(-)
+```
+
+其中 **8 个是 `include/` 和 `src/` 下的源码文件，合计 399 行插入、9 行删除**；
+另外两行是 fork 自己的 CI 工作流和 770 行回归测试，不进入 SDK 的构建。这 8 个
+源码文件按用途分三组：五个负责 Web 种子路径拼接（`aux_/torrent.hpp`、
+`torrent_info.hpp`、`src/torrent.cpp`、`src/torrent_info.cpp`、
+`src/web_peer_connection.cpp`，+360/−7），两个实现 `ns_source_filter`
+（`settings_pack.hpp` 与 `src/settings_pack.cpp`，+12/−1），最后
+`src/session_impl.cpp` 是 Windows 上的 TLS 证书定位修正（+27/−1）。
+
+> 上面的数字是**实测值，不是从旧文档抄的**。旧版这份文档写的是"六个文件中
+> 396 行插入、11 行删除"——那是被删掉的那个 patch 文件的统计，不是 fork 的。
 
 ## 每个文件改了什么
 
@@ -19,17 +71,17 @@
 为 `torrent_info` 增加四个公共访问器和四个私有成员：
 
 ```cpp
-std::vector<std::string> const& ns_schemes() const;      // info["ns-schemes"]
-std::map<std::string, std::vector<std::string>> const& ns_mirrors() const;  // info["ns-mirrors"]
-bool has_ns_metadata() const;                            // 任一键存在
-std::vector<std::vector<std::string>> const& ns_file_paths() const;         // 原始叶子路径
+std::vector<std::string> const& ns_schemes() const;                        // info["ns-schemes"]
+std::map<std::string, std::vector<std::string>> const& ns_mirrors() const; // info["ns-mirrors"]
+bool has_ns_metadata() const;                                              // 任一键存在
+std::vector<std::vector<std::string>> const& ns_file_paths() const;        // 原始叶子路径
 ```
 
 `ns_file_paths()` 是最重要的一个：它是每个文件的**未转义、未清理**路径，拆分为段，与种子 `file tree` 中出现的完全一致。`file_storage` 无法提供这个，因为它已经将路径通过 `sanitize_append_path_element()` 处理过（该函数会重写 Windows 上非法的字符）并在前面加上了种子名称。重建 URL 需要原始字节。
 
 ### `src/torrent_info.cpp`
 
-* `extract_files2()`——遍历 v2 `file tree` 的函数——获得一个可选的 `std::vector<std::vector<std::string>>* ncp_paths` 输出参数，以及其 `stack_frame` 上的一个 `raw_path` 字段。当到达每个叶子时，它将原始段追加到 `m_ns_file_paths`。当参数为 `nullptr` 时行为不变。
+* `extract_files2()`——遍历 v2 `file tree` 的函数——获得一个可选的 `std::vector<std::vector<std::string>>* ncp_paths` 输出参数（默认 `nullptr`），以及其 `stack_frame` 上的一个 `raw_path` 字段。当到达每个叶子时，它将原始段追加到 `m_ns_file_paths`；进入子目录时把该目录名压入 `raw_path`。当参数为 `nullptr` 时行为不变。
 * `parse_info_section_impl()` 读取 `info["ns-schemes"]`（字符串列表）和 `info["ns-mirrors"]`（主机 → 前缀列表的字典），忽略格式错误的值而不是使种子失败，并设置 `m_has_ns_metadata`。
 * `extract_files2()` 调用点传入 `&m_ns_file_paths`。
 
@@ -43,13 +95,37 @@ std::map<file_index_t, std::string> ns_paths;  // 文件索引 -> 已编码路�
 
 …并在仅在 `_GLIBCXX_DEBUG` 下存在的手写移动赋值中镜像它。它还声明了 `void torrent::add_ns_web_seeds();`。
 
+### `include/libtorrent/settings_pack.hpp` + `src/settings_pack.cpp`
+
+新增一个枚举项与它的默认值：
+
+```cpp
+// settings_pack.hpp，紧跟 max_webtorrent_offers
+// 0 = both origin and mirrors (the default), 1 = mirrors only, 2 = origin only.
+ns_source_filter,
+```
+
+```cpp
+// settings_pack.cpp
+SET(ns_source_filter, 0, nullptr)
+```
+
+它的作用是让调用方**只走一条投递路径**：启动器想比较源站与镜像的实际带宽时，
+可以整条丢掉另一条，而不必靠 DNS 或防火墙把对方弄成不可达。SDK 通过
+`ClientOptions::source_filter`（`include/nodestone/client.h:149`，
+`enum class SourceFilter { Both = 0, MirrorOnly = 1, OriginOnly = 2 }`）暴露它，
+在 `src/torrent_engine.cpp:236` 写进 `settings_pack`。
+
+这一项是**被删掉的 patch 里完全没有的**，也是"probe 通过但编译失败"的来源：
+旧探测只检查 `torrent_info` 上的四个访问器，而这一项在 `settings_pack` 里。
+
 ### `src/torrent.cpp`
 
 这是补丁的核心。
 
 * 四个辅助函数规范化种子的元数据：`ns_normalize_scheme`（修剪、去掉尾部 `:`/`/`、转小写、回退到 `https`）、`ns_normalize_prefix`（修剪、去掉尾部 `/`）、`ns_normalize_host`（修剪 + 转小写）和 `ns_escape_subpath`（跳过主机段，然后对每个剩余段执行 `escape_path()` 并用 `/` 连接）。
-* `torrent::add_ns_web_seeds()` 遍历每个真实（非 pad）文件，并为每个不同的 `(host, scheme)` 和 `(host, mirror-prefix)` 对添加一个**临时** Web 种子，其基础 URL 为 `<scheme>://<host>/` 或 `<prefix>/`。它记录 `web->ns_paths[file] = <escaped subpath>`，以便请求构建器知道确切路径，并设置 `web->have_files`，使该种子只被请求它能提供的文件。pad 被跳过，密集的 `ns_file_paths` 向量用其自己的游标遍历，而不是按 `file_index_t` 索引（pad 会使两者错位）。
-* `torrent::init()` 在元数据完成后调用 `add_ns_web_seeds()`。这涵盖了“种子文件预先提供”和“元数据从 swarm 到达”（磁力链接）两条路径，因为 `set_metadata()` 会重新运行 `init()`。
+* `torrent::add_ns_web_seeds()` 读取 `ns_source_filter` 决定要不要注入源站、要不要注入镜像，然后遍历每个真实（非 pad）文件，为每个不同的 `(host, scheme)` 和 `(host, mirror-prefix)` 对添加一个**临时** Web 种子，其基础 URL 为 `<scheme>://<host>/` 或 `<prefix>/`。它记录 `web->ns_paths[file] = <escaped subpath>`，以便请求构建器知道确切路径，并设置 `web->have_files`，使该种子只被请求它能提供的文件。pad 被跳过，密集的 `ns_file_paths` 向量用其自己的游标遍历，而不是按 `file_index_t` 索引（pad 会使两者错位）。
+* `torrent::init()` 在元数据完成后调用 `add_ns_web_seeds()`。这涵盖了"种子文件预先提供"和"元数据从 swarm 到达"（磁力链接）两条路径，因为 `set_metadata()` 会重新运行 `init()`。
 
 ### `src/web_peer_connection.cpp`
 
@@ -72,32 +148,38 @@ std::map<file_index_t, std::string> ns_paths;  // 文件索引 -> 已编码路�
 
 ### `src/session_impl.cpp`
 
-这一处与 NCP 协议无关，是**运行时环境的修正**，但没有它，Nodestone 种子在 Windows 上完全无法下载。
+这一处与 NCP 协议无关，是**运行时环境的修正**，作用和它的边界都需要说清：它保证
+「部署方指定了 CA bundle」时 libtorrent 真的会用它；它**不**保证在没指定 bundle
+时 TLS 一定可用——后者取决于系统信任库，而那条路上还有一个 fork 未修的缺陷
+（见「已知限制 / 3」）。
 
 libtorrent 在 `session_impl::start_session()` 里做两件事来决定 HTTPS Web 种子信任哪些根证书：
 
-* `SSL_CTX_set_default_verify_paths()` —— 走 TLS 后端编译期烧进去的路径。MSYS2 的 OpenSSL 把它编译成 `/mingw64/etc/ssl/certs/ca-bundle.crt`，这个路径在 Windows 上会按**当前盘符**解析，于是变成 `D:/.../etc/ssl/certs/ca-bundle.crt` 之类，几乎必然不存在。
-* 在 Windows 上再尝试 `CertOpenSystemStoreA(0, "ROOT")` 导入系统证书库。实测在 libtorrent 的启动路径里这个调用会返回 `NULL`（`GetLastError() == 5`，拒绝访问），导入的 `X509_STORE` 是空的。
+* `SSL_CTX_set_default_verify_paths()` —— 走 TLS 后端编译期烧进去的路径。这里要纠正一个常见的误记：**相对盘符的坏路径是 curl 的问题，不是 OpenSSL 的。** 本机实测 MSYS2 `ucrt64` 的 OpenSSL 3.6.2 烧进去的是绝对路径（`C:/msys64/ucrt64/etc/ssl/cert.pem` 与 `.../certs`），调用之后上下文里有 **121** 个信任锚；而同一个环境里 curl 的 `CURLINFO_CAINFO` 才是相对的 `/ucrt64/etc/ssl/certs/ca-bundle.crt`。
+* 在 Windows 上再尝试 `CertOpenSystemStoreA(0, "ROOT")` 导入系统证书库。本机实测这个调用**成功**，导入 59 张证书（去重后 56 个锚点）；在受限账户上它会返回 `NULL`（`GetLastError() == 5`）。
 
-两者叠加的结果是：会话没有任何可信根证书，所有 HTTPS Web 种子在握手阶段就 `certificate verify failed`，而 `libtorrent` 2.1 的 `settings_pack` 并没有可以注入 CA 的选项，客户端无从补救。
+`settings_pack` 并没有可以注入 CA 的选项，客户端无从补救。fork 的做法是在
+`start_session()` 里、系统证书库导入之后，读环境变量 `NODESTONE_CA_BUNDLE`、
+`CURL_CA_BUNDLE`、`SSL_CERT_FILE`（按顺序取第一个能加载成功的），对命中的路径
+调用 `m_ssl_ctx.load_verify_file()`。`load_verify_file()` 追加到既有 store，
+失败时只设 `error_code` 并继续试下一个，不动 store。
 
-上游这里还有第二个缺陷，它把"默认路径不可用"放大成"一条根证书都没有"：那段代码**新建**一个 `X509_STORE`，导入系统证书库，然后无条件调用 `SSL_CTX_set_cert_store()`。这个函数会**替换**掉上下文原有的证书库，而那个库里正装着 `SSL_CTX_set_default_verify_paths()` 刚刚找到的证书。于是即使默认路径本身可用（例如用户已经设了 `SSL_CERT_FILE`），只要 `CertOpenSystemStoreA()` 失败，替换上去的空 store 就会把这些信任锚全部丢弃。
+注意这一段是**追加**，而紧跟其前的系统证书库导入是**替换**——两者对既有
+store 的处理方式相反，这正是「已知限制 / 3」要讲的问题。
 
-补丁把这一段改成向**上下文已有的** store 里导入：
+另外 `abort_stage2()` 里的 `m_disk_thread->abort(false)` 改成了 `abort(true)`：默认的 `false` 意味着磁盘 I/O 线程被 detach 而不是 join，会话析构返回时它们可能还活着，进程内反复创建/销毁会话（例如一次下载多个版本）时偶发在退出阶段崩溃。已核对上游实现：`disk_io_thread_pool::abort(bool wait)`（`src/disk_io_thread_pool.cpp:84`）在 `wait` 为真时 `join()`、否则 `detach()`；`pread_disk_io::abort(bool)`（`src/pread_disk_io.cpp:449`）同理走 `m_tick.join()` / `m_tick.abort()`。
 
-```cpp
-X509_STORE* store = SSL_CTX_get_cert_store(ssl_ctx);
-bool const own_store = store == nullptr;
-if (own_store) store = X509_STORE_new();
-if (store) { /* 原有的 CertOpenSystemStoreA 导入循环，逐字未改 */ }
-if (own_store && store) SSL_CTX_set_cert_store(ssl_ctx, store);
-```
-
-只有上下文原本没有 store 时才新建并安装（这种情形下 `set_cert_store()` 是必需的），否则就地追加。修好之后 `SSL_CTX_set_default_verify_paths()` 的结果不再被摧毁，OpenSSL 自带的 `SSL_CERT_FILE` / `SSL_CERT_DIR` 也就恢复了作用。
-
-补丁紧接着读取环境变量 `NODESTONE_CA_BUNDLE`、`CURL_CA_BUNDLE`、`SSL_CERT_FILE`（按顺序取第一个非空的），对命中的路径调用 `m_ssl_ctx.load_verify_file()`。这一块**不再是绕过上游缺陷的补丁**：它现在是一层显式的、与 TLS 后端无关的定位机制，用来覆盖上面"编译期路径在 Windows 上按盘符解析"的问题，因此不依赖任何执行顺序——`load_verify_file()` 追加到既有 store，失败时只设 `error_code` 而不动 store。
-
-另外 `abort_stage2()` 里的 `m_disk_thread->abort(false)` 改成了 `abort(true)`：默认的 `false` 意味着磁盘 I/O 线程被 detach 而不是 join，会话析构返回时它们可能还活着，进程内反复创建/销毁会话（例如一次下载多个版本）时偶发在退出阶段崩溃。
+> **fork 没有修上游的 `X509_STORE` 替换缺陷。** 上游那段代码**新建**一个
+> `X509_STORE`，导入系统证书库，然后无条件 `SSL_CTX_set_cert_store()`——这个
+> 调用会**替换**掉上下文原有的 store，而那个 store 正装着
+> `SSL_CTX_set_default_verify_paths()` 刚刚找到的证书。实测在这台机器上
+> 信任锚从 121 掉到 56，而 `CertOpenSystemStoreA()` 失败的账户上是 0。
+>
+> 修复本身是现成的，但不在这条构建链上：它以
+> [`cmake/fork-pending/libtorrent-cert-store.patch`](../cmake/fork-pending/libtorrent-cert-store.patch)
+> 的形式保存在仓库里，等 fork 合入。**当前构建不带它**，所以现在仍然靠 SDK
+> 自己保证能找到 CA bundle 来绕开（见 `docs/building.md` 第 6 节）。完整症状、
+> 实测数字与处置说明见下面「已知限制 / 3」。
 
 ## 为什么不复用现有的重定向机制？
 
@@ -110,15 +192,276 @@ if (own_store && store) SSL_CTX_set_cert_store(ssl_ctx, store);
 
 ## 验证补丁是否生效
 
-构建会针对头文件编译一个探测程序（见 `CMakeLists.txt`）并打印以下之一：
+配置时会针对头文件编译探测程序（在 `CMakeLists.txt` 的
+「libtorrent must come from the NodeStoneDev/libtorrent-ns fork」注释块之后），
+并打印以下之一：
 
 ```
--- libtorrent         : Nodestone patch detected (ns-schemes/ns-mirrors supported)
+-- libtorrent         : Nodestone NCP extensions detected (ns-schemes/ns-mirrors, ns_source_filter)
 ```
 
-或一条警告，说明不会使用 Web 种子。端到端测试
-`downloads_through_the_mirror_web_seeds` 更进一步：它断言源站和镜像循环各自收到对其自身文件的请求，并且没有任何请求路径包含种子名称（`minecraft-1.21-full`）。如果任一断言失败，补丁未生效。
+或一条 `FATAL_ERROR`，说明头文件里缺哪一组接口，以及去哪拿正确的构建。
+
+探测分两步，因为 SDK 需要的两组接口是分两批进来的：
+
+| 探测 | 内容 | 缺失时的含义 |
+| --- | --- | --- |
+| `NODESTONE_LIBTORRENT_HAS_NS_METADATA` | `torrent_info::ns_schemes()` / `ns_mirrors()` / `ns_file_paths()` / `has_ns_metadata()` | 原版 libtorrent |
+| `NODESTONE_LIBTORRENT_HAS_NS_SOURCE_FILTER` | `settings_pack::ns_source_filter` 枚举项 | 比 SDK 要求更旧的打过补丁的树（例如用被删掉的那份 patch 打出来的） |
+
+两项都通过才算就绪。**探测失败是 `FATAL_ERROR`，不是 `WARNING`**，因为 SDK
+真的编译不过：`src/torrent_engine.cpp:354` 调 `ns_file_paths()`、`:357` 调
+`ns_schemes()`、`:236` 设 `ns_source_filter`，三处都没有条件编译保护。旧版这里
+发的是警告并说"SDK 仍会构建，只是用不上 Web 种子"——那是 patch 还很小的年代
+留下的说法，早就不成立了。
+
+端到端测试 `downloads_through_the_mirror_web_seeds` 更进一步：它断言源站和镜像
+循环各自收到对其自身文件的请求，并且没有任何请求路径包含种子名称
+（`minecraft-1.21-full`）。如果任一断言失败，说明构建用的不是 fork。
+
+## 已知限制
+
+以下四条都是**当前 fork 的真实行为**，不是待办清单上的猜测：前三条是缺陷，
+第四条是验证覆盖的缺口。文档如实记下来，是因为它们都不会报错——出问题时
+用户只会看到"某些文件很慢"、"fork 的测试是绿的"或者"证书验证失败"，而
+这三句话都不足以定位。
+
+前三条的修复都已经写好，放在 `cmake/fork-pending/`（各自独立、带退出条件、
+不在构建链上），并且一起 apply 到锁文件 pin 的提交后以
+`-Ddeprecated-functions=ON`（即 SDK 实际使用的 `TORRENT_ABI_VERSION=2`）重编
+`test_nodestone` 验证过：**21 passed / 0 failed，连续三次**。所以下面每一条的
+"现状"描述的是**fork NS 分支**，不是这个仓库手里的东西。
+
+### 1. `have_files` 的语义会静默降级一个「拥有全部文件」的 Web 种子
+
+**问题。** `have_files` 是一个 `typed_bitfield`，而它的**空**状态含义是
+"拥有全部文件"，不是"一个文件都没有"：
+
+```cpp
+// src/web_peer_connection.cpp:201
+if (!m_web->have_files.empty() && m_web->have_files.none_set())
+```
+
+```cpp
+// src/web_peer_connection.cpp:223
+if (!m_web->have_files.empty())
+```
+
+两处都是 `!empty()` 才去看具体位。所以一个 `have_files` 为空的 Web 种子会被
+当作"这个服务器上有整个种子的所有文件"，会被请求任意文件。
+
+Nodestone 的注入器需要在**同一个** `web_seed_t` 上表达"这个种子只有这几个
+文件"，因此它必须先把空的 `have_files` 变成全 0 的位图，再点亮当前文件——
+`add_ns_web_seeds()` 的 `attach` lambda（`src/torrent.cpp:10683-10699`）：
+
+```cpp
+web_seed_t* web = add_web_seed(base, {}, {}, ephemeral);
+if (web == nullptr) return;
+
+if (web->have_files.empty())
+{
+    // a web seed we're adding now only has the files we're
+    // explicitly marking. Starting from "none" means the seed is
+    // not considered interesting until at least one file is
+    // marked, so we must mark this one before returning.
+    web->have_files.resize(fs.num_files(), false);
+}
+if (!web->have_files.get_bit(file))
+{
+    web->have_files.set_bit(file);
+    ++num_added;
+}
+web->ns_paths[file] = rel_path;
+```
+
+那段注释恰好暴露了问题：它假设这个种子是**"we're adding now"**（本次新建的），
+但代码从来没有验证过这一点——`add_web_seed()` 命中既有条目时同样返回一个非空
+指针，于是这个"新建"假设就落到了一个"早就存在、而且可能服务全部文件"的种子
+上面。
+
+**触发条件。** `add_web_seed()` 按**完整 URL 相等**去重
+（`include/libtorrent/web_seed_entry.hpp:48`，`bool operator==(...) const { return url == e.url; }`），
+命中时**返回既有条目**而不是新建。于是：如果种子的顶层 `url-list` 里已经有一个
+Web 种子，其 URL 与注入器要算出来的那个**逐字节相同**（例如
+`https://origin.example/`），`attach()` 拿到的就是这个已存在的条目——它的
+`have_files` 是**空的**，也就是"拥有全部文件"。
+
+**后果。** 上面那段 `if (web->have_files.empty())` 于是把"全部文件"重写成
+"只有当前这一个文件"，然后点亮它。那个本来能服务整个镜像的 Web 种子，被
+**静默降级**成只服务一个文件。该主机上其余文件不再走 HTTP，退回 BT 对等节点
+（Nodestone 场景里通常没有别的 peer），用户看到的现象是"有些文件很慢"或者
+"卡在 3/184"，而**没有任何能定位到这里的信号**：
+
+* 没有 alert，没有 stderr 输出，`have_files` 的变化不发生任何事件。
+* 唯一相关的日志是 `src/torrent.cpp:10736-10742` 里那条
+  `debug_log("added Nodestone web seeds: %d file mappings (%d hosts)", num_added, int(m_web_seeds.size()))`。
+  它数的是**文件映射数**，不是种子数；而且降级恰恰会让 `num_added` 正常地加一
+  （因为这次确实点亮了一个位）。所以这条日志在缺陷触发时打印的内容与正常情况
+  一模一样，看不出任何异常。它还需要 `TORRENT_DISABLE_LOGGING` 未定义且会话
+  打开了日志才可见。
+
+当前 `url-list` 与 `ns-schemes`/`ns-mirrors` 同时出现且 URL 恰好重合的概率不高，
+所以这不是一个正在爆发的故障；但它是**静默**的，一旦被源运营方的部署方式
+撞上，排查成本极高。这不是假想的部署形态：为了让原版客户端也能下载，源运营方
+本来就会部署一个无状态 307 网关并在种子顶层放一条指向它的 `url-list`
+（见 [`launcher-integration.md`](launcher-integration.md) 第 5 节）。只要那个
+网关地址与某个 `ns-mirrors` 前缀写成同一个字符串，本条就会触发——而"同一个
+字符串"恰恰是运营方最容易做出来的形态。
+
+**修复**：`cmake/fork-pending/libtorrent-have-files.patch`（已写好并验证）。
+
+取的是最小改动：在 `attach()` 里记录 `m_web_seeds.size()`，据此算出
+`created_here`，于是只有**本次新建**的条目才 `resize(..., false)` 与
+`set_bit()`；复用既有条目时只写 `ns_paths[file] = rel_path`，不动它的
+`have_files`。判据不能用"`have_files` 是否为空"，因为空恰好是"全部"的意思
+——这正是缺陷的根源，所以必须用容器尺寸的变化来判断归属。
+
+回归测试是 `ns_web_seeds_existing_url_seed_not_downgraded`：先
+`p.url_seeds.push_back("https://origin.example/")`，再断言注入后该种子仍然
+覆盖全部文件。注意只断言"种子数量为 1"**不够**——降级后数量仍然是 1，那样
+写的测试即使缺陷存在也会通过。
+
+留作上游化讨论的**更彻底方向**（本次不做）：给 `web_seed_t` 一个显式的
+`have_all_files` 语义位，或让 `have_files` 用 `std::optional` 表示
+"未指定 = 全部"，把"空位图 = 无文件"和"无位图 = 全部文件"分开。这需要改上游
+代码，适合与上游化一起做；`fork-pending` 那份补丁是与之兼容的过渡形态。
+
+### 2. fork 的回归测试从未在 SDK 实际使用的 ABI 下编译过
+
+**问题。** fork 的 CI（`.github/workflows/nodestone.yml`）用
+`-Ddeprecated-functions=OFF` 配置，而 libtorrent 的 `CMakeLists.txt:743-746`
+把这个选项映射成 ABI 版本：
+
+```cmake
+target_optional_compile_definitions(torrent-rasterbar PUBLIC FEATURE NAME deprecated-functions DEFAULT ON
+	ENABLED TORRENT_ABI_VERSION=2
+	DISABLED TORRENT_ABI_VERSION=100)
+```
+
+即 `deprecated-functions=OFF` ⇒ `TORRENT_ABI_VERSION=100`。而 SDK 的
+`CMakeLists.txt:185-186` 在 `NODESTONE_LIBTORRENT_DEFINITIONS` 里固定写
+`TORRENT_ABI_VERSION=2`（与 `native-release.yml` 编出来的库一致——那两个工作流
+根本不传 `-Ddeprecated-functions`，默认值就是 `ON` ⇒ ABI 2）。两者对
+`add_torrent_params::ti` 的类型定义不同
+（`include/libtorrent/add_torrent_params.hpp:123-127`）：
+
+```cpp
+#if TORRENT_ABI_VERSION < 4
+		std::shared_ptr<torrent_info> ti;
+#else
+		std::shared_ptr<torrent_info const> ti;
+#endif
+```
+
+而 fork 的测试辅助函数（`test/test_nodestone.cpp:260`，即在
+`cfdf9e5b6` 里的形态）签名是
+`torrent_handle ns_add(session& ses, std::shared_ptr<torrent_info const> const& ti)`，
+在 `:263` 直接 `p.ti = ti;`。
+
+**复现。** 在 ABI 2 下编译该测试即失败：
+
+```
+test/test_nodestone.cpp:263:24: error: no match for 'operator=' (operand types are
+'std::shared_ptr<libtorrent::torrent_info>' and 'const std::shared_ptr<const libtorrent::torrent_info>')
+```
+
+同一份文件在 `TORRENT_ABI_VERSION=100` 下 `-fsyntax-only` 通过。
+
+**为什么 CI 没发现。** fork 的 `nodestone.yml` 只在自己那套配置下编译自己那份
+测试，用的 ABI 恰好是 100，永远踩不到。SDK 的 `ci.yml` / `native-release.yml`
+虽然用 ABI 2 编 libtorrent，但只编库和 SDK，**不编 fork 的测试**
+（`build_tests=OFF`）。两套流水线各看一半，接缝正好落在缺陷上。
+
+**后果与约束。** fork 那 770 行 NCP 回归测试（20 个用例，含 `ns_metadata_*`、
+`ns_web_seeds_*`、`ns_source_filter_*`）**从未在 SDK 实际使用的 ABI 下验证过**。
+因此：**说「fork 的测试全绿」必须加限定语——「在其自身 CI 的 ABI 配置下
+（`TORRENT_ABI_VERSION=100`）全绿」**。这不影响库本身的行为（缺陷在测试代码里，
+不在 `src/`），但它削弱了"fork 是唯一真相"这句话的证据强度：唯一一套针对
+NCP 行为的自动化断言，和真正出货的二进制不在同一个 ABI 下。
+
+**修复**：`cmake/fork-pending/libtorrent-abi2-test.patch`。给
+`test/test_nodestone.cpp` 的 `p.ti = ti;` 加上与上游一致的 ABI 分支：
+
+```cpp
+#if TORRENT_ABI_VERSION < 4
+        p.ti = std::const_pointer_cast<torrent_info>(ti);
+#else
+        p.ti = ti;
+#endif
+```
+
+apply 之后以 ABI 2 完整重编 `test_nodestone`，21 个用例全部通过。所以
+「fork 的测试全绿」现在可以不加限定语——前提是那三份 `fork-pending` 补丁
+已经 apply，这一点在 `fetch-libtorrent.sh` 里是强制的（apply 失败即 die）。
+
+### 3. fork 未修 `SSL_CTX_set_cert_store()`：系统证书库导入会顶掉默认信任锚
+
+**问题。** `session_impl::start_session()` 在 Windows 上的顺序是：
+
+1. `m_ssl_ctx.set_default_verify_paths()` —— 从 TLS 后端编译进去的路径装载
+   信任锚；
+2. 新建一个 `X509_STORE`，把 Windows `ROOT` 证书库导入进去；
+3. `SSL_CTX_set_cert_store(ssl_ctx, store)` —— **无条件**把第 2 步那个 store
+   装上去。
+
+`SSL_CTX_set_cert_store()` 的语义是**替换**（并接管所有权），所以第 1 步装进
+上下文的那些锚点在第 3 步全部被丢掉。最终生效的信任集只有"ROOT 导入"这一份。
+
+fork `cfdf9e5b6` 的 `src/session_impl.cpp:584-615` 就是上游原样的这三步
+（`X509_STORE* store = X509_STORE_new();` 在 `:592`，
+`SSL_CTX_set_cert_store(ssl_ctx, store);` 在 `:615`），
+`grep -c SSL_CTX_get_cert_store` 在 fork 里是 0——**这个修 fork 至今没有。**
+
+**实测数据**（Windows 10 / MSYS2 `ucrt64`，OpenSSL 3.6.2，本机测得）：
+
+| 量 | 值 |
+| --- | --- |
+| `SSL_CTX_set_default_verify_paths()` 之后的信任锚 | **121** |
+| 从 `ROOT` 成功导入的证书 | 59（`X509_STORE_add_cert` 成功 59） |
+| 导入后的新 store 里的信任锚 | **56** |
+| 替换之后实际生效 | 56（原 121 个全部丢失） |
+
+所以在这台正常账户的机器上，替换的代价是 **121 → 56**。而在
+`CertOpenSystemStoreA()` 返回 `NULL` 的场合（非交互 / 受限账户，
+`GetLastError() == 5` 拒绝访问），导入是 0 张，替换上去的是空 store，
+信任锚直接变成 **0** —— 每一次 HTTPS Web 种子握手都会失败，报
+`unable to get local issuer certificate`。
+
+注意 56 < 59：`ROOT` 库里同一个主题的多张证书在导入时会被
+`X509_STORE_add_cert()` 按主题去重，所以导入张数不等于可用锚点数。
+
+**为什么这一条比前两条更要紧。** 前两条要特定部署形态才触发，这一条在
+**每一台 Windows 机器上都会发生**——只是后果被 SDK 的 CA bundle 兜住了
+（见 `docs/building.md` 第 6 节：`Client::create()` 找不到 bundle 且有 https
+源时抛 `CaBundleMissing`）。一旦随包 `ca-bundle.crt` 被去掉、或部署改成
+依赖系统信任库而不是显式 bundle，这条就从"被掩盖"变成"直接暴露"。
+
+**当前处置：修复以「待合入 fork」的形式保存在本仓库**，见
+[`cmake/fork-pending/libtorrent-cert-store.patch`](../cmake/fork-pending/libtorrent-cert-store.patch)
+——37 行，只含 `src/session_impl.cpp` 这一段，改成
+`SSL_CTX_get_cert_store()` 就地追加、只在没有 store 时才新建、并且
+`if (own_store && store) SSL_CTX_set_cert_store(...)`。已确认能在
+`cfdf9e5b6` 上干净 `git apply`。
+
+关于这份文件的定位，有三点必须说清楚：
+
+* **CI 和构建都不 apply 它。** 构建输入由 `cmake/libtorrent-ns.lock` 里记的
+  fork 提交决定，这个 patch 不在那条链上。放它在这里是为了不让修复从这个
+  仓库消失，不是因为它在生效。
+* **只要 fork 合入，就该删掉整个 `cmake/fork-pending/` 目录**，届时锁文件
+  pin 的提交自然带着修复。
+* 这和「消除三份真相」不冲突：被删掉的那份 `libtorrent-nodestone-webseed.patch`
+  是**整套改动的第二份副本**（和 fork 双向漂移、没人验证、却被文档当成构建
+  输入教给读者）。这一份是**单个未合入修复的挂号单**，有明确的合入即删的
+  退出条件，且不被任何自动化路径消费。
+
+### 4. 变基触点清单
+
+如果将来把 fork 变基到更新的 libtorrent，需要重新对齐的是上面那 8 个源码
+文件。唯一脆弱的编辑是 `aux_/torrent.hpp` 中 `_GLIBCXX_DEBUG` 下的手写移动
+赋值——它必须与 `web_seed_t` 的字段列表保持同步，而该字段列表只在一个
+`#if` 分支里出现，普通编译（release、CI）根本不会检查它。
 
 ## 上游化
 
-该变更刻意保持最小且自包含。它有可能作为通用的“每文件 Web 种子 URL 模板”功能上游化，但 Nodestone 特定的键名（`ns-schemes`、`ns-mirrors`）使其目前仍是本地补丁。如果你变基到更新的 libtorrent，接触点恰好是上述六个文件；唯一脆弱的编辑是 `aux_/torrent.hpp` 中的 `_GLIBCXX_DEBUG` 移动赋值，它必须与 `web_seed_t` 的字段保持同步。
+该变更刻意保持最小且自包含。它有可能作为通用的"每文件 Web 种子 URL 模板"功能上游化，但 Nodestone 特定的键名（`ns-schemes`、`ns-mirrors`）使其目前仍是本地补丁。`ns_source_filter` 的命名同样偏产品化，上游化时应改成更中性的名字（例如按 `url_seed_filter` 的方向），或者干脆不带上游、只在 fork 里维护。

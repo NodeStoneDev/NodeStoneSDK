@@ -80,7 +80,7 @@ BatchResult downloaded = client->fetchFiles(missing);
 
 ## 5. 下载如何被加速
 
-SDK 依赖 BitTorrent 引擎原生的 Range 调度、Merkle 校验和对等节点交换——它**不**编写自己的 HTTP 下载器，也**不**启动本地代理。加速来自打好补丁的 libtorrent（[`libtorrent-patch.md`](libtorrent-patch.md)），根据客户端参考实现，它会：
+SDK 依赖 BitTorrent 引擎原生的 Range 调度、Merkle 校验和对等节点交换——它**不**编写自己的 HTTP 下载器，也**不**启动本地代理。加速来自 Nodestone 的 libtorrent fork（[`libtorrent-patch.md`](libtorrent-patch.md)），根据客户端参考实现，它会：
 
 1. 在加载种子时读取 `info["ns-schemes"]`（默认 `["https://"]`）和 `info["ns-mirrors"]`（主机 → 镜像前缀列表）；
 2. 在构建 Web 种子请求时跳过 `info["name"]` 层级，将文件路径拆分为一级主机加子路径；

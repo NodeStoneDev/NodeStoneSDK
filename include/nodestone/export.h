@@ -50,11 +50,19 @@
 #  define NS_EXTERN_C_END
 #endif
 
-/* Version of the SDK itself (not of the Compass protocol). */
-#define NODESTONE_SDK_VERSION_MAJOR 0
-#define NODESTONE_SDK_VERSION_MINOR 1
-#define NODESTONE_SDK_VERSION_PATCH 0
-#define NODESTONE_SDK_VERSION_STRING "0.1.0"
+/*
+ * The SDK version.
+ *
+ * The macros come from nodestone_version.h, which CMake generates from the
+ * `project(NodestoneSDK VERSION ...)` line in the top-level CMakeLists.txt.
+ * That line is the single source of truth: the generated header is installed
+ * next to this one, so a consumer always sees the version the library was
+ * actually built as. Nothing here may hardcode a version number again.
+ *
+ * The path is spelled in full because while building the SDK the generated
+ * header lives in the build tree (its own directory), not next to this file.
+ */
+#include "nodestone/nodestone_version.h"
 
 /*
  * The Compass protocol revision this SDK implements. The magic string is the

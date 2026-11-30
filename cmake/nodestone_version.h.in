@@ -1,0 +1,29 @@
+/*
+ * Nodestone Client SDK — SDK version macros.
+ * Copyright (c) Nodestone contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * GENERATED FILE — do not edit, do not commit.
+ *
+ * CMake fills this in from the `project(NodestoneSDK VERSION ...)` line in the
+ * top-level CMakeLists.txt, which is the single source of truth for the SDK
+ * version. Everything that reports a version (nodestone_sdk_version(), the
+ * default HTTP User-Agent, the diagnostics dump, the library file name, the
+ * CMake package version file and the .NET assembly version) derives from that
+ * one number; none of them carries a literal of its own.
+ *
+ * The generated copy is installed next to export.h, which includes it, so a
+ * consumer compiles against exactly the version the library was built as.
+ */
+
+#ifndef NODESTONE_VERSION_H
+#define NODESTONE_VERSION_H
+
+#define NODESTONE_SDK_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+#define NODESTONE_SDK_VERSION_MINOR @PROJECT_VERSION_MINOR@
+#define NODESTONE_SDK_VERSION_PATCH @PROJECT_VERSION_PATCH@
+
+/* "major.minor.patch", suitable for string concatenation at compile time. */
+#define NODESTONE_SDK_VERSION_STRING "@PROJECT_VERSION@"
+
+#endif /* NODESTONE_VERSION_H */

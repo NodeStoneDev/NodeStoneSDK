@@ -41,6 +41,26 @@ The first build restores `NETStandard.Library.Ref` from NuGet; on an offline
 machine run `dotnet restore` once while connected, then build with
 `--no-restore`.
 
+### The assembly version comes from CMake
+
+The SDK version is written in exactly one place: `project(NodestoneSDK VERSION
+...)` in the SDK root `CMakeLists.txt`. CMake passes it to `dotnet build` as
+`-p:NodestoneSdkVersion=<version>`, and `Directory.Build.props` turns it into
+`<Version>` plus `AssemblyVersion` / `FileVersion` (`x.y.z` → `x.y.z.0`).
+
+```bash
+cmake --build <build> --target nodestone_dotnet        # version filled in
+```
+
+A bare `dotnet build` above does not know the version, so the assembly carries
+no SDK version and the build prints a warning saying so. That is deliberate:
+inventing a number there is how the 0.1.0 drift happened. To build without
+CMake and still get a version, pass it explicitly:
+
+```bash
+dotnet build Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.2.0
+```
+
 ## Making the native library loadable
 
 The managed assembly P/Invokes the library by its bare name (`[DllImport("nodestone")]`),

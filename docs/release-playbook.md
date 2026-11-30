@@ -44,6 +44,12 @@ git push origin NS
 
 push 之后 `Nodestone` 工作流会自动起一次双平台构建 + 测试。要加自己的回归断言，直接改 `test/test_nodestone.cpp`：`test/CMakeLists.txt` 用 `file(GLOB test_*.cpp)` 收目标，新增文件不需要改 CMake。
 
+> 该工作流用 `-Ddeprecated-functions=OFF` 配置，即 `TORRENT_ABI_VERSION=100`，
+> 而 SDK 固定用 ABI 2。fork 的测试在 ABI 2 下**编译不过**
+> （`test/test_nodestone.cpp:263` 的 `p.ti = ti;`）。所以「CI 全绿」只意味着
+> 「在 ABI 100 下全绿」，别把它当成 SDK 语境下的保证。细节与复现见
+> [`libtorrent-patch.md`](libtorrent-patch.md) 的「已知限制 / 2」。
+
 本地最小复现（Windows / MSYS2）：
 
 ```bash
@@ -62,7 +68,7 @@ PATH="/c/build/lt-ns-assert:/c/msys64/mingw64/bin:$PATH" /c/build/lt-ns-assert/t
 
 三个坑：`ninja` 只在 `ucrt64/bin`（要显式给 `CMAKE_MAKE_PROGRAM`）；不指定 `CMAKE_PREFIX_PATH`/`OPENSSL_ROOT_DIR` 会找不到 OpenSSL；不加 PATH 直接跑 exe 会以 `-1073741515`（STATUS_DLL_NOT_FOUND）退出。
 
-`cmake/patches/libtorrent-nodestone-webseed.patch`（在 SDK 仓库里）是**同一套改动的参考副本**，自动化从不 apply 它。改了 fork 的接口（`ns_schemes()` / `ns_mirrors()` / `ns_file_paths()` / `has_ns_metadata()`）就要顺手同步这份 patch 与 `docs/libtorrent-patch.md` 的变基触点说明，否则下次有新人照着文档打补丁会对不上。
+fork 是 libtorrent 的唯一构建输入，SDK 仓库里没有补丁副本，自动化也从不 `git apply` 任何东西。所以改完 fork 只需要做两件事：把 `cmake/libtorrent-ns.lock` 里的提交号更新成刚 push 的那个，并对照 `docs/libtorrent-patch.md` 的变基触点清单确认那 8 个文件没有漂移。没有「顺手同步 patch」这种义务——那个副本已经删掉了，正是因为它永远同步不完。
 
 ### 2.2 SDK 层
 
@@ -73,15 +79,30 @@ PATH="/c/build/lt-ns-assert:/c/msys64/mingw64/bin:$PATH" /c/build/lt-ns-assert/t
 ```bash
 cd <checkout>/NodeStoneSDK
 # 1) 确认 main 上的 ci.yml 已经绿了
-# 2) 打带注释的签名 tag，版本号自增
+# 2) 把 CMakeLists.txt 里的 project(NodestoneSDK VERSION ...) 改成本次要发的版本号
+#    这是 SDK 版本唯一的写入点，tag 名只是它的镜像，两者必须一致
+# 3) 打带注释的签名 tag，版本号自增
 git tag -s native-v0.1.4 -m "native bundle v0.1.4: <一句话说明>"
 git push origin native-v0.1.4
 ```
+
+> 第 2 步不能忘。tag 只决定文件名和 `native.json` 里的 `sdk_version`，
+> 编译进 `.dll` / `.so` 的 `NODESTONE_SDK_VERSION_STRING` 完全来自
+> `project(... VERSION ...)`。漏改这一步，包会自称旧版本——这正是 0.1.0
+> 那次事故的成因。
 
 tag 触发 `native-release.yml`：两个平台 job 并发编译打包，`gh release view || gh release create`，再 `gh release upload --clobber` 各自上传，因此并发安全。资产：
 
 - `nodestone-native-windows-x64.zip` + `.zip.sha256`
 - `nodestone-native-linux-x64.tar.gz` + `.tar.gz.sha256`
+
+两个 job 都会在拷贝进 `$DEST` 之后、打包之前 strip 一遍（Windows 用
+`$PREFIX/bin/strip.exe -s`，Linux 用 `strip --strip-unneeded`），**只 strip
+拷贝出来的那份**，不动构建树里的原件。自 v0.1.4 及以前这条步骤是缺的，
+每个 DLL/`.so` 都背着完整符号表：`libtorrent-rasterbar.dll` 有
+5,364,088 / 11,704,696 字节（45.8%）是 COFF 符号表，`nodestone.dll` 是
+216,391 / 749,383（28.9%）。补上之后 raw 体积降约 18%，压缩资产约降 5%，
+导出表与导入表不受影响。
 
 包里的 `native.json` 记录这次构建的输入与身份，其中 `libtorrent_commit` 是 fork 的完整 commit SHA：
 
@@ -125,16 +146,51 @@ tag 的说明里写上配套的 `native-v*`，这是发布记录里唯一能把�
 
 ## 3. 版本号写在哪
 
+### 3.1 SDK 自身：`CMakeLists.txt` 一处
+
+SDK 版本只有一个写入点：
+
+```cmake
+project(NodestoneSDK
+    VERSION 0.2.0          # <-- 唯一的真源
+    ...)
+```
+
+改这一个数字，其余全部自动跟随，**不要再手改任何别的地方**：
+
+| 位置 | 怎么来的 |
+| --- | --- |
+| `build/include/nodestone/nodestone_version.h` | `configure_file(cmake/nodestone_version.h.in)` 从 `PROJECT_VERSION*` 生成 |
+| `nodestone_sdk_version()`（C ABI） | 返回上面生成的 `NODESTONE_SDK_VERSION_STRING` |
+| 默认 User-Agent `NodestoneSDK/x.y.z` | `client.h` / `http.cpp` 用 `"NodestoneSDK/" NODESTONE_SDK_VERSION_STRING` 编译期拼接 |
+| 日志与 `Client::diagnostics()` | 同一个宏 |
+| `nodestone.dll` / `libnodestone.so.x.y.z`、SONAME `libnodestone.so.<major>` | 目标属性 `VERSION` / `SOVERSION` |
+| `NodestoneSDKConfigVersion.cmake` | `write_basic_package_version_file(... VERSION ${PROJECT_VERSION})` |
+| .NET 程序集的 `Version` / `AssemblyVersion` / `FileVersion` | CMake 以 `-p:NodestoneSdkVersion=${PROJECT_VERSION}` 传给 `dotnet build`，由 `bindings/dotnet/Directory.Build.props` 派生出 `x.y.z.0` |
+
+`include/nodestone/export.h` 里已经没有版本号：它 `#include "nodestone_version.h"`，
+生成的头与它一起安装，所以 `cmake --install` 出来的头文件树是自洽的
+（`include/nodestone/` 下共 5 个文件）。
+
+`native.json` 里的 `sdk_version` 仍然取自 tag 名而不是 `project VERSION`：
+两者一致要靠发版时把 tag 写对。发完 tag 后可以用一条命令核对：
+
+```bash
+grep -n 'VERSION [0-9]' CMakeLists.txt    # 与 release tag 的 native-v<x.y.z> 对齐
+```
+
+### 3.2 客户端层
+
 | 位置 | 值 | 谁来改 |
 | --- | --- | --- |
-| `.github/native-tag`（客户端仓库） | `native-v0.1.3` | 切原生包时手改，**唯一来源** |
-| `Cargo.toml` 的 `[workspace.package] version`（客户端） | `0.1.2` | 发版时手改 |
-| `CMakeLists.txt` 的 `project(NodestoneSDK VERSION ...)`（SDK） | `0.1.0` | 长期未动 |
-| `include/nodestone/export.h` 的 `NODESTONE_SDK_VERSION_STRING` | `"0.1.0"` | 与上面同步改 |
+| `.github/native-tag`（客户端仓库） | `native-v0.1.4` | 切原生包时手改，客户端侧**唯一来源** |
+| `Cargo.toml` 的 `[workspace.package] version` | `0.1.2` | 发版时手改 |
 | `native.json` 的 `sdk_version` | 取自 tag 名 | 自动 |
-| `NATIVE_TAG` 环境变量 | —— | 已删除，不要加回来 |
 
-这几个数字之间**没有**自动化的一致性检查。`nodestone --version` 打印的 `nodestone-cli` 来自 `CARGO_PKG_VERSION`，`sdk` 来自原生包里的 `NODESTONE_SDK_VERSION_STRING`，两者不同步时不会报错，只会显示不一致——发版前顺手跑一次 `nodestone version` 核对。
+`nodestone --version` 打印的 `nodestone-cli` 来自 `CARGO_PKG_VERSION`，而 `sdk`
+来自原生包里的 `NODESTONE_SDK_VERSION_STRING`（现在由 `project(... VERSION ...)`
+决定）。两者是两套独立版本号，不同步时不会报错——发版前顺手跑一次
+`nodestone version` 核对即可。
 
 ## 4. 发版后核对
 
@@ -163,7 +219,7 @@ unzip -p /tmp/n.zip '*/native.json'
 | --- | --- | --- |
 | 客户端 CI 报 `native bundle sha256 mismatch` | release 上的资产与其 `.sha256` 不是同一次上传，或下载被中间层改写 | 重新打一次 `native-v*`（`upload --clobber` 会覆盖），或核对 `.github/native-tag` 指向 |
 | 客户端 CI 报 `curl: (22) ... 404` | `.github/native-tag` 指向的 tag 还没发布，或两个平台的资产只传上来一个 | 等 SDK 的 `native-release.yml` 两个 job 都完成 |
-| Linux 产物的 `.so` 找不到 | 原生包里的闭包 `.so` 只带版本化文件名（`libcurl.so.4.7.0`），SONAME 链接要现场补 | 工作流里的 `Link bundle SONAMEs` / Python 补链步骤已处理；手工验证时用 `readelf -d` |
+| Linux 产物的 `.so` 找不到 | 原生包里的闭包 `.so` 只带版本化文件名（`libstdc++.so.6.0.30`），SONAME 链接要现场补 | 工作流里的 `Link bundle SONAMEs` / Python 补链步骤已处理；手工验证时用 `readelf -d` |
 | 客户端二进制在别的机器上 `GLIBC_2.3x not found` | 目标机 glibc 低于 2.35 | 不要动 Linux job 的 `ubuntu-22.04`，降低底线需要同时重编 SDK 原生包 |
 | fork 的 `test_nodestone` 只在 Windows 上过 | 两个平台都跑同一份测试，差异通常是断言依赖了平台相关的路径/大小写 | 以 CI 为准，本地只跑一个平台不能算过 |
 | `nodestone.yml` 没被触发 | 上游继承的工作流不覆盖 `NS` 分支；确认 push 的是 `NS` 而不是别的分支 | `gh run list --repo NodeStoneDev/libtorrent-ns` 看是否有 `Nodestone` 记录 |

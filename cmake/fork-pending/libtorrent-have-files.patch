@@ -1,0 +1,40 @@
+diff --git a/src/torrent.cpp b/src/torrent.cpp
+index 6ca58f21a..044697fcc 100644
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -10680,22 +10680,27 @@ namespace {
+ 		auto const attach = [&](std::string const& base, file_index_t const file
+ 			, std::string const& rel_path)
+ 		{
++			// A web seed the caller already supplied at this exact URL comes
++			// back from add_web_seed() as-is, and an *empty* have_files has a
++			// special meaning: "this seed has every file" (see
++			// web_peer_connection::on_connected). Marking a single file on it
++			// would silently downgrade it to "has only that file" and every
++			// other file on that mirror would go unrequested. So only a seed
++			// this loop created itself gets restricted.
++			std::size_t const seeds_before = m_web_seeds.size();
+ 			web_seed_t* web = add_web_seed(base, {}, {}, ephemeral);
+ 			if (web == nullptr) return;
++			bool const created_here = m_web_seeds.size() != seeds_before;
+ 
+-			if (web->have_files.empty())
+-			{
+-				// a web seed we're adding now only has the files we're
+-				// explicitly marking. Starting from "none" means the seed is
+-				// not considered interesting until at least one file is
+-				// marked, so we must mark this one before returning.
++			if (created_here && web->have_files.empty())
+ 				web->have_files.resize(fs.num_files(), false);
+-			}
+-			if (!web->have_files.get_bit(file))
++			if (created_here && !web->have_files.get_bit(file))
+ 			{
+ 				web->have_files.set_bit(file);
+ 				++num_added;
+ 			}
++			// the path mapping applies either way: it is what makes the
++			// origin's URL layout reachable through this base URL.
+ 			web->ns_paths[file] = rel_path;
+ 		};
+ 

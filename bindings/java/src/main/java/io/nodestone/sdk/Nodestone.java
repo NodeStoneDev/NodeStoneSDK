@@ -126,7 +126,10 @@ public final class Nodestone {
     }
 
     /**
-     * The SDK version, e.g. {@code "0.1.0"}.
+     * The SDK version this native library was built as, in
+     * {@code major.minor.patch} form (e.g. {@code "1.2.3"}). It comes from the
+     * CMake {@code project(... VERSION ...)} of the build that produced the
+     * native library, never from this binding.
      *
      * <p>Goes through {@link #ensureLoaded()} first: a native method called
      * before the library loaded raises a bare {@code UnsatisfiedLinkError}

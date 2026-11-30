@@ -1303,10 +1303,8 @@ std::string Client::diagnostics() const
     out += "\n  ca bundle:     ";
     if (std::string const& bundle = ca_bundle_path(); !bundle.empty())
         out += bundle;
-    else if (!ca_bundle_ok(d.provider.urls, false))
-        out += "MISSING (required: sources include an https:// URL)";
     else
-        out += "not found (unused: all sources are plain http)";
+        out += "none (using the system trust store)";
     out += "\n  cache dir:     ";
     out += d.store_root;
     out += "\n  download dir:  ";
@@ -1365,14 +1363,12 @@ std::unique_ptr<Client> Client::create(Provider const& provider, std::string con
     if (download_dir.empty())
         throw Error(ErrorCode::InvalidArgument, "download_dir must not be empty");
 
-    // Fail here, loudly, rather than at the first TLS handshake.
-    //
-    // Without a CA bundle every https source fails with a certificate error,
-    // fetch_manifest() catches that as "source unreachable" and moves on, and
-    // the client ends up reporting SourceUnreachable for every source. That
-    // reads as a network outage when the real fault is a packaging mistake, and
-    // it is the single hardest thing to diagnose from a bug report. A plain
-    // HTTP-only deployment keeps working without a bundle.
+    // Kept as a hook, and deliberately silent: TLS verification now starts
+    // from the operating system's trust store, so a missing ca-bundle.crt no
+    // longer predicts a failed handshake and must not refuse to create a
+    // client. A deployment without network-level trust surfaces as
+    // SourceUnreachable from fetch_manifest(), with the OpenSSL reason in the
+    // error text, which is the honest report.
     require_ca_bundle(provider.urls);
 
     std::unique_ptr<Client> client(new Client());
