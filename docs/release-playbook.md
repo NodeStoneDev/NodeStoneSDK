@@ -83,6 +83,14 @@ tag 触发 `native-release.yml`：两个平台 job 并发编译打包，`gh rele
 - `nodestone-native-windows-x64.zip` + `.zip.sha256`
 - `nodestone-native-linux-x64.tar.gz` + `.tar.gz.sha256`
 
+两个 job 都会在拷贝进 `$DEST` 之后、打包之前 strip 一遍（Windows 用
+`$PREFIX/bin/strip.exe -s`，Linux 用 `strip --strip-unneeded`），**只 strip
+拷贝出来的那份**，不动构建树里的原件。自 v0.1.4 及以前这条步骤是缺的，
+每个 DLL/`.so` 都背着完整符号表：`libtorrent-rasterbar.dll` 有
+5,364,088 / 11,704,696 字节（45.8%）是 COFF 符号表，`nodestone.dll` 是
+216,391 / 749,383（28.9%）。补上之后 raw 体积降约 18%，压缩资产约降 5%，
+导出表与导入表不受影响。
+
 包里的 `native.json` 记录这次构建的输入与身份，其中 `libtorrent_commit` 是 fork 的完整 commit SHA：
 
 ```json
@@ -163,7 +171,7 @@ unzip -p /tmp/n.zip '*/native.json'
 | --- | --- | --- |
 | 客户端 CI 报 `native bundle sha256 mismatch` | release 上的资产与其 `.sha256` 不是同一次上传，或下载被中间层改写 | 重新打一次 `native-v*`（`upload --clobber` 会覆盖），或核对 `.github/native-tag` 指向 |
 | 客户端 CI 报 `curl: (22) ... 404` | `.github/native-tag` 指向的 tag 还没发布，或两个平台的资产只传上来一个 | 等 SDK 的 `native-release.yml` 两个 job 都完成 |
-| Linux 产物的 `.so` 找不到 | 原生包里的闭包 `.so` 只带版本化文件名（`libcurl.so.4.7.0`），SONAME 链接要现场补 | 工作流里的 `Link bundle SONAMEs` / Python 补链步骤已处理；手工验证时用 `readelf -d` |
+| Linux 产物的 `.so` 找不到 | 原生包里的闭包 `.so` 只带版本化文件名（`libstdc++.so.6.0.30`），SONAME 链接要现场补 | 工作流里的 `Link bundle SONAMEs` / Python 补链步骤已处理；手工验证时用 `readelf -d` |
 | 客户端二进制在别的机器上 `GLIBC_2.3x not found` | 目标机 glibc 低于 2.35 | 不要动 Linux job 的 `ubuntu-22.04`，降低底线需要同时重编 SDK 原生包 |
 | fork 的 `test_nodestone` 只在 Windows 上过 | 两个平台都跑同一份测试，差异通常是断言依赖了平台相关的路径/大小写 | 以 CI 为准，本地只跑一个平台不能算过 |
 | `nodestone.yml` 没被触发 | 上游继承的工作流不覆盖 `NS` 分支；确认 push 的是 `NS` 而不是别的分支 | `gh run list --repo NodeStoneDev/libtorrent-ns` 看是否有 `Nodestone` 记录 |
