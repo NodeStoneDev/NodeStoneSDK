@@ -35,7 +35,7 @@ launcher ──► Nodestone SDK ──► signed latest.json  (manifest)
 | `bindings/java/` | Java API + JNI 胶水代码，打包为 `nodestone-sdk.jar` |
 | `bindings/dotnet/` | 基于 C ABI 的 `netstandard2.0` 托管库，外加一个 `net8.0` 冒烟控制台程序 |
 | `tests/` | 白盒单元测试，以及一套运行本地清单源和镜像的端到端测试 |
-| `cmake/patches/` | SDK 所需的小型 libtorrent 补丁（见下文） |
+| `cmake/` | 构建脚本、`libtorrent-ns.lock`（构建用的 fork 提交号）；`fork-pending/` 是待合入 fork 的修复，不参与构建 |
 | `docs/` | 构建说明、libtorrent 补丁理由、启动器集成、C API 参考、版本迭代手册 |
 
 ## libtorrent 补丁
@@ -46,19 +46,33 @@ SDK 通过 **libtorrent** 使用 BitTorrent v2，但原版 libtorrent 并不知�
 Web 种子 URL 必须是 `<scheme><host>/<escaped-subpath>` 或
 `<mirror-prefix>/<escaped-subpath>`，并跳过种子名称。
 
-`cmake/patches/libtorrent-nodestone-webseed.patch` 在六个文件中用约 400 行代码
-教会 libtorrent 恰好做到这一点（其中五个文件是 Web 种子路径拼接，第六个是
-Windows 上的 TLS 证书定位修正）。它刻意保持增量式：
+这些扩展由 **libtorrent 的 fork**
+[`NodeStoneDev/libtorrent-ns`](https://github.com/NodeStoneDev/libtorrent-ns)
+（`NS` 分支）提供，相对上游 `ed67c9f96` 改动 8 个源码文件、插入 399 行、删除
+9 行：五个文件是 Web 种子路径拼接（+360/−7），两个是 `ns_source_filter` 选项
+本身（+12/−1），一个是 Windows 上的 TLS 证书定位修正（+27/−1）；另有 fork
+自己的 CI 与 770 行回归测试，不进入 SDK 构建。它刻意保持增量式：
 解析器记录两个额外的键，种子为每个（主机，scheme/镜像）注入一个临时 Web 种子
 并附带每文件路径映射，Web 对等连接使用该映射而非默认路径。原版种子的行为
 不发生任何改变。
 
-完整演练见 [`docs/libtorrent-patch.md`](docs/libtorrent-patch.md)，构建说明中
-说明了如何应用该补丁。
+SDK 仓库里**不再保存补丁文件的副本**——它曾与 fork 双向漂移（缺少
+`ns_source_filter`，因此拿它打出来的树编译不过 SDK；反过来又多了一段 fork 里
+没有的 `SSL_CTX_get_cert_store()` 修正），已删除。唯一构建输入就是 fork，使用的
+提交号记在 `cmake/libtorrent-ns.lock`。
 
-> 没有该补丁，SDK 仍能构建并仍能使用 NCP，但 Nodestone
-> 种子只能通过 BitTorrent 对等节点访问——永远无法使用其 HTTP Web
-> 种子，而带宽正来自那里。构建时检测到未打补丁的库会打印警告。
+`cmake/fork-pending/` 下另有一份**待合入 fork** 的单个修复（TLS 证书 store 被
+替换的缺陷，37 行）。它不在构建链上、CI 也不 apply，只是为了不让修复从这个仓库
+消失；fork 合入后整个目录即可删除。详见 `docs/libtorrent-patch.md` 的
+「已知限制 / 3」。
+
+完整演练见 [`docs/libtorrent-patch.md`](docs/libtorrent-patch.md)，构建步骤见
+[`docs/building.md`](docs/building.md) 第 1 节。
+
+> 用原版 libtorrent，SDK 根本编译不过：`src/torrent_engine.cpp` 无条件调用
+> `torrent_info::ns_file_paths()` / `ns_schemes()` 并设置
+> `settings_pack::ns_source_filter`。所以配置阶段探测到缺失这些接口的头文件
+> 会直接**报错终止**，并说明怎么拿到 fork 的正确构建。
 
 ## 快速开始（C++）
 
@@ -166,30 +180,34 @@ java -Dnodestone.jni.path=<build>/bindings/java/nodestone_jni.dll \
 
 ## 构建
 
-完整说明——包括如何构建和修补 libtorrent——见
+完整说明——包括如何从 fork 构建 libtorrent——见
 [`docs/building.md`](docs/building.md)。在 Windows/MSYS2 上的简版说明：
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DNODESTONE_LIBTORRENT_ROOT=C:/build/lt-base \
-  -DNODESTONE_LIBTORRENT_LIBRARY=C:/build/lt-base/libtorrent-rasterbar.dll.a \
+  -DNODESTONE_LIBTORRENT_ROOT=C:/build/lt-ns \
+  -DNODESTONE_LIBTORRENT_LIBRARY=C:/build/lt-ns/libtorrent-rasterbar.dll.a \
   -DNODESTONE_LIBTORRENT_INCLUDE_DIR=D:/path/to/libtorrent-ns/include \
-  -DCMAKE_PREFIX_PATH=C:/msys64/mingw64 -DOPENSSL_ROOT_DIR=C:/msys64/mingw64
+  -DCMAKE_PREFIX_PATH=C:/msys64/ucrt64 -DOPENSSL_ROOT_DIR=C:/msys64/ucrt64
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+这里的 `lt-ns` 指从 fork 构建出来的那棵树（[`docs/building.md`](docs/building.md)
+第 1 节）。指向原版 libtorrent 会在配置阶段直接报错终止，那不是可以用参数
+绕过的警告。
+
 ## 测试
 
-* `nodestone_unit_tests` —— 37 个白盒用例，覆盖 URL 规范化、base64、
+* `nodestone_unit_tests` —— 44 个白盒用例，覆盖 URL 规范化、base64、
   SHA-256、minisign 解析、清单校验和 SQLite 缓存。
-* `nodestone_e2e_tests` —— 17 个用例，在回环地址上搭建**真实的 HTTP 源和
+* `nodestone_e2e_tests` —— 19 个用例，在回环地址上搭建**真实的 HTTP 源和
   镜像**，构建已签名的 v2 种子，并端到端驱动公共 API：清单校验、篡改拒绝、
   回滚拒绝、通过 Web 种子进行镜像路由下载、显式 `target_path` 放置、
   进度与取消、原始文件交付、完整性失败以及缓存清理。
 
 端到端套件断言：文件树主机是选择服务器的依据，且种子名称永远不会出现在
-Web 种子请求路径中——即补丁确实在发挥作用。
+Web 种子请求路径中——即 fork 的扩展确实在发挥作用。
 
 ## 版本迭代
 
