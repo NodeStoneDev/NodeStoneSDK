@@ -336,8 +336,9 @@ CA bundle 的搜索顺序保持不变（仍然只是"如果存在就追加"）�
 
 这条链路走 fork 自己 `lt::session` 的 `m_ssl_ctx`，与 `HttpClient` 完全
 无关。**已知缺口**：修复已经写好，但 fork 的 NS 分支还没有它。见
-`cmake/fork-pending/libtorrent-cert-store.patch`（挂号单，不在构建链上，
-fork 合入后整个目录删除；详见 `docs/libtorrent-patch.md` 的「已知限制」）。
+`cmake/fork-pending/libtorrent-cert-store.patch`（由 `scripts/fetch-libtorrent.sh`
+在取完 pin 的提交后 apply，条目与 sha256 记进 `native.json`；fork 合入后删除；
+详见 `docs/libtorrent-patch.md` 的「已知限制」）。
 fork NS 分支 `cfdf9e5b6` 的 `src/session_impl.cpp` 仍是未修版
 （`X509_STORE_new()` + 无条件 `SSL_CTX_set_cert_store`）。因此在
 **ROOT 库可读的常规 Windows 机器**上，B 段能用 59 张系统根证书正常握手；

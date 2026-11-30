@@ -23,9 +23,11 @@ hunk 单独留下来，避免修复从这个仓库消失。
 
 1. **fork 的 `NS` 分支没有它们。** `cmake/libtorrent-ns.lock` 里 pin 的提交
    **不包含**这些修复，所以锁文件不能替代它们。
-2. **必须由构建入口在取完源码后按文件名顺序 apply。** 构建输入由
-   `scripts/fetch-libtorrent.sh` 统一负责，apply 逻辑属于那里——**不要**在
-   `CMakeLists.txt` 里 apply，那会把构建输入的所有权切成两半。
+2. **apply 由 `scripts/fetch-libtorrent.sh` 统一负责，不在 `CMakeLists.txt` 里。**
+   构建输入只有一个所有者。脚本按 `LC_ALL=C` 排序依次 `git apply`，任一失败
+   即 die（"pin 和补丁对不上"），所以不存在静默跳过。每个补丁的文件名与
+   sha256 会写进 `<DEST>/.pin.json` 和发布包 `native.json` 的
+   `fork_pending_patches` 字段——这是可追溯的输入，不是暗改。
 3. **fork 合入后逐条删除。** 每条都有独立退出条件；锁文件 pin 的提交带上修复
    之后，对应文件的存在理由就消失了。
 

@@ -226,8 +226,9 @@ store 的处理方式相反，这正是「已知限制 / 3」要讲的问题。
 用户只会看到"某些文件很慢"、"fork 的测试是绿的"或者"证书验证失败"，而
 这三句话都不足以定位。
 
-前三条的修复都已经写好，放在 `cmake/fork-pending/`（各自独立、带退出条件、
-不在构建链上），并且一起 apply 到锁文件 pin 的提交后以
+前三条的修复都已经写好，放在 `cmake/fork-pending/`（各自独立、带退出条件，
+由 `scripts/fetch-libtorrent.sh` 在取完 pin 的提交后按序 apply），并且一起
+apply 到锁文件 pin 的提交后以
 `-Ddeprecated-functions=ON`（即 SDK 实际使用的 `TORRENT_ABI_VERSION=2`）重编
 `test_nodestone` 验证过：**21 passed / 0 failed，连续三次**。所以下面每一条的
 "现状"描述的是**fork NS 分支**，不是这个仓库手里的东西。
@@ -436,24 +437,31 @@ fork `cfdf9e5b6` 的 `src/session_impl.cpp:584-615` 就是上游原样的这三�
 源时抛 `CaBundleMissing`）。一旦随包 `ca-bundle.crt` 被去掉、或部署改成
 依赖系统信任库而不是显式 bundle，这条就从"被掩盖"变成"直接暴露"。
 
-**当前处置：修复以「待合入 fork」的形式保存在本仓库**，见
+**处置：修复已写好，作为一类显式的构建输入参与构建。** 见
 [`cmake/fork-pending/libtorrent-cert-store.patch`](../cmake/fork-pending/libtorrent-cert-store.patch)
 ——37 行，只含 `src/session_impl.cpp` 这一段，改成
 `SSL_CTX_get_cert_store()` 就地追加、只在没有 store 时才新建、并且
-`if (own_store && store) SSL_CTX_set_cert_store(...)`。已确认能在
-`cfdf9e5b6` 上干净 `git apply`。
+`if (own_store && store) SSL_CTX_set_cert_store(...)`。
 
-关于这份文件的定位，有三点必须说清楚：
+关于这类文件的定位，有四点是刻意设计出来的：
 
-* **CI 和构建都不 apply 它。** 构建输入由 `cmake/libtorrent-ns.lock` 里记的
-  fork 提交决定，这个 patch 不在那条链上。放它在这里是为了不让修复从这个
-  仓库消失，不是因为它在生效。
-* **只要 fork 合入，就该删掉整个 `cmake/fork-pending/` 目录**，届时锁文件
-  pin 的提交自然带着修复。
+* **apply 由 `scripts/fetch-libtorrent.sh` 统一负责，不在 `CMakeLists.txt` 里。**
+  构建输入只有一个所有者。脚本按 `LC_ALL=C` 排序依次 `git apply`，任一失败即
+  die——所以"pin 的提交"和"补丁集"要么一起成立，要么构建直接失败，不存在
+  静默跳过。
+* **它是被记录、被校验的输入，不是暗改。** 每个补丁的文件名与 sha256 都写进
+  `<DEST>/.pin.json`，并出现在发布包的 `native.json` 的
+  `fork_pending_patches` 字段里。任何人拿到发布包都能反推出"这个二进制是
+  `cfdf9e5b6` + 哪三份补丁"。
+* **每份都有独立的退出条件。** 锁文件 pin 的提交带上某个修复之后，删掉对应
+  那一个文件即可；`--check` 失败就是"fork 已经动过这段"的信号。
 * 这和「消除三份真相」不冲突：被删掉的那份 `libtorrent-nodestone-webseed.patch`
-  是**整套改动的第二份副本**（和 fork 双向漂移、没人验证、却被文档当成构建
-  输入教给读者）。这一份是**单个未合入修复的挂号单**，有明确的合入即删的
-  退出条件，且不被任何自动化路径消费。
+  是**整套改动的第二份副本**（和 fork 双向漂移、没人验证、却被文档当成
+  "完整的替代品"教给读者）。`fork-pending/` 是**逐条未合入修复的最小补丁**，
+  消费者只有 `fetch-libtorrent.sh` 一个、每条的语义与退出条件都写在
+  `README.md` 里，并且会进 SBOM/`native.json`。区别不在于"是不是文件"，
+  而在于"是不是第二份真相"。把修复藏起来（只写文档不生效）反而是更糟的选择：
+  那等于明知有缺陷还让二进制带着它出货。
 
 ### 4. 变基触点清单
 

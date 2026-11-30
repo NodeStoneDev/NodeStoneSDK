@@ -35,7 +35,7 @@ launcher ──► Nodestone SDK ──► signed latest.json  (manifest)
 | `bindings/java/` | Java API + JNI 胶水代码，打包为 `nodestone-sdk.jar` |
 | `bindings/dotnet/` | 基于 C ABI 的 `netstandard2.0` 托管库，外加一个 `net8.0` 冒烟控制台程序 |
 | `tests/` | 白盒单元测试，以及一套运行本地清单源和镜像的端到端测试 |
-| `cmake/` | 构建脚本、`libtorrent-ns.lock`（构建用的 fork 提交号）；`fork-pending/` 是待合入 fork 的修复，不参与构建 |
+| `cmake/` | 构建脚本、`libtorrent-ns.lock`（构建用的 fork 提交号）；`fork-pending/` 是待合入 fork 的补丁，由 `scripts/fetch-libtorrent.sh` apply 并记入 `native.json` |
 | `docs/` | 构建说明、libtorrent 补丁理由、启动器集成、C API 参考、版本迭代手册 |
 
 ## libtorrent 补丁
@@ -61,10 +61,13 @@ SDK 仓库里**不再保存补丁文件的副本**——它曾与 fork 双向漂
 没有的 `SSL_CTX_get_cert_store()` 修正），已删除。唯一构建输入就是 fork，使用的
 提交号记在 `cmake/libtorrent-ns.lock`。
 
-`cmake/fork-pending/` 下另有一份**待合入 fork** 的单个修复（TLS 证书 store 被
-替换的缺陷，37 行）。它不在构建链上、CI 也不 apply，只是为了不让修复从这个仓库
-消失；fork 合入后整个目录即可删除。详见 `docs/libtorrent-patch.md` 的
-「已知限制 / 3」。
+`cmake/fork-pending/` 下另有**待合入 fork** 的三份修复（TLS 证书 store 被替换、
+`have_files` 静默降级一个「拥有全部文件」的 Web 种子、以及回归测试在 ABI 2 下
+编译不过）。它们是**显式的构建输入**：由 `scripts/fetch-libtorrent.sh` 在取完
+pin 的提交后按序 apply，失败即 die，补丁名与 sha256 记进 `native.json` 的
+`fork_pending_patches`。fork 合入后逐条删除即可。详见
+[`cmake/fork-pending/README.md`](cmake/fork-pending/README.md) 与
+[`docs/libtorrent-patch.md`](docs/libtorrent-patch.md) 的「已知限制」。
 
 完整演练见 [`docs/libtorrent-patch.md`](docs/libtorrent-patch.md)，构建步骤见
 [`docs/building.md`](docs/building.md) 第 1 节。
