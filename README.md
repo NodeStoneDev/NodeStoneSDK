@@ -36,7 +36,7 @@ launcher ──► Nodestone SDK ──► signed latest.json  (manifest)
 | `bindings/dotnet/` | 基于 C ABI 的 `netstandard2.0` 托管库，外加一个 `net8.0` 冒烟控制台程序 |
 | `tests/` | 白盒单元测试，以及一套运行本地清单源和镜像的端到端测试 |
 | `cmake/patches/` | SDK 所需的小型 libtorrent 补丁（见下文） |
-| `docs/` | 构建说明、libtorrent 补丁理由、启动器集成、C API 参考 |
+| `docs/` | 构建说明、libtorrent 补丁理由、启动器集成、C API 参考、版本迭代手册 |
 
 ## libtorrent 补丁
 
@@ -190,6 +190,12 @@ ctest --test-dir build --output-on-failure
 
 端到端套件断言：文件树主机是选择服务器的依据，且种子名称永远不会出现在
 Web 种子请求路径中——即补丁确实在发挥作用。
+
+## 版本迭代
+
+三个仓库（libtorrent-ns → 本 SDK → NodeStoneClient）如何串起来、每一步在哪验证、
+版本号写在哪里、发版后核对什么，见
+[`docs/release-playbook.md`](docs/release-playbook.md)。
 
 ## 许可证
 

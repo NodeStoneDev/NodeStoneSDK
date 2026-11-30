@@ -60,6 +60,10 @@ jobs:
           echo "ucrt64 prefix: $PREFIX"
           git clone --depth 1 --branch NS https://github.com/NodeStoneDev/libtorrent-ns /c/build/libtorrent-ns
           cd /c/build/libtorrent-ns
+          # Record the exact fork commit this bundle is built from. The clone
+          # tracks the tip of NS, so the tag alone does not identify the input:
+          # the same native-v* number can be rebuilt from a different commit.
+          echo "LIBTORRENT_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           # Only try_signal is needed; webtorrent (libdatachannel) is disabled and
           # OpenSSL (not GnuTLS) is used, so asio-gnutls/libdatachannel stay out.
           git submodule update --init --depth 1 deps/try_signal
@@ -174,6 +178,7 @@ jobs:
             "sdk_version": "$VERSION",
             "ncp_version": "v0.10",
             "libtorrent_version": "2.1.3.0",
+            "libtorrent_commit": "$LIBTORRENT_COMMIT",
             "target": "x86_64-pc-windows-gnu",
             "abi": "gnu-ucrt64",
             "built_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -244,6 +249,8 @@ jobs:
           LT_BUILD="$RUNNER_TEMP/lt-build"
           git clone --depth 1 --branch NS https://github.com/NodeStoneDev/libtorrent-ns "$LT_SRC"
           git -C "$LT_SRC" submodule update --init --depth 1 deps/try_signal
+          # See the Windows job: the tag alone does not pin the build input.
+          echo "LIBTORRENT_COMMIT=$(git -C "$LT_SRC" rev-parse HEAD)" >> "$GITHUB_ENV"
           cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -Dwebtorrent=OFF \
@@ -476,6 +483,7 @@ jobs:
             "sdk_version": "$VERSION",
             "ncp_version": "v0.10",
             "libtorrent_version": "2.1.3.0",
+            "libtorrent_commit": "$LIBTORRENT_COMMIT",
             "target": "x86_64-unknown-linux-gnu",
             "abi": "gnu",
             "runtime_libs": "lib/ (self-contained .so closure, \$ORIGIN rpath; LD_LIBRARY_PATH=<bundle>/lib also works)",
