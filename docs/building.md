@@ -351,6 +351,102 @@ fork NS 分支 `cfdf9e5b6` 的 `src/session_impl.cpp` 仍是未修版
 A 段不缺它也能工作，但它仍是 B 段在受限账户下唯一的兜底。若选择不带，
 `native-release.yml` 与 `nodestone-sys/build.rs` 都必须继续按"可选"处理。
 
+## 7. HTTP 代理
+
+`HttpClient`（清单、`.torrent`、raw_file、镜像探测）会按 curl 的约定读取代理
+环境变量。这是 libcurl 版本的既有行为，换到 Boost.Beast 之后需要显式实现，
+所以这里把它写清楚：**只影响 `HttpClient` 那条链路**，libtorrent 的 BT/Web
+种子流量不走这些变量（见本节末尾）。
+
+### 变量与优先级
+
+| 目标 | 依次尝试 | 说明 |
+| --- | --- | --- |
+| `http://` | `http_proxy` → `HTTP_PROXY` → `all_proxy` → `ALL_PROXY` | 小写优先 |
+| `https://` | `https_proxy` → `HTTPS_PROXY` → `all_proxy` → `ALL_PROXY` | 小写优先 |
+
+* **小写优先**：两个大小写形式都存在时用小的那个，这是 curl 的选择，也让
+  "全局设了 `HTTP_PROXY`、只想给这一个进程换掉"成为可能。
+* **空串等于未设置**：`http_proxy=` 不会把请求导向空地址，而是当作没配，
+  继续往下找。这样"临时清掉"不必 `unset`。
+* **`http://` 前缀可有可无**：`proxy.corp:3128` 与
+  `http://proxy.corp:3128` 等价；省略端口时按 http 默认的 80。
+* **只支持 http 代理**。值是 `socks5://`、`https://` 或任何其他 scheme 时，
+  请求**直接失败**并说明原因，不会退回直连——绕过运维设定的代理把流量发到
+  外网，比失败更糟。
+
+### `no_proxy`
+
+逗号分隔，大小写不敏感，命中就走直连：
+
+* `*` 匹配一切，等于关掉代理；
+* `example.com` 匹配 `example.com` 本身和它下面的所有子域（`cdn.example.com`），
+  但**不**匹配 `notexample.com`，也不匹配 `example.com.evil.net`——按标签边界
+  比对，不做裸后缀匹配；
+* 前导点 `.example.com` 与 `*.example.com` 都是同一意思，写不写都行；
+* `example.com:8080` 只在该端口命中，`example.com` 则任意端口都命中。
+
+`no_proxy` 的判定在解析代理值**之前**完成，所以一个写坏的代理变量不会连累
+被排除的内网主机——它照样直连。
+
+**`127.0.0.1` / `localhost` 不会被自动绕过。** 设了代理，连本地源也会走代理。
+这是 curl 的语义，不是缺陷：代理端口在 loopback 上是真实部署（SSH 隧道、本机
+sidecar 都这么用），自动豁免会让那类部署静默失效。要在本地开发时直连，显式写
+`no_proxy=127.0.0.1,localhost`。
+
+这一条对 SDK 自己的端到端测试同样成立，所以 `tests/e2e/e2e_test.cpp` 在启动
+本地源之前会清掉全部八个代理变量（`clear_proxy_environment()`）。否则开发者
+shell 里导出的代理会让 19 个用例全部报"连不上代理"，看起来像是代理功能坏了，
+实际只是环境被污染。清变量的是测试，不是客户端——客户端保持与 curl 一致。
+
+### 两种代理方式
+
+* **`http://` 目标**：请求行用绝对 URI 形式
+  （`GET http://host/path HTTP/1.1`），TCP 连到代理。
+* **`https://` 目标**：先发 `CONNECT host:443 HTTP/1.1` 建隧道，代理回 2xx
+  之后在同一条 TCP 流上做 TLS 握手。**SNI 和证书校验都针对目标主机，不是
+  代理**，所以中间人拿不到明文；隧道内的请求回到 origin-form，不再带代理
+  凭据。代理回非 2xx（例如 407）时错误信息里带上状态码。
+
+### 代理认证
+
+`http://user:pass@proxy.corp:3128` 里的 userinfo 会生成
+`Proxy-Authorization: Basic <base64>`。凭据**只花在 CONNECT 上**，不进隧道
+内部，代理看不到它转发的请求内容。用户名和密码都支持百分号转义
+（`p%40ss` 之类）。
+
+### 诊断
+
+`Client::diagnostics()` 会多一行：
+
+```
+  proxy:         http://proxy.corp:3128 (from https_proxy)
+```
+
+没配代理时是 `proxy: none`。密码永远打成 `***`，用户名保留——用户名不是
+秘密，而且能告诉支持人员是哪个账号被代理拒了。值是坏的 scheme 时，这一行
+直接写出原因，与请求失败的信息一致。
+
+### 既有契约在代理路径上同样成立
+
+* **CONNECT 的时间算在连接预算里**（`connect_timeout`），不是总预算。一个
+  接得住 TCP 却永不回应 CONNECT 的代理，算"连得慢"，不算"传得慢"。
+* **整条重定向链共用总预算**（`total_timeout`），代理路径不会让预算翻倍。
+* 512 B/s 低速中止、32 MiB 响应上限、最多 8 次重定向，全部不变。
+* 连不上代理时报的是"连不上代理 `host:port`"，不会误报目标源不可达。
+
+### 没做的事
+
+* **SOCKS4/5**：要新写一套握手，且没有任何证据表明有部署在用；配了
+  `socks5://` 会明确报错，不会静默直连。
+* **PAC / WPAD 自动配置**：要嵌一个 JS 引擎，代价远超收益。
+* **WinINET / 系统"Internet 选项"里的代理**：那是 IE/Edge 的设置，读它需要
+  WinHTTP API，且会让 SDK 的行为随用户桌面配置漂移，对服务端部署不友好。
+  要代理就设环境变量，这是可复现的。
+* **libtorrent 的 BT/Web 种子流量**：那条链路有自己的 `lt::session`，不经过
+  `HttpClient`，本节的环境变量对它无效。需要时用 libtorrent 自己的
+  `settings_pack::proxy_*`。
+
 ## 故障排除
 
 | 症状 | 原因 | 修复 |
@@ -367,3 +463,8 @@ A 段不缺它也能工作，但它仍是 B 段在受限账户下唯一的兜底
 | HTTPS Web 种子 `certificate verify failed` / `unable to get local issuer certificate`，但普通 https 请求正常 | libtorrent 那条腿的信任锚被替换掉了（受限账户下归零） | 把 `ca-bundle.crt` 放到 `nodestone.dll` 旁，或设置 `NODESTONE_CA_BUNDLE`；根因见 `docs/libtorrent-patch.md`「已知限制 / 3」，修复在 `cmake/fork-pending/` |
 | `cannot load the CA certificate bundle <路径>`，或 HTTPS Web 种子 `certificate verify failed` | 显式指定的 bundle 文件读不了/格式坏掉 | 修正 `NODESTONE_CA_BUNDLE` 指向的文件，或删掉该变量改走系统信任库（见第 6 节） |
 | `SQLite::SQLite3` 目标缺失 | CMake ≥ 3.31 重命名了它 | CMake 已使用 `SQLite3::SQLite3` |
+| 设了代理却仍然直连，或错误里出现 `socks5://` / `only http:// proxies are supported` | 只支持 http 代理；非 http scheme 是显式错误 | 把变量改成 `http://host:port`，或清掉它（见第 7 节） |
+| 请求走了代理，但本应直连的内网主机 | `no_proxy` 没覆盖到该主机 | 按第 7 节补一条 `no_proxy`（`example.com` 已覆盖其子域，别写成裸后缀以外的形式） |
+| `the proxy at host:port refused the CONNECT ... (HTTP 407)` | 代理要认证，但变量里没有 userinfo | 写成 `http://user:pass@host:port`（见第 7 节） |
+| 本地开发时请求莫名发往代理，报"连不上代理" | 设了代理而 `127.0.0.1`/`localhost` 不会自动绕过（curl 语义） | 加 `no_proxy=127.0.0.1,localhost`，或临时清掉代理变量（见第 7 节） |
+| 本地设了代理，`ctest` 的 e2e 全红 | 旧测试会继承 shell 的代理变量 | 已修：`clear_proxy_environment()` 在 e2e 启动本地源前清掉八个变量；升级到含该提交的版本 |

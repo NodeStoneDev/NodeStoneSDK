@@ -54,6 +54,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <stdexcept>
@@ -66,6 +67,31 @@ using namespace nodestone;
 using nodestone_test::HttpServer;
 
 namespace {
+
+/**
+ * Clears the proxy environment before the loopback deployment starts.
+ *
+ * Every origin this test stands up lives on 127.0.0.1, but `HttpClient` honours
+ * `http_proxy`/`https_proxy` exactly as curl does, and curl does not exempt
+ * loopback either. A developer with a proxy exported in their shell would
+ * therefore see all 19 cases fail with "connecting to the proxy ... failed",
+ * which reads as a broken proxy feature rather than a polluted environment.
+ *
+ * Unsetting the variables here is the fix, not teaching the client to bypass
+ * loopback: that would diverge from curl, and a proxy on loopback is a real
+ * deployment (an SSH tunnel, a local sidecar).
+ */
+void clear_proxy_environment()
+{
+    for (char const* name : {"http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
+                             "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"}) {
+#ifdef _WIN32
+        _putenv_s(name, "");
+#else
+        unsetenv(name);
+#endif
+    }
+}
 
 std::string join(std::string const& a, std::string const& b)
 {
@@ -1121,6 +1147,7 @@ NSTEST_CASE(e2e, lists_every_published_torrent_from_the_verified_manifest)
 // ---------------------------------------------------------------------------
 int main(int argc, char** argv)
 {
+    clear_proxy_environment();
     int const rc = nstest::run_all(argc, argv);
     std::this_thread::sleep_for(std::chrono::milliseconds(300)); // TEMP diag
     return rc;
