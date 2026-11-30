@@ -1285,70 +1285,128 @@ struct AbsoluteUrl {
  * because that is the budget curl's CURLOPT_CONNECTTIMEOUT covered and a proxy
  * that stalls here is a slow connect, not a slow transfer.
  *
+ * The exchange is asynchronous on purpose. `beast::tcp_stream` only applies
+ * `expires_at` to asynchronous operations, so a blocking `http::write` here
+ * would hang forever against a proxy that accepts the TCP connection and then
+ * never answers — measured, not theorised: a sync version ignored both the 5 s
+ * connect budget and the 20 s total budget and had to be killed at 40 s.
+ *
  * Any non-2xx answer fails the hop and quotes the status the proxy returned:
  * "the proxy refused the CONNECT (HTTP 407)" is actionable, a bare "connection
  * failed" is not.
  */
-void open_tunnel(Settings const& settings, Deadlines deadlines, ProxyEndpoint const& proxy,
-                 AbsoluteUrl const& absolute, beast::tcp_stream& socket, HopResult& hop)
+class Tunnel : public std::enable_shared_from_this<Tunnel> {
+public:
+    Tunnel(beast::tcp_stream& socket, Settings const& settings, Deadlines deadlines,
+           std::string proxy_label, std::string authority, std::string authorization,
+           HopResult& hop)
+        : m_socket(socket)
+        , m_settings(settings)
+        , m_deadlines(deadlines)
+        , m_proxy_label(std::move(proxy_label))
+        , m_authority(std::move(authority))
+        , m_authorization(std::move(authorization))
+        , m_hop(hop)
+    {
+    }
+
+    void start()
+    {
+        m_request.method(http::verb::connect);
+        m_request.target(m_authority);
+        m_request.version(11);
+        m_request.set(http::field::host, m_authority);
+        m_request.set(http::field::user_agent, m_settings.user_agent);
+        if (!m_authorization.empty())
+            m_request.set(http::field::proxy_authorization, m_authorization);
+
+        // A proxy answers CONNECT with a header and no body. Accepting one is
+        // harmless and keeps a chatty proxy from failing the request.
+        m_parser.body_limit(0);
+
+        // The tunnel setup is a connect, not a transfer, so it runs on the
+        // connect budget even when the request's total budget is longer.
+        m_socket.expires_at(m_deadlines.connect);
+
+        auto self = this->shared_from_this();
+        http::async_write(m_socket, m_request, [self](system_error_code ec, std::size_t) {
+            if (ec) {
+                self->fail("sending CONNECT to " + self->m_proxy_label, ec);
+                return;
+            }
+            self->read_reply();
+        });
+    }
+
+    bool failed() const { return m_hop.failed; }
+
+private:
+    void fail(std::string const& what, system_error_code ec)
+    {
+        m_hop.failed = true;
+        m_hop.detail = ec == beast::error::timeout
+            ? what + " timed out"
+            : what + ": " + ec.message();
+    }
+
+    void read_reply()
+    {
+        auto self = this->shared_from_this();
+        http::async_read_header(m_socket, m_buffer, m_parser,
+                                [self](system_error_code ec, std::size_t) {
+                                    if (ec) {
+                                        self->fail("reading the CONNECT answer from " +
+                                                       self->m_proxy_label, ec);
+                                        return;
+                                    }
+                                    self->on_reply();
+                                });
+    }
+
+    void on_reply()
+    {
+        unsigned const status = m_parser.get().result_int();
+        if (status < 200 || status >= 300) {
+            m_hop.failed = true;
+            m_hop.detail = m_proxy_label + " refused the CONNECT to " + m_authority +
+                " (HTTP " + std::to_string(status) + ")";
+            return;
+        }
+
+        // Anything the proxy sent after the CONNECT reply belongs to the tunnel
+        // and is not ours to read: the TLS handshake starts at the next byte.
+        if (m_buffer.size() > 0) {
+            m_hop.failed = true;
+            m_hop.detail = m_proxy_label + " sent data after the CONNECT reply";
+        }
+    }
+
+    beast::tcp_stream& m_socket;
+    Settings const& m_settings;
+    Deadlines m_deadlines;
+    std::string m_proxy_label;
+    std::string m_authority;
+    std::string m_authorization;
+    HopResult& m_hop;
+
+    http::request<http::empty_body> m_request;
+    http::response_parser<http::empty_body> m_parser;
+    beast::flat_buffer m_buffer{8 * 1024};
+};
+
+void open_tunnel(net::io_context& ioc, Settings const& settings, Deadlines deadlines,
+                 ProxyEndpoint const& proxy, AbsoluteUrl const& absolute,
+                 beast::tcp_stream& socket, HopResult& hop)
 {
     std::string const proxy_label = "the proxy at " + proxy.host + ":" +
         std::to_string(proxy.port);
 
-    http::request<http::empty_body> request;
-    request.method(http::verb::connect);
-    request.target(connect_authority(absolute.parts, absolute.port));
-    request.version(11);
-    request.set(http::field::host, connect_authority(absolute.parts, absolute.port));
-    request.set(http::field::user_agent, settings.user_agent);
-    if (std::string const authorization = proxy_authorization_header(proxy);
-        !authorization.empty())
-        request.set(http::field::proxy_authorization, authorization);
-
-    // The CONNECT itself, and the proxy's reply, stay on the connect deadline.
-    socket.expires_at(deadlines.connect);
-
-    beast::flat_buffer buffer(8 * 1024);
-    http::response_parser<http::empty_body> parser;
-    // A proxy answers CONNECT with a header and no body. Accepting one is
-    // harmless and keeps a chatty proxy from failing the request.
-    parser.body_limit(0);
-
-    system_error_code ec;
-    http::write(socket, request, ec);
-    if (ec) {
-        hop.failed = true;
-        hop.detail = ec == beast::error::timeout
-            ? "sending CONNECT to " + proxy_label + " timed out"
-            : "sending CONNECT to " + proxy_label + ": " + ec.message();
-        return;
-    }
-
-    http::read_header(socket, buffer, parser, ec);
-    if (ec) {
-        hop.failed = true;
-        hop.detail = ec == beast::error::timeout
-            ? "reading the CONNECT answer from " + proxy_label + " timed out"
-            : "reading the CONNECT answer from " + proxy_label + ": " + ec.message();
-        return;
-    }
-
-    unsigned const status = parser.get().result_int();
-    if (status < 200 || status >= 300) {
-        hop.failed = true;
-        hop.detail = proxy_label + " refused the CONNECT to " +
-            connect_authority(absolute.parts, absolute.port) + " (HTTP " +
-            std::to_string(status) + ")";
-        return;
-    }
-
-    // Anything the proxy sent after the CONNECT reply belongs to the tunnel and
-    // is not ours to read: the TLS handshake starts at the next byte.
-    if (buffer.size() > 0) {
-        hop.failed = true;
-        hop.detail = proxy_label + " sent data after the CONNECT reply";
-        return;
-    }
+    auto tunnel = std::make_shared<Tunnel>(socket, settings, deadlines, proxy_label,
+                                           connect_authority(absolute.parts, absolute.port),
+                                           proxy_authorization_header(proxy), hop);
+    tunnel->start();
+    ioc.run();
+    ioc.restart();
 }
 
 bool parse_absolute_url(std::string const& url, AbsoluteUrl& out, std::string& detail)
@@ -1434,7 +1492,7 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
         // The tunnel must exist before the handshake: TLS is end-to-end, and the
         // SNI plus the certificate checks below are for the origin host, never
         // for the proxy that happens to carry the bytes.
-        open_tunnel(settings, deadlines, proxy.endpoint, absolute, socket, hop);
+        open_tunnel(ioc, settings, deadlines, proxy.endpoint, absolute, socket, hop);
         if (hop.failed) return;
     }
 
