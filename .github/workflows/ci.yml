@@ -52,7 +52,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build libssl-dev libboost-dev \
-            libcurl4-openssl-dev libsqlite3-dev pkg-config ca-certificates
+            libsqlite3-dev pkg-config ca-certificates
 
       # ------------------------------------------------------------------
       # Windows toolchain (MSYS2 UCRT64, same as native-release.yml)

@@ -269,8 +269,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build libssl-dev libboost-dev \
-            libcurl4-openssl-dev libsqlite3-dev pkg-config ca-certificates \
-            patchelf
+            libsqlite3-dev pkg-config ca-certificates patchelf
 
       - name: Build patched libtorrent
         run: |
@@ -324,8 +323,8 @@ jobs:
           #
           # Walk ldd over the seed libraries, copy every non-glibc resolved .so
           # into lib/, AND recreate each library's SONAME symlink (e.g.
-          # libcurl.so.4 -> libcurl.so.4.7.0, libstdc++.so.6 ->
-          # libstdc++.so.6.0.30). The SONAME is what DT_NEEDED entries reference,
+          # libstdc++.so.6 -> libstdc++.so.6.0.30). The SONAME is what
+          # DT_NEEDED entries reference,
           # so without the symlink dynamic linking fails at runtime even though
           # the real file is present.
           export LD_LIBRARY_PATH="$LT_BUILD:$SDK_BUILD:$DEST/lib:${LD_LIBRARY_PATH:-}"
