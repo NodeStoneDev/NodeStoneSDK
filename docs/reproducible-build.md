@@ -27,7 +27,7 @@ NS_LIBTORRENT_TRY_SIGNAL_COMMIT=105cce59972f925a33aa6b1c3109e4cd3caf583d
 
 它是 POSIX shell 赋值，可以直接 source，也可以肉眼读。锁的是**完整 40 位 commit**，不是分支名，不是 tag，不是 `--depth 1` 拿到的分支头。
 
-改这个文件是本仓库里**唯一**能改变 libtorrent 构建输入的操作。`docs/release-playbook.md` 里"NS 分支的 tip 就是构建输入"那句在这一版之后不再成立：tip 只是提示，锁文件才是输入。
+改这个文件是本仓库里**唯一**能改变 libtorrent 构建输入的操作。分支 tip 只是提示（脚本会把它记进 `.pin.json` 的 `libtorrent_branch_tip` 与 `libtorrent_branch_ahead_by`，好让审查者看出 pin 落后了多远），锁文件才是输入。
 
 为什么必须锁 commit 而不是分支：`native-v0.1.3` 与 `native-v0.1.4` 之间，fork 的 `NS` 分支前进了若干提交；同一个 tag 号在两次 workflow 运行里可以拉到不同的树。commit 不会移动。
 
@@ -183,6 +183,7 @@ fork 上还没合并、但发布必须带的补丁放在这里：
 - **`libtorrent.built_artifacts`** 记录构建实际产出的 `libtorrent-rasterbar.dll` / `.dll.a` 的 sha256。原因是：commit + 补丁只确定**源码**，编译器、优化级别、链接的 OpenSSL 一起才确定**二进制**。审阅者拿这个和 `files[]` 里的同一个文件对比，可以看出「进 bundle 之前 strip 掉了多少」。
 - **`dependencies` 从 SBOM 反推**，不是从 `collect-deps.py` 的探测列表枚举。探测器列表描述的是构建机上装了什么，会列出根本没进 bundle 的库；SBOM 描述的是盒子里的东西。
 - **`build_environment` 才是"构建机上装了什么"**，包括头部版本、pkg-config 版本、包管理器版本，以及三者之间的 `mismatches`。复现者需要的是这一块。
+  这一块里会出现 `curl`、`zstd`、`libssh2` 之类**根本不在包里**的名字，那不是错误：MSYS2 的 `mingw-w64-ucrt-x86_64-cmake` 依赖 `curl`，所以只要有 cmake 就有 curl 头。Linux 侧因为把 `libcurl4-openssl-dev` 从安装列表里去掉而不会出现同样的条目——两侧的 `build_environment` 因此**本来就不对称**，比较时看 `dependencies` 而不是这一块。
 - **`ca_bundle.required` 恒为 `false`。** SDK 现在默认用平台信任库，CA 文件只是给调用方一个可以指过去的兜底。文件不存在时记 `null` 并打印 warning，不失败。
 - **`sdk_tree_dirty`**：从脏工作区编出来的东西对应不上任何 commit。tag 触发时不可能脏；`workflow_dispatch` 时可能，所以必须显式记下来而不是假装干净。
 
