@@ -905,8 +905,16 @@ private:
         if (ec == beast::error::timeout) {
             m_hop.detail = stage + " timed out";
         } else if (ec == http::error::body_limit) {
-            m_hop.detail = stage + ": the response is larger than the configured limit of " +
-                std::to_string(m_body_limit) + " bytes";
+            // Beast enforces the limit while parsing Content-Length, so this
+            // arrives during the header read; naming that stage would only
+            // confuse, so the two sizes are stated outright.
+            if (auto const length = m_parser.content_length())
+                m_hop.detail = "the response declares " + std::to_string(*length) +
+                    " bytes, over the configured limit of " + std::to_string(m_body_limit) +
+                    " bytes";
+            else
+                m_hop.detail = "the response is larger than the configured limit of " +
+                    std::to_string(m_body_limit) + " bytes";
         } else {
             m_hop.detail = stage + ": " + ec.message();
         }
