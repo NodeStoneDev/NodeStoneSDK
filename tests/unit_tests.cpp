@@ -666,42 +666,59 @@ NSTEST_CASE(ca_bundle, searches_directories_in_the_given_order)
                     as_reported(join_path(second.path(), "ca-bundle.crt")));
 }
 
-NSTEST_CASE(ca_bundle, required_only_when_a_source_speaks_https)
+NSTEST_CASE(ca_bundle, tls_is_available_without_a_bundle)
 {
     std::vector<std::string> const http_only{"http://127.0.0.1:8080"};
     std::vector<std::string> const mixed{"http://lan.local", "https://cdn.example.com"};
     std::vector<std::string> const https_only{"https://cdn.example.com"};
     std::vector<std::string> const scheme_in_upper_case{"HTTPS://cdn.example.com"};
 
-    // No bundle anywhere: only TLS-speaking sessions are refused.
+    // Verification starts from the operating system's trust store, which every
+    // supported platform provides, so the absence of a bundle no longer gates
+    // TLS. A build without system anchors would answer differently here; that
+    // is the question these two parameters exist to ask.
     NSTEST_CHECK(ca_bundle_ok(http_only, false));
-    NSTEST_CHECK(!ca_bundle_ok(mixed, false));
-    NSTEST_CHECK(!ca_bundle_ok(https_only, false));
-    // The scheme comparison is case-insensitive, as URL schemes are.
-    NSTEST_CHECK(!ca_bundle_ok(scheme_in_upper_case, false));
+    NSTEST_CHECK(ca_bundle_ok(mixed, false));
+    NSTEST_CHECK(ca_bundle_ok(https_only, false));
+    NSTEST_CHECK(ca_bundle_ok(scheme_in_upper_case, false));
 
-    // A bundle that was found always satisfies the requirement.
+    // A bundle that was found changes nothing: it is additive.
     NSTEST_CHECK(ca_bundle_ok(http_only, true));
     NSTEST_CHECK(ca_bundle_ok(https_only, true));
 }
 
-NSTEST_CASE(ca_bundle, a_missing_bundle_is_a_named_error_not_a_network_failure)
+NSTEST_CASE(ca_bundle, a_missing_bundle_does_not_refuse_to_create_a_client)
 {
     std::vector<std::string> const https_only{"https://cdn.example.com/a.latest.json"};
-    NSTEST_CHECK_THROWS(require_ca_bundle(https_only, std::string()), Error, "NODESTONE_CA_BUNDLE");
 
-    try {
-        require_ca_bundle(https_only, std::string());
-        NSTEST_CHECK(false);
-    } catch (Error const& error) {
-        NSTEST_CHECK_EQ(static_cast<int>(error.code()),
-                        static_cast<int>(ErrorCode::CaBundleMissing));
-        NSTEST_CHECK_EQ(std::string(error_code_name(error.code())), std::string("CaBundleMissing"));
-    }
-
-    // A plain-HTTP deployment and a resolved bundle both pass without throwing.
+    // This used to throw ErrorCode::CaBundleMissing. It no longer does: the
+    // system trust store is loaded unconditionally, so a missing bundle is not
+    // evidence that a handshake will fail, and raising a packaging error over
+    // a working machine was the wrong trade.
+    require_ca_bundle(https_only, std::string());
+    require_ca_bundle(https_only);
     require_ca_bundle({"http://127.0.0.1:8080"}, std::string());
     require_ca_bundle(https_only, std::string("C:/somewhere/ca-bundle.crt"));
+
+    // The error code itself stays: the C ABI, Java, .NET and Rust bindings all
+    // spell it as 42, and removing or renumbering it would silently break every
+    // one of them. It is simply no longer produced by this path.
+    NSTEST_CHECK_EQ(static_cast<int>(ErrorCode::CaBundleMissing), 42);
+    NSTEST_CHECK_EQ(std::string(error_code_name(ErrorCode::CaBundleMissing)),
+                    std::string("CaBundleMissing"));
+}
+
+NSTEST_CASE(ca_bundle, the_system_trust_store_supplies_anchors_without_a_bundle)
+{
+    // The whole point of the system-store change: on any machine that can read
+    // its own root store, TLS works with no ca-bundle.crt anywhere. A zero here
+    // would mean every https:// source fails to verify, so it is worth failing
+    // this build rather than shipping binaries that cannot reach a CDN.
+    //
+    // Other platforms get their anchors from set_default_verify_paths(), which
+    // is the first step of the same function, so the count is checked rather
+    // than the mechanism.
+    NSTEST_CHECK(trust_anchor_count() > 0);
 }
 
 NSTEST_CASE(ca_bundle, the_c_abi_and_cpp_error_codes_stay_in_step)

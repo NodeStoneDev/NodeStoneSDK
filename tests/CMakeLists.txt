@@ -69,14 +69,12 @@ endif()
 
 target_link_libraries(nodestone_test_core PUBLIC
     OpenSSL::Crypto
-    CURL::libcurl
+    OpenSSL::SSL
     SQLite3::SQLite3
+    Boost::headers
     ${NODESTONE_LIBTORRENT_LIBRARY})
-if(TARGET Boost::headers)
-    target_link_libraries(nodestone_test_core PUBLIC Boost::headers)
-endif()
 if(WIN32)
-    target_link_libraries(nodestone_test_core PUBLIC ws2_32)
+    target_link_libraries(nodestone_test_core PUBLIC ws2_32 crypt32)
 endif()
 
 # --- shared bits -----------------------------------------------------------

@@ -10,10 +10,13 @@
 #                against this SDK but will not be able to use the
 #                `ns-schemes` / `ns-mirrors` web seeds inside a Nodestone
 #                torrent, so it would fall back to peers only.
+#   Boost        HTTP, over Boost.Beast, plus the Boost.Asio types libtorrent's
+#                public headers already expose. Beast is header-only, so this
+#                adds no shared library of its own to the release bundle —
+#                which is exactly why the SDK no longer links libcurl.
 #   OpenSSL      SHA-256 and Ed25519 + BLAKE2b, used for manifest signature
-#                verification and for content addressing.
-#   libcurl      HTTP. The manifest, .torrent files and mirror probing all go
-#                through it.
+#                verification and for content addressing, and the TLS stack
+#                under Beast.
 #   SQLite       the `nsci_cache` index.
 #
 # nlohmann/json is vendored under third_party/, so the build works offline.
@@ -55,7 +58,6 @@ include(GNUInstallDirs)
 # ---------------------------------------------------------------------------
 
 find_package(OpenSSL REQUIRED)
-find_package(CURL REQUIRED)
 find_package(SQLite3 REQUIRED)
 # SQLite3::SQLite3 exists only in CMake >= 4.3 (the rewritten FindSQLite3).
 # Older CMake (e.g. Ubuntu runners ship 3.22/3.28) provides only the
@@ -127,15 +129,15 @@ endif()
 message(STATUS "libtorrent headers : ${NODESTONE_LIBTORRENT_INCLUDE_DIR}")
 message(STATUS "libtorrent library : ${NODESTONE_LIBTORRENT_LIBRARY}")
 
-# Boost is a libtorrent implementation detail, but its headers must be on the
-# include path because libtorrent's public headers use Boost.Asio types.
+# Boost is required, not incidental: libtorrent's public headers use Boost.Asio
+# types, and the SDK's own HTTP client is built on Boost.Beast. Only the headers
+# are needed (Beast is header-only), and they are normally already on the
+# compiler's default search path (MSYS2/Homebrew/system).
 #
-# Only the headers matter, and they are normally already on the compiler's
-# default search path (MSYS2/Homebrew/system). Boost is therefore looked up in
-# CONFIG mode only: CMake 3.30 removed the FindBoost module (policy CMP0167),
-# and a missing Boost package must not fail the build because the compiler may
-# well find the headers on its own.
-find_package(Boost CONFIG QUIET)
+# Looked up in CONFIG mode only: CMake 3.30 removed the FindBoost module
+# (policy CMP0167), and modern Boost ships BoostConfig.cmake. Failing loudly
+# here is the right outcome — without Beast the SDK cannot fetch a manifest.
+find_package(Boost CONFIG REQUIRED)
 
 # ---------------------------------------------------------------------------
 # The Nodestone patch is what makes a *stock* libtorrent able to serve
@@ -174,11 +176,9 @@ set(CMAKE_REQUIRED_INCLUDES
 # (the MSYS2 mingw64 case); a Boost root passed through CMAKE_PREFIX_PATH is
 # not, and the probe would then fail to compile and wrongly report that the
 # patch is missing.
-if(TARGET Boost::headers)
-    get_target_property(_ns_boost_includes Boost::headers INTERFACE_INCLUDE_DIRECTORIES)
-    if(_ns_boost_includes)
-        list(APPEND CMAKE_REQUIRED_INCLUDES ${_ns_boost_includes})
-    endif()
+get_target_property(_ns_boost_includes Boost::headers INTERFACE_INCLUDE_DIRECTORIES)
+if(_ns_boost_includes)
+    list(APPEND CMAKE_REQUIRED_INCLUDES ${_ns_boost_includes})
 endif()
 # CMAKE_REQUIRED_DEFINITIONS wants compiler flags, i.e. an explicit -D prefix.
 set(_ns_probe_definitions "")
@@ -280,17 +280,21 @@ endif()
 target_link_libraries(nodestone
     PRIVATE
         OpenSSL::Crypto
-        CURL::libcurl
+        # Beast's TLS stream is a thin wrapper over OpenSSL's SSL_*, so the SSL
+        # library is now a direct dependency and not just something libtorrent
+        # happened to pull in.
+        OpenSSL::SSL
         SQLite3::SQLite3
         ${NODESTONE_LIBTORRENT_LIBRARY})
 if(WIN32)
     # libtorrent's headers pull in Winsock through Boost.Asio; the SDK's own
     # translation units end up referencing WSAStartup/WSACleanup.
-    target_link_libraries(nodestone PRIVATE ws2_32)
+    # crypt32 is where CertOpenSystemStore lives: the TLS client imports the
+    # certificates from the Windows ROOT store so that a machine without an
+    # MSYS2 installation still verifies public CAs.
+    target_link_libraries(nodestone PRIVATE ws2_32 crypt32)
 endif()
-if(TARGET Boost::headers)
-    target_link_libraries(nodestone PRIVATE Boost::headers)
-endif()
+target_link_libraries(nodestone PRIVATE Boost::headers)
 
 if(MSVC)
     target_compile_options(nodestone PRIVATE /W4 /permissive- /utf-8)
