@@ -201,15 +201,20 @@ KNOWLEDGE_BASE = [
 
 # Components that are compiled INTO the bundle but have no separate object:
 # header-only or statically linked. Listed because a bundle with no file for them
-# would otherwise read as "does not contain Boost", which is false.
+# would otherwise read as "does not contain Boost", which is false -- and Boost is
+# the single largest third-party code contribution now that the SDK's HTTP client
+# is Boost.Beast rather than libcurl.
 STATIC_COMPONENTS = [
     {
-        "name": "Boost.Asio / Boost.System",
+        "name": "Boost",
         "license": "BSL-1.0",
         "upstream": "https://www.boost.org/",
         "purl": "pkg:generic/boost",
         "scope": "required",
-        "note": "Header-only use inside libtorrent; no separate runtime object.",
+        "note": ("headers-only: Boost.Beast and Boost.Asio are compiled into "
+                 "nodestone/libnodestone, Boost.System and the rest into "
+                 "libtorrent. No Boost shared object ships, so this component "
+                 "cannot be found by scanning the bundle."),
     },
     {
         "name": "nlohmann/json",
@@ -218,7 +223,7 @@ STATIC_COMPONENTS = [
         "purl": "pkg:generic/nlohmann-json@3.11.3",
         "version": "3.11.3",
         "scope": "required",
-        "note": "Vendored at third_party/nlohmann/json.hpp; compiled into the SDK.",
+        "note": "headers-only: vendored at third_party/nlohmann/json.hpp; compiled into the SDK.",
     },
 ]
 

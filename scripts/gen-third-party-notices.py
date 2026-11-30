@@ -66,7 +66,7 @@ PACKAGE_ALIASES = {
     "GCC libatomic": ["gcc-libs", "libatomic1"],
     "GCC libgomp": ["gcc-libs", "libgomp1"],
     "mingw-w64 winpthreads": ["crt", "mingw-w64-common"],
-    "Boost.Asio / Boost.System": ["boost"],
+    "Boost": ["boost", "libboost-dev"],
     "nlohmann/json": ["nlohmann-json", "nlohmann-json3-dev"],
     "GnuTLS": ["gnutls", "libgnutls30"],
     "nettle": ["nettle", "libnettle8"],
@@ -359,7 +359,7 @@ def render(args, bom, rows, missing):
 
     a("")
     a("NodestoneSDK 自身的许可证见包内 LICENSE（Apache-2.0）。")
-    a("libtorrent 的许可证见包内 LICENSE 的 NOTICE 段落（BSD-3-Clause，")
+    a("libtorrent 的许可证全文见 licenses/libtorrent-LICENSE.txt（BSD-3-Clause，")
     a("Copyright (c) 2003-2024 Rasterbar Software / Arvid Norberg）。")
     a("")
     return "\n".join(out) + "\n"

@@ -397,7 +397,10 @@ def main(argv=None):
     else:
         unresolved["headers"] = "no build prefix found (pass --prefix)"
 
-    missing = [k for k in ("OpenSSL", "SQLite", "curl", "Boost") if k not in components]
+    # Components the SDK cannot be built without. curl was on this list until the
+    # HTTP client moved to Boost.Beast; leaving it here would fail every build on
+    # a machine that (correctly) has no libcurl development package installed.
+    missing = [k for k in ("OpenSSL", "SQLite", "Boost") if k not in components]
 
     # Toolchain: the compiler banner is the only reliable statement of which
     # gcc built the objects, and it embeds the distro revision.
