@@ -1305,6 +1305,8 @@ std::string Client::diagnostics() const
         out += bundle;
     else
         out += "none (using the system trust store)";
+    out += "\n  proxy:         ";
+    out += proxy_status_summary();
     out += "\n  cache dir:     ";
     out += d.store_root;
     out += "\n  download dir:  ";
