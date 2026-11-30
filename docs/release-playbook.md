@@ -14,7 +14,7 @@ NodeStoneDev/libtorrent-ns            NodeStoneDev/NodeStoneSDK             Node
 
 依赖是**单向**的，且第一段是「从源码」、第二段是「从预编译包」：
 
-- SDK 的 `ci.yml` 与 `native-release.yml` 都是 `git clone --branch NS` 现场编译 libtorrent-ns，所以 **NS 分支的 tip 就是构建输入**。fork 那边合入任何提交，SDK 下一次 CI/打包就自动吃到。
+- SDK 的 `ci.yml` 与 `native-release.yml` 都是现场从源码编译 libtorrent-ns，但**构建输入不是 NS 分支的 tip，而是 `cmake/libtorrent-ns.lock` 里 pin 的完整 commit**。`scripts/fetch-libtorrent.sh` 按 SHA 取那一棵树，校验两次 HEAD、校验 `deps/try_signal` 的 gitlink、再按序 apply `cmake/fork-pending/*.patch`。fork 那边合入新提交后，SDK 要**主动**改锁文件才会吃到——这是刻意的，否则同一个 `native-v*` tag 隔一天重打就可能是另一个二进制。
 - 客户端不编译 C++，只下载 SDK 的 `native-v*` 预编译包，用 `.github/native-tag` 这个单行文件锁定版本。
 
 因此一次迭代固定是「自下而上」：fork → SDK → 客户端，每一层都要等上层的产出存在了才能动。
@@ -68,7 +68,7 @@ PATH="/c/build/lt-ns-assert:/c/msys64/mingw64/bin:$PATH" /c/build/lt-ns-assert/t
 
 三个坑：`ninja` 只在 `ucrt64/bin`（要显式给 `CMAKE_MAKE_PROGRAM`）；不指定 `CMAKE_PREFIX_PATH`/`OPENSSL_ROOT_DIR` 会找不到 OpenSSL；不加 PATH 直接跑 exe 会以 `-1073741515`（STATUS_DLL_NOT_FOUND）退出。
 
-fork 是 libtorrent 的唯一构建输入，SDK 仓库里没有补丁副本，自动化也从不 `git apply` 任何东西。所以改完 fork 只需要做两件事：把 `cmake/libtorrent-ns.lock` 里的提交号更新成刚 push 的那个，并对照 `docs/libtorrent-patch.md` 的变基触点清单确认那 8 个文件没有漂移。没有「顺手同步 patch」这种义务——那个副本已经删掉了，正是因为它永远同步不完。
+fork 是 libtorrent 的唯一真相，SDK 仓库里**没有** fork 源码的第二份副本（那份 `cmake/patches/libtorrent-nodestone-webseed.patch` 已经删掉了，正是因为它永远同步不完）。`cmake/fork-pending/` 里的三个补丁是另一回事：它们是**尚未合入 fork 的修复**，由 `fetch-libtorrent.sh` 统一 apply，失败即 die，文件名与 sha256 记进 `native.json` 的 `fork_pending_patches`。改完 fork 要做三件事：① 把 `cmake/libtorrent-ns.lock` 的提交号更新成刚 push 的那个 ② 对照 `docs/libtorrent-patch.md` 的变基触点清单确认那 8 个文件没有漂移 ③ 如果 push 的内容正好包含某条 fork-pending 修复，把对应补丁从 `cmake/fork-pending/` 删掉（每条都有退出条件，写在 `cmake/fork-pending/README.md`），否则它会因为「已在树里」而 apply 失败——那正是脚本用 die 而不是跳过想让你看到的。
 
 ### 2.2 SDK 层
 
@@ -82,8 +82,8 @@ cd <checkout>/NodeStoneSDK
 # 2) 把 CMakeLists.txt 里的 project(NodestoneSDK VERSION ...) 改成本次要发的版本号
 #    这是 SDK 版本唯一的写入点，tag 名只是它的镜像，两者必须一致
 # 3) 打带注释的签名 tag，版本号自增
-git tag -s native-v0.1.4 -m "native bundle v0.1.4: <一句话说明>"
-git push origin native-v0.1.4
+git tag -s native-v0.2.0 -m "native bundle v0.2.0: <一句话说明>"
+git push origin native-v0.2.0
 ```
 
 > 第 2 步不能忘。tag 只决定文件名和 `native.json` 里的 `sdk_version`，
@@ -117,7 +117,7 @@ tag 触发 `native-release.yml`：两个平台 job 并发编译打包，`gh rele
 }
 ```
 
-`libtorrent_commit` 是从 `git rev-parse HEAD` 现取的，不是手写常量。它的意义是：`native-v*` 号本身**不锁定** libtorrent 的输入（clone 取的是 NS 的 tip，同一个 tag 可以从不同 commit 重打），只有这个 SHA 能事后回答「这个二进制到底是哪份补丁编出来的」。
+`libtorrent_commit` 来自 `cmake/libtorrent-ns.lock`（经 `scripts/fetch-libtorrent.sh` 校验后写进 `.pin.json`，再由 `scripts/gen-native-json.py` 抄进 `native.json`），不是手写常量、也不是 `rev-parse` 现取。它的意义是：`native-v*` 号本身**不锁定** libtorrent 的输入，只有这个 SHA 能事后回答「这个二进制到底是哪份补丁编出来的」。同一个 tag 从同一份锁文件重打必须得到同样的字节，这是 `scripts/verify-reproducible.sh` 的验收内容。
 
 ### 2.3 客户端层
 
@@ -125,7 +125,7 @@ tag 触发 `native-release.yml`：两个平台 job 并发编译打包，`gh rele
 
 ```bash
 cd <checkout>/NodeStoneClient
-printf 'native-v0.1.4\n' > .github/native-tag
+printf 'native-v0.2.0\n' > .github/native-tag
 ```
 
 `ci.yml` 与 `release.yml` 都从这个文件读 tag（它们的 `Fetch prebuilt native bundle` 步骤），所以两个工作流不可能再出现「CI 用一个版本、release 用另一个版本」的情况。不要往工作流里重新引入 `NATIVE_TAG` 环境变量。
@@ -136,10 +136,10 @@ printf 'native-v0.1.4\n' > .github/native-tag
 
 ```bash
 # Cargo.toml 的 [workspace.package] version 仍然手改
-git commit -S -m "chore: release 0.1.3"
-git tag -s v0.1.3 -m "NodeStoneClient 0.1.3: <一句话说明>（native-v0.1.4）"
+git commit -S -m "chore: release 0.2.0"
+git tag -s v0.2.0 -m "NodeStoneClient 0.2.0: <一句话说明>（native-v0.2.0）"
 git push origin main
-git push origin v0.1.3
+git push origin v0.2.0
 ```
 
 tag 的说明里写上配套的 `native-v*`，这是发布记录里唯一能把两者对起来的地方。资产是 `nodestone-<ver>-windows-x64.zip` 与 `nodestone-<ver>-linux-x64.tar.gz`，各带 `.sha256`。
@@ -183,7 +183,7 @@ grep -n 'VERSION [0-9]' CMakeLists.txt    # 与 release tag 的 native-v<x.y.z> 
 
 | 位置 | 值 | 谁来改 |
 | --- | --- | --- |
-| `.github/native-tag`（客户端仓库） | `native-v0.1.4` | 切原生包时手改，客户端侧**唯一来源** |
+| `.github/native-tag`（客户端仓库） | `native-v0.2.0` | 切原生包时手改，客户端侧**唯一来源** |
 | `Cargo.toml` 的 `[workspace.package] version` | `0.1.2` | 发版时手改 |
 | `native.json` 的 `sdk_version` | 取自 tag 名 | 自动 |
 
@@ -196,17 +196,17 @@ grep -n 'VERSION [0-9]' CMakeLists.txt    # 与 release tag 的 native-v<x.y.z> 
 
 ```bash
 # 原生包
-gh release view native-v0.1.4 --repo NodeStoneDev/NodeStoneSDK \
+gh release view native-v0.2.0 --repo NodeStoneDev/NodeStoneSDK \
   --json assets -q '.assets[] | "\(.name)\t\(.size)"'
 # 客户端包
-gh release view v0.1.3 --repo NodeStoneDev/NodeStoneClient \
+gh release view v0.2.0 --repo NodeStoneDev/NodeStoneClient \
   --json assets -q '.assets[] | "\(.name)\t\(.size)"'
 ```
 
 再拉一份 `native.json` 确认 `libtorrent_commit` 与 fork 上预期的 commit 一致：
 
 ```bash
-gh release download native-v0.1.4 --repo NodeStoneDev/NodeStoneSDK \
+gh release download native-v0.2.0 --repo NodeStoneDev/NodeStoneSDK \
   -p '*windows-x64.zip' -O /tmp/n.zip --clobber
 unzip -p /tmp/n.zip '*/native.json'
 ```
@@ -227,6 +227,7 @@ unzip -p /tmp/n.zip '*/native.json'
 ## 6. 约定
 
 - 三个仓库都要求**签名提交**（SSH key，`gpg.format=ssh`），tag 用 `-s` 打带注释的签名 tag。
-- 不要 force-push `NS`：SDK 的两个工作流都跟踪它的 tip，force-push 会让「昨天绿、今天红」无法归因。
+- 不要 force-push `NS`。SDK 侧 pin 的是具体 SHA，force-push 不会让已发布的包失效，但会让「这个 commit 在 fork 上还能不能取到」变成不可靠的前提——锁文件指向的提交必须长期可解析。
+- fork 上合入新提交后，**不动锁文件就等于没升级**。升级锁文件是 SDK 侧的显式动作，必须单独提交、并附上对应的 fork 提交说明。
 - 提交信息前缀用 `feat:` / `fix:` / `docs:` / `ci:` / `chore:` / `merge:`，正文用中文说明动机与影响。
 - 原生层的任何改动都必须先让 fork 的 `Nodestone` 与 SDK 的 `ci.yml` 都绿了，再谈打 tag。客户端仓库的 CI 是轻量模式，它验证不了原生层。
