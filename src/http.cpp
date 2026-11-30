@@ -1,19 +1,51 @@
 /*
- * Nodestone Client SDK — blocking HTTP client on top of libcurl.
+ * Nodestone Client SDK — blocking HTTP client on top of Boost.Beast.
  * Copyright (c) Nodestone contributors
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * Two unrelated responsibilities live here, in this order:
+ *
+ *   1. Trust anchors. TLS verification starts from the operating system's own
+ *      trust store — the Windows ROOT store on Windows, the compiled-in
+ *      default paths elsewhere — and an optional CA bundle found on disk (or
+ *      named by an environment variable) is added on top. A bundle is a
+ *      convenience for deployments that cannot read the system store, not a
+ *      requirement: see tls_context() below.
+ *
+ *   2. The transport. HTTP/1.1 over Boost.Beast, which the SDK already depends
+ *      on for libtorrent's public headers — Beast is header-only, so it costs
+ *      no new shared library. The public surface (`get`, `download_to_file`)
+ *      blocks the calling thread; the implementation drives an io_context to
+ *      completion for the duration of one request, which is what makes Beast's
+ *      stream timers usable. The synchronous free functions in Beast ignore
+ *      the configured expiry, so a read that hangs would never be interrupted;
+ *      the asynchronous operations honour it and give us connect, idle and
+ *      total deadlines that actually fire.
  */
 
 #include "internal.h"
 
-#include <curl/curl.h>
+#include <boost/asio/connect.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/ssl.hpp>
+#include <boost/asio/ssl/host_name_verification.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/beast/ssl.hpp>
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <mutex>
+#include <functional>
+#include <memory>
 #include <string>
 #include <system_error>
+#include <type_traits>
 #include <vector>
 
 #ifdef _WIN32
@@ -21,22 +53,18 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+// The ROOT store walk below; wincrypt.h must follow windows.h.
+#include <wincrypt.h>
 #endif
+
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509_vfy.h>
 
 namespace nodestone {
 namespace detail {
 
 namespace {
-
-/** libcurl's global init is reference counted so that several clients can coexist. */
-void global_curl_init()
-{
-    static std::once_flag once;
-    std::call_once(once, [] {
-        if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
-            throw Error(ErrorCode::InternalError, "curl_global_init failed");
-    });
-}
 
 namespace fs = std::filesystem;
 
@@ -110,16 +138,16 @@ std::vector<fs::path> bundle_relative_paths()
 /**
  * The per-machine locations a bundle may live at when the application did not
  * ship one. These are the distribution defaults of the platforms the SDK
- * supports, not developer-machine paths: MSYS2 (whose libcurl hard-codes a
- * broken /mingw64/... prefix), schannel-aware Windows builds, and the Debian
- * and RHEL bundle names on Unix.
+ * supports, not developer-machine paths: MSYS2 (whose OpenSSL build points at
+ * a prefix that only exists inside the MSYS2 installation), and the Debian and
+ * RHEL bundle names on Unix.
  */
 std::vector<fs::path> system_bundle_candidates()
 {
     std::vector<fs::path> out;
 #ifdef _WIN32
     // MSYS2 / MinGW-w64. The SDK is built against the UCRT64 environment, which
-    // is where its libcurl comes from; the other MSYS2 environments follow.
+    // is where its OpenSSL comes from; the other MSYS2 environments follow.
     for (char const* root : {"C:/msys64/ucrt64", "C:/msys64/mingw64", "C:/msys64/clang64",
                              "D:/msys64/ucrt64", "D:/msys64/mingw64", "D:/msys64/clang64"}) {
         out.emplace_back(fs::path(root) / "etc/ssl/certs/ca-bundle.crt");
@@ -189,32 +217,20 @@ std::vector<fs::path> ca_bundle_candidates(void* symbol)
     return candidates;
 }
 
-/** Whether any source URL is https, i.e. whether TLS will be used at all. */
-bool any_https_source(std::vector<std::string> const& source_urls)
-{
-    for (std::string const& url : source_urls) {
-        if (starts_with(ascii_lower(url), "https://")) return true;
-    }
-    return false;
-}
-
 /**
  * Locates a CA certificate bundle.
  *
- * MSYS2's libcurl bakes a configure-time default of
- * "/mingw64/etc/ssl/certs/ca-bundle.crt" into the binary. Windows resolves that
- * against the current drive, so the value is wrong for anyone who is not
- * running from the MSYS2 installation root and every TLS handshake dies with
- * "error adding trust anchors from file".
- *
- * CURLSSLOPT_NATIVE_CA is not a usable fallback on this build: with the option
- * set, and even with CURLOPT_CAINFO cleared first, libcurl 8.23.0 / OpenSSL
- * 4.1.0 as shipped by MSYS2 still fails (CURLE_SSL_CACERT_BADFILE, then
- * CURLE_PEER_FAILED_VERIFICATION). Both were measured, not assumed.
+ * MSYS2's OpenSSL bakes a configure-time prefix (originally "/mingw64/...")
+ * into the binary. Windows resolves that against the current drive, so the
+ * value is wrong for anyone who is not running from the MSYS2 installation
+ * root, and every TLS handshake dies with "unable to get local issuer
+ * certificate".
  *
  * The shipped runtime therefore carries its own bundle and this function finds
  * it. Resolution order:
  *   1. NODESTONE_CA_BUNDLE, then CURL_CA_BUNDLE, then SSL_CERT_FILE
+ *      (the CURL_CA_BUNDLE name is still honoured: it is what launchers written
+ *      against the libcurl-based builds already set)
  *   2. conventional file names beside the loaded nodestone library, its parent
  *      (so the example binary next to "nodestone.dll" also finds "runtime/"),
  *      and beside the executable
@@ -233,51 +249,15 @@ fs::path locate_ca_bundle()
     return resolve_ca_bundle(ca_bundle_candidates(reinterpret_cast<void*>(&locate_ca_bundle)));
 }
 
-std::size_t write_to_string(char* ptr, std::size_t size, std::size_t nmemb, void* userdata)
-{
-    auto* out = static_cast<std::string*>(userdata);
-    std::size_t const total = size * nmemb;
-    // hard stop well before any plausible manifest size, so a hostile or
-    // broken server cannot make us allocate without bound
-    if (out->size() + total > 512ull * 1024 * 1024) return 0;
-    out->append(ptr, total);
-    return total;
-}
-
-struct FileSink {
-    std::FILE* file = nullptr;
-    std::int64_t written = 0;
-    std::int64_t total = 0;
-    std::function<bool(std::int64_t, std::int64_t)> const* on_progress = nullptr;
-    bool cancelled = false;
-};
-
-std::size_t write_to_file(char* ptr, std::size_t size, std::size_t nmemb, void* userdata)
-{
-    auto* sink = static_cast<FileSink*>(userdata);
-    std::size_t const total = size * nmemb;
-    if (std::fwrite(ptr, 1, total, sink->file) != total) return 0;
-    sink->written += static_cast<std::int64_t>(total);
-    if (sink->on_progress && *sink->on_progress) {
-        if (!(*sink->on_progress)(sink->written, sink->total)) {
-            sink->cancelled = true;
-            return 0; // aborts the transfer
-        }
-    }
-    return total;
-}
-
 /**
- * Converts a path to the UTF-8 narrow form libcurl and libtorrent expect.
+ * Converts a path to the UTF-8 narrow form every consumer expects.
  *
  * Two properties matter. The bytes must be UTF-8, because `path::string()`
  * narrows with the ANSI code page and silently mangles any non-ASCII directory
- * ("C:\Users\张三\...") into a path that does not exist; libcurl converts
- * CURLOPT_CAINFO from UTF-8 to UTF-16 itself, so UTF-8 is the correct wire
- * format. And the separators are `/`, so the value is a valid URL-independent
- * path on every platform and reads the same in diagnostics as it does in
- * `NODESTONE_CA_BUNDLE`; Windows accepts forward slashes in every API the
- * path reaches.
+ * ("C:\Users\张三\...") into a path that does not exist. And the separators are
+ * `/`, so the value is a valid path on every platform and reads the same in
+ * diagnostics as it does in `NODESTONE_CA_BUNDLE`; Windows accepts forward
+ * slashes in every API the path reaches.
  */
 std::string path_to_utf8(fs::path const& path)
 {
@@ -321,9 +301,16 @@ std::string ca_bundle_in_directories(std::vector<std::string> const& directories
 
 bool ca_bundle_ok(std::vector<std::string> const& source_urls, bool bundle_found)
 {
-    // A bundle that is present always satisfies the requirement; a missing one
-    // only matters when the session actually speaks TLS.
-    return bundle_found || !any_https_source(source_urls);
+    // TLS is always possible now: verification starts from the operating
+    // system's trust store, which every supported platform provides, so a
+    // bundle sitting next to the library is a convenience rather than a
+    // precondition. The parameters are kept because the question "is TLS
+    // possible here?" is still the right one to ask — a platform without a
+    // usable system store would answer differently — and because callers and
+    // tests already pass them.
+    (void)source_urls;
+    (void)bundle_found;
+    return true;
 }
 
 bool ca_bundle_ok(std::vector<std::string> const& source_urls)
@@ -333,12 +320,14 @@ bool ca_bundle_ok(std::vector<std::string> const& source_urls)
 
 void require_ca_bundle(std::vector<std::string> const& source_urls, std::string const& bundle)
 {
-    if (ca_bundle_ok(source_urls, !bundle.empty())) return;
-    throw Error(ErrorCode::CaBundleMissing,
-                "no CA certificate bundle was found but the configured sources include an "
-                "https:// URL, so every TLS handshake would fail with a certificate error; "
-                "set NODESTONE_CA_BUNDLE, ship ca-bundle.crt next to the library, or use "
-                "http:// sources");
+    // Deliberately a no-op. This used to throw CaBundleMissing when an
+    // https:// source was configured and no bundle could be found, on the
+    // theory that the alternative was a silent "every source is unreachable".
+    // That reasoning no longer holds: the system trust store is loaded first
+    // and unconditionally, so the absence of a bundle says nothing about
+    // whether a handshake will succeed.
+    (void)source_urls;
+    (void)bundle;
 }
 
 void require_ca_bundle(std::vector<std::string> const& source_urls)
@@ -346,49 +335,757 @@ void require_ca_bundle(std::vector<std::string> const& source_urls)
     require_ca_bundle(source_urls, ca_bundle_path());
 }
 
-struct HttpClient::Impl {
-    CURL* handle = nullptr;
+// ---------------------------------------------------------------------------
+// Transport
+// ---------------------------------------------------------------------------
+
+namespace {
+
+namespace beast = boost::beast;
+// Declared before the trust-anchor helpers, which name ssl::context and
+// system_error_code in their signatures.
+namespace net = boost::asio;
+namespace ssl = net::ssl;
+using system_error_code = boost::system::error_code;
+
+#ifdef _WIN32
+/**
+ * Adds every certificate in a Windows certificate store to `store`.
+ *
+ * The certificates are *added* to the store OpenSSL already has, never
+ * installed over it. ssl::context::set_default_verify_paths() has just filled
+ * that store from the CA file compiled into OpenSSL — a path that MSYS2 bakes
+ * in at build time and that resolves against the current drive on Windows, so
+ * it frequently holds nothing. Replacing the store would discard whatever those
+ * default paths did find; adding to it can only widen trust.
+ *
+ * A store that cannot be opened is not an error. CertOpenSystemStoreA() returns
+ * NULL for a restricted or non-interactive account (GetLastError() == 5), and
+ * the caller still has the default paths and any bundle. Refusing to start
+ * there would turn "fewer anchors than usual" into "no TLS at all".
+ *
+ * Returns the number of certificates added, for diagnostics and tests.
+ */
+int add_windows_root_certificates(::X509_STORE* store, char const* store_name)
+{
+    if (store == nullptr) return 0;
+
+    HCERTSTORE const system_store = ::CertOpenSystemStoreA(0, store_name);
+    if (system_store == nullptr) return 0;
+
+    int added = 0;
+    ::PCCERT_CONTEXT context = nullptr;
+    // CertEnumCertificatesInStore() *releases* the context passed to it, so the
+    // loop must not free it as well — doing both is a double free inside
+    // crypt32, and the enumeration callback is exactly where it crashes.
+    while ((context = ::CertEnumCertificatesInStore(system_store, context)) != nullptr) {
+        // d2i_X509() advances the pointer it is given, so hand it a local copy.
+        unsigned char const* der = context->pbCertEncoded;
+        ::X509* certificate = ::d2i_X509(nullptr, &der, static_cast<long>(context->cbCertEncoded));
+        if (certificate != nullptr) {
+            // X509_STORE_add_cert() takes its own reference; a duplicate is
+            // expected for a certificate already present and is not a failure.
+            ::X509_STORE_add_cert(store, certificate);
+            ::X509_free(certificate);
+            ++added;
+        }
+    }
+    ::CertCloseStore(system_store, 0);
+    return added;
+}
+#endif
+
+/**
+ * Seeds `context` with every trust anchor the platform offers.
+ *
+ * Order matters only in that nothing here is destructive: the compiled-in
+ * default paths go in first, then the operating system's own store, then an
+ * optional bundle. Each step can fail without invalidating the previous ones,
+ * which is what makes a machine with an unreadable bundle still able to reach
+ * an https source.
+ */
+void load_trust_anchors(ssl::context& context)
+{
+    // 1. OpenSSL's compiled-in default paths. On a normal Unix install this is
+    //    the whole answer; on Windows it usually finds nothing.
+    system_error_code ignored;
+    context.set_default_verify_paths(ignored);
+
+    // 2. The platform store. This is the difference between "works on the
+    //    developer's machine" and "works on a user's machine": a launcher
+    //    ships on machines that have no MSYS2 installation and therefore no
+    //    ca-bundle.crt at any of the paths the search below knows about.
+#ifdef _WIN32
+    if (::X509_STORE* store = ::SSL_CTX_get_cert_store(context.native_handle()))
+        add_windows_root_certificates(store, "ROOT");
+#endif
+
+    // 3. An explicit bundle, when one was found or named. load_verify_file()
+    //    adds to the store rather than replacing it.
+    if (std::string const& bundle = ca_bundle_path(); !bundle.empty())
+        context.load_verify_file(bundle); // throws when the file is unusable
+}
+namespace http = beast::http;
+using tcp = net::ip::tcp;
+
+using Clock = std::chrono::steady_clock;
+using TimePoint = Clock::time_point;
+
+/** Curl's CURLOPT_LOW_SPEED_LIMIT, kept so the abort threshold does not move. */
+constexpr std::int64_t kLowSpeedLimit = 512;
+
+/** Curl's CURLOPT_MAXREDIRS: eight hops, then the request fails. */
+constexpr int kMaxRedirects = 8;
+
+/** One TLS stream type serves both schemes: plain HTTP simply never handshakes. */
+using TlsStream = ssl::stream<beast::tcp_stream>;
+
+/** Per-client knobs, mirroring the subset of CURLOPT the SDK used to set. */
+struct Settings {
+    // The version comes from the one place that defines it, so a release bump
+    // does not leave the HTTP user agent claiming an older SDK.
     std::string user_agent = "NodestoneSDK/" NODESTONE_SDK_VERSION_STRING;
     int connect_timeout = 10;
     int total_timeout = 60;
     std::int64_t max_body_bytes = 32 * 1024 * 1024;
+    ssl::context* tls = nullptr;
+};
 
-    Impl()
+/**
+ * Consumes the response body as it arrives.
+ *
+ * `on_data` returns false to abort the transfer, which is how a cancelled
+ * download unwinds. `on_total` is called once, after the header, with the
+ * Content-Length or -1 when the server did not announce one.
+ */
+struct BodySink {
+    std::function<bool(char const*, std::size_t)> on_data;
+    std::function<void(std::int64_t)> on_total;
+};
+
+/** Everything one request — one redirect hop — produced. */
+struct HopResult {
+    unsigned status = 0;
+    std::int64_t total = -1;
+    bool redirect = false;
+    bool cancelled = false;
+    bool failed = false;
+    std::string location;
+    std::string effective_url;
+    std::string detail;
+};
+
+int effective_port(UrlParts const& parts, bool tls)
+{
+    if (parts.port > 0) return parts.port;
+    return tls ? 443 : 80;
+}
+
+/** The value of the Host header; an IPv6 literal keeps its brackets. */
+std::string host_header(UrlParts const& parts, int port, bool tls)
+{
+    std::string host =
+        parts.host.find(':') != std::string::npos ? "[" + parts.host + "]" : parts.host;
+    bool const default_port = tls ? port == 443 : port == 80;
+    if (!default_port) host += ":" + std::to_string(port);
+    return host;
+}
+
+/** Beast 1.92 dropped string_view::to_string(); this is the explicit form. */
+std::string to_std_string(beast::string_view view)
+{
+    return std::string(view.data(), view.size());
+}
+
+/** Origin-form request target: path and query, with any fragment dropped. */
+std::string request_target(std::string const& path)
+{
+    std::string target = path;
+    if (auto const cut = target.find('#'); cut != std::string::npos) target.erase(cut);
+    if (target.empty()) target = "/";
+    return target;
+}
+
+/**
+ * Resolves a Location header against the URL that produced it. RFC 7231 allows
+ * a relative reference there, and real mirrors use them for directory
+ * redirects ("/redirected/..." or a bare file name).
+ */
+std::string resolve_location(std::string const& base, std::string const& location)
+{
+    std::string const target = trim(location);
+    if (target.empty()) return base;
+
+    std::string const lower = ascii_lower(target);
+    if (starts_with(lower, "http://") || starts_with(lower, "https://")) return target;
+
+    UrlParts parts;
+    if (!split_url(base, parts)) return target;
+
+    bool const tls = parts.scheme == "https";
+    std::string const origin = parts.scheme + "://" + host_header(parts, effective_port(parts, tls), tls);
+
+    // Network-path reference: "//host/path" inherits the scheme.
+    if (starts_with(target, "//")) return parts.scheme + ":" + target;
+    if (target.front() == '/') return origin + target;
+    return url_directory(base) + "/" + target;
+}
+
+/** SNI plus certificate chain and host name verification, exactly as curl did. */
+bool prepare_tls(TlsStream& stream, std::string const& host, std::string& detail)
+{
+    // A shared front end (Cloudflare, GitHub Pages) answers with the wrong
+    // certificate when SNI is missing, so this is not optional.
+    if (::SSL_set_tlsext_host_name(stream.native_handle(), host.c_str()) != 1) {
+        detail = "cannot set the TLS server name for " + host;
+        return false;
+    }
+    stream.set_verify_mode(ssl::verify_peer);
+    stream.set_verify_callback(ssl::host_name_verification(host));
+    return true;
+}
+
+/**
+ * The two deadlines one hop runs under.
+ *
+ * Curl kept them apart too: CURLOPT_CONNECTTIMEOUT bounded name resolution plus
+ * the TCP/TLS setup, and CURLOPT_TIMEOUT bounded the whole request. Both are
+ * absolute instants counted from the moment the hop starts, so a transfer that
+ * keeps trickling cannot push its own deadline out.
+ */
+struct Deadlines {
+    bool total_limited = false;
+    TimePoint total{};
+    TimePoint connect{};
+};
+
+Deadlines make_deadlines(Settings const& settings)
+{
+    auto const now = Clock::now();
+    Deadlines out;
+    out.total_limited = settings.total_timeout > 0;
+    out.total = now + std::chrono::seconds(settings.total_timeout);
+
+    // A connect timeout of zero means "no separate limit", so the total budget
+    // takes over; it must never become an unbounded wait.
+    int const connect_seconds =
+        settings.connect_timeout > 0 ? settings.connect_timeout : settings.total_timeout;
+    out.connect = now + std::chrono::seconds(connect_seconds);
+    if (out.total_limited) out.connect = std::min(out.connect, out.total);
+    return out;
+}
+
+/**
+ * Resolves a host and connects to it under a real connect deadline.
+ *
+ * DNS gets its own timer because Beast's stream expiry only covers the socket
+ * operations it performs itself; a resolver that never answers (a black-holed
+ * DNS server is the common case behind a broken VPN) would otherwise hang the
+ * call for the operating system's own multi-second retry budget.
+ */
+class Connector : public std::enable_shared_from_this<Connector> {
+public:
+    Connector(net::io_context& ioc, beast::tcp_stream& stream, Deadlines deadlines,
+              std::string host, std::string port)
+        : m_resolver(ioc)
+        , m_timer(ioc)
+        , m_stream(stream)
+        , m_deadlines(deadlines)
+        , m_host(std::move(host))
+        , m_port(std::move(port))
     {
-        global_curl_init();
-        handle = curl_easy_init();
-        if (handle == nullptr)
-            throw Error(ErrorCode::InternalError, "curl_easy_init failed");
     }
 
-    ~Impl()
+    void start()
     {
-        if (handle) curl_easy_cleanup(handle);
+        // The resolver race is armed with the connect deadline: a slow lookup
+        // is a slow connect, and the caller's budget is one number.
+        m_timer.expires_at(m_deadlines.connect);
+        auto self = shared_from_this();
+        m_timer.async_wait([self](system_error_code ec) { self->on_timeout(ec); });
+        m_resolver.async_resolve(m_host, m_port,
+                                 [self](system_error_code ec, tcp::resolver::results_type results) {
+                                     self->on_resolve(ec, std::move(results));
+                                 });
     }
 
-    /** Resets per-request state to the configured defaults. */
-    void reset()
-    {
-        curl_easy_reset(handle);
-        curl_easy_setopt(handle, CURLOPT_USERAGENT, user_agent.c_str());
-        curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT, static_cast<long>(connect_timeout));
-        curl_easy_setopt(handle, CURLOPT_TIMEOUT, static_cast<long>(total_timeout));
-        curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 1L);
-        curl_easy_setopt(handle, CURLOPT_MAXREDIRS, 8L);
-        curl_easy_setopt(handle, CURLOPT_FAILONERROR, 0L);
-        curl_easy_setopt(handle, CURLOPT_ACCEPT_ENCODING, "");
-        curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(handle, CURLOPT_LOW_SPEED_LIMIT, 512L);
-        curl_easy_setopt(handle, CURLOPT_LOW_SPEED_TIME, static_cast<long>(total_timeout));
+    bool failed() const { return m_failed; }
+    std::string const& detail() const { return m_detail; }
 
-        // libcurl's built-in CA location cannot be trusted on Windows (see
-        // locate_ca_bundle above), so an explicit bundle always wins. A missing
-        // bundle is not papered over here: Client::create() refuses to build a
-        // TLS-speaking session without one, and a plain-HTTP session never needs
-        // to verify anything.
-        if (std::string const& ca_bundle = ca_bundle_path(); !ca_bundle.empty()) {
-            curl_easy_setopt(handle, CURLOPT_CAINFO, ca_bundle.c_str());
+private:
+    void on_timeout(system_error_code ec)
+    {
+        if (m_finished || m_failed) return;
+        if (ec == net::error::operation_aborted) return;
+        m_finished = true;
+        m_failed = true;
+        m_detail = "resolving " + m_host + " timed out";
+        m_resolver.cancel();
+    }
+
+    void on_resolve(system_error_code ec, tcp::resolver::results_type results)
+    {
+        if (m_finished || m_failed) return;
+        if (ec) {
+            finish("resolving " + m_host, ec);
+            return;
         }
+        m_timer.cancel();
+        // beast::tcp_stream's own async_connect honours the expiry set here,
+        // which is what makes the connect deadline actually fire.
+        m_stream.expires_at(m_deadlines.connect);
+        auto self = shared_from_this();
+        m_stream.async_connect(results,
+                               [self](system_error_code connect_ec, tcp::endpoint const&) {
+                                   self->on_connect(connect_ec);
+                               });
+    }
+
+    void on_connect(system_error_code ec)
+    {
+        if (m_finished || m_failed) return;
+        m_finished = true;
+        if (ec) finish("connecting to " + m_host, ec);
+    }
+
+    void finish(std::string const& stage, system_error_code ec)
+    {
+        m_finished = true;
+        m_failed = true;
+        m_detail = ec == beast::error::timeout ? stage + " timed out"
+                                              : stage + ": " + ec.message();
+    }
+
+    tcp::resolver m_resolver;
+    net::steady_timer m_timer;
+    beast::tcp_stream& m_stream;
+    Deadlines m_deadlines;
+    std::string m_host;
+    std::string m_port;
+    bool m_finished = false;
+    bool m_failed = false;
+    std::string m_detail;
+};
+
+/**
+ * One HTTP exchange on an already connected stream: write the request, read the
+ * header, stream the body into the sink.
+ *
+ * Templated on the stream type so the plain and TLS paths share every line of
+ * logic; the only difference is the handshake, which `std::is_same` guards.
+ */
+template <class Stream>
+class Exchange : public std::enable_shared_from_this<Exchange<Stream>> {
+public:
+    Exchange(Stream& stream, Settings const& settings, Deadlines deadlines,
+             std::int64_t body_limit, HopResult& hop)
+        : m_stream(stream)
+        , m_settings(settings)
+        , m_deadlines(deadlines)
+        , m_body_limit(body_limit)
+        , m_hop(hop)
+    {
+    }
+
+    void start(std::string target, std::string host_value, std::string effective_url,
+               BodySink sink)
+    {
+        m_target = std::move(target);
+        m_host_header = std::move(host_value);
+        m_sink = std::move(sink);
+        m_hop.effective_url = std::move(effective_url);
+        m_window_start = Clock::now();
+
+        // The body limit doubles as the response size cap: curl enforced the
+        // same number through CURLOPT_MAXFILESIZE_LARGE for `get`, and not at
+        // all for downloads.
+        if (m_body_limit > 0) {
+            m_parser.body_limit(static_cast<std::uint64_t>(m_body_limit));
+        } else {
+            m_parser.body_limit(boost::optional<std::uint64_t>());
+        }
+
+        arm_deadline();
+
+        if constexpr (std::is_same<Stream, TlsStream>::value) {
+            auto self = this->shared_from_this();
+            m_stream.async_handshake(ssl::stream_base::client, [self](system_error_code ec) {
+                if (ec) {
+                    self->fail("the TLS handshake with " + self->m_host_header, ec);
+                    return;
+                }
+                self->send();
+            });
+        } else {
+            send();
+        }
+    }
+
+private:
+    beast::tcp_stream& lowest() { return beast::get_lowest_layer(m_stream); }
+
+    /**
+     * Re-arms the absolute deadline before every operation. The instant never
+     * moves, which is what CURLOPT_TIMEOUT meant; a transfer that trickles
+     * along does not get to extend it.
+     */
+    void arm_deadline()
+    {
+        if (m_deadlines.total_limited) lowest().expires_at(m_deadlines.total);
+        else lowest().expires_never();
+    }
+
+    void close()
+    {
+        system_error_code ignored;
+        lowest().socket().close(ignored);
+    }
+
+    void send()
+    {
+        m_request.method(http::verb::get);
+        m_request.target(m_target);
+        m_request.version(11);
+        m_request.set(http::field::host, m_host_header);
+        m_request.set(http::field::user_agent, m_settings.user_agent);
+        // No keep-alive: the SDK fetches a handful of small objects per session
+        // and a fresh connection keeps the redirect loop trivially correct.
+        m_request.set(http::field::connection, "close");
+        // Deliberately no Accept-Encoding. Nothing here can inflate a body, and
+        // a body that was never negotiated arrives as plain bytes, which is
+        // what keeps a zlib dependency out of the release bundle.
+
+        arm_deadline();
+        auto self = this->shared_from_this();
+        http::async_write(m_stream, m_request, [self](system_error_code ec, std::size_t) {
+            if (ec) {
+                self->fail("sending the request", ec);
+                return;
+            }
+            self->read_header();
+        });
+    }
+
+    void read_header()
+    {
+        arm_deadline();
+        auto self = this->shared_from_this();
+        http::async_read_header(m_stream, m_buffer, m_parser,
+                                [self](system_error_code ec, std::size_t) {
+                                    if (ec) {
+                                        self->fail("reading the response header", ec);
+                                        return;
+                                    }
+                                    self->on_header();
+                                });
+    }
+
+    void on_header()
+    {
+        auto const& response = m_parser.get();
+        unsigned const status = response.result_int();
+        m_hop.status = status;
+
+        bool const redirect =
+            status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+        if (redirect) {
+            auto const location = response.find(http::field::location);
+            if (location != response.end()) {
+                // The body of a redirect is never used, so the connection is
+                // dropped instead of being drained.
+                m_hop.redirect = true;
+                m_hop.location = to_std_string(location->value());
+                close();
+                return;
+            }
+        }
+
+        // Nothing negotiated a Content-Encoding, so anything other than
+        // identity means the server compressed uninvited. Storing those bytes
+        // as if they were the payload would corrupt the cache, so fail loudly
+        // instead of handing the caller something it cannot verify.
+        if (auto const encoding = response.find(http::field::content_encoding);
+            encoding != response.end()) {
+            std::string const value = ascii_lower(trim(to_std_string(encoding->value())));
+            if (!value.empty() && value != "identity") {
+                m_hop.failed = true;
+                m_hop.detail = "the server sent a " + value +
+                    "-encoded body although no Accept-Encoding was offered";
+                close();
+                return;
+            }
+        }
+
+        if (auto const length = m_parser.content_length())
+            m_hop.total = static_cast<std::int64_t>(*length);
+        if (m_sink.on_total) m_sink.on_total(m_hop.total);
+
+        if (m_parser.is_done()) {
+            // 204, 304, or a Content-Length of zero: nothing will be read.
+            close();
+            return;
+        }
+        m_window_start = Clock::now();
+        read_body();
+    }
+
+    void read_body()
+    {
+        auto& body = m_parser.get().body();
+        body.data = m_chunk.data();
+        body.size = m_chunk.size();
+
+        arm_deadline();
+        auto self = this->shared_from_this();
+        http::async_read_some(m_stream, m_buffer, m_parser,
+                              [self](system_error_code ec, std::size_t) { self->on_body(ec); });
+    }
+
+    void on_body(system_error_code ec)
+    {
+        std::size_t const produced = m_chunk.size() - m_parser.get().body().size;
+        // A full buffer is the normal way a buffer_body parse pauses, not an
+        // error: the caller supplies a fresh buffer and continues.
+        if (ec == http::error::need_buffer) ec = {};
+
+        if (produced > 0) {
+            m_received += produced;
+            if (m_sink.on_data && !m_sink.on_data(m_chunk.data(), produced)) {
+                m_hop.cancelled = true;
+                close();
+                return;
+            }
+            if (!speed_is_acceptable()) return;
+        }
+
+        if (ec) {
+            fail("receiving the response body", ec);
+            return;
+        }
+        if (m_parser.is_done()) {
+            close();
+            return;
+        }
+        read_body();
+    }
+
+    /**
+     * Curl's low-speed abort, expressed as a sliding window: a transfer whose
+     * average over the last whole total_timeout period stayed under 512 B/s is
+     * dropped, which is what turns "timed out" into an actionable "this mirror
+     * is too slow". The window only starts once the body does, so a slow
+     * handshake is not mistaken for a slow transfer.
+     */
+    bool speed_is_acceptable()
+    {
+        if (m_settings.total_timeout <= 0) return true;
+
+        auto const now = Clock::now();
+        double const elapsed = std::chrono::duration<double>(now - m_window_start).count();
+        if (elapsed < static_cast<double>(m_settings.total_timeout)) return true;
+
+        double const rate = static_cast<double>(m_received - m_window_bytes) / elapsed;
+        if (rate >= static_cast<double>(kLowSpeedLimit)) {
+            m_window_start = now;
+            m_window_bytes = m_received;
+            return true;
+        }
+
+        m_hop.failed = true;
+        m_hop.detail = "the transfer averaged " + std::to_string(static_cast<long long>(rate)) +
+            " bytes/s for " + std::to_string(static_cast<long long>(elapsed)) +
+            " s, below the " + std::to_string(kLowSpeedLimit) + " bytes/s floor";
+        close();
+        return false;
+    }
+
+    void fail(std::string const& stage, system_error_code ec)
+    {
+        m_hop.failed = true;
+        if (ec == beast::error::timeout) {
+            m_hop.detail = stage + " timed out";
+        } else if (ec == http::error::body_limit) {
+            m_hop.detail = stage + ": the response is larger than the configured limit of " +
+                std::to_string(m_body_limit) + " bytes";
+        } else {
+            m_hop.detail = stage + ": " + ec.message();
+        }
+        close();
+    }
+
+    Stream& m_stream;
+    Settings const& m_settings;
+    Deadlines m_deadlines;
+    std::int64_t m_body_limit;
+    HopResult& m_hop;
+
+    http::request<http::empty_body> m_request;
+    http::response_parser<http::buffer_body> m_parser;
+    beast::flat_buffer m_buffer{8 * 1024};
+    std::array<char, 64 * 1024> m_chunk{};
+
+    BodySink m_sink;
+    std::string m_target;
+    std::string m_host_header;
+    std::int64_t m_received = 0;
+    TimePoint m_window_start{};
+    std::int64_t m_window_bytes = 0;
+};
+
+/** The pieces of a URL a request needs. */
+struct AbsoluteUrl {
+    bool tls = false;
+    UrlParts parts;
+    int port = 80;
+    std::string target;
+    std::string host_header;
+    std::string effective_url;
+};
+
+bool parse_absolute_url(std::string const& url, AbsoluteUrl& out, std::string& detail)
+{
+    if (!split_url(url, out.parts)) {
+        detail = "malformed URL";
+        return false;
+    }
+    if (out.parts.scheme != "http" && out.parts.scheme != "https") {
+        detail = "unsupported URL scheme \"" + out.parts.scheme + "\"";
+        return false;
+    }
+    out.tls = out.parts.scheme == "https";
+    out.port = effective_port(out.parts, out.tls);
+    out.target = request_target(out.parts.path);
+    out.host_header = host_header(out.parts, out.port, out.tls);
+    out.effective_url =
+        out.parts.scheme + "://" + out.host_header + out.target;
+    return true;
+}
+
+/**
+ * Runs one request, following nothing: the caller drives the redirect loop.
+ *
+ * `deadlines` is shared by the whole public call rather than by the hop, so a
+ * redirect chain cannot multiply the budget the way curl's CURLOPT_TIMEOUT did
+ * not either.
+ */
+void run_hop(Settings const& settings, Deadlines deadlines, std::string const& url,
+             std::int64_t body_limit, BodySink const& sink, HopResult& hop)
+{
+    AbsoluteUrl absolute;
+    if (!parse_absolute_url(url, absolute, hop.detail)) {
+        hop.failed = true;
+        return;
+    }
+
+    // The hop's own budget may already have run out on an earlier redirect.
+    if (deadlines.total_limited && Clock::now() >= deadlines.total) {
+        hop.failed = true;
+        hop.detail = "no time left in the " + std::to_string(settings.total_timeout) +
+            " s budget for this request";
+        return;
+    }
+
+    net::io_context ioc;
+    beast::tcp_stream socket(ioc);
+
+    auto connector = std::make_shared<Connector>(ioc, socket, deadlines, absolute.parts.host,
+                                                 std::to_string(absolute.port));
+    connector->start();
+    ioc.run();
+    if (connector->failed()) {
+        hop.failed = true;
+        hop.detail = connector->detail();
+        return;
+    }
+
+    // The connect phase finished and its handlers are spent, so the context can
+    // be driven again for the exchange itself.
+    ioc.restart();
+
+    if (absolute.tls) {
+        if (settings.tls == nullptr) {
+            hop.failed = true;
+            hop.detail = "no TLS context is available for an https:// request";
+            return;
+        }
+        // socket is moved inside the TLS stream, which then owns it; the
+        // exchange drives the same io_context and the same underlying socket.
+        TlsStream stream(std::move(socket), *settings.tls);
+        if (!prepare_tls(stream, absolute.parts.host, hop.detail)) {
+            hop.failed = true;
+            return;
+        }
+        auto exchange =
+            std::make_shared<Exchange<TlsStream>>(stream, settings, deadlines, body_limit, hop);
+        exchange->start(absolute.target, absolute.host_header, absolute.effective_url, sink);
+        ioc.run();
+    } else {
+        auto exchange =
+            std::make_shared<Exchange<beast::tcp_stream>>(socket, settings, deadlines, body_limit,
+                                                          hop);
+        exchange->start(absolute.target, absolute.host_header, absolute.effective_url, sink);
+        ioc.run();
+    }
+}
+
+} // namespace
+
+int trust_anchor_count()
+{
+    // Built through the same path a real client uses, so this counts exactly
+    // the anchors a handshake would have available. A zero here means no
+    // https:// source can ever verify, which is worth catching in a test rather
+    // than in a bug report that reads "every source is unreachable".
+    ssl::context context(ssl::context::tls_client);
+    load_trust_anchors(context);
+    ::X509_STORE* const store = ::SSL_CTX_get_cert_store(context.native_handle());
+    if (store == nullptr) return 0;
+    // STACK_OF() pastes its argument into a type name, so it cannot be given a
+    // qualified id: the macro would form "stack_st_::X509_OBJECT".
+    STACK_OF(X509_OBJECT)* const objects = ::X509_STORE_get0_objects(store);
+    return objects == nullptr ? 0 : ::sk_X509_OBJECT_num(objects);
+}
+
+struct HttpClient::Impl {
+    Settings settings;
+    std::unique_ptr<ssl::context> tls;
+
+    /**
+     * The TLS context is built once per client, on first use. Doing it lazily
+     * keeps an HTTP-only deployment from paying for (or failing on) a CA load it
+     * never needs, and keeping it alive across requests shares OpenSSL's loaded
+     * trust store and session cache between them.
+     */
+    ssl::context& tls_context()
+    {
+        if (tls) return *tls;
+
+        auto context = std::make_unique<ssl::context>(ssl::context::tls_client);
+        context->set_options(ssl::context::default_workarounds);
+        load_trust_anchors(*context);
+
+        tls = std::move(context);
+        return *tls;
+    }
+
+    /** Performs one hop with the client's settings, TLS context included. */
+    void perform(std::string const& url, Deadlines const& deadlines, std::int64_t body_limit,
+                 BodySink const& sink, HopResult& hop)
+    {
+        Settings local = settings;
+        // run_hop dispatches on the scheme; the context is built here so a CA
+        // bundle that cannot be loaded reports the path it tried.
+        if (starts_with(ascii_lower(url), "https://")) {
+            try {
+                local.tls = &tls_context();
+            } catch (std::exception const& error) {
+                hop.failed = true;
+                hop.detail = "cannot load the CA certificate bundle " + ca_bundle_path() + ": " +
+                    error.what();
+                return;
+            }
+        }
+        run_hop(local, deadlines, url, body_limit, sink, hop);
     }
 };
 
@@ -399,45 +1096,50 @@ HttpClient::~HttpClient() = default;
 void HttpClient::configure(std::string user_agent, int connect_timeout_seconds,
                            int total_timeout_seconds, std::int64_t max_body_bytes)
 {
-    m_impl->user_agent = std::move(user_agent);
-    m_impl->connect_timeout = connect_timeout_seconds;
-    m_impl->total_timeout = total_timeout_seconds;
-    m_impl->max_body_bytes = max_body_bytes;
+    m_impl->settings.user_agent = std::move(user_agent);
+    m_impl->settings.connect_timeout = connect_timeout_seconds;
+    m_impl->settings.total_timeout = total_timeout_seconds;
+    m_impl->settings.max_body_bytes = max_body_bytes;
 }
 
 HttpResponse HttpClient::get(std::string const& url)
 {
-    m_impl->reset();
+    std::string current = url;
+    // One budget for the whole call: curl's CURLOPT_TIMEOUT also spanned the
+    // redirect chain, not each hop.
+    Deadlines const deadlines = make_deadlines(m_impl->settings);
 
-    HttpResponse out;
-    std::string body;
+    for (int redirects = 0;; ++redirects) {
+        std::string body;
+        BodySink sink;
+        sink.on_data = [&body](char const* data, std::size_t size) {
+            body.append(data, size);
+            return true;
+        };
 
-    char error_buffer[CURL_ERROR_SIZE] = {0};
-    curl_easy_setopt(m_impl->handle, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(m_impl->handle, CURLOPT_WRITEFUNCTION, &write_to_string);
-    curl_easy_setopt(m_impl->handle, CURLOPT_WRITEDATA, &body);
-    curl_easy_setopt(m_impl->handle, CURLOPT_ERRORBUFFER, error_buffer);
-    curl_easy_setopt(m_impl->handle, CURLOPT_MAXFILESIZE_LARGE,
-                     static_cast<curl_off_t>(m_impl->max_body_bytes));
+        HopResult hop;
+        m_impl->perform(current, deadlines, m_impl->settings.max_body_bytes, sink, hop);
 
-    CURLcode const result = curl_easy_perform(m_impl->handle);
-    if (result != CURLE_OK) {
-        std::string message = "GET " + url + " failed: ";
-        message += error_buffer[0] != '\0' ? error_buffer : curl_easy_strerror(result);
-        throw Error(ErrorCode::SourceUnreachable, std::move(message));
+        // `get` never cancels, so a sink that returns false cannot happen here.
+        if (hop.cancelled) throw Error(ErrorCode::Cancelled, "download cancelled: " + url);
+        if (hop.failed)
+            throw Error(ErrorCode::SourceUnreachable, "GET " + url + " failed: " + hop.detail);
+
+        if (!hop.redirect) {
+            HttpResponse out;
+            out.status = static_cast<long>(hop.status);
+            out.body = std::move(body);
+            out.effective_url = hop.effective_url;
+            return out;
+        }
+
+        if (redirects >= kMaxRedirects)
+            throw Error(ErrorCode::SourceUnreachable,
+                        "GET " + url + " failed: maximum (" + std::to_string(kMaxRedirects) +
+                            ") redirects followed");
+
+        current = resolve_location(current, hop.location);
     }
-
-    long status = 0;
-    curl_easy_getinfo(m_impl->handle, CURLINFO_RESPONSE_CODE, &status);
-    out.status = status;
-
-    char* effective = nullptr;
-    if (curl_easy_getinfo(m_impl->handle, CURLINFO_EFFECTIVE_URL, &effective) == CURLE_OK
-        && effective != nullptr)
-        out.effective_url = effective;
-
-    out.body = std::move(body);
-    return out;
 }
 
 bool HttpClient::download_to_file(
@@ -454,34 +1156,74 @@ bool HttpClient::download_to_file(
     if (file == nullptr)
         throw Error(ErrorCode::StorageFailure, "cannot open for writing: " + partial);
 
-    m_impl->reset();
+    struct FileState {
+        std::FILE* file = nullptr;
+        std::function<bool(std::int64_t, std::int64_t)> const* on_progress = nullptr;
+        std::int64_t written = 0;
+        std::int64_t total = 0;
+        bool cancelled = false;
+        // A failing fwrite is a storage problem, not a cancellation; curl
+        // reported it as a transport error and so does this.
+        bool write_failed = false;
+    } state;
+    state.file = file;
+    state.on_progress = &on_progress;
 
-    FileSink sink;
-    sink.file = file;
-    sink.on_progress = &on_progress;
+    BodySink sink;
+    sink.on_total = [&state](std::int64_t total) { state.total = total < 0 ? 0 : total; };
+    sink.on_data = [&state](char const* data, std::size_t size) {
+        if (std::fwrite(data, 1, size, state.file) != size) {
+            state.write_failed = true;
+            return false;
+        }
+        state.written += static_cast<std::int64_t>(size);
+        if (state.on_progress && *state.on_progress) {
+            if (!(*state.on_progress)(state.written, state.total)) {
+                state.cancelled = true;
+                return false;
+            }
+        }
+        return true;
+    };
 
-    char error_buffer[CURL_ERROR_SIZE] = {0};
-    curl_easy_setopt(m_impl->handle, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(m_impl->handle, CURLOPT_WRITEFUNCTION, &write_to_file);
-    curl_easy_setopt(m_impl->handle, CURLOPT_WRITEDATA, &sink);
-    curl_easy_setopt(m_impl->handle, CURLOPT_ERRORBUFFER, error_buffer);
+    std::string current = url;
+    HopResult hop;
+    Deadlines const deadlines = make_deadlines(m_impl->settings);
+    for (int redirects = 0;; ++redirects) {
+        if (redirects > 0) {
+            // A redirect restarts the body: whatever the previous hop wrote is
+            // a landing page, not the file.
+            std::fseek(file, 0, SEEK_SET);
+            state.written = 0;
+        }
 
-    CURLcode const result = curl_easy_perform(m_impl->handle);
-    std::fclose(file);
+        hop = HopResult{};
+        m_impl->perform(current, deadlines, -1, sink, hop);
 
-    long status = 0;
-    curl_easy_getinfo(m_impl->handle, CURLINFO_RESPONSE_CODE, &status);
+        if (hop.failed || hop.cancelled) break;
+        if (!hop.redirect) break;
 
-    if (result != CURLE_OK) {
-        std::error_code ec;
-        std::filesystem::remove(partial, ec);
-        if (sink.cancelled) throw Error(ErrorCode::Cancelled, "download cancelled: " + url);
-        std::string message = "GET " + url + " failed: ";
-        message += error_buffer[0] != '\0' ? error_buffer : curl_easy_strerror(result);
-        throw Error(ErrorCode::SourceUnreachable, std::move(message));
+        if (redirects >= kMaxRedirects) {
+            hop.failed = true;
+            hop.detail = "maximum (" + std::to_string(kMaxRedirects) + ") redirects followed";
+            break;
+        }
+        current = resolve_location(current, hop.location);
     }
 
-    if (status < 200 || status >= 300) {
+    std::fclose(file);
+
+    if (hop.failed || hop.cancelled) {
+        std::error_code ec;
+        std::filesystem::remove(partial, ec);
+        if (state.cancelled)
+            throw Error(ErrorCode::Cancelled, "download cancelled: " + url);
+        if (state.write_failed)
+            throw Error(ErrorCode::StorageFailure, "cannot write to: " + partial);
+        throw Error(ErrorCode::SourceUnreachable, "GET " + url + " failed: " + hop.detail);
+    }
+
+    if (hop.status < 200 || hop.status >= 300) {
         std::error_code ec;
         std::filesystem::remove(partial, ec);
         return false;

@@ -29,7 +29,7 @@
 | `NS_ERROR_CANCELLED` | 33 | 调用方的取消标志被触发 |
 | `NS_ERROR_STORAGE_FAILURE` | 40 | 无法写入文件/目录 |
 | `NS_ERROR_SIGNATURE_FAILURE` | 41 | minisign 校验失败 |
-| `NS_ERROR_CA_BUNDLE_MISSING` | 42 | 配置了 https 源，但找不到 CA 证书包 |
+| `NS_ERROR_CA_BUNDLE_MISSING` | 42 | 保留值；当前版本不再产生（TLS 默认使用系统信任库） |
 | `NS_ERROR_INTERNAL` | 99 | 意外的内部错误 |
 
 `nodestone_error_code_name(code)` 为上述任一代码返回一个静态字符串。

@@ -2,7 +2,7 @@
 
 include(CMakeFindDependencyMacro)
 find_dependency(OpenSSL)
-find_dependency(CURL)
+find_dependency(Boost CONFIG)
 find_dependency(SQLite3)
 
 include("${CMAKE_CURRENT_LIST_DIR}/NodestoneSDKTargets.cmake")

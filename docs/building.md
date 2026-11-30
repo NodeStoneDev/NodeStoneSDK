@@ -3,7 +3,7 @@
 本文档涵盖从干净检出开始的完整构建过程：先从 fork 构建 libtorrent，然后构建
 SDK、其测试和绑定。
 
-参考平台是 Windows 10 搭配 MSYS2/MinGW-w64，因为 SDK 正是在该平台上开发和测试的。CMake 是平台中立的，代码仅使用可移植的 C++17——只要 libtorrent 来自 Nodestone 的 fork（第 1 节），Linux 构建以发行版的 libtorrent/OpenSSL/curl/sqlite 包即可同样工作。
+参考平台是 Windows 10 搭配 MSYS2/MinGW-w64，因为 SDK 正是在该平台上开发和测试的。CMake 是平台中立的，代码仅使用可移植的 C++17——只要 libtorrent 来自 Nodestone 的 fork（第 1 节），Linux 构建以发行版的 libtorrent/OpenSSL/Boost/sqlite 包即可同样工作。
 
 ## 0. 先决条件
 
@@ -12,9 +12,8 @@ SDK、其测试和绑定。
 | CMake | 配置/构建 | 4.5.0-rc1（要求 `>= 3.20`） |
 | Ninja | 生成器 | 任意 |
 | MinGW-w64 GCC | 编译器 | 16.2.0（MSYS2 **`ucrt64`** 环境） |
-| Boost 头文件 | libtorrent 公共头文件所需 | 1.92.0 |
+| Boost 头文件 | 公共头文件要用 Boost.Asio，HTTP 走 Boost.Beast | 1.92.0 |
 | OpenSSL | SHA-256、Ed25519、BLAKE2b | 3.6.2（`libcrypto`；`mingw64` 线为 4.1.0） |
-| libcurl | HTTP | 8.22.0（MSYS2 `mingw-w64-ucrt-x86_64-curl`） |
 | SQLite3 | NSCI 缓存 | 3.53.0 |
 | JDK（可选） | Java 绑定 | Zulu 21 |
 | .NET SDK（可选） | .NET 绑定 | 8.0 |
@@ -34,7 +33,7 @@ export PATH=/c/msys64/ucrt64/bin:$PATH
 # 所需包：
 #   /c/msys64/usr/bin/pacman.exe -S \
 #       mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja \
-#       mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-curl mingw-w64-ucrt-x86_64-sqlite3
+#       mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-sqlite3
 ```
 
 Boost 头文件需要单独取（`ucrt64` 的完整 boost 包会与已安装的 `gcc-libs`
@@ -193,7 +192,7 @@ CMake 自动找到了头文件和库，没有任何 `LIBRARY`/`INCLUDE_DIR` 参�
 ctest --test-dir /c/build/nodestone-sdk --output-on-failure
 ```
 
-预期：44 个单元测试用例和 19 个端到端测试用例，全部通过。（下面的稳定性
+预期：45 个单元测试用例和 19 个端到端测试用例，全部通过。（下面的稳定性
 观察是在端到端套件还只有 17 个用例时做的，用例数量变了，但结论没变。）
 
 ### 关于端到端套件的已知不稳定
@@ -214,7 +213,7 @@ libtorrent/Asio 在 Windows 上的线程收尾问题，不是 SDK 逻辑缺陷�
 
 ### 在 Windows 上运行测试
 
-测试可执行文件需要 `libtorrent-rasterbar.dll`、OpenSSL、curl 和 SQLite
+测试可执行文件需要 `libtorrent-rasterbar.dll`、OpenSSL 和 SQLite
 位于其旁边。构建会自动将从 fork 构建的 libtorrent DLL 复制过去。如果
 `ctest` 仍报告 `STATUS_DLL_NOT_FOUND`（`-1073741515`），请先将 MSYS2
 `ucrt64/bin` 目录放到 `PATH` 上：
@@ -272,100 +271,83 @@ cmake -S . -B build -G Ninja \
   -DOPENSSL_ROOT_DIR="C:/msys64/ucrt64"
 ```
 
-`NodestoneSDKConfig.cmake` 会为 OpenSSL、curl 和
+`NodestoneSDKConfig.cmake` 会为 OpenSSL、Boost 和
 SQLite3 重新运行 `find_dependency()`，并导出其构建所针对的 libtorrent 位置为
 `NodestoneSDK_LIBTORRENT_ROOT` / `NodestoneSDK_LIBTORRENT_INCLUDE_DIR`。这些
 是信息性的：已安装的目标已携带 libtorrent 头文件所需的所有编译
 定义，且 SDK 的公共头文件不包含任何 libtorrent 头文件。
 
 请记得随启动器一起分发 `nodestone.dll` **及其**依赖闭包（libtorrent、
-OpenSSL、curl、SQLite3、MinGW C/C++ 运行时），或将它们保留在
+OpenSSL、SQLite3、MinGW C/C++ 运行时），或将它们保留在
 `PATH` 上；Windows 启动器不能依赖构建机器上的 MSYS2
 安装存在。
 
-## 6. Windows 上的 TLS 根证书
+## 6. TLS 根证书
 
-一个常见的误传是"Windows 上必须随包 `ca-bundle.crt`，否则 TLS 一定失败"。
-**在本机实测下来这个说法不成立**：系统信任库默认是可用的，随包 bundle 只是
-一个可选的覆盖手段。但两条 TLS 腿的情况不同，而且当前代码仍然把 bundle
-当成硬要求——这两件事必须分开讲，下面逐条说清。
+SDK 有**两条独立的 TLS 链路**，两边都以操作系统自己的信任库为默认信任
+来源，随包的 `ca-bundle.crt` 是可选的补充，不再是必需条件。
 
-### 6.1 系统信任库实测可用
+### A 段：`HttpClient`（清单、`.torrent`、raw_file、镜像探测）
 
-| 项 | 实测值（Windows 10 / MSYS2 `ucrt64`，OpenSSL 3.6.2，curl 8.22.0） |
-| --- | --- |
-| OpenSSL 编译期默认 CA 文件 | `C:/msys64/ucrt64/etc/ssl\cert.pem` |
-| OpenSSL 编译期默认 CA 目录 | `C:/msys64/ucrt64/etc/ssl\certs` |
-| `set_default_verify_paths()` 之后的信任锚 | **121** |
-| curl 报告的 `CURLINFO_CAINFO` | `/ucrt64/etc/ssl/certs/ca-bundle.crt`（**相对当前盘符**） |
-| 不设 `CURLOPT_CAINFO`，直接请求 `https://example.com/` | `rc=0`（成功） |
-| 显式把上面那个相对路径设给 `CURLOPT_CAINFO` | `rc=77` `Problem with the SSL CA cert` |
-| 显式设一个不存在的文件 | `rc=77` 同上 |
+`HttpClient` 的 `ssl::context` 按这个顺序装载信任锚，**每一步都是追加**，
+任何一步失败都不影响已装载的部分：
 
-关键点是中间两行：curl 烧进去的默认值是**相对当前盘符**的，看起来像是个
-坏值；但只要**不显式设置** `CURLOPT_CAINFO`，curl 就把校验交给 OpenSSL 自己
-的默认路径，而那是绝对路径、指向真实的 MSYS2 安装，于是验证成功。一旦把这个
-相对值显式塞回去（或者塞一个读不到的文件），立刻 `rc=77`。
+1. OpenSSL 编译期默认路径（`set_default_verify_paths()`）。Unix 上这通常
+   就够了；Windows 上一般找不到东西。
+2. Windows **ROOT 证书库**：用 `CertOpenSystemStoreA(0, "ROOT")` 枚举，每张
+   证书经 `d2i_X509()` 后 `X509_STORE_add_cert()` 加进
+   `SSL_CTX_get_cert_store()` 返回的那一个 store。**不调用
+   `SSL_CTX_set_cert_store()`**——它是替换语义，会把第 1 步刚装载的锚点整个
+   丢掉（libtorrent fork 早年正是踩了这个坑）。受限账户下
+   `CertOpenSystemStoreA()` 返回 NULL（`GetLastError() == 5`），此时该步
+   静默跳过，不作致命错误。
+3. 可选的 CA bundle：找得到就用 `load_verify_file()` 追加。搜索顺序见下。
 
-`src/http.cpp` 的 `locate_ca_bundle()` 因此刻意遵守一条规则：**只有真的找到
-一个可读的 bundle 文件，才设置 `CURLOPT_CAINFO`**。这条规则是它没踩坑的原因，
-不是因为它"总能找到 bundle"。
+本机实测（OpenSSL 3.6.2 / Windows 10）：仅第 2 步导入 **59** 张系统根证书，
+`www.example.com` 与 `piston-meta.mojang.com` 的完整校验链均通过
+（`X509_V_OK`）。把 `ucrt64` 和 `mingw64` 两个环境的 `ca-bundle.crt` 全部
+移走、并清空三个 CA 环境变量后，`HttpClient::get()` 对
+`https://piston-meta.mojang.com/...`、`https://www.example.com/`、
+`https://api.github.com/` 仍返回 200——即**没有随包 bundle 也能工作**。
+同时 `self-signed.badssl.com`、`expired.badssl.com`、`wrong.host.badssl.com`
+仍然被拒绝（`certificate verify failed`），说明放宽的只是锚点来源，不是
+校验本身。
 
-### 6.2 libtorrent 那条腿仍会掉锚点
+CA bundle 的搜索顺序保持不变（仍然只是"如果存在就追加"）：
 
-HTTPS Web 种子走的是 libtorrent 自己的 `SSL_CTX`，问题在别处：fork 沿用上游
-的写法，在导入 Windows `ROOT` 证书库之后**无条件** `SSL_CTX_set_cert_store()`
-替换掉上下文原有的 store，于是 `set_default_verify_paths()` 刚装进去的 121 个
-锚点被丢弃，只剩 ROOT 导入那一份（本机 56 个）：
-
-| store 配置 | 信任锚 | 对 `example.com` / `github.com` / `www.cloudflare.com` 的握手 |
-| --- | --- | --- |
-| 当前 fork（替换 store） | 56 | 全部 `verify=0`（OK）——正常账户下**看不出来** |
-| `CertOpenSystemStoreA()` 返回 NULL（受限账户） | 0 | 全部失败，`unable to get local issuer certificate` |
-| 应用 `cmake/fork-pending/libtorrent-cert-store.patch` | 156 | 全部 `verify=0`（OK） |
-
-所以正常账户上这块是**静默**的：能连，但只有 56 个锚点；受限账户上则是
-0 个锚点、每个 https 种子都握手失败。完整分析见
-`docs/libtorrent-patch.md` 的「已知限制 / 3」。
-
-### 6.3 当前代码仍然要求 bundle
-
-上面两条说的是"底层其实能用系统信任"，但**`Client::create()` 现在的行为没
-跟着放宽**：只要配置的源里有任何 `https://` URL，而 SDK 又没找到可读的
-bundle，它就直接抛 `ErrorCode::CaBundleMissing`（C ABI 的
-`NS_ERROR_CA_BUNDLE_MISSING`，值 42），消息里写明三条出路。
-
-这个检查是**有意为之**，不是遗留物：没有它，每个 https 源都会在握手上失败，
-被 `fetch_manifest()` 记成 `SourceUnreachable`，最后报"所有源都不可达"——
-把打包错误读成网络故障，是这类 bug 报告里最难定位的一种。纯 `http://` 的部署
-不需要 bundle，照常工作。
-
-`diagnostics()` 里有一行 `ca bundle:`，报告实际用到的路径，或说明缺失是
-必需的（有 https 源）还是无所谓的（全 http）。
-
-### 6.4 实践建议
-
-* **仍然建议发行时把 `ca-bundle.crt` 放在 `nodestone.dll` 旁边。** 不是因为
-  系统信任不可用，而是因为放在旁边的 bundle 同时覆盖了两种边缘情况：受限
-  账户（libtorrent 那条腿归零）和没有系统证书库的容器/精简镜像。
-  本次验证用的是 `/c/msys64/ucrt64/etc/ssl/certs/ca-bundle.crt`（185 KB）。
-* bundle 的查找顺序（`src/http.cpp` 的 `locate_ca_bundle()`）：环境变量
-  `NODESTONE_CA_BUNDLE` → `CURL_CA_BUNDLE` → `SSL_CERT_FILE`；然后是 DLL/EXE
-  自身目录、其 `../runtime` 兄弟目录及其**上一级目录**（覆盖 `bin/`、`lib/`
-  的发布布局和平铺布局），文件名依次为 `ca-bundle.crt`、`cacert.pem`、
-  `certs/ca-bundle.crt`、`etc/ssl/certs/ca-bundle.crt`；最后回落到平台默认
-  位置（Windows 上是 MSYS2 各环境的 `etc/ssl/certs/ca-bundle.crt`，Unix 上是
+* 环境变量 `NODESTONE_CA_BUNDLE`、`CURL_CA_BUNDLE`、`SSL_CERT_FILE`
+  （`CURL_CA_BUNDLE` 仍然认，因为对着 libcurl 版本写过的启动器已经设了它）；
+* DLL/EXE 自身目录、其 `../runtime` 兄弟目录及其**上一级目录**（覆盖
+  `bin/`、`lib/` 的发布布局和平铺布局），文件名依次为 `ca-bundle.crt`、
+  `cacert.pem`、`certs/ca-bundle.crt`、`etc/ssl/certs/ca-bundle.crt`；
+* 平台默认位置（Windows 上是 MSYS2 各环境的
+  `etc/ssl/certs/ca-bundle.crt`，Unix 上是
   `/etc/ssl/certs/ca-certificates.crt`、`/etc/pki/tls/certs/ca-bundle.crt`
   等发行版路径）。
-* `Client::create()` 会把找到的路径发布到 `NODESTONE_CA_BUNDLE`，fork 在
-  `session_impl` 里读同样三个环境变量并 `load_verify_file()`，所以只要 SDK
-  能找到一个 bundle，两条腿都用它。
 
-> **关于 `CURLSSLOPT_NATIVE_CA`：** 本机实测（curl 8.22.0 + OpenSSL 3.6.2）
-> 打开该选项后请求成功，与早先"在 MSYS2 的 curl 8.22/8.23 上无效"的记录不一致。
-> 两个结论都是在各自那台机器/那套构建上测的，且该选项一旦在不同 curl 版本上
-> 行为不同就会让 TLS 变成"看运气"。代码因此没有走这条路，继续用显式 bundle，
-> 这里只记录分歧，不宣称哪一边绝对正确。
+`ErrorCode::CaBundleMissing`（C ABI 的 `NS_ERROR_CA_BUNDLE_MISSING`，值 **42**）
+的枚举值保留不动（C ABI / Java / .NET / Rust 都绑了这个数字），但
+`Client::create()` 不再因为它拒绝创建客户端：系统信任库是无条件装载的，
+缺一个 bundle 并不能推导出握手会失败。`diagnostics()` 的 `ca bundle:` 行
+在找不到时显示 `none (using the system trust store)`。
+
+### B 段：libtorrent 的 HTTPS Web 种子
+
+这条链路走 fork 自己 `lt::session` 的 `m_ssl_ctx`，与 `HttpClient` 完全
+无关。**已知缺口**：修复已经写好，但 fork 的 NS 分支还没有它。见
+`cmake/fork-pending/libtorrent-cert-store.patch`（挂号单，不在构建链上，
+fork 合入后整个目录删除；详见 `docs/libtorrent-patch.md` 的「已知限制」）。
+fork NS 分支 `cfdf9e5b6` 的 `src/session_impl.cpp` 仍是未修版
+（`X509_STORE_new()` + 无条件 `SSL_CTX_set_cert_store`）。因此在
+**ROOT 库可读的常规 Windows 机器**上，B 段能用 59 张系统根证书正常握手；
+在受限账户（`CertOpenSystemStoreA` 返回 NULL）下，默认路径装载的锚点会被
+空 store 替换掉，B 段退化为无法验证。彻底解决需要把那份修复合入 fork NS 分支。
+
+`Client::create()` 仍会把找到的 bundle 路径发布到 `NODESTONE_CA_BUNDLE`
+（fork 读这个变量），所以有 bundle 时两段都会用它。发行包**可以**仍然带上
+`ca-bundle.crt`（185 KB，`/c/msys64/ucrt64/etc/ssl/certs/ca-bundle.crt`）：
+A 段不缺它也能工作，但它仍是 B 段在受限账户下唯一的兜底。若选择不带，
+`native-release.yml` 与 `nodestone-sys/build.rs` 都必须继续按"可选"处理。
 
 ## 故障排除
 
@@ -378,9 +360,8 @@ bundle，它就直接抛 `ErrorCode::CaBundleMissing`（C ABI 的
 | 配置时报 “carry the Nodestone web-seed metadata ... but not settings_pack::ns_source_filter” | 旧的打过补丁的树（含被删掉的那份 patch 打出来的） | 同上；这棵树缺 12 行 `settings_pack` 改动，编译一定会失败 |
 | `error: compiling with TORRENT_USE_RTC requires ...` | 缺少 `TORRENT_USE_OPENSSL` 等 | 这些定义由 CMake 目标设置；不要在没有它们的情况下手动编译源码 |
 | 测试以 `-1073741515` 退出 | 找不到运行时 DLL | 将 `C:/msys64/ucrt64/bin` 添加到 `PATH` |
-| 测试以 `-1073741515` 退出，`PATH` 正确，且 `objdump -p` 显示缺少 `libz-1.dll` | 旧 `mingw64` 线上的 `zlib` 包仅提供 `zlib1.dll`，但 curl/ssh2 导入 `libz-1.dll`（`ucrt64` 线无此问题） | `pacman -S mingw-w64-x86_64-zlib`，或将 `zlib1.dll` 复制为 `libz-1.dll` |
+| 创建客户端即抛 `CaBundleMissing`（42） | 旧版本（≤ v0.1.4）在缺 bundle 时拒绝启动 | 已不再抛出：TLS 默认用系统信任库，见第 6 节；升级 SDK 即可 |
 | 进程退出阶段偶发 `0xC0000005`，栈里是 `tls_atexit.c` / `run_dtor_list` | `mingw64`（msvcrt）工具链的 `thread_local` 析构缺陷 | 改用 `ucrt64` 工具链重建（见第 0 节） |
-| HTTPS Web 种子 `certificate verify failed` / `unable to get local issuer certificate`，但普通 https 请求正常 | libtorrent 那条腿的信任锚被替换掉了（受限账户下归零） | 把 `ca-bundle.crt` 放到 `nodestone.dll` 旁，或设置 `NODESTONE_CA_BUNDLE`；根因见 `docs/libtorrent-patch.md`「已知限制 / 3」 |
-| `error adding trust anchors from file: <盘符>:/.../ca-bundle.crt` | 显式设置的 CA 路径不可读 | 见第 6 节；路径应指向真实存在的 bundle 文件 |
-| 创建客户端即抛 `CaBundleMissing`（42） | 源里有 `https://` 但没找到 CA bundle | 同上一行；`diagnostics()` 的 `ca bundle:` 行会说明当前路径 |
+| HTTPS Web 种子 `certificate verify failed` / `unable to get local issuer certificate`，但普通 https 请求正常 | libtorrent 那条腿的信任锚被替换掉了（受限账户下归零） | 把 `ca-bundle.crt` 放到 `nodestone.dll` 旁，或设置 `NODESTONE_CA_BUNDLE`；根因见 `docs/libtorrent-patch.md`「已知限制 / 3」，修复在 `cmake/fork-pending/` |
+| `cannot load the CA certificate bundle <路径>`，或 HTTPS Web 种子 `certificate verify failed` | 显式指定的 bundle 文件读不了/格式坏掉 | 修正 `NODESTONE_CA_BUNDLE` 指向的文件，或删掉该变量改走系统信任库（见第 6 节） |
 | `SQLite::SQLite3` 目标缺失 | CMake ≥ 3.31 重命名了它 | CMake 已使用 `SQLite3::SQLite3` |
