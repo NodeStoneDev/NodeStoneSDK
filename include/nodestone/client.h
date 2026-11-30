@@ -138,6 +138,26 @@ struct NS_API ClientOptions {
     int max_web_seed_connections = 32;
 
     /**
+     * Which HTTP sources a torrent may use as web seeds when a launcher wants
+     * to constrain delivery to one path.
+     *
+     * Nodestone torrents map every file to its origin URL and, through the
+     * torrent's ``ns-mirrors`` metadata, to mirror prefixes serving the same
+     * bytes. Both are registered as web seeds by default, which is what a
+     * normal download wants: whichever source answers first wins.
+     */
+    enum class SourceFilter {
+        /** Origin and mirrors both compete. The default. */
+        Both = 0,
+        /** Only the ``ns-mirrors`` prefixes; the origin is never contacted. */
+        MirrorOnly = 1,
+        /** Only origin hosts; mirrors are never contacted. */
+        OriginOnly = 2,
+    };
+
+    SourceFilter source_filter = SourceFilter::Both;
+
+    /**
      * When true, a failed file download fails the whole `downloadFiles()`
      * call. When false, per-file failures are collected in `BatchResult`.
      */

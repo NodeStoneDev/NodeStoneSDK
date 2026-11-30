@@ -230,6 +230,10 @@ void TorrentEngine::start(ClientOptions const& options, std::string const& state
     // 251 MB / 184-file Minecraft 1.21 set (interleaved A/B, 3 rounds, all
     // 184/184 files, 0 failures): stock cap 3 -> ~31 MiB/s, cap 32 -> ~50 MiB/s
     // (~1.6x). 0 means "use the SDK default".
+    // Which delivery paths a torrent may use. Nodestone torrents carry both
+    // an origin URL and any ns-mirrors prefixes for every file, and a caller
+    // may want to constrain delivery to just one of them.
+    pack.set_int(lt::settings_pack::ns_source_filter, static_cast<int>(options.source_filter));
     pack.set_int(lt::settings_pack::max_web_seed_connections,
                  options.max_web_seed_connections > 0
                      ? options.max_web_seed_connections

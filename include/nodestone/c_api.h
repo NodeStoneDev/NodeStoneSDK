@@ -152,6 +152,11 @@ typedef struct NodestoneOptions {
      * is the main lever on download throughput.
      */
     int max_web_seed_connections;
+    /*
+     * Which HTTP sources torrents may use as web seeds.
+     * 0 = origin and mirrors (default), 1 = mirrors only, 2 = origin only.
+     */
+    int source_filter;
     /* -1 = default (enabled). */
     int fail_fast;
     /* NULL = default ("NodestoneSDK/<version>"). */
