@@ -269,11 +269,13 @@ void TorrentEngine::start(ClientOptions const& options, std::string const& state
         }
     }
 
-    // Publish the CA bundle this process resolved for libcurl, so the patched
-    // libtorrent picks the same trust anchors up when it opens its TLS
-    // sessions. Without this a launcher would have to export
-    // NODESTONE_CA_BUNDLE itself, and HTTPS web seeds would silently fall back
-    // to the mis-compiled default path of the MSYS2 TLS backend.
+    // Publish the CA bundle this process resolved, so libtorrent's web seeds
+    // pick the same trust anchors up when they open their TLS sessions. The
+    // SDK's own HTTP client no longer needs this -- it builds its own
+    // ssl::context -- but libtorrent reads the variable in its session setup,
+    // and without it an operator who points NODESTONE_CA_BUNDLE at a private
+    // bundle would get it honoured for manifest fetches and ignored for web
+    // seeds, which is the worst of both.
     //
     // This happens exactly once per process: _putenv_s mutates the CRT
     // environment, and libtorrent's worker threads read it through getenv, so

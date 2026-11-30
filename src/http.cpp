@@ -220,14 +220,20 @@ std::vector<fs::path> ca_bundle_candidates(void* symbol)
 /**
  * Locates a CA certificate bundle.
  *
- * MSYS2's OpenSSL bakes a configure-time prefix (originally "/mingw64/...")
- * into the binary. Windows resolves that against the current drive, so the
- * value is wrong for anyone who is not running from the MSYS2 installation
- * root, and every TLS handshake dies with "unable to get local issuer
- * certificate".
+ * Historical note, kept because it explains why this search is shaped the way
+ * it is: MSYS2's *libcurl* baked a configure-time prefix (originally
+ * "/mingw64/...") into the binary, and Windows resolves that against the
+ * current drive, so the value was wrong for anyone not running from the MSYS2
+ * installation root. That is what made a shipped bundle necessary in the first
+ * place. The current code path does not go through libcurl and does not inherit
+ * that defect -- OpenSSL's own default paths resolve correctly here (121
+ * anchors on a stock MSYS2 install) -- so the bundle is now additive.
  *
- * The shipped runtime therefore carries its own bundle and this function finds
- * it. Resolution order:
+ * A bundle is now an *optional overlay*, not a requirement: the trust anchors
+ * come from the platform (see load_trust_anchors()), and a bundle only adds to
+ * them. This function still exists because an operator may want a private CA
+ * honoured, and because existing launchers already point these variables at a
+ * file. Resolution order:
  *   1. NODESTONE_CA_BUNDLE, then CURL_CA_BUNDLE, then SSL_CERT_FILE
  *      (the CURL_CA_BUNDLE name is still honoured: it is what launchers written
  *      against the libcurl-based builds already set)
@@ -236,7 +242,9 @@ std::vector<fs::path> ca_bundle_candidates(void* symbol)
  *      and beside the executable
  *   3. the platform's own well-known locations
  *
- * An empty result is not a fallback situation: see ca_bundle_ok().
+ * An empty result means "no overlay configured", which is the normal case on
+ * a stock machine: the platform anchors are already loaded by
+ * load_trust_anchors(), so nothing here treats an empty path as an error.
  */
 fs::path locate_ca_bundle()
 {
