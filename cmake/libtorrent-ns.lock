@@ -1,0 +1,36 @@
+# Pinned build input: the Nodestone libtorrent fork.
+#
+# This file is the single source of truth for WHICH libtorrent source tree a
+# release bundle is built from. Both jobs of .github/workflows/native-release.yml
+# (and .github/workflows/ci.yml) source it and then hard-assert that the checked
+# out tree matches NS_LIBTORRENT_COMMIT; a mismatch fails the build. Nothing is
+# built from the branch tip anymore, so the same tag rebuilt later on ANY date
+# consumes byte-identical libtorrent sources.
+#
+# Format: plain POSIX-shell assignments, so a workflow can do
+#     set -a; . cmake/libtorrent-ns.lock; set +a
+# and a human can read it as key=value. No quoting, no spaces in values.
+#
+# To move the pin: edit NS_LIBTORRENT_COMMIT, commit, and rebuild. The commit
+# must exist on the fork's NS branch; scripts/fetch-libtorrent.sh records the
+# branch tip it observed at build time into native.json so reviewers can see
+# whether the pin has fallen behind.
+
+NS_LIBTORRENT_REPOSITORY=https://github.com/NodeStoneDev/libtorrent-ns
+NS_LIBTORRENT_BRANCH=NS
+
+# cfdf9e5b6 — "ci: 为 NS 分支补上 CI，并加 ns-schemes/ns-mirrors 回归测试".
+#
+# Why not d5b8ee6 (the commit the native-v0.1.3 bundle was built from): the SDK
+# calls lt::settings_pack::ns_source_filter (src/torrent_engine.cpp:236, exposed
+# via ClientOptions::SourceFilter), and that setting does not exist before
+# 98567a1db. Building against d5b8ee6 headers is a hard compile error.
+# 98567a1db is the minimum; cfdf9e5b6 is the NS tip that contains it plus the
+# fork's own regression tests and CI, so the pin also carries a test surface.
+NS_LIBTORRENT_COMMIT=cfdf9e5b6d463f39bd171e00d8523ae60addc1cf
+
+# Only deps/try_signal is initialised (webtorrent is off, and OpenSSL is used
+# instead of GnuTLS). The gitlink recorded by the pinned commit above governs
+# the checkout; this copy is here so a reviewer can audit the submodule pin
+# without cloning the fork.
+NS_LIBTORRENT_TRY_SIGNAL_COMMIT=105cce59972f925a33aa6b1c3109e4cd3caf583d

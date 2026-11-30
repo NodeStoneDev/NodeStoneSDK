@@ -4,15 +4,40 @@ name: native-release
 # assets on the native-v* tag:
 #
 #   Windows x86_64 (nodestone-native-windows-x64.zip)
-#     nodestone.dll + full DLL closure + GNU import library + headers + CA bundle
+#     nodestone.dll + full DLL closure + GNU import library + headers
 #   Linux x86_64 (nodestone-native-linux-x64.tar.gz)
-#     libnodestone.so + genuine .so closure + headers + CA bundle
+#     libnodestone.so + genuine .so closure + headers
 #
 # NodeStoneClient's CI/release consume these prebuilt bundles instead of
 # rebuilding the C++ stack on every run.
 #
-# The libtorrent fork (NodeStoneDev/libtorrent-ns, branch NS) already carries the
-# Nodestone webseed patch, so no patch step is needed here.
+# ---------------------------------------------------------------------------
+# Provenance rules this workflow follows
+# ---------------------------------------------------------------------------
+#
+# 1. The build input is described by a lock file, not by a branch name.
+#    cmake/libtorrent-ns.lock records the full 40-hex commit; every job goes
+#    through scripts/fetch-libtorrent.sh, which fetches that commit, asserts the
+#    checked-out hash equals it, and applies cmake/fork-pending/*.patch in order.
+#    A branch tip can move between two runs of the same tag; a commit cannot.
+#
+# 2. Everything published about the artifact is derived from the artifact.
+#    native.json is written by scripts/gen-native-json.py after the bundle is
+#    assembled and after strip(1) has run, so its per-file hashes describe the
+#    bytes a user actually downloads. The SDK version comes from CMake (what the
+#    binary was compiled with) and is cross-checked against the tag; libtorrent's
+#    version is parsed out of the pinned tree's version.hpp, not typed in.
+#
+# 3. The same inputs produce the same bytes.
+#    SOURCE_DATE_EPOCH is the commit timestamp, compile flags remap build paths,
+#    the linker timestamp is suppressed, object files are stripped, and archives
+#    are packed by scripts/pack.py, which fixes every timestamp, owner and
+#    ordering field. Run the workflow twice and compare the .sha256 files.
+#
+# Order matters and is not interchangeable: assemble -> strip -> hash -> write
+# metadata -> pack. Hashing a binary that is stripped afterwards publishes a
+# checksum for a file that is not in the archive.
+
 
 on:
   push:
@@ -32,6 +57,10 @@ jobs:
     steps:
       - name: Checkout SDK
         uses: actions/checkout@v4
+        with:
+          # fetch-depth 0 so the commit timestamp is available for
+          # SOURCE_DATE_EPOCH, and so .git exists to prove the tree is clean.
+          fetch-depth: 0
 
       - name: Set up MSYS2 (ucrt64)
         uses: msys2/setup-msys2@v2
@@ -51,38 +80,121 @@ jobs:
             zip
             python
 
+      - name: Determine build epoch, version and reproducible flags
+        run: |
+          set -euo pipefail
+          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
+          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
+
+          # One timestamp for the whole build, taken from the commit rather than
+          # from the clock: the same commit must produce the same bytes whenever
+          # it is rebuilt.
+          EPOCH="$(git log -1 --format=%ct)"
+          [[ "$EPOCH" =~ ^[0-9]+$ ]] || { echo "cannot read commit timestamp" >&2; exit 1; }
+          echo "SOURCE_DATE_EPOCH=$EPOCH" >> "$GITHUB_ENV"
+          echo "build epoch (from commit): $EPOCH"
+
+          # The tag is a claim; CMakeLists.txt is what the library was compiled
+          # with. Never let the two disagree silently -- that was how the old
+          # hardcoded "0.1.0" fallback published metadata contradicting the DLL.
+          SDK_VERSION="$(scripts/project-version.sh)"
+          [[ -n "$SDK_VERSION" ]] || { echo "cannot determine SDK version" >&2; exit 1; }
+          echo "SDK_VERSION=$SDK_VERSION" >> "$GITHUB_ENV"
+          echo "SDK version (from CMakeLists.txt): $SDK_VERSION"
+
+          if [[ "$GITHUB_REF_NAME" == native-v* ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#native-v}"
+            if [[ "$TAG_VERSION" != "$SDK_VERSION" ]]; then
+              echo "ERROR: tag $GITHUB_REF_NAME implies version $TAG_VERSION but" >&2
+              echo "ERROR: CMakeLists.txt configures $SDK_VERSION." >&2
+              echo "ERROR: fix one of them; publishing either answer would be wrong." >&2
+              exit 1
+            fi
+          fi
+
+          echo "SDK_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+          # A bundle built from a dirty tree corresponds to no commit, so the
+          # record would be false. On a tag that cannot happen; on
+          # workflow_dispatch it can, and it must be visible in native.json.
+          if [[ -n "$(git status --porcelain)" ]]; then
+            echo "SDK_TREE_DIRTY=true" >> "$GITHUB_ENV"
+            echo "WARNING: work tree is dirty; the bundle will not match any commit" >&2
+          else
+            echo "SDK_TREE_DIRTY=false" >> "$GITHUB_ENV"
+          fi
+
+          # Flags that make two builds of this commit identical. Kept in one
+          # variable because both the libtorrent build and the SDK build need
+          # the same treatment; anything that differs between them shows up as a
+          # hash difference in the shipped libraries.
+          #
+          # cmake/ReproducibleBuild.cmake carries the same settings and explains
+          # each one; it is not include()d yet because CMakeLists.txt is being
+          # edited on another branch.
+          WS_M="$(cygpath -m "$GITHUB_WORKSPACE")"
+          REPRO_FLAGS="-ffile-prefix-map=$WS_M=."
+          REPRO_FLAGS="$REPRO_FLAGS -ffile-prefix-map=C:/build=."
+          REPRO_FLAGS="$REPRO_FLAGS -ffile-prefix-map=$PREFIX=/toolchain"
+          REPRO_FLAGS="$REPRO_FLAGS -Wl,--no-insert-timestamp -frandom-seed=nodestone"
+          # __DATE__ and __TIME__ need no -D: GCC and Clang already read
+          # SOURCE_DATE_EPOCH and are verified to do so here ("Nov 30 2025" for
+          # epoch 1764500000). Overriding them with -D__DATE__="Jan  1 1970"
+          # would look more explicit but silently breaks: the quotes have to
+          # survive CMake's flag splitting, ninja's command line and then argv,
+          # and they do not -- gcc sees -D__DATE__=Jan 1 1970 and dies with
+          # "'Jan' was not declared in this scope".
+          #
+          # __TIMESTAMP__ is the exception: it expands to a ctime-style string
+          # and GCC still uses the wall clock for it. Nothing in the SDK or in
+          # libtorrent expands it today, but a future header could, so it is
+          # pinned to __DATE__ -- no spaces, so it survives the same gauntlet.
+          REPRO_FLAGS="$REPRO_FLAGS -Wno-builtin-macro-redefined"
+          REPRO_FLAGS="$REPRO_FLAGS -D__TIMESTAMP__=__DATE__"
+          echo "REPRO_FLAGS=$REPRO_FLAGS" >> "$GITHUB_ENV"
+          echo "reproducible flags: $REPRO_FLAGS"
+          echo "PREFIX=$PREFIX" >> "$GITHUB_ENV"
+
       - name: Build patched libtorrent
         run: |
+          set -euo pipefail
           export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
           # Derive the real ucrt64 prefix from the gcc that is actually on PATH,
           # so this works regardless of where setup-msys2 installed MSYS2.
           PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
           echo "ucrt64 prefix: $PREFIX"
-          git clone --depth 1 --branch NS https://github.com/NodeStoneDev/libtorrent-ns /c/build/libtorrent-ns
-          cd /c/build/libtorrent-ns
-          # Record the exact fork commit this bundle is built from. The clone
-          # tracks the tip of NS, so the tag alone does not identify the input:
-          # the same native-v* number can be rebuilt from a different commit.
-          echo "LIBTORRENT_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          # Only try_signal is needed; webtorrent (libdatachannel) is disabled and
-          # OpenSSL (not GnuTLS) is used, so asio-gnutls/libdatachannel stay out.
-          git submodule update --init --depth 1 deps/try_signal
-          cmake -S . -B /c/build/lt-ucrt -G Ninja \
+
+          # The one place the libtorrent input is decided. Reads
+          # cmake/libtorrent-ns.lock, fetches that exact commit, asserts the
+          # checkout matches, applies cmake/fork-pending/*.patch, and reports the
+          # version parsed from the pinned version.hpp. It appends the values to
+          # $GITHUB_ENV for later steps.
+          scripts/fetch-libtorrent.sh /c/build/libtorrent-ns
+          cp /c/build/libtorrent-ns/.pin.json "$RUNNER_TEMP/lt-pin.json"
+
+          cmake -S /c/build/libtorrent-ns -B /c/build/lt-ucrt -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER="$PREFIX/bin/gcc.exe" \
             -DCMAKE_CXX_COMPILER="$PREFIX/bin/g++.exe" \
             -Dwebtorrent=OFF \
             -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF \
             -DCMAKE_PREFIX_PATH="$PREFIX" \
-            -DOPENSSL_ROOT_DIR="$PREFIX"
+            -DOPENSSL_ROOT_DIR="$PREFIX" \
+            -DCMAKE_C_FLAGS="$REPRO_FLAGS" \
+            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS"
           cmake --build /c/build/lt-ucrt
 
       - name: Build SDK
         run: |
           export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
           PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
+          # The SDK is compiled with the same reproducibility flags as libtorrent.
+          # A build where one library carries -ffile-prefix-map and the other does
+          # not still embeds the runner's paths in half the bundle.
           cmake -S . -B /c/build/nodestone-sdk -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="$REPRO_FLAGS" \
+            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS" \
             -DCMAKE_C_COMPILER="$PREFIX/bin/gcc.exe" \
             -DCMAKE_CXX_COMPILER="$PREFIX/bin/g++.exe" \
             -DNODESTONE_LIBTORRENT_ROOT=C:/build/lt-ucrt \
@@ -164,29 +276,210 @@ jobs:
               raise SystemExit("unresolved non-system DLLs: " + ", ".join(sorted(missing)))
           PY
 
-          cp "$PREFIX/etc/ssl/certs/ca-bundle.crt" "$DEST/bin/ca-bundle.crt"
-
-          if [[ "$GITHUB_REF_NAME" == native-v* ]]; then
-            VERSION="${GITHUB_REF_NAME#native-v}"
+          # The CA file is a convenience, not a runtime requirement: the SDK
+          # verifies against the platform trust store. Ship it when the prefix
+          # has one and carry on when it does not -- failing here would make a
+          # trust-store change look like a broken build.
+          if [[ -f "$PREFIX/etc/ssl/certs/ca-bundle.crt" ]]; then
+            cp "$PREFIX/etc/ssl/certs/ca-bundle.crt" "$DEST/bin/ca-bundle.crt"
+            echo "shipped bin/ca-bundle.crt (optional convenience)"
           else
-            VERSION="0.1.0"
+            echo "no ca-bundle.crt in $PREFIX; the bundle relies on the system trust store"
           fi
-          echo "$VERSION" > "$DEST/VERSION"
-          cat > "$DEST/native.json" <<EOF
-          {
-            "name": "nodestone-native-windows-x64",
-            "sdk_version": "$VERSION",
-            "ncp_version": "v0.10",
-            "libtorrent_version": "2.1.3.0",
-            "libtorrent_commit": "$LIBTORRENT_COMMIT",
-            "target": "x86_64-pc-windows-gnu",
-            "abi": "gnu-ucrt64",
-            "built_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          }
-          EOF
 
+          # Kept for consumers that read it instead of native.json; the value is
+          # the one CMake configured, never the tag and never a default.
+          printf '%s\n' "$SDK_VERSION" > "$DEST/VERSION"
+
+      - name: Strip bundled binaries
+        run: |
+          set -euo pipefail
+          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-x64"
+
+          # Official bundles up to native-v0.1.4 shipped unstripped: 5.3 MB of
+          # the 11.7 MB libtorrent DLL was COFF symbol table. Stripping is not
+          # only about size -- a symbol table carries the build machine's paths
+          # and the compiler's internal names into the artifact.
+          #
+          # strip writes the current time into the PE header unless
+          # SOURCE_DATE_EPOCH is set; without it two runs of the same commit
+          # produce different bytes (measured: the 4-byte TimeDateStamp and the
+          # trailing checksum field).
+          [[ -n "${SOURCE_DATE_EPOCH:-}" ]] || { echo "SOURCE_DATE_EPOCH must be set before stripping" >&2; exit 1; }
+          STRIP="$(dirname "$(command -v gcc)")/strip.exe"
+          [[ -x "$STRIP" ]] || { echo "no strip at $STRIP" >&2; exit 1; }
+          "$STRIP" --version | head -1
+
+          while IFS= read -r -d '' f; do
+            before="$(stat -c%s "$f")"
+            "$STRIP" -s "$f"
+            after="$(stat -c%s "$f")"
+            printf 'stripped %-40s %9d -> %9d bytes\n' "$(basename "$f")" "$before" "$after"
+          done < <(find "$DEST/bin" -maxdepth 1 -type f -name '*.dll' -print0)
+
+          # The import library is an archive; -D is the default but say it out
+          # loud, because an ar timestamp would silently break reproducibility.
+          for a in "$DEST"/lib/*.a; do
+            [[ -f "$a" ]] || continue
+            "$STRIP" -g -D "$a" || true
+          done
+
+      - name: Generate SBOM
+        run: |
+          set -euo pipefail
+          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
+          # Recomputed rather than read from $GITHUB_ENV: the value has to be
+          # the prefix of the gcc this step will actually run.
+          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-x64"
+          OUT="$RUNNER_TEMP/build-deps.json"
+
+          # What the compiler actually saw, for the reproducer: header versions,
+          # pkg-config versions and pacman package versions, cross-checked.
+          python scripts/collect-deps.py --prefix "$PREFIX" --bundle-dir "$DEST" --out "$OUT"
+
+          python scripts/gen-sbom.py \
+            --bundle-dir "$DEST" \
+            --out "$DEST/sbom.cdx.json" \
+            --deps-json "$OUT" \
+            --name nodestone-native-windows-x64 \
+            --sdk-version "$SDK_VERSION" \
+            --sdk-commit "$SDK_COMMIT" \
+            --libtorrent-commit "$LIBTORRENT_COMMIT" \
+            --libtorrent-version "$LIBTORRENT_VERSION" \
+            --libtorrent-version-revision "${LIBTORRENT_VERSION_REVISION:-}" \
+            --target x86_64-pc-windows-gnu \
+            --abi gnu-ucrt64 \
+            --ncp-version v0.10 \
+            --workflow-ref "$GITHUB_REPOSITORY/.github/workflows/native-release.yml@$SDK_COMMIT" \
+            --runner-image "$ImageOS-$ImageVersion" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH"
+
+      - name: Generate third-party notices
+        run: |
+          set -euo pipefail
+          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
+          # Recomputed rather than read from $GITHUB_ENV: the value has to be
+          # the prefix of the gcc this step will actually run.
+          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-x64"
+
+          # Every component named in the SBOM must be accompanied by its licence
+          # text; a bundle that lists a library but not its terms is worse than
+          # one that lists nothing, because it looks compliant.
+          python scripts/gen-third-party-notices.py \
+            --sbom "$DEST/sbom.cdx.json" \
+            --out "$DEST/THIRD-PARTY-NOTICES.txt" \
+            --licenses-dir "$DEST/licenses" \
+            --license-root "$PREFIX/share/licenses" \
+            --license-file libidn2=third_party/licenses/libidn2-COPYING.LESSERv3.txt \
+            --license-file libidn2=third_party/licenses/libidn2-COPYING.unicode.txt \
+            --license-file libtorrent=third_party/licenses/libtorrent-LICENSE.txt \
+            --license-file "nlohmann/json=third_party/licenses/nlohmann-json-LICENSE.txt" \
+            --license-file NodestoneSDK=LICENSE \
+            --product "NodestoneSDK native bundle" \
+            --version "$SDK_VERSION" \
+            --commit "$SDK_COMMIT" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH"
+
+      - name: Write native.json
+        run: |
+          set -euo pipefail
+          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
+          # Recomputed rather than read from $GITHUB_ENV: the value has to be
+          # the prefix of the gcc this step will actually run.
+          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-x64"
+
+          # Hash the libtorrent objects this build produced, before the copy in
+          # the bundle loses the distinction: commit + patches + compiler
+          # determine the binary, and only the binary is what users run.
+          python scripts/hash-artifacts.py --out "$RUNNER_TEMP/lt-artifacts.json" \
+            --tag libtorrent=/c/build/lt-ucrt/libtorrent-rasterbar.dll \
+            --tag libtorrent=/c/build/lt-ucrt/libtorrent-rasterbar.dll.a
+
+          # On a tag, the tag's version is an independent claim that must match
+          # CMake; on a manual run there is no such claim, so the argument is
+          # omitted rather than filled with a guess.
+          EXPECT_ARGS=()
+          if [[ "$GITHUB_REF_NAME" == native-v* ]]; then
+            EXPECT_ARGS=(--expected-sdk-version "${GITHUB_REF_NAME#native-v}")
+          fi
+
+          # Every field comes from the artifact, the pin sidecar or CMake; there
+          # is deliberately no literal version string in this workflow. Written
+          # after strip, so files[] describes the bytes that get published.
+          python scripts/gen-native-json.py \
+            --bundle-dir "$DEST" \
+            --out "$DEST/native.json" \
+            --name nodestone-native-windows-x64 \
+            --target x86_64-pc-windows-gnu \
+            --abi gnu-ucrt64 \
+            --ncp-version v0.10 \
+            --cmake-version "$SDK_VERSION" \
+            "${EXPECT_ARGS[@]}" \
+            --sdk-commit "$SDK_COMMIT" \
+            --sdk-tree-dirty "$SDK_TREE_DIRTY" \
+            --pin-json "$RUNNER_TEMP/lt-pin.json" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --libtorrent-artifacts "$RUNNER_TEMP/lt-artifacts.json" \
+            --deps-json "$RUNNER_TEMP/build-deps.json" \
+            --sbom "$DEST/sbom.cdx.json" \
+            --notices "$DEST/THIRD-PARTY-NOTICES.txt" \
+            --ca-bundle "$DEST/bin/ca-bundle.crt" \
+            --toolchain cc="$PREFIX/bin/gcc.exe" \
+            --toolchain cxx="$PREFIX/bin/g++.exe" \
+            --builder ci="GitHub Actions" \
+            --builder runner_os="$RUNNER_OS" \
+            --builder runner_arch="$RUNNER_ARCH" \
+            --builder runner_image="$ImageOS-$ImageVersion" \
+            --builder workflow="$GITHUB_REPOSITORY/.github/workflows/native-release.yml"
+
+          cat "$DEST/native.json"
+
+      - name: Write checksums and pack
+        run: |
+          set -euo pipefail
+          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-x64"
+
+          # sha256sums.txt covers the tree but not itself. Generated last, and
+          # sorted by path, so its own bytes are a function of the content only.
+          python - "$DEST" <<'PY'
+          import hashlib, os, sys
+          dest = sys.argv[1]
+          rows = []
+          for root, dirs, files in os.walk(dest):
+              dirs.sort()
+              for f in sorted(files):
+                  p = os.path.join(root, f)
+                  if os.path.islink(p):
+                      continue
+                  rel = os.path.relpath(p, dest).replace(os.sep, "/")
+                  if rel == "sha256sums.txt":
+                      continue
+                  h = hashlib.sha256()
+                  with open(p, "rb") as fh:
+                      for chunk in iter(lambda: fh.read(1 << 20), b""):
+                          h.update(chunk)
+                  rows.append("%s  %s" % (h.hexdigest(), rel))
+          rows.sort(key=lambda r: r.split("  ", 1)[1])
+          with open(os.path.join(dest, "sha256sums.txt"), "w", newline="\n") as fh:
+              fh.write("\n".join(rows) + "\n")
+          print("wrote sha256sums.txt with %d entries" % len(rows))
+          PY
+
+          # pack.py instead of `zip -qr`: the stock zip records each file's
+          # current mtime and the order the filesystem hands them back, so the
+          # same tree packs to different bytes on two runs.
           cd "$GITHUB_WORKSPACE/dist"
-          zip -qr nodestone-native-windows-x64.zip nodestone-native-windows-x64
+          python "$GITHUB_WORKSPACE/scripts/pack.py" \
+            --root nodestone-native-windows-x64 \
+            --prefix nodestone-native-windows-x64 \
+            --out nodestone-native-windows-x64.zip \
+            --format zip \
+            --epoch "$SOURCE_DATE_EPOCH"
           sha256sum nodestone-native-windows-x64.zip > nodestone-native-windows-x64.zip.sha256
           cat nodestone-native-windows-x64.zip.sha256
 
@@ -205,7 +498,7 @@ jobs:
             || gh release create "$GITHUB_REF_NAME" \
                  --title "Nodestone native bundle $GITHUB_REF_NAME" \
                  --repo "$GITHUB_REPOSITORY" \
-                 --notes "Prebuilt native layer for NodeStoneClient — Windows x64 (nodestone.dll + DLL closure + headers + CA bundle) and Linux x64 (libnodestone.so + self-contained .so closure + headers + CA bundle)." \
+                 --notes "Prebuilt native layer for NodeStoneClient. Windows x64: nodestone.dll + DLL closure + headers. Linux x64: libnodestone.so + self-contained .so closure + headers. Each archive carries native.json (full build provenance: SDK commit, libtorrent commit and patches, toolchain, per-file sha256), sbom.cdx.json (CycloneDX 1.5), THIRD-PARTY-NOTICES.txt and licenses/." \
                  || true
           gh release upload "$GITHUB_REF_NAME" \
             "$GITHUB_WORKSPACE/dist/nodestone-native-windows-x64.zip" \
@@ -216,7 +509,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: nodestone-native-windows-x64
-          path: dist/nodestone-native-windows-x64.zip
+          path: |
+            dist/nodestone-native-windows-x64.zip
+            dist/nodestone-native-windows-x64.zip.sha256
 
   # ---------------------------------------------------------------------------
   # Linux x86_64 native bundle, published to the SAME native-v* release.
@@ -224,15 +519,24 @@ jobs:
   # Builds libtorrent + SDK from source on Ubuntu 22.04 (glibc 2.35, a
   # conservative baseline) and assembles nodestone-native-linux-x64.tar.gz:
   #   include/nodestone/*.h; lib/libnodestone.so*; lib/libtorrent-rasterbar.so*;
-  #   lib/*.so* genuine transitive closure; lib/ca-bundle.crt; VERSION; native.json
+  #   lib/*.so* genuine transitive closure; VERSION; native.json; sbom.cdx.json;
+  #   THIRD-PARTY-NOTICES.txt; licenses/; sha256sums.txt
   # Every bundled .so gets an $ORIGIN rpath so the tree is relocatable; consumers
   # can also just add the lib/ dir to LD_LIBRARY_PATH.
+  #
+  # Provenance rules are identical to the Windows job (lock file, derived
+  # metadata, SOURCE_DATE_EPOCH, strip before hashing, pack.py). Two things are
+  # Linux-only: the SONAME symlinks exercised by pack.py's tar writer, and the
+  # system libraries the runner supplies (see docs/reproducible-build.md -- the
+  # apt versions are not pinned yet).
   # ---------------------------------------------------------------------------
   bundle-linux:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout SDK
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Linux dependencies
         run: |
@@ -242,19 +546,66 @@ jobs:
             libcurl4-openssl-dev libsqlite3-dev pkg-config ca-certificates \
             patchelf
 
+      - name: Determine build epoch, version and reproducible flags
+        run: |
+          set -euo pipefail
+          EPOCH="$(git log -1 --format=%ct)"
+          [[ "$EPOCH" =~ ^[0-9]+$ ]] || { echo "cannot read commit timestamp" >&2; exit 1; }
+          echo "SOURCE_DATE_EPOCH=$EPOCH" >> "$GITHUB_ENV"
+          echo "build epoch (from commit): $EPOCH"
+
+          # CMake is the truth about the SDK version; the tag is a claim that has
+          # to agree with it (see the Windows job for the reasoning).
+          SDK_VERSION="$(scripts/project-version.sh)"
+          [[ -n "$SDK_VERSION" ]] || { echo "cannot determine SDK version" >&2; exit 1; }
+          echo "SDK_VERSION=$SDK_VERSION" >> "$GITHUB_ENV"
+          echo "SDK version (from CMakeLists.txt): $SDK_VERSION"
+
+          if [[ "$GITHUB_REF_NAME" == native-v* ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#native-v}"
+            if [[ "$TAG_VERSION" != "$SDK_VERSION" ]]; then
+              echo "ERROR: tag $GITHUB_REF_NAME implies version $TAG_VERSION but" >&2
+              echo "ERROR: CMakeLists.txt configures $SDK_VERSION." >&2
+              exit 1
+            fi
+          fi
+
+          echo "SDK_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          if [[ -n "$(git status --porcelain)" ]]; then
+            echo "SDK_TREE_DIRTY=true" >> "$GITHUB_ENV"
+            echo "WARNING: work tree is dirty; the bundle will not match any commit" >&2
+          else
+            echo "SDK_TREE_DIRTY=false" >> "$GITHUB_ENV"
+          fi
+
+          # Same flags as the Windows job. -ffile-prefix-map matters more here:
+          # the runner path (/home/runner/work/...) differs from any reproducer's,
+          # and it is baked into debug info and assertion strings.
+          WS_M="$GITHUB_WORKSPACE"
+          REPRO_FLAGS="-ffile-prefix-map=$WS_M=."
+          REPRO_FLAGS="$REPRO_FLAGS -ffile-prefix-map=$RUNNER_TEMP=."
+          REPRO_FLAGS="$REPRO_FLAGS -ffile-prefix-map=/usr=/toolchain"
+          REPRO_FLAGS="$REPRO_FLAGS -frandom-seed=nodestone -fno-record-gcc-switches"
+          REPRO_FLAGS="$REPRO_FLAGS -Wno-builtin-macro-redefined"
+          REPRO_FLAGS="$REPRO_FLAGS -D__TIMESTAMP__=__DATE__"
+          echo "REPRO_FLAGS=$REPRO_FLAGS" >> "$GITHUB_ENV"
+          echo "reproducible flags: $REPRO_FLAGS"
+
       - name: Build patched libtorrent
         run: |
           set -euo pipefail
           LT_SRC="$RUNNER_TEMP/libtorrent-ns"
           LT_BUILD="$RUNNER_TEMP/lt-build"
-          git clone --depth 1 --branch NS https://github.com/NodeStoneDev/libtorrent-ns "$LT_SRC"
-          git -C "$LT_SRC" submodule update --init --depth 1 deps/try_signal
-          # See the Windows job: the tag alone does not pin the build input.
-          echo "LIBTORRENT_COMMIT=$(git -C "$LT_SRC" rev-parse HEAD)" >> "$GITHUB_ENV"
+          # Same lock file, same script, same assertion as Windows: the two
+          # platforms must never build from different commits of the fork.
+          scripts/fetch-libtorrent.sh "$LT_SRC"
+          cp "$LT_SRC/.pin.json" "$RUNNER_TEMP/lt-pin.json"
           cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -Dwebtorrent=OFF \
-            -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF
+            -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF \
+            -DCMAKE_C_FLAGS="$REPRO_FLAGS" \
+            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS"
           cmake --build "$LT_BUILD"
 
       - name: Build SDK
@@ -268,6 +619,8 @@ jobs:
           test -f "$LT_LIB"
           cmake -S "$PWD" -B "$SDK_BUILD" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="$REPRO_FLAGS" \
+            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS" \
             -DNODESTONE_LIBTORRENT_ROOT="$LT_BUILD" \
             -DNODESTONE_LIBTORRENT_LIBRARY="$LT_LIB" \
             -DNODESTONE_LIBTORRENT_INCLUDE_DIR="$LT_SRC/include" \
@@ -469,30 +822,183 @@ jobs:
             exit 1
           fi
 
-          cp /etc/ssl/certs/ca-certificates.crt "$DEST/lib/ca-bundle.crt"
-
-          if [[ "$GITHUB_REF_NAME" == native-v* ]]; then
-            VERSION="${GITHUB_REF_NAME#native-v}"
+          # Optional for the same reason as on Windows: the SDK defaults to the
+          # platform trust store, so a bundled CA file is a fallback a caller can
+          # point at, not a requirement.
+          if [[ -f /etc/ssl/certs/ca-certificates.crt ]]; then
+            cp /etc/ssl/certs/ca-certificates.crt "$DEST/lib/ca-bundle.crt"
+            echo "shipped lib/ca-bundle.crt (optional convenience)"
           else
-            VERSION="0.1.0"
+            echo "no /etc/ssl/certs/ca-certificates.crt; the bundle relies on the system trust store"
           fi
-          echo "$VERSION" > "$DEST/VERSION"
-          cat > "$DEST/native.json" <<EOF
-          {
-            "name": "nodestone-native-linux-x64",
-            "sdk_version": "$VERSION",
-            "ncp_version": "v0.10",
-            "libtorrent_version": "2.1.3.0",
-            "libtorrent_commit": "$LIBTORRENT_COMMIT",
-            "target": "x86_64-unknown-linux-gnu",
-            "abi": "gnu",
-            "runtime_libs": "lib/ (self-contained .so closure, \$ORIGIN rpath; LD_LIBRARY_PATH=<bundle>/lib also works)",
-            "built_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          }
-          EOF
 
+          printf '%s\n' "$SDK_VERSION" > "$DEST/VERSION"
+
+      - name: Strip bundled binaries
+        run: |
+          set -euo pipefail
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-x64"
+
+          # --strip-unneeded removes symbols the loader does not need while
+          # keeping the dynamic symbol table, so exports and DT_NEEDED survive.
+          # Symlinks are skipped: strip would follow them and rewrite the real
+          # file, which is already handled by the real-file pass.
+          [[ -n "${SOURCE_DATE_EPOCH:-}" ]] || { echo "SOURCE_DATE_EPOCH must be set before stripping" >&2; exit 1; }
+          strip --version | head -1
+
+          for f in "$DEST"/lib/*; do
+            [[ -f "$f" && ! -L "$f" ]] || continue
+            case "$f" in
+              *.so|*.so.*) ;;
+              *) continue ;;
+            esac
+            before="$(stat -c%s "$f")"
+            # SOURCE_DATE_EPOCH keeps the build-id derivation stable; without it
+            # strip is documented as non-deterministic.
+            strip --strip-unneeded "$f"
+            after="$(stat -c%s "$f")"
+            printf 'stripped %-40s %9d -> %9d bytes\n' "$(basename "$f")" "$before" "$after"
+            # The rpath lives in the dynamic section, so stripping must not eat
+            # it; check rather than assume.
+            if ! readelf -d "$f" | grep -q '\$ORIGIN'; then
+              echo "ERROR: $f lost its \$ORIGIN rpath during strip" >&2
+              exit 1
+            fi
+          done
+
+      - name: Generate SBOM
+        run: |
+          set -euo pipefail
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-x64"
+          OUT="$RUNNER_TEMP/build-deps.json"
+
+          # /usr is the prefix here, stated rather than guessed: apt installs the
+          # headers and .pc files there, and the derivation from `cc` on PATH
+          # would land on the same answer only by coincidence.
+          python3 scripts/collect-deps.py --prefix /usr --bundle-dir "$DEST" --out "$OUT"
+
+          python3 scripts/gen-sbom.py \
+            --bundle-dir "$DEST" \
+            --out "$DEST/sbom.cdx.json" \
+            --deps-json "$OUT" \
+            --name nodestone-native-linux-x64 \
+            --sdk-version "$SDK_VERSION" \
+            --sdk-commit "$SDK_COMMIT" \
+            --libtorrent-commit "$LIBTORRENT_COMMIT" \
+            --libtorrent-version "$LIBTORRENT_VERSION" \
+            --libtorrent-version-revision "${LIBTORRENT_VERSION_REVISION:-}" \
+            --target x86_64-unknown-linux-gnu \
+            --abi gnu \
+            --ncp-version v0.10 \
+            --workflow-ref "$GITHUB_REPOSITORY/.github/workflows/native-release.yml@$SDK_COMMIT" \
+            --runner-image "$ImageOS-$ImageVersion" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH"
+
+      - name: Generate third-party notices
+        run: |
+          set -euo pipefail
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-x64"
+
+          # Linux pulls a much larger closure through the distro's curl (GnuTLS,
+          # nettle, GMP, Kerberos, OpenLDAP, SASL...), and every one of those is
+          # a licence obligation, so the distro's /usr/share/doc tree is a
+          # licence source here, not just /usr/share/licenses.
+          python3 scripts/gen-third-party-notices.py \
+            --sbom "$DEST/sbom.cdx.json" \
+            --out "$DEST/THIRD-PARTY-NOTICES.txt" \
+            --licenses-dir "$DEST/licenses" \
+            --license-root /usr/share/doc \
+            --license-file libidn2=third_party/licenses/libidn2-COPYING.LESSERv3.txt \
+            --license-file libidn2=third_party/licenses/libidn2-COPYING.unicode.txt \
+            --license-file libtorrent=third_party/licenses/libtorrent-LICENSE.txt \
+            --license-file "nlohmann/json=third_party/licenses/nlohmann-json-LICENSE.txt" \
+            --license-file NodestoneSDK=LICENSE \
+            --product "NodestoneSDK native bundle" \
+            --version "$SDK_VERSION" \
+            --commit "$SDK_COMMIT" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH"
+
+      - name: Write native.json
+        run: |
+          set -euo pipefail
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-x64"
+          LT_BUILD="$RUNNER_TEMP/lt-build"
+
+          LT_SO="$(find "$LT_BUILD" -maxdepth 2 -name 'libtorrent-rasterbar.so.*' -type f | sort | tail -n1)"
+          [[ -n "$LT_SO" ]] || { echo "cannot find the built libtorrent shared object" >&2; exit 1; }
+          python3 scripts/hash-artifacts.py --out "$RUNNER_TEMP/lt-artifacts.json" \
+            --tag libtorrent="$LT_SO"
+
+          EXPECT_ARGS=()
+          if [[ "$GITHUB_REF_NAME" == native-v* ]]; then
+            EXPECT_ARGS=(--expected-sdk-version "${GITHUB_REF_NAME#native-v}")
+          fi
+
+          python3 scripts/gen-native-json.py \
+            --bundle-dir "$DEST" \
+            --out "$DEST/native.json" \
+            --name nodestone-native-linux-x64 \
+            --target x86_64-unknown-linux-gnu \
+            --abi gnu \
+            --ncp-version v0.10 \
+            --cmake-version "$SDK_VERSION" \
+            "${EXPECT_ARGS[@]}" \
+            --sdk-commit "$SDK_COMMIT" \
+            --sdk-tree-dirty "$SDK_TREE_DIRTY" \
+            --pin-json "$RUNNER_TEMP/lt-pin.json" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --libtorrent-artifacts "$RUNNER_TEMP/lt-artifacts.json" \
+            --deps-json "$RUNNER_TEMP/build-deps.json" \
+            --sbom "$DEST/sbom.cdx.json" \
+            --notices "$DEST/THIRD-PARTY-NOTICES.txt" \
+            --ca-bundle "$DEST/lib/ca-bundle.crt" \
+            --builder ci="GitHub Actions" \
+            --builder runner_os="$RUNNER_OS" \
+            --builder runner_arch="$RUNNER_ARCH" \
+            --builder runner_image="$ImageOS-$ImageVersion" \
+            --builder workflow="$GITHUB_REPOSITORY/.github/workflows/native-release.yml"
+
+          cat "$DEST/native.json"
+
+      - name: Write checksums and pack
+        run: |
+          set -euo pipefail
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-x64"
+
+          # Follow symlinks when hashing: a SONAME link's target is what the
+          # loader actually maps, and the link itself carries no content.
+          python3 - "$DEST" <<'PY'
+          import hashlib, os, sys
+          dest = sys.argv[1]
+          rows = []
+          for root, dirs, files in os.walk(dest):
+              dirs.sort()
+              for f in sorted(files):
+                  p = os.path.join(root, f)
+                  rel = os.path.relpath(p, dest).replace(os.sep, "/")
+                  if rel == "sha256sums.txt":
+                      continue
+                  h = hashlib.sha256()
+                  with open(p, "rb") as fh:
+                      for chunk in iter(lambda: fh.read(1 << 20), b""):
+                          h.update(chunk)
+                  rows.append("%s  %s" % (h.hexdigest(), rel))
+          rows.sort(key=lambda r: r.split("  ", 1)[1])
+          with open(os.path.join(dest, "sha256sums.txt"), "w", newline="\n") as fh:
+              fh.write("\n".join(rows) + "\n")
+          print("wrote sha256sums.txt with %d entries" % len(rows))
+          PY
+
+          # pack.py keeps the SONAME symlinks as symlinks (tar SYMTYPE with a
+          # relative target) and pins every mtime/uid/gid, so the archive is a
+          # function of the tree alone.
           cd "$GITHUB_WORKSPACE/dist"
-          tar -czf nodestone-native-linux-x64.tar.gz nodestone-native-linux-x64
+          python3 "$GITHUB_WORKSPACE/scripts/pack.py" \
+            --root nodestone-native-linux-x64 \
+            --prefix nodestone-native-linux-x64 \
+            --out nodestone-native-linux-x64.tar.gz \
+            --format tar.gz \
+            --epoch "$SOURCE_DATE_EPOCH"
           sha256sum nodestone-native-linux-x64.tar.gz > nodestone-native-linux-x64.tar.gz.sha256
           cat nodestone-native-linux-x64.tar.gz.sha256
           echo "size: $(stat -c %s nodestone-native-linux-x64.tar.gz) bytes"
@@ -509,7 +1015,7 @@ jobs:
             || gh release create "$GITHUB_REF_NAME" \
                  --title "Nodestone native bundle $GITHUB_REF_NAME" \
                  --repo "$GITHUB_REPOSITORY" \
-                 --notes "Prebuilt native layer for NodeStoneClient — Windows x64 (nodestone.dll + DLL closure + headers + CA bundle) and Linux x64 (libnodestone.so + self-contained .so closure + headers + CA bundle)." \
+                 --notes "Prebuilt native layer for NodeStoneClient. Windows x64: nodestone.dll + DLL closure + headers. Linux x64: libnodestone.so + self-contained .so closure + headers. Each archive carries native.json (full build provenance: SDK commit, libtorrent commit and patches, toolchain, per-file sha256), sbom.cdx.json (CycloneDX 1.5), THIRD-PARTY-NOTICES.txt and licenses/." \
                  || true
           gh release upload "$GITHUB_REF_NAME" \
             "$GITHUB_WORKSPACE/dist/nodestone-native-linux-x64.tar.gz" \
@@ -520,4 +1026,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: nodestone-native-linux-x64
-          path: dist/nodestone-native-linux-x64.tar.gz
+          path: |
+            dist/nodestone-native-linux-x64.tar.gz
+            dist/nodestone-native-linux-x64.tar.gz.sha256

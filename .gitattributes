@@ -1,0 +1,87 @@
+# Normalise every text file to LF in the repository, whatever the checkout
+# platform. Without this, a Windows checkout can commit CRLF and the resulting
+# blob differs from the same file committed on Linux, which would make the
+# source tree itself a source of non-reproducibility: patches stop applying,
+# and `-ffile-prefix-map` cannot fix line-ending drift.
+* text=auto eol=lf
+
+# Sources, headers, build scripts, tests and documentation.
+*.c          text eol=lf
+*.cc         text eol=lf
+*.cpp        text eol=lf
+*.cxx        text eol=lf
+*.h          text eol=lf
+*.hh         text eol=lf
+*.hpp        text eol=lf
+*.hxx        text eol=lf
+*.inl        text eol=lf
+*.cu         text eol=lf
+*.java       text eol=lf
+*.kt         text eol=lf
+*.cs         text eol=lf
+*.csproj     text eol=lf
+*.props      text eol=lf
+*.sln        text eol=lf
+*.py         text eol=lf
+*.sh         text eol=lf
+*.ps1        text eol=lf
+*.bat        text eol=lf
+*.cmd        text eol=lf
+*.cmake      text eol=lf
+CMakeLists.txt text eol=lf
+*.in         text eol=lf
+*.yml        text eol=lf
+*.yaml       text eol=lf
+*.json       text eol=lf
+*.toml       text eol=lf
+*.md         text eol=lf
+*.txt        text eol=lf
+*.patch      text eol=lf
+*.diff       text eol=lf
+*.xml        text eol=lf
+*.gradle     text eol=lf
+*.properties text eol=lf
+.gitattributes text eol=lf
+.gitignore     text eol=lf
+.gitmodules    text eol=lf
+LICENSE      text eol=lf
+NOTICE       text eol=lf
+
+# Anything that is a compiled binary or an archive must never be touched by
+# end-of-line conversion or diff/merge heuristics: converting bytes inside a
+# DLL or a zip changes its hash and breaks every checksum we publish.
+*.dll        binary
+*.so         binary
+*.so.*       binary
+*.dylib      binary
+*.a          binary
+*.lib        binary
+*.exe        binary
+*.pdb        binary
+*.o          binary
+*.obj        binary
+*.zip        binary
+*.tar        binary
+*.tar.gz     binary
+*.tgz        binary
+*.gz         binary
+*.xz         binary
+*.zst        binary
+*.7z         binary
+*.jar        binary
+*.png        binary
+*.jpg        binary
+*.jpeg       binary
+*.gif        binary
+*.ico        binary
+*.icns       binary
+*.bmp        binary
+*.pdf        binary
+*.keystore   binary
+*.p12        binary
+*.pfx        binary
+
+# Generated build output and dependency caches never belong in a commit; if one
+# is ever added by accident, mark it binary so a stray eol conversion cannot
+# silently rewrite it.
+/build/      export-ignore

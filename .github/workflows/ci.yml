@@ -6,10 +6,15 @@ name: ci
 # the Rust client can link it), this workflow builds the entire C++ stack from
 # scratch on every push / pull request to main, on BOTH Windows and Linux:
 #
-#   1. clone the Nodestone-patched libtorrent (NodeStoneDev/libtorrent-ns, NS)
+#   1. fetch the pinned Nodestone-patched libtorrent commit
+#      (cmake/libtorrent-ns.lock, via scripts/fetch-libtorrent.sh)
 #   2. build libtorrent from source
 #   3. configure + build the SDK from source
 #   4. run the SDK test suite with ctest
+#
+# The commit comes from the lock file, not from the tip of the fork's NS branch:
+# CI has to test what releases are built from, and a branch tip can move without
+# anything in this repository changing.
 #
 # Windows uses MSYS2 UCRT64 (the toolchain the SDK is developed and verified on);
 # Linux uses the distribution gcc from build-essential.
@@ -42,6 +47,20 @@ jobs:
     steps:
       - name: Checkout SDK
         uses: actions/checkout@v4
+
+      - name: Verify the build inputs are pinned
+        run: |
+          set -euo pipefail
+          # Cheap, platform-independent assertions about the lock file itself:
+          # a malformed pin should fail here in one second, not twenty minutes
+          # into a libtorrent build.
+          test -f cmake/libtorrent-ns.lock
+          # shellcheck disable=SC1091
+          set -a; . cmake/libtorrent-ns.lock; set +a
+          echo "pinned libtorrent commit: $NS_LIBTORRENT_COMMIT"
+          [[ "$NS_LIBTORRENT_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
+            || { echo "NS_LIBTORRENT_COMMIT is not a full 40-hex sha" >&2; exit 1; }
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
       # ------------------------------------------------------------------
       # Linux toolchain
@@ -84,8 +103,10 @@ jobs:
           LT_SRC="$RUNNER_TEMP/libtorrent-ns"
           LT_BUILD="$RUNNER_TEMP/lt-build"
           SDK_BUILD="$RUNNER_TEMP/sdk-build"
-          git clone --depth 1 --branch NS https://github.com/NodeStoneDev/libtorrent-ns "$LT_SRC"
-          git -C "$LT_SRC" submodule update --init --depth 1 deps/try_signal
+          # Same entry point as the release workflow: fetch the locked commit,
+          # assert it, apply cmake/fork-pending/*.patch. If a patch no longer
+          # applies to the pin, CI says so here instead of a release failing.
+          scripts/fetch-libtorrent.sh "$LT_SRC"
           cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -Dwebtorrent=OFF \
@@ -123,8 +144,8 @@ jobs:
           LT_SRC="$TMP_M/libtorrent-ns"
           LT_BUILD="$TMP_M/lt-build"
           SDK_BUILD="$TMP_M/sdk-build"
-          git clone --depth 1 --branch NS https://github.com/NodeStoneDev/libtorrent-ns "$LT_SRC"
-          git -C "$LT_SRC" submodule update --init --depth 1 deps/try_signal
+          # $LT_SRC is an MSYS path via cygpath -m, which git under MSYS2 accepts.
+          scripts/fetch-libtorrent.sh "$LT_SRC"
           cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER="$PREFIX/bin/gcc.exe" \
