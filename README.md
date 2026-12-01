@@ -61,11 +61,12 @@ SDK 仓库里**不再保存补丁文件的副本**——它曾与 fork 双向漂
 没有的 `SSL_CTX_get_cert_store()` 修正），已删除。唯一构建输入就是 fork，使用的
 提交号记在 `cmake/libtorrent-ns.lock`。
 
-`cmake/fork-pending/` 下另有**待合入 fork** 的三份修复（TLS 证书 store 被替换、
-`have_files` 静默降级一个「拥有全部文件」的 Web 种子、以及回归测试在 ABI 2 下
-编译不过）。它们是**显式的构建输入**：由 `scripts/fetch-libtorrent.sh` 在取完
-pin 的提交后按序 apply，失败即 die，补丁名与 sha256 记进 `native.json` 的
-`fork_pending_patches`。fork 合入后逐条删除即可。详见
+`cmake/fork-pending/` 下另有**待合入 fork** 的两份修复（TLS 证书 store 被替换、
+`have_files` 静默降级一个「拥有全部文件」的 Web 种子）。它们是**显式的构建输入**：
+由 `scripts/fetch-libtorrent.sh` 在取完 pin 的提交后按序 apply，失败即 die，
+补丁名与 sha256 记进 `native.json` 的 `fork_pending_patches`。fork 合入后逐条
+删除即可（回归测试在 ABI 2 下编译不过那一条已由 fork 的 `405eed1a8` 修掉，
+补丁已删）。详见
 [`cmake/fork-pending/README.md`](cmake/fork-pending/README.md) 与
 [`docs/libtorrent-patch.md`](docs/libtorrent-patch.md) 的「已知限制」。
 
@@ -200,9 +201,24 @@ ctest --test-dir build --output-on-failure
 第 1 节）。指向原版 libtorrent 会在配置阶段直接报错终止，那不是可以用参数
 绕过的警告。
 
+发版包用的是**自包含**配置，`bin/` 下只有一个 `nodestone.dll`：
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DNODESTONE_LIBTORRENT_ROOT=C:/build/lt-ns \
+  -DNODESTONE_LIBTORRENT_LIBRARY=C:/build/lt-ns/libtorrent-rasterbar.a \
+  -DNODESTONE_LIBTORRENT_INCLUDE_DIR=D:/path/to/libtorrent-ns/include \
+  -DNODESTONE_SELF_CONTAINED=ON -DNODESTONE_TRIM_LIBTORRENT=ON \
+  -DSQLite3_LIBRARY=... -DSQLite3_INCLUDE_DIR=... \
+  -DCMAKE_PREFIX_PATH=C:/msys64/ucrt64 -DOPENSSL_ROOT_DIR=C:/msys64/ucrt64
+```
+
+libtorrent 必须用同一套特性开关编成**静态归档**，否则类布局不一致；两个
+option 的含义与配套的 libtorrent 配置见 [`docs/release-playbook.md`](docs/release-playbook.md)。
+
 ## 测试
 
-* `nodestone_unit_tests` —— 47 个白盒用例，覆盖 URL 规范化、base64、
+* `nodestone_unit_tests` —— 50 个白盒用例，覆盖 URL 规范化、base64、
   SHA-256、minisign 解析、清单校验和 SQLite 缓存。
 * `nodestone_e2e_tests` —— 19 个用例，在回环地址上搭建**真实的 HTTP 源和
   镜像**，构建已签名的 v2 种子，并端到端驱动公共 API：清单校验、篡改拒绝、

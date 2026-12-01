@@ -46,9 +46,10 @@ git push origin NS
 push 之后 `Nodestone` 工作流会自动起一次双平台构建 + 测试。要加自己的回归断言，直接改 `test/test_nodestone.cpp`：`test/CMakeLists.txt` 用 `file(GLOB test_*.cpp)` 收目标，新增文件不需要改 CMake。
 
 > 该工作流用 `-Ddeprecated-functions=OFF` 配置，即 `TORRENT_ABI_VERSION=100`，
-> 而 SDK 固定用 ABI 2。fork 的测试在 ABI 2 下**编译不过**
-> （`test/test_nodestone.cpp:263` 的 `p.ti = ti;`）。所以「CI 全绿」只意味着
-> 「在 ABI 100 下全绿」，别把它当成 SDK 语境下的保证。细节与复现见
+> 而 SDK 固定用 ABI 2。所以「CI 全绿」只意味着「在 ABI 100 下全绿」，别把它
+> 当成 SDK 语境下的保证。（`405eed1a8` 之后 `test_nodestone.cpp` 已按
+> `TORRENT_ABI_VERSION` 分支，ABI 2 下也能编译并通过；但上游工作流仍然只跑
+> ABI 100，两个语境依旧不等价。）细节与复现见
 > [`libtorrent-patch.md`](libtorrent-patch.md) 的「已知限制 / 2」。
 
 本地最小复现（Windows / MSYS2）：
@@ -69,11 +70,11 @@ PATH="/c/build/lt-ns-assert:/c/msys64/mingw64/bin:$PATH" /c/build/lt-ns-assert/t
 
 三个坑：`ninja` 只在 `ucrt64/bin`（要显式给 `CMAKE_MAKE_PROGRAM`）；不指定 `CMAKE_PREFIX_PATH`/`OPENSSL_ROOT_DIR` 会找不到 OpenSSL；不加 PATH 直接跑 exe 会以 `-1073741515`（STATUS_DLL_NOT_FOUND）退出。
 
-fork 是 libtorrent 的唯一真相，SDK 仓库里**没有** fork 源码的第二份副本（那份 `cmake/patches/libtorrent-nodestone-webseed.patch` 已经删掉了，正是因为它永远同步不完）。`cmake/fork-pending/` 里的三个补丁是另一回事：它们是**尚未合入 fork 的修复**，由 `fetch-libtorrent.sh` 统一 apply，失败即 die，文件名与 sha256 记进 `native.json` 的 `fork_pending_patches`。改完 fork 要做三件事：① 把 `cmake/libtorrent-ns.lock` 的提交号更新成刚 push 的那个 ② 对照 `docs/libtorrent-patch.md` 的变基触点清单确认那 8 个文件没有漂移 ③ 如果 push 的内容正好包含某条 fork-pending 修复，把对应补丁从 `cmake/fork-pending/` 删掉（每条都有退出条件，写在 `cmake/fork-pending/README.md`），否则它会因为「已在树里」而 apply 失败——那正是脚本用 die 而不是跳过想让你看到的。
+fork 是 libtorrent 的唯一真相，SDK 仓库里**没有** fork 源码的第二份副本（那份 `cmake/patches/libtorrent-nodestone-webseed.patch` 已经删掉了，正是因为它永远同步不完）。`cmake/fork-pending/` 里的**两份**补丁是另一回事：它们是**尚未合入 fork 的修复**，由 `fetch-libtorrent.sh` 统一 apply，失败即 die，文件名与 sha256 记进 `native.json` 的 `fork_pending_patches`。改完 fork 要做三件事：① 把 `cmake/libtorrent-ns.lock` 的提交号更新成刚 push 的那个 ② 对照 `docs/libtorrent-patch.md` 的变基触点清单确认那 8 个文件没有漂移 ③ 如果 push 的内容正好包含某条 fork-pending 修复，把对应补丁从 `cmake/fork-pending/` 删掉（每条都有退出条件，写在 `cmake/fork-pending/README.md`），否则它会因为「已在树里」而 apply 失败——那正是脚本用 die 而不是跳过想让你看到的。
 
 ### 2.2 SDK 层
 
-平时：push 到 `main`，`ci.yml` 会从源码重编整条链并跑 `ctest`。这一步是原生层唯一的自动化回归网。
+平时：push 到 `main`，`ci.yml` 会从源码重编整条链并跑 `ctest`。这一步是原生层唯一的自动化回归网。注意 `ci.yml` 用的是**默认配置**（动态库、8 个 DLL），不是发版配置；发版配置的形状由 `native-release.yml` 决定，两者用同一份 `CMakeLists.txt` 和同一套 `NODESTONE_LIBTORRENT_DEFINITIONS`，差异只有 `-DNODESTONE_SELF_CONTAINED=ON -DNODESTONE_TRIM_LIBTORRENT=ON` 与静态 SQLite。
 
 要发新原生包时：
 
@@ -83,8 +84,8 @@ cd <checkout>/NodeStoneSDK
 # 2) 把 CMakeLists.txt 里的 project(NodestoneSDK VERSION ...) 改成本次要发的版本号
 #    这是 SDK 版本唯一的写入点，tag 名只是它的镜像，两者必须一致
 # 3) 打带注释的签名 tag，版本号自增
-git tag -s native-v0.2.0 -m "native bundle v0.2.0: <一句话说明>"
-git push origin native-v0.2.0
+git tag -s native-v0.2.1 -m "native bundle v0.2.1: <一句话说明>"
+git push origin native-v0.2.1
 ```
 
 > 第 2 步不能忘。tag 只决定文件名和 `native.json` 里的 `sdk_version`，
@@ -97,6 +98,11 @@ tag 触发 `native-release.yml`：两个平台 job 并发编译打包，`gh rele
 - `nodestone-native-windows-x64.zip` + `.zip.sha256`
 - `nodestone-native-linux-x64.tar.gz` + `.tar.gz.sha256`
 
+Windows 包里只有**一个** `bin/nodestone.dll`。libtorrent、OpenSSL、SQLite、
+libstdc++、libgcc、winpthread 全部静态链进它（`NODESTONE_SELF_CONTAINED=ON`），
+导入表只剩 Windows 自带的系统 DLL 和 UCRT 的 `api-ms-win-crt-*`。
+自 v0.2.1 起如此；`native-v0.2.0` 及以前是 8 个 DLL 的动态闭包。
+
 两个 job 都会在拷贝进 `$DEST` 之后、打包之前 strip 一遍（Windows 用
 `$PREFIX/bin/strip.exe -s`，Linux 用 `strip --strip-unneeded`），**只 strip
 拷贝出来的那份**，不动构建树里的原件。自 v0.1.4 及以前这条步骤是缺的，
@@ -105,11 +111,16 @@ tag 触发 `native-release.yml`：两个平台 job 并发编译打包，`gh rele
 216,391 / 749,383（28.9%）。补上之后 raw 体积降约 18%，压缩资产约降 5%，
 导出表与导入表不受影响。
 
+静态化把体积从 7,780,357 降到 **5,832,149 字节的 `.zip`**（−25.0%）。代价是
+单个 DLL 的 raw 体积从 1,929,216 涨到 14,630,400——压缩前看起来变大了，
+压缩后变小，因为所有重复的 `.idata`/重定位/对齐填充被合并成一份，且
+libtorrent 的未用代码被 `-ffunction-sections` + `--gc-sections` 丢掉。
+
 包里的 `native.json` 记录这次构建的输入与身份，其中 `libtorrent_commit` 是 fork 的完整 commit SHA：
 
 ```json
 {
-  "sdk_version": "0.2.0",
+  "sdk_version": "0.2.1",
   "ncp_version": "v0.10",
   "libtorrent_version": "2.1.3.0",
   "libtorrent_commit": "<libtorrent-ns NS 分支上的 commit>",
@@ -126,7 +137,7 @@ tag 触发 `native-release.yml`：两个平台 job 并发编译打包，`gh rele
 
 ```bash
 cd <checkout>/NodeStoneClient
-printf 'native-v0.2.0\n' > .github/native-tag
+printf 'native-v0.2.1\n' > .github/native-tag
 ```
 
 `ci.yml` 与 `release.yml` 都从这个文件读 tag（它们的 `Fetch prebuilt native bundle` 步骤），所以两个工作流不可能再出现「CI 用一个版本、release 用另一个版本」的情况。不要往工作流里重新引入 `NATIVE_TAG` 环境变量。
@@ -137,10 +148,10 @@ printf 'native-v0.2.0\n' > .github/native-tag
 
 ```bash
 # Cargo.toml 的 [workspace.package] version 仍然手改
-git commit -S -m "chore: release 0.2.0"
-git tag -s v0.2.0 -m "NodeStoneClient 0.2.0: <一句话说明>（native-v0.2.0）"
+git commit -S -m "chore: release 0.2.1"
+git tag -s v0.2.1 -m "NodeStoneClient 0.2.1: <一句话说明>（native-v0.2.1）"
 git push origin main
-git push origin v0.2.0
+git push origin v0.2.1
 ```
 
 tag 的说明里写上配套的 `native-v*`，这是发布记录里唯一能把两者对起来的地方。资产是 `nodestone-<ver>-windows-x64.zip` 与 `nodestone-<ver>-linux-x64.tar.gz`，各带 `.sha256`。
@@ -153,7 +164,7 @@ SDK 版本只有一个写入点：
 
 ```cmake
 project(NodestoneSDK
-    VERSION 0.2.0          # <-- 唯一的真源
+    VERSION 0.2.1          # <-- 唯一的真源
     ...)
 ```
 
@@ -184,8 +195,8 @@ grep -n 'VERSION [0-9]' CMakeLists.txt    # 与 release tag 的 native-v<x.y.z> 
 
 | 位置 | 值 | 谁来改 |
 | --- | --- | --- |
-| `.github/native-tag`（客户端仓库） | `native-v0.2.0` | 切原生包时手改，客户端侧**唯一来源** |
-| `Cargo.toml` 的 `[workspace.package] version` | `0.2.0` | 发版时手改 |
+| `.github/native-tag`（客户端仓库） | `native-v0.2.1` | 切原生包时手改，客户端侧**唯一来源** |
+| `Cargo.toml` 的 `[workspace.package] version` | `0.2.1` | 发版时手改 |
 | `native.json` 的 `sdk_version` | 取自 tag 名 | 自动 |
 
 `nodestone --version` 打印的 `nodestone-cli` 来自 `CARGO_PKG_VERSION`，而 `sdk`
@@ -197,17 +208,17 @@ grep -n 'VERSION [0-9]' CMakeLists.txt    # 与 release tag 的 native-v<x.y.z> 
 
 ```bash
 # 原生包
-gh release view native-v0.2.0 --repo NodeStoneDev/NodeStoneSDK \
+gh release view native-v0.2.1 --repo NodeStoneDev/NodeStoneSDK \
   --json assets -q '.assets[] | "\(.name)\t\(.size)"'
 # 客户端包
-gh release view v0.2.0 --repo NodeStoneDev/NodeStoneClient \
+gh release view v0.2.1 --repo NodeStoneDev/NodeStoneClient \
   --json assets -q '.assets[] | "\(.name)\t\(.size)"'
 ```
 
 再拉一份 `native.json` 确认 `libtorrent_commit` 与 fork 上预期的 commit 一致：
 
 ```bash
-gh release download native-v0.2.0 --repo NodeStoneDev/NodeStoneSDK \
+gh release download native-v0.2.1 --repo NodeStoneDev/NodeStoneSDK \
   -p '*windows-x64.zip' -O /tmp/n.zip --clobber
 unzip -p /tmp/n.zip '*/native.json'
 ```

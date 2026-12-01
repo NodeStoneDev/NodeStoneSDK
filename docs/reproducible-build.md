@@ -180,7 +180,7 @@ fork 上还没合并、但发布必须带的补丁放在这里：
 几个字段值得单独说明：
 
 - **`libtorrent.version` 不是手写的。** 它从锁定的那棵树的 `include/libtorrent/version.hpp` 里 awk 出来。上一版硬编码 `"2.1.3.0"`，fork 一升级版本号就会开始撒谎。
-- **`libtorrent.built_artifacts`** 记录构建实际产出的 `libtorrent-rasterbar.dll` / `.dll.a` 的 sha256。原因是：commit + 补丁只确定**源码**，编译器、优化级别、链接的 OpenSSL 一起才确定**二进制**。审阅者拿这个和 `files[]` 里的同一个文件对比，可以看出「进 bundle 之前 strip 掉了多少」。
+- **`libtorrent.built_artifacts`** 记录构建实际产出的 `libtorrent-rasterbar.dll` / `.dll.a` 的 sha256。原因是：commit + 补丁只确定**源码**，编译器、优化级别、链接的 OpenSSL 一起才确定**二进制**。审阅者拿这个和 `files[]` 里的同一个文件对比，可以看出「进 bundle 之前 strip 掉了多少」。自 v0.2.1 起 SDK 链接的是 `libtorrent-rasterbar.a`（静态），`built_artifacts` 记的就是这个归档的哈希；DLL 不再随包发，但归档仍会被构建出来，因此两者都在。
 - **`dependencies` 从 SBOM 反推**，不是从 `collect-deps.py` 的探测列表枚举。探测器列表描述的是构建机上装了什么，会列出根本没进 bundle 的库；SBOM 描述的是盒子里的东西。
 - **`build_environment` 才是"构建机上装了什么"**，包括头部版本、pkg-config 版本、包管理器版本，以及三者之间的 `mismatches`。复现者需要的是这一块。
   这一块里会出现 `curl`、`zstd`、`libssh2` 之类**根本不在包里**的名字，那不是错误：MSYS2 的 `mingw-w64-ucrt-x86_64-cmake` 依赖 `curl`，所以只要有 cmake 就有 curl 头。Linux 侧因为把 `libcurl4-openssl-dev` 从安装列表里去掉而不会出现同样的条目——两侧的 `build_environment` 因此**本来就不对称**，比较时看 `dependencies` 而不是这一块。
@@ -206,6 +206,46 @@ rather than shipping an unidentified binary
 ```
 
 这条规则是为了让"新加了一个没登记的动态库"变成构建失败，而不是悄悄出现在一个看起来合规的 SBOM 里。实测中它确实抓到了两个平台的缺口：Windows 上 `libbrotlicommon.dll`、`libzstd.dll`、`libgcc_s_seh-1.dll` 这类**无分隔符**的裸名，Linux 上一次暴露 17 个（GnuTLS、nettle、GMP、libtasn1、p11-kit、libffi、MIT Kerberos、keyutils、libssh、Cyrus SASL、OpenLDAP、librtmp）——都是发行版把 curl 的完整 TLS/SASL/LDAP 闭包带进来的。
+
+### 2.2.1 静态链接的组件也要进 SBOM
+
+自 v0.2.1 起 bundle 里只有 `bin/nodestone.dll` 一个二进制，libtorrent、OpenSSL、
+SQLite 和 MinGW 运行时都被静态链接进它。这对 SBOM 是个陷阱：那四个库不再以
+文件形式存在，枚举文件的做法会把它们**静默丢掉**，于是 SBOM 比 bundle 少了
+一半组件，而它看起来完全正常。
+
+所以工作流显式声明它们：
+
+```bash
+--linked-static "libtorrent=$LIBTORRENT_VERSION" \
+--linked-static "OpenSSL=$(pkg-config --modversion libcrypto)" \
+--linked-static "SQLite=$SQLITE_VERSION" \
+--linked-static "GCC libstdc++=$(g++ -dumpversion)" \
+--linked-static "GCC libgcc=$(gcc -dumpversion)" \
+--linked-static "mingw-w64 winpthreads=$(pacman -Q ... | awk '{print $2}')"
+```
+
+分隔符是 `@`（`NAME@VERSION`），因为组件名里带空格（`GCC libstdc++`）。
+每个名字必须在脚本的 `STATIC_LINK_KNOWLEDGE` 表里，否则退出：
+
+```
+--linked-static libfoo: add an entry to STATIC_LINK_KNOWLEDGE in gen-sbom.py
+rather than declaring an unidentified component
+```
+
+如果该组件同时作为文件出现在 bundle 里，也退出——声明成静态又随包发一份
+`libssl.dll`，等于把同一份代码数了两次：
+
+```
+--linked-static OpenSSL: the bundle already ships it as an object;
+declaring it static as well would double-count it
+```
+
+生成的组件 `bom-ref` 是 `static:<name>`（例如 `static:openssl`、
+`static:gcc-libstdc`），带 `nodestone:linkage=static` 属性；许可证与上游 URL
+来自同一张表。`native.json` 的 `dependencies[]` 里它们因此表现为
+`{"linkage": "static", "bundled_file": null}` —— `bundled_file` 为 null 不是
+缺失信息，而是「这个组件没有独立文件，它就在 `bin/nodestone.dll` 里」。
 
 确定性：`serialNumber` 是 `uuid5(NAMESPACE_URL, "nodestone-sbom:" + 内容摘要)`，时间戳取 `SOURCE_DATE_EPOCH`，JSON `sort_keys=True`。同一棵树跑两次，字节相同（实测 sha256 一致）。
 
@@ -298,8 +338,9 @@ D:/W/B/src/mingw-w64/mingw-w64-crt/crt/tls_atexit.c
 
 | 文件 | strip 前 | strip 后 |
 | --- | --- | --- |
-| `nodestone.dll` | 763,933 | 543,232 |
-| `libtorrent-rasterbar.dll` | 12,005,713 | 6,342,656 |
+| `nodestone.dll`（v0.1.4，动态） | 763,933 | 543,232 |
+| `libtorrent-rasterbar.dll`（v0.1.4，动态） | 12,005,713 | 6,342,656 |
+| `nodestone.dll`（v0.2.1，自包含单 DLL） | 29,570,693 | 14,630,400 |
 
 导出表完好：`objdump -p` 前后导出条目都是 **139** 条。strip 后的 `nodestone.dll` 仍可 `LoadLibrary` 并调用，`nodestone_ncp_version()` 返回 `v0.10`。
 

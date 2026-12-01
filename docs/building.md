@@ -223,7 +223,18 @@ libtorrent 两种编译单元都有。两套后端类型不同、内联函数体
 
 * 精确复刻 fork CI 配置、修复前：`test_nodestone` 20 次里崩 7 次；
 * 同配置、修复后：30 次全过；
-* SDK e2e，同源码同 ABI，修复前 6 次里崩 3 次，修复后 11 次全过。
+* SDK e2e，同源码同 ABI，修复前 6 次里崩 3 次，修复后 11 次全过；
+* 本次发版的构建（`SELF_CONTAINED=ON`、`TRIM_LIBTORRENT=ON`）：e2e 连跑 12 次
+  全部 `19 passed, 0 failed`，`nodestone.dll` 里 `win_thread` 符号 0 个、
+  `posix_thread` 269 个。
+
+**SDK 侧必须自己加这个宏。** fork 里的 `PUBLIC` 传播只对通过 CMake target
+链接的消费者生效，而本项目的 `CMakeLists.txt` 是按路径直接链接
+`libtorrent-rasterbar.a` 的，拿不到那份 usage requirement。`src/http.cpp`
+自己有 `net::io_context`，所以 SDK 的翻译单元也得落在同一个后端上——
+`CMakeLists.txt` 的 `NODESTONE_LIBTORRENT_DEFINITIONS` 在
+`WIN32 AND NOT MSVC` 时追加 `BOOST_ASIO_HAS_PTHREADS=1`，与 fork 保持同一条
+命令行定义。只改一边会把这个 ODR 缺陷请回来。
 
 **这里原先写着“不影响实际使用”，那个结论下得过满。** 该不一致造成的是堆
 损坏，不是一次干净的退出：堆损坏的后果可能是稍后任意位置的其他症状。当时
@@ -301,6 +312,12 @@ OpenSSL、SQLite3、MinGW C/C++ 运行时），或将它们保留在
 `PATH` 上；Windows 启动器不能依赖构建机器上的 MSYS2
 安装存在。
 
+**用 `-DNODESTONE_SELF_CONTAINED=ON` 构建则没有闭包这回事**：libtorrent、
+OpenSSL、SQLite 和 MinGW 运行时全部链进 `nodestone.dll`，`bin/` 下只有它一个
+文件，导入表只剩 Windows 系统 DLL 与 UCRT。发版用的就是这个配置，详见
+[`release-playbook.md`](release-playbook.md)。代价是单文件 raw 体积从约
+1.9 MB 涨到 14.6 MB，但不再需要分发另外七个 DLL，压缩后的包反而小 25%。
+
 ## 6. TLS 根证书
 
 SDK 有**两条独立的 TLS 链路**，两边都以操作系统自己的信任库为默认信任
@@ -357,7 +374,7 @@ CA bundle 的搜索顺序保持不变（仍然只是"如果存在就追加"）�
 `cmake/fork-pending/libtorrent-cert-store.patch`（由 `scripts/fetch-libtorrent.sh`
 在取完 pin 的提交后 apply，条目与 sha256 记进 `native.json`；fork 合入后删除；
 详见 `docs/libtorrent-patch.md` 的「已知限制」）。
-fork NS 分支 `cfdf9e5b6` 的 `src/session_impl.cpp` 仍是未修版
+fork NS 分支 `405eed1a8` 的 `src/session_impl.cpp` 仍是未修版
 （`X509_STORE_new()` + 无条件 `SSL_CTX_set_cert_store`）。因此在
 **ROOT 库可读的常规 Windows 机器**上，B 段能用 59 张系统根证书正常握手；
 在受限账户（`CertOpenSystemStoreA` 返回 NULL）下，默认路径装载的锚点会被
