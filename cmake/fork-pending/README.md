@@ -11,7 +11,7 @@
 | --- | --- | --- |
 | `libtorrent-cert-store.patch` | `src/session_impl.cpp`：Windows 上把 `set_default_verify_paths()` 刚装进上下文的信任锚整个替换掉，改成 `SSL_CTX_get_cert_store()` 就地追加 | 常规账户 121 → 56 个锚点（能连，看不出来）；受限账户 `CertOpenSystemStoreA()` 返回 NULL 时归零，每个 https 种子握手失败 |
 | `libtorrent-have-files.patch` | `src/torrent.cpp`：`add_ns_web_seeds()` 的 `attach` 把 `have_files` 掩码算错，两个方向都错——既把「已存在且服务全部文件」的种子降级成「只有这一个文件」，又把注入器自己新建的种子只标上第一个文件 | 种子顶层 `url-list` 的 URL 与注入器的计算结果相同时，其余文件回退到 BT 对等体；新建种子则**只有第一个文件**能被下载，其余全部回退，无 alert、无日志，客户端表现为「no progress and no connected peers」 |
-| `libtorrent-abi2-test.patch` | `test/test_nodestone.cpp`：`p.ti = ti;` 在 `TORRENT_ABI_VERSION < 4` 下类型不匹配 | fork 自己的 CI 用 `-Ddeprecated-functions=OFF`（ABI 100），SDK 固定 ABI 2，所以那 770 行回归测试从未在 SDK 实际使用的 ABI 下编译过 |
+| `libtorrent-abi2-test.patch` | `test/test_nodestone.cpp`：`p.ti = ti;` 在 `TORRENT_ABI_VERSION < 4` 下类型不匹配 | fork 自己的 CI 用 `-Ddeprecated-functions=OFF`（ABI 100），SDK 固定 ABI 2，所以那 779 行回归测试从未在 SDK 实际使用的 ABI 下编译过。**2026-12-01 已在 fork 的 `405eed1a8` 修掉**，这份补丁只对 pin 的 `cfdf9e5b6` 有意义，移 pin 后即删 |
 
 `cert-store` 那份对应 SDK 仓库的 `b7bd766`（"fix(tls): fail loudly when no CA
 bundle exists, and stop libtorrent blanking its store"）。那段修正在 `b7bd766`
@@ -51,11 +51,21 @@ done
 掩码有关的回归用例（`ns_web_seeds_existing_url_seed_not_downgraded`、
 `ns_web_seeds_cover_every_file`、`ns_web_seeds_preexisting_keeps_all_files`）。
 
-### 但整套跑会随机 SEGFAULT，且这是 fork 自带的
+### 整套跑曾是随机 SEGFAULT——现在已不是（2026-12-01）
 
-`test_nodestone.exe` 不指定用例名、整套跑时，会随机在**不同**用例上崩
-（`0xc0000005`，rc=`-1073741819`）；指定任意单个用例名跑，全部通过。
-**这不是这三份补丁引入的**——对照实验：
+**这一节原先写的是「整套跑会随机 SEGFAULT，且这是 fork 自带的」。根因已经找到
+并修掉，症状随之消失。**
+
+崩溃是 Boost.Asio 线程后端 ODR 不一致：mingw-w64 把 `_POSIX_THREADS` 定义在
+`<pthread.h>` 里而不是预定义宏，Boost.Asio 据此推导 `BOOST_ASIO_HAS_PTHREADS`，
+从而决定 `detail::thread` 是 `posix_thread` 还是 `win_thread`。include 顺序不同
+的编译单元会选到不同后端；两套类型 sizeof 一样，所以两套都进了同一个 DLL 而
+链接器没有告警，跨后端的 join 就把堆写坏。修复在 fork 的 `CMakeLists.txt` /
+`Jamfile` 里用命令行把后端钉死（提交 `405eed1a8`），细节见
+`docs/building.md` 的「关于端到端套件曾经的随机退出」与
+`docs/libtorrent-patch.md`。
+
+历史对照（保留，作为「这不是补丁引入的」的证据）：
 
 | 被测树 | 配置 | 结果 |
 | --- | --- | --- |
@@ -64,10 +74,9 @@ done
 | **一个补丁都不打**（pristine `cfdf9e5b6`） | ABI 100，`RelWithDebInfo` + `asserts=ON`（fork 自己 CI 的配置） | **3 次里 1 次通过，2 次 SEGFAULT** |
 | 三份补丁全打 | ABI 100 | 5 次全崩 |
 
-也就是说 fork 自己的 `.github/workflows/nodestone.yml` 同样会随机失败，只是
-没人重跑过。在它被修掉之前，**不要用「整套跑通过」当作验收依据**；要么按用例
-名逐个跑，要么重跑到通过并记下重跑次数。SDK 的 `ci.yml` 里 `ctest` 用的是
-`--repeat until-pass:3`，正是为了这个。
+修复后同一套配置：精确复刻 fork CI 配置 30 次全过，ABI 2 + 三份补丁 20 次全过，
+`win_thread` 符号从 207 归零。所以**现在可以用「整套跑通过」当验收依据了**，
+`ci.yml` 里的 `--repeat until-pass:3` 可以保留当保险，但它不再是必需品。
 
 未打 `abi2-test` 时，`test_nodestone.cpp:263` 在 ABI 2 下报
 `error: no match for 'operator=' (operand types are

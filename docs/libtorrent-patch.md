@@ -41,6 +41,8 @@ CMake 会探测头文件里是否存在这些接口，不存在就直接 `FATAL_
 
 ```
  .github/workflows/nodestone.yml      | 139 +++++++
+ CMakeLists.txt                       |  22 +
+ Jamfile                              |  11 +
  include/libtorrent/aux_/torrent.hpp  |  16 +
  include/libtorrent/settings_pack.hpp |  10 +
  include/libtorrent/torrent_info.hpp  |  46 +++
@@ -49,17 +51,22 @@ CMake 会探测头文件里是否存在这些接口，不存在就直接 `FATAL_
  src/torrent.cpp                      | 202 +++++++++
  src/torrent_info.cpp                 |  80 +++-
  src/web_peer_connection.cpp          |  23 +-
- test/test_nodestone.cpp              | 770 +++++++++++++++++++++++++++++++++++
- 10 files changed, 1308 insertions(+), 9 deletions(-)
+ test/test_nodestone.cpp              | 779 +++++++++++++++++++++++++++++++++++
+ 12 files changed, 1350 insertions(+), 9 deletions(-)
 ```
 
 其中 **8 个是 `include/` 和 `src/` 下的源码文件，合计 399 行插入、9 行删除**；
-另外两行是 fork 自己的 CI 工作流和 770 行回归测试，不进入 SDK 的构建。这 8 个
+另外两行是 fork 自己的 CI 工作流和 779 行回归测试，不进入 SDK 的构建。这 8 个
 源码文件按用途分三组：五个负责 Web 种子路径拼接（`aux_/torrent.hpp`、
 `torrent_info.hpp`、`src/torrent.cpp`、`src/torrent_info.cpp`、
 `src/web_peer_connection.cpp`，+360/−7），两个实现 `ns_source_filter`
 （`settings_pack.hpp` 与 `src/settings_pack.cpp`，+12/−1），最后
 `src/session_impl.cpp` 是 Windows 上的 TLS 证书定位修正（+27/−1）。
+
+`CMakeLists.txt` 与 `Jamfile`（+33）不属于 NCP 功能，是 2026-12-01 加的构建
+修正：把 Boost.Asio 的线程后端在命令行钉死，否则 mingw 下同一个库里会同时存在
+两套后端并随机崩溃——详见 `docs/building.md`「关于端到端套件曾经的随机退出」。
+它同样值得并进上游，因为缺陷本身在上游就有。
 
 > 上面的数字是**实测值，不是从旧文档抄的**。旧版这份文档写的是"六个文件中
 > 396 行插入、11 行删除"——那是被删掉的那个 patch 文件的统计，不是 fork 的。
@@ -233,11 +240,14 @@ apply 到锁文件 pin 的提交后以
 `test_nodestone` 验证过：23 个用例**逐个单跑全部通过**。所以下面每一条的
 "现状"描述的是**fork NS 分支**，不是这个仓库手里的东西。
 
-> **注意验收方式。** `test_nodestone` 整套一起跑会随机 SEGFAULT，这是 fork
-> 自带的缺陷，与这里的补丁无关——一个补丁都不打的 pristine `cfdf9e5b6` 在
-> fork 自己 CI 的配置下同样 3 次里崩 2 次。细节与对照实验见
-> `cmake/fork-pending/README.md` 的「验证状态」。所以"整套跑通过"不能当作
-> 验收依据，要按用例名逐个跑，或重跑到通过并记下次数。
+> **验收方式（2026-12-01 更新）。** 早先这里写的是「`test_nodestone` 整套一起
+> 跑会随机 SEGFAULT，这是 fork 自带的缺陷」。那个崩溃的根因已经找到并修掉
+> （Boost.Asio 线程后端 ODR 不一致，见 `docs/building.md`「关于端到端套件曾经
+> 的随机退出」），修复在 fork 的 `405eed1a8`。**现在整套跑是稳定的**：修复后
+> 精确复刻 fork CI 配置 30 次全过、ABI 2 + 三份补丁 20 次全过，`win_thread`
+> 符号从 207 归零。原来的对照实验（pristine `cfdf9e5b6` 在 fork 自己 CI 的配置
+> 下 3 次里崩 2 次）保留在 `cmake/fork-pending/README.md`，作为「崩溃不是这些
+> 补丁引入的」的证据。
 
 ### 1. `have_files` 的语义会静默降级一个「拥有全部文件」的 Web 种子
 
@@ -405,27 +415,34 @@ test/test_nodestone.cpp:263:24: error: no match for 'operator=' (operand types a
 虽然用 ABI 2 编 libtorrent，但只编库和 SDK，**不编 fork 的测试**
 （`build_tests=OFF`）。两套流水线各看一半，接缝正好落在缺陷上。
 
-**后果与约束。** fork 那 770 行 NCP 回归测试（20 个用例，含 `ns_metadata_*`、
-`ns_web_seeds_*`、`ns_source_filter_*`）**从未在 SDK 实际使用的 ABI 下验证过**。
-因此：**说「fork 的测试全绿」必须加限定语——「在其自身 CI 的 ABI 配置下
+**后果与约束。** fork 那 779 行 NCP 回归测试（含 `ns_metadata_*`、
+`ns_web_seeds_*`、`ns_source_filter_*`）在此前**从未在 SDK 实际使用的 ABI 下验证过**。
+因此在那之前：**说「fork 的测试全绿」必须加限定语——「在其自身 CI 的 ABI 配置下
 （`TORRENT_ABI_VERSION=100`）全绿」**。这不影响库本身的行为（缺陷在测试代码里，
-不在 `src/`），但它削弱了"fork 是唯一真相"这句话的证据强度：唯一一套针对
-NCP 行为的自动化断言，和真正出货的二进制不在同一个 ABI 下。
+不在 `src/`），但它削弱过"fork 是唯一真相"这句话的证据强度：唯一一套针对
+NCP 行为的自动化断言，和真正出货的二进制不在同一个 ABI 下。fork 的
+`405eed1a8` 之后这个缺口已经补上，但**锁文件 pin 还没移到那个提交**，所以
+在移 pin 之前，构建链上仍要靠 `fork-pending` 里的那份补丁。
 
-**修复**：`cmake/fork-pending/libtorrent-abi2-test.patch`。给
-`test/test_nodestone.cpp` 的 `p.ti = ti;` 加上与上游一致的 ABI 分支：
+**修复（已进 fork）。** fork 的 `405eed1a8` 直接给
+`test/test_nodestone.cpp` 的 `p.ti = ti;` 加上了与上游一致的 ABI 分支：
 
 ```cpp
 #if TORRENT_ABI_VERSION < 4
-        p.ti = std::const_pointer_cast<torrent_info>(ti);
+		p.ti = std::const_pointer_cast<torrent_info>(ti);
 #else
-        p.ti = ti;
+		p.ti = ti;
 #endif
 ```
 
-apply 之后以 ABI 2 完整重编 `test_nodestone`，21 个用例全部通过。所以
-「fork 的测试全绿」现在可以不加限定语——前提是那三份 `fork-pending` 补丁
-已经 apply，这一点在 `fetch-libtorrent.sh` 里是强制的（apply 失败即 die）。
+实测 fork 这个提交在 `-Ddeprecated-functions=ON`（ABI 2）下完整重编
+`test_nodestone` 并跑 20 次：**20/20 通过**。
+
+> **`cmake/fork-pending/libtorrent-abi2-test.patch` 因此变成历史。** 它修的是
+> **锁文件 pin 的 `cfdf9e5b6`**，那个提交里还没有这段分支。一旦
+> `cmake/libtorrent-ns.lock` 移到含 `405eed1a8` 的提交，这份补丁就会
+> apply 失败（`fetch-libtorrent.sh` 会 die），届时应当把它删掉——按
+> `cmake/fork-pending/README.md` 的退出条件，fork 合入即删。
 
 ### 3. fork 未修 `SSL_CTX_set_cert_store()`：系统证书库导入会顶掉默认信任锚
 

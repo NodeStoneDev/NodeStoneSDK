@@ -195,22 +195,40 @@ ctest --test-dir /c/build/nodestone-sdk --output-on-failure
 预期：47 个单元测试用例和 19 个端到端测试用例，全部通过。（下面的稳定性
 观察是在端到端套件还只有 17 个用例时做的，用例数量变了，但结论没变。）
 
-### 关于端到端套件的已知不稳定
+### 关于端到端套件曾经的随机退出（已修复）
 
-`nodestone.e2e` 在**同一进程里连续创建/销毁与用例数相同数量的 libtorrent
-会话**（当前 19 个），在 Windows 上约有 3/40 的概率整个进程提前退出
-（`0xC0000005`，崩溃点落在 `boost::asio` 的线程入口）。已确认这与具体用例
-无关（下列测量做于套件还只有 17 个用例时）：
+`nodestone.e2e` 会在**同一进程里连续创建/销毁与用例数相同数量的 libtorrent
+会话**。在这条链路的早期（libtorrent fork 还没打上下面的修复时），Windows 上
+约有 3/40 的概率整个进程提前退出（`0xC0000005`），崩溃点落在 `boost::asio`
+的线程入口，看起来与具体用例无关：
 
 * 每个用例单独跑（`--filter=<case>`，一个进程一个 Client）30 次，0 崩溃；
 * 用 `Client::create()` + `shutdown()` 做 17 轮会话摆动、不带任何下载，15 次 0 崩溃；
 * 真实的启动器式负载（3 个 URL、跨 2 个种子、含 raw_file，进程只建一次
   Client）连跑 10 次，0 失败。
 
-崩溃栈显示 libtorrent 的 I/O 线程在会话析构后仍在运行析构回调，属于
-libtorrent/Asio 在 Windows 上的线程收尾问题，不是 SDK 逻辑缺陷。启动器
-进程通常长驻、会话数远少于此，因此不影响实际使用；如果你在 CI 里想要
-完全确定的结果，请给 e2e 用例逐个起进程（`--filter`）或重试整轮。
+**根因不是 libtorrent 的线程收尾逻辑，也不是 SDK 逻辑缺陷，而是 Boost.Asio
+的线程后端在同一个库里 ODR 不一致。** mingw-w64 把 `_POSIX_THREADS` 定义在
+`<pthread.h>` 里而不是预定义宏，Boost.Asio 据此推导
+`BOOST_ASIO_HAS_PTHREADS`，进而决定 `detail::thread` 是 `posix_thread` 还是
+`win_thread`。于是**同一个编译单元的 include 顺序就决定了用哪套后端**，而
+libtorrent 两种编译单元都有。两套后端类型不同、内联函数体不同、但 sizeof
+一样，所以两套都被实例化进同一个 DLL 而链接器毫无告警；用一个后端建的线程
+被另一个后端 join 时，后者读取并释放自己不认识的状态，破坏堆，最终在线程
+退出时崩在 `_endthreadex`。
+
+修复在 libtorrent fork 的 `CMakeLists.txt` / `Jamfile` 里，用命令行把后端钉死
+（`BOOST_ASIO_HAS_PTHREADS=1`，PUBLIC 传播），使其不再依赖 include 顺序。
+修复后 `libtorrent-rasterbar.dll` 里 `win_thread` 符号归零，实测：
+
+* 精确复刻 fork CI 配置、修复前：`test_nodestone` 20 次里崩 7 次；
+* 同配置、修复后：30 次全过；
+* SDK e2e，同源码同 ABI，修复前 6 次里崩 3 次，修复后 11 次全过。
+
+**这里原先写着“不影响实际使用”，那个结论下得过满。** 该不一致造成的是堆
+损坏，不是一次干净的退出：堆损坏的后果可能是稍后任意位置的其他症状。当时
+那句判断基于“启动器长驻、会话少”的经验观察，方向没错，但不足以支撑“没有
+影响”。现在症状和根因都已被消除，无需再给 e2e 用例逐个起进程或整轮重试。
 
 ### 在 Windows 上运行测试
 
@@ -459,7 +477,7 @@ shell 里导出的代理会让 19 个用例全部报"连不上代理"，看起�
 | `error: compiling with TORRENT_USE_RTC requires ...` | 缺少 `TORRENT_USE_OPENSSL` 等 | 这些定义由 CMake 目标设置；不要在没有它们的情况下手动编译源码 |
 | 测试以 `-1073741515` 退出 | 找不到运行时 DLL | 将 `C:/msys64/ucrt64/bin` 添加到 `PATH` |
 | 创建客户端即抛 `CaBundleMissing`（42） | 旧版本（≤ v0.1.4）在缺 bundle 时拒绝启动 | 已不再抛出：TLS 默认用系统信任库，见第 6 节；升级 SDK 即可 |
-| 进程退出阶段偶发 `0xC0000005`，栈里是 `tls_atexit.c` / `run_dtor_list` | `mingw64`（msvcrt）工具链的 `thread_local` 析构缺陷 | 改用 `ucrt64` 工具链重建（见第 0 节） |
+| 进程退出阶段偶发 `0xC0000005`，栈里是 `tls_atexit.c` / `run_dtor_list` 或 `boost::asio` 的线程入口 | 不是 `thread_local` 析构缺陷，也不是工具链问题：是 Boost.Asio 线程后端 ODR 不一致破坏堆之后的后果（详见「关于端到端套件曾经的随机退出」） | 换工具链没有用（`mingw64` 和 `ucrt64` 都复现）。用带 `BOOST_ASIO_HAS_PTHREADS=1` 修复的 libtorrent fork 重建，见 `docs/libtorrent-patch.md` |
 | HTTPS Web 种子 `certificate verify failed` / `unable to get local issuer certificate`，但普通 https 请求正常 | libtorrent 那条腿的信任锚被替换掉了（受限账户下归零） | 把 `ca-bundle.crt` 放到 `nodestone.dll` 旁，或设置 `NODESTONE_CA_BUNDLE`；根因见 `docs/libtorrent-patch.md`「已知限制 / 3」，修复在 `cmake/fork-pending/` |
 | `cannot load the CA certificate bundle <路径>`，或 HTTPS Web 种子 `certificate verify failed` | 显式指定的 bundle 文件读不了/格式坏掉 | 修正 `NODESTONE_CA_BUNDLE` 指向的文件，或删掉该变量改走系统信任库（见第 6 节） |
 | `SQLite::SQLite3` 目标缺失 | CMake ≥ 3.31 重命名了它 | CMake 已使用 `SQLite3::SQLite3` |
