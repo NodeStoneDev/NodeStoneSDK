@@ -500,8 +500,14 @@ jobs:
           # pack.py instead of `zip -qr`: the stock zip records each file's
           # current mtime and the order the filesystem hands them back, so the
           # same tree packs to different bytes on two runs.
+          #
+          # Relative script path on purpose. $GITHUB_WORKSPACE is a Windows-form
+          # path (D:\a\...) and the MSYS shell converts it for builtins and for
+          # data arguments, but not for the argument that names the script: python
+          # then resolves "D:\a\...\scripts/pack.py" against the cwd and reports
+          # "can't open file '/d/a/.../dist/D:\\a\\...\\scripts/pack.py'".
           cd "$GITHUB_WORKSPACE/dist"
-          python "$GITHUB_WORKSPACE/scripts/pack.py" \
+          python ../scripts/pack.py \
             --root nodestone-native-windows-x64 \
             --prefix nodestone-native-windows-x64 \
             --out nodestone-native-windows-x64.zip \
@@ -1034,9 +1040,10 @@ jobs:
 
           # pack.py keeps the SONAME symlinks as symlinks (tar SYMTYPE with a
           # relative target) and pins every mtime/uid/gid, so the archive is a
-          # function of the tree alone.
+          # function of the tree alone. Relative script path for symmetry with
+          # the Windows job (there the absolute form breaks under MSYS python).
           cd "$GITHUB_WORKSPACE/dist"
-          python3 "$GITHUB_WORKSPACE/scripts/pack.py" \
+          python3 ../scripts/pack.py \
             --root nodestone-native-linux-x64 \
             --prefix nodestone-native-linux-x64 \
             --out nodestone-native-linux-x64.tar.gz \
