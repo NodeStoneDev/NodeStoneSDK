@@ -4,9 +4,15 @@ name: native-release
 # assets on the native-v* tag:
 #
 #   Windows x86_64 (nodestone-native-windows-x64.zip)
-#     nodestone.dll + full DLL closure + GNU import library + headers
+#     nodestone.dll + GNU import library + headers
 #   Linux x86_64 (nodestone-native-linux-x64.tar.gz)
 #     libnodestone.so + genuine .so closure + headers
+#
+# Since v0.2.1 both are self-contained for everything that is not the platform
+# itself: libtorrent, OpenSSL, SQLite and the C++ runtime are linked into the one
+# library, so the Windows bundle no longer ships a DLL closure and the Linux one
+# bundles only what glibc depends on. The closure scans below still run -- they
+# are what would catch a self-contained link quietly going dynamic again.
 #
 # NodeStoneClient's CI/release consume these prebuilt bundles instead of
 # rebuilding the C++ stack on every run.
@@ -578,7 +584,7 @@ jobs:
             || gh release create "$GITHUB_REF_NAME" \
                  --title "Nodestone native bundle $GITHUB_REF_NAME" \
                  --repo "$GITHUB_REPOSITORY" \
-                 --notes "Prebuilt native layer for NodeStoneClient. Windows x64: nodestone.dll + DLL closure + headers. Linux x64: libnodestone.so + self-contained .so closure + headers. Each archive carries native.json (full build provenance: SDK commit, libtorrent commit and patches, toolchain, per-file sha256), sbom.cdx.json (CycloneDX 1.5), THIRD-PARTY-NOTICES.txt and licenses/." \
+                 --notes "Prebuilt native layer for NodeStoneClient. Windows x64: one self-contained nodestone.dll plus headers and import library. Linux x64: libnodestone.so plus headers. Each archive carries native.json (full build provenance: SDK commit, libtorrent commit and patches, toolchain, per-file sha256), sbom.cdx.json (CycloneDX 1.5), THIRD-PARTY-NOTICES.txt and licenses/." \
                  || true
           gh release upload "$GITHUB_REF_NAME" \
             "$GITHUB_WORKSPACE/dist/nodestone-native-windows-x64.zip" \
@@ -598,9 +604,11 @@ jobs:
   #
   # Builds libtorrent + SDK from source on Ubuntu 22.04 (glibc 2.35, a
   # conservative baseline) and assembles nodestone-native-linux-x64.tar.gz:
-  #   include/nodestone/*.h; lib/libnodestone.so*; lib/libtorrent-rasterbar.so*;
+  #   include/nodestone/*.h; lib/libnodestone.so*;
   #   lib/*.so* genuine transitive closure; VERSION; native.json; sbom.cdx.json;
   #   THIRD-PARTY-NOTICES.txt; licenses/; sha256sums.txt
+  # libtorrent, OpenSSL and SQLite are linked into libnodestone.so, so they are
+  # not files in this tree and appear in the SBOM through --linked-static.
   # Every bundled .so gets an $ORIGIN rpath so the tree is relocatable; consumers
   # can also just add the lib/ dir to LD_LIBRARY_PATH.
   #
@@ -796,7 +804,10 @@ jobs:
                           res.append(os.path.realpath(p))
               return res
 
-          # Seed with the libs already placed in lib/ (libnodestone, libtorrent).
+          # Seed with the libs already placed in lib/ -- on a self-contained
+          # build that is only libnodestone.so, and the whole walk below finds
+          # nothing to add. It stays because it is the check that catches the
+          # link quietly going dynamic.
           seeds = []
           for f in sorted(os.listdir(dest)):
               p = os.path.join(dest, f)
@@ -1138,7 +1149,7 @@ jobs:
             || gh release create "$GITHUB_REF_NAME" \
                  --title "Nodestone native bundle $GITHUB_REF_NAME" \
                  --repo "$GITHUB_REPOSITORY" \
-                 --notes "Prebuilt native layer for NodeStoneClient. Windows x64: nodestone.dll + DLL closure + headers. Linux x64: libnodestone.so + self-contained .so closure + headers. Each archive carries native.json (full build provenance: SDK commit, libtorrent commit and patches, toolchain, per-file sha256), sbom.cdx.json (CycloneDX 1.5), THIRD-PARTY-NOTICES.txt and licenses/." \
+                 --notes "Prebuilt native layer for NodeStoneClient. Windows x64: one self-contained nodestone.dll plus headers and import library. Linux x64: libnodestone.so plus headers. Each archive carries native.json (full build provenance: SDK commit, libtorrent commit and patches, toolchain, per-file sha256), sbom.cdx.json (CycloneDX 1.5), THIRD-PARTY-NOTICES.txt and licenses/." \
                  || true
           gh release upload "$GITHUB_REF_NAME" \
             "$GITHUB_WORKSPACE/dist/nodestone-native-linux-x64.tar.gz" \
