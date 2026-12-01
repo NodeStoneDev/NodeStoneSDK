@@ -87,7 +87,7 @@ done
 
 修复后同一套配置：精确复刻 fork CI 配置 30 次全过，ABI 2 + 补丁 20 次全过，
 `win_thread` 符号从 207 归零。所以**现在可以用「整套跑通过」当验收依据了**，
-`ci.yml` 里的 `--repeat until-pass:3` 可以保留当保险，但它不再是必需品。
+`ci.yml` 里原来的 `--repeat until-pass:3` 已经删掉：它存在的唯一理由就是掩盖这个缺陷，留着等于给未来的回归留一扇门。
 
 SDK 自己的端到端套件在同一次修复后的实测（2026-12-01，ucrt64 Release，ABI 2、
 `SELF_CONTAINED=ON`、`TRIM_LIBTORRENT=ON`）：修复前 6 次里 3 次

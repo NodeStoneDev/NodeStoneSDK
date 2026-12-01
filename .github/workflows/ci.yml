@@ -143,10 +143,14 @@ jobs:
             -DNODESTONE_BUILD_TESTS=ON \
             -DNODESTONE_BUILD_BINDINGS=OFF
           cmake --build "$SDK_BUILD"
-          # The e2e suite swings many libtorrent sessions in one process and is
-          # known to crash occasionally; retry failed tests up to 3x so a rare
-          # teardown race does not fail the whole matrix.
-          ctest --test-dir "$SDK_BUILD" --output-on-failure --repeat until-pass:3
+          # No --repeat until-pass here any more. It was there to paper over the
+          # asio thread-backend ODR bug (the e2e suite would die with 0xC0000005
+          # roughly one run in two), and retrying a crash that happens for a
+          # real reason is how a regression gets to stay in the tree. The pin
+          # moved to 405eed1a8 and the macro is set on both sides now; the suite
+          # has run clean since. If this starts failing intermittently, that is
+          # the bug coming back, not noise.
+          ctest --test-dir "$SDK_BUILD" --output-on-failure
 
       # ------------------------------------------------------------------
       # Windows: build libtorrent + SDK from source, then run ctest
@@ -187,4 +191,6 @@ jobs:
             -DCMAKE_PREFIX_PATH="$PREFIX" \
             -DOPENSSL_ROOT_DIR="$PREFIX"
           cmake --build "$SDK_BUILD"
-          ctest --test-dir "$SDK_BUILD" --output-on-failure --repeat until-pass:3
+          # No retry: see the note in the Linux job. A retried crash is a crash
+          # that was not diagnosed.
+          ctest --test-dir "$SDK_BUILD" --output-on-failure

@@ -24,7 +24,7 @@ NodeStoneDev/libtorrent-ns            NodeStoneDev/NodeStoneSDK             Node
 | 仓库 | 触发事件 | 工作流 | 验证内容 | 产出 |
 | --- | --- | --- | --- | --- |
 | libtorrent-ns | push 到 `NS` | `.github/workflows/nodestone.yml` | Linux + Windows(UCRT64) 各一次 `asserts=ON` + `build_tests=ON` 构建；跑 `test_nodestone`（NCP 扩展的回归测试）与 `test_torrent_info`、`test_create_torrent` | 无 |
-| NodeStoneSDK | push/PR 到 `main` | `.github/workflows/ci.yml` | 从源码编 libtorrent NS + SDK，`ctest`（单元 + e2e，`--repeat until-pass:3`） | 无 |
+| NodeStoneSDK | push/PR 到 `main` | `.github/workflows/ci.yml` | 从源码编 libtorrent NS + SDK，`ctest`（单元 + e2e，不重试：崩溃即失败） | 无 |
 | NodeStoneSDK | push tag `native-v*` | `.github/workflows/native-release.yml` | 两个 job 并发（`windows-latest` / `ubuntu-22.04`），各自编 libtorrent + SDK 并组包 | release `native-v*` 下的双平台原生包 + `.sha256` |
 | NodeStoneClient | push/PR 到 `main` | `.github/workflows/ci.yml` | 下载原生包并校验 sha256，跑 `fmt` / `clippy -D warnings` / `build` / `test` / 真源冒烟；Linux 额外校验 `$ORIGIN` 的 `DT_RPATH` 并按发布布局补 SONAME 后做运行时冒烟 | 无 |
 | NodeStoneClient | push tag `v*` | `.github/workflows/release.yml` | 同上取包与校验，编 release 二进制并组包 | release `v*` 下的双平台客户端包 + `.sha256` |
