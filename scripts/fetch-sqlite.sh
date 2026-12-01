@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+#
+# Build the pinned SQLite amalgamation with the extension modules this SDK does
+# not use switched off.
+#
+# Every workflow goes through this script instead of linking whatever libsqlite3
+# the distro ships, so there is one place where the SQLite build input is
+# decided and one place that can fail loudly. The pin lives in
+# cmake/sqlite-ns.lock; the archive checksum is verified before compiling.
+#
+# Usage:
+#   scripts/fetch-sqlite.sh <output-dir>
+#
+# Produces, in <output-dir>:
+#   libsqlite3ns.a        static archive with the trimmed object
+#   sqlite3.h             header (the write API is unchanged by the trimming)
+#   .pin.json             {version, url, sha256, cflags, archive_bytes}
+#
+# and prints the same facts as key=value pairs for callers that capture stdout:
+#   sqlite_version=<n>
+#   sqlite_library=<abs path>
+#   sqlite_include_dir=<abs path>
+#   sqlite_archive_sha256=<hex>
+#
+# Environment:
+#   CC          compiler to use (default: gcc on PATH)
+#   GITHUB_ENV  if set, the KEY=VALUE lines are additionally appended to it
+#
+# Exit codes: 1 on checksum mismatch, missing archive member, or compile failure.
+
+set -euo pipefail
+
+die() { printf 'fetch-sqlite: %s\n' "$*" >&2; exit 1; }
+note() { printf 'fetch-sqlite: %s\n' "$*" >&2; }
+
+[[ $# -eq 1 ]] || die "usage: $0 <output-dir>"
+DEST="$1"
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LOCK="$ROOT/cmake/sqlite-ns.lock"
+[[ -f "$LOCK" ]] || die "lock file not found: $LOCK"
+
+# The lock is shell assignments; clear the variables first so a lock that stops
+# defining one of them cannot silently inherit a value from the environment.
+NS_SQLITE_VERSION=""
+NS_SQLITE_URL=""
+NS_SQLITE_SHA256=""
+NS_SQLITE_DIRNAME=""
+NS_SQLITE_CFLAGS=""
+# shellcheck disable=SC1090
+. "$LOCK"
+
+for v in NS_SQLITE_VERSION NS_SQLITE_URL NS_SQLITE_SHA256 NS_SQLITE_DIRNAME NS_SQLITE_CFLAGS; do
+    [[ -n "${!v}" ]] || die "$v is not set by $LOCK"
+done
+
+CC="${CC:-gcc}"
+command -v "$CC" >/dev/null 2>&1 || die "no C compiler: $CC"
+
+mkdir -p "$DEST"
+DEST="$(cd "$DEST" && pwd)"
+
+WORK="$DEST/.work"
+rm -rf "$WORK"
+mkdir -p "$WORK"
+trap 'rm -rf "$WORK"' EXIT
+
+ZIP="$WORK/sqlite.zip"
+note "downloading $NS_SQLITE_URL"
+# --retry: the release host occasionally answers 503 to a burst of CI runners.
+curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "$ZIP" "$NS_SQLITE_URL" \
+    || die "download failed: $NS_SQLITE_URL"
+
+ACTUAL="$(sha256sum "$ZIP" | awk '{print $1}')"
+[[ "$ACTUAL" == "$NS_SQLITE_SHA256" ]] \
+    || die "checksum mismatch for $NS_SQLITE_URL: expected $NS_SQLITE_SHA256, got $ACTUAL"
+
+( cd "$WORK" && unzip -q sqlite.zip ) || die "cannot unpack $ZIP"
+SRCDIR="$WORK/$NS_SQLITE_DIRNAME"
+[[ -f "$SRCDIR/sqlite3.c" ]] || die "sqlite3.c not found in $NS_SQLITE_DIRNAME"
+[[ -f "$SRCDIR/sqlite3.h" ]] || die "sqlite3.h not found in $NS_SQLITE_DIRNAME"
+
+note "compiling sqlite3.c with: $NS_SQLITE_CFLAGS"
+# shellcheck disable=SC2086  # the switch list is deliberately word-split
+( cd "$SRCDIR" && "$CC" -c sqlite3.c -o sqlite3-ns.o $NS_SQLITE_CFLAGS ) \
+    || die "sqlite3.c failed to compile"
+
+# A single-member archive: the amalgamation is one translation unit, so there is
+# nothing to split. ar is used rather than `ld -r` to keep the archive format the
+# platform's linker expects.
+rm -f "$DEST/libsqlite3ns.a"
+ar rcs "$DEST/libsqlite3ns.a" "$SRCDIR/sqlite3-ns.o" || die "ar failed"
+cp "$SRCDIR/sqlite3.h" "$DEST/sqlite3.h"
+
+BYTES="$(stat -c%s "$ZIP" 2>/dev/null || wc -c < "$ZIP")"
+cat > "$DEST/.pin.json" <<JSON
+{
+  "sqlite_version": "$NS_SQLITE_VERSION",
+  "sqlite_url": "$NS_SQLITE_URL",
+  "sqlite_archive_sha256": "$NS_SQLITE_SHA256",
+  "sqlite_archive_bytes": $BYTES,
+  "sqlite_dirname": "$NS_SQLITE_DIRNAME",
+  "sqlite_cflags": "$NS_SQLITE_CFLAGS"
+}
+JSON
+
+printf 'sqlite_version=%s\n' "$NS_SQLITE_VERSION"
+printf 'sqlite_library=%s\n' "$DEST/libsqlite3ns.a"
+printf 'sqlite_include_dir=%s\n' "$DEST"
+printf 'sqlite_archive_sha256=%s\n' "$NS_SQLITE_SHA256"
+
+if [[ -n "${GITHUB_ENV:-}" ]]; then
+    {
+        printf 'SQLITE_VERSION=%s\n' "$NS_SQLITE_VERSION"
+        printf 'SQLITE_LIBRARY=%s\n' "$DEST/libsqlite3ns.a"
+        printf 'SQLITE_INCLUDE_DIR=%s\n' "$DEST"
+    } >> "$GITHUB_ENV"
+fi

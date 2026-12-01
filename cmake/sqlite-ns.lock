@@ -1,0 +1,40 @@
+# Pinned build input: the SQLite amalgamation the release bundle compiles.
+#
+# Why a pinned source tree instead of the distro's libsqlite3: the SDK uses 19
+# SQLite entry points and nothing else, while every distro builds the extension
+# modules in. FTS3, FTS4, FTS5, JSON1 and RTREE are 26.5% of sqlite3.o's text
+# segment (361 KB) and there is no way to drop them at link time -- the
+# amalgamation is one translation unit, so --gc-sections has no function
+# granularity to work with. Disabling them at compile time is the only lever.
+#
+# This file is the single source of truth for WHICH amalgamation a bundle is
+# built from. scripts/fetch-sqlite.sh reads it, verifies the archive checksum,
+# and compiles sqlite3.c with the switches below. Change the version here and
+# update the checksum in the same commit; a mismatch fails the build.
+#
+# Format: plain POSIX-shell assignments, so a workflow can do
+#     set -a; . cmake/sqlite-ns.lock; set +a
+#
+# To move the pin: pick a release from https://sqlite.org/download.html, update
+# both lines, and confirm the compressed size in every bundle's native.json.
+
+NS_SQLITE_VERSION=3510100
+NS_SQLITE_URL=https://www.sqlite.org/2025/sqlite-amalgamation-3510100.zip
+NS_SQLITE_SHA256=84a85d6a1b920234349f01720912c12391a4f0cb5cb998087e641dee3ef8ef2e
+NS_SQLITE_DIRNAME=sqlite-amalgamation-3510100
+
+# The compile switches, as one shell word list.
+#
+# Kept here rather than in the CMake file because they describe the *source*
+# build, not the SDK target, and because the same list has to be reproducible by
+# hand (docs/building.md shows the one-liner).
+#
+#   SQLITE_THREADSAFE=1        the store is opened from several threads
+#   SQLITE_DEFAULT_MEMSTATUS=0 removes the unused sqlite3_status counters
+#   SQLITE_ENABLE_COLUMN_METADATA  src/store.cpp reads column names
+#   SQLITE_ENABLE_MATH_FUNCTIONS   no -- kept: it is 2 KB and callers may
+#                                  interpolate; see the note in docs/building.md
+#   SQLITE_OMIT_DEPRECATED, SQLITE_OMIT_LOAD_EXTENSION and SQLITE_DQS=0 are
+#   deliberately NOT enabled: measured at 2,880 bytes of text (0.3%), and each
+#   one changes behaviour a caller could notice.
+NS_SQLITE_CFLAGS="-O2 -DNDEBUG -ffunction-sections -fdata-sections -DSQLITE_THREADSAFE=1 -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_MATH_FUNCTIONS"

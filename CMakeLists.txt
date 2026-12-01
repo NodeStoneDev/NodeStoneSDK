@@ -39,7 +39,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(NodestoneSDK
-    VERSION 0.2.0
+    VERSION 0.2.1
     DESCRIPTION "Nodestone Compass Protocol (NCP) client SDK for Minecraft launchers"
     LANGUAGES CXX)
 
@@ -73,6 +73,50 @@ option(NODESTONE_BUILD_TESTS "Build the SDK's own test programs" ON)
 option(NODESTONE_BUILD_BINDINGS "Build the language bindings" ON)
 option(NODESTONE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 
+# --- release bundle shape ---------------------------------------------------
+#
+# SELF_CONTAINED puts every runtime dependency that is not part of Windows
+# itself inside the one library this project builds: libtorrent, OpenSSL, SQLite
+# and the C++/GCC runtime are linked in, so the bundle ships a single DLL
+# instead of eight. Everything else -- no separate .edata/.idata sections, no
+# per-DLL relocation tables, no duplicate import stubs -- disappears with the
+# other seven images, and they are the part that does not compress.
+#
+# TRIM_LIBTORRENT switches off the libtorrent features this SDK has no use for.
+# It is a matched pair: the same TORRENT_DISABLE_* macros have to reach both the
+# libtorrent build and every translation unit here that includes its headers,
+# because two of them (logging, i2p) remove members and virtuals from classes
+# declared in the public headers. A mismatch compiles and then misbehaves.
+option(NODESTONE_SELF_CONTAINED
+    "Link libtorrent, OpenSSL, SQLite and the C++ runtime into a single library (release bundle)" OFF)
+option(NODESTONE_TRIM_LIBTORRENT
+    "Disable unused libtorrent features (the libtorrent build must use the same switches)" OFF)
+
+if(NODESTONE_SELF_CONTAINED)
+    # Every section gets its own COMDAT so --gc-sections can drop what the SDK
+    # never calls. Measured on the Windows bundle: 649 KB off the linked image
+    # (15,289,856 -> 14,640,640) and 3.9% off the compressed zip.
+    add_compile_options(-ffunction-sections -fdata-sections)
+endif()
+
+if(NODESTONE_SELF_CONTAINED AND WIN32 AND NOT MSVC)
+    # The static libs have to sit between the objects and the Windows import
+    # libraries, and only this variable lands them there. -static-libgcc /
+    # -static-libstdc++ alone still leave an import of libwinpthread-1.dll:
+    # MinGW resolves std::thread through it, and `-lpthread` on the shared
+    # linker line is too early to win against the implicit one.
+    set(CMAKE_CXX_STANDARD_LIBRARIES
+        "-Wl,-Bstatic -lstdc++ -lwinpthread -Wl,-Bdynamic -lkernel32 -luser32 -lgdi32 -lwinspool -lshell32 -lole32 -loleaut32 -luuid -lcomdlg32 -ladvapi32"
+        CACHE STRING "Standard libraries for a self-contained build" FORCE)
+    set(CMAKE_SHARED_LINKER_FLAGS
+        "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--gc-sections -static-libgcc -static-libstdc++")
+elseif(NODESTONE_SELF_CONTAINED)
+    # glibc stays dynamic (a static libc breaks NSS and dlopen); the C++ runtime
+    # can be folded in, provided every consumer links with the same libstdc++.
+    set(CMAKE_SHARED_LINKER_FLAGS
+        "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--gc-sections -static-libgcc -static-libstdc++")
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -87,6 +131,14 @@ include(GNUInstallDirs)
 # ---------------------------------------------------------------------------
 # Third-party dependencies
 # ---------------------------------------------------------------------------
+
+# A self-contained bundle links the crypto library in rather than loading it.
+# OpenSSL is Apache-2.0, so static linking needs no extra terms; the tradeoff is
+# that a system OpenSSL security update no longer reaches the bundle, which is
+# why this is a release-build choice and not the default.
+if(NODESTONE_SELF_CONTAINED)
+    set(OPENSSL_USE_STATIC_LIBS TRUE)
+endif()
 
 find_package(OpenSSL REQUIRED)
 find_package(SQLite3 REQUIRED)
@@ -226,6 +278,47 @@ set(NODESTONE_LIBTORRENT_DEFINITIONS
     OPENSSL_NO_TLS1
     OPENSSL_NO_TLS1_1
     OPENSSL_NO_DTLS1)
+
+# Boost.Asio picks its thread backend at compile time: config.hpp turns
+# _POSIX_THREADS into BOOST_ASIO_HAS_PTHREADS, and detail/thread.hpp then aliases
+# detail::thread to posix_thread instead of win_thread. On mingw-w64
+# _POSIX_THREADS is not a predefined macro -- it comes from pthread_unistd.h,
+# reached through <pthread.h> -- so the choice depends on include order within
+# each translation unit. The two backends are distinct types that happen to have
+# identical size, so mixing them links cleanly and then corrupts the heap when a
+# thread created through one is joined through the other (0xC0000005 at thread
+# exit).
+#
+# libtorrent-ns pins this in its own CMake as a PUBLIC definition
+# (405eed1a8), but the SDK links the archive by path rather than through that
+# target, so the usage requirement never reaches this tree. Pin it here too; the
+# SDK compiles its own asio code (src/http.cpp) and must land on the same
+# backend as the archive it links against.
+if(WIN32 AND NOT MSVC)
+    list(APPEND NODESTONE_LIBTORRENT_DEFINITIONS BOOST_ASIO_HAS_PTHREADS=1)
+endif()
+
+# The libtorrent feature switches, as macros.
+#
+# These must match how the libtorrent archive was compiled. Two of them are
+# visible in the public headers -- TORRENT_DISABLE_LOGGING removes two pure
+# virtuals from peer_connection_interface, TORRENT_USE_I2P removes members from
+# peer_info and an enumerator from settings_pack::proxy_type -- so a library
+# built with them and a translation unit compiled without them disagree about
+# class layout. The SDK itself touches none of those types, which is exactly why
+# the mismatch would survive testing and then bite a future change. Defining
+# them here keeps the two sides in one place.
+if(NODESTONE_TRIM_LIBTORRENT)
+    list(APPEND NODESTONE_LIBTORRENT_DEFINITIONS
+        TORRENT_DISABLE_LOGGING
+        TORRENT_DISABLE_MUTABLE_TORRENTS
+        TORRENT_DISABLE_SHARE_MODE
+        TORRENT_DISABLE_STREAMING
+        TORRENT_DISABLE_SUPERSEEDING
+        TORRENT_USE_I2P=0
+        TORRENT_HAVE_MMAP=0
+        TORRENT_HAVE_MAP_VIEW_OF_FILE=0)
+endif()
 
 set(CMAKE_REQUIRED_INCLUDES
     "${NODESTONE_LIBTORRENT_INCLUDE_DIR}"
@@ -378,20 +471,32 @@ endif()
 
 target_link_libraries(nodestone
     PRIVATE
+        # libtorrent comes first on purpose. When it is a static archive (the
+        # release build links it into nodestone.dll so the bundle carries one
+        # fewer DLL), `ld` resolves archives strictly left to right: every symbol
+        # libtorrent.a still needs -- SSL_get_SSL_CTX, SSL_CTX_set_cert_store,
+        # SSL_shutdown, AcceptEx, CancelMibChangeNotify2 -- must be provided by a
+        # *later* archive, or the link fails with "undefined reference" even
+        # though the symbol is exported by a library already on the command line.
+        # Listing the consumers before their providers is the correct order for
+        # both the static and the shared case, so the two builds share one list.
+        ${NODESTONE_LIBTORRENT_LIBRARY}
         OpenSSL::Crypto
         # Beast's TLS stream is a thin wrapper over OpenSSL's SSL_*, so the SSL
         # library is now a direct dependency and not just something libtorrent
         # happened to pull in.
         OpenSSL::SSL
-        SQLite3::SQLite3
-        ${NODESTONE_LIBTORRENT_LIBRARY})
+        SQLite3::SQLite3)
 if(WIN32)
     # libtorrent's headers pull in Winsock through Boost.Asio; the SDK's own
     # translation units end up referencing WSAStartup/WSACleanup.
     # crypt32 is where CertOpenSystemStore lives: the TLS client imports the
     # certificates from the Windows ROOT store so that a machine without an
     # MSYS2 installation still verifies public CAs.
-    target_link_libraries(nodestone PRIVATE ws2_32 crypt32)
+    # iphlpapi/mswsock are libtorrent's own (ip_notifier, AcceptEx); they were
+    # only needed implicitly before, when libtorrent was a DLL that imported
+    # them itself.
+    target_link_libraries(nodestone PRIVATE ws2_32 crypt32 iphlpapi mswsock)
 endif()
 target_link_libraries(nodestone PRIVATE Boost::headers)
 

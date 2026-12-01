@@ -46,23 +46,16 @@ target_include_directories(nodestone_test_core PUBLIC
 
 # The same definitions the real target needs; see CMakeLists.txt. Without the
 # TORRENT_* ones libtorrent refuses to compile its own headers.
+#
+# The list itself is imported rather than repeated. Two of the TORRENT_DISABLE_*
+# switches in NODESTONE_LIBTORRENT_DEFINITIONS change the layout of classes
+# declared in libtorrent's public headers, so the tests have to see exactly what
+# the library was built with -- and a copy of the list here is a copy that will
+# drift the first time a switch is added.
 target_compile_definitions(nodestone_test_core PUBLIC
     NODESTONE_STATIC
     NODESTONE_BUILDING
-    TORRENT_ABI_VERSION=2
-    TORRENT_USE_OPENSSL
-    TORRENT_SSL_PEERS
-    TORRENT_USE_LIBCRYPTO
-    TORRENT_USE_RTC=0
-    BOOST_ASIO_ENABLE_CANCELIO
-    BOOST_ASIO_HAS_STD_CHRONO
-    BOOST_ASIO_NO_DEPRECATED
-    BOOST_EXCEPTION_DISABLE
-    OPENSSL_NO_SSL2
-    OPENSSL_NO_SSL3
-    OPENSSL_NO_TLS1
-    OPENSSL_NO_TLS1_1
-    OPENSSL_NO_DTLS1)
+    ${NODESTONE_LIBTORRENT_DEFINITIONS})
 if(WIN32)
     target_compile_definitions(nodestone_test_core PUBLIC
         WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 NOMINMAX)
@@ -75,7 +68,11 @@ target_link_libraries(nodestone_test_core PUBLIC
     Boost::headers
     ${NODESTONE_LIBTORRENT_LIBRARY})
 if(WIN32)
-    target_link_libraries(nodestone_test_core PUBLIC ws2_32 crypt32)
+    # iphlpapi/mswsock are libtorrent's own (ip_notifier, AcceptEx). They only
+    # need listing here because the test core links libtorrent statically; when
+    # libtorrent is a DLL it imports them itself. The real target in
+    # CMakeLists.txt lists them for the same reason.
+    target_link_libraries(nodestone_test_core PUBLIC ws2_32 crypt32 iphlpapi mswsock)
 endif()
 
 # --- shared bits -----------------------------------------------------------
