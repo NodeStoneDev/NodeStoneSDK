@@ -35,6 +35,8 @@ import re
 import subprocess
 import sys
 
+import msyspath
+
 TOOL_NAME = "gen-native-json.py"
 TOOL_VERSION = "1.0.0"
 
@@ -248,7 +250,8 @@ def main(argv=None):
     ap.add_argument("--ca-bundle", dest="ca_bundle",
                     help="bundled CA file, if the build shipped one (optional)")
 
-    args = ap.parse_args(argv)
+    args = ap.parse_args(
+        msyspath.normalize_all(sys.argv[1:] if argv is None else argv))
 
     bundle = os.path.abspath(args.bundle_dir)
     if not os.path.isdir(bundle):

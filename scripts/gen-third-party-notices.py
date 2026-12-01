@@ -37,6 +37,8 @@ import re
 import shutil
 import sys
 
+import msyspath
+
 TOOL_VERSION = "1.0.0"
 
 # Component name -> candidate package names, tried in order against each
@@ -385,7 +387,8 @@ def main(argv=None):
                     help="exit 0 even when licence texts are missing (default: "
                          "fail, because a bundle without its licence texts is "
                          "not distributable)")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(
+        msyspath.normalize_all(sys.argv[1:] if argv is None else argv))
 
     if args.source_date_epoch is None:
         env = os.environ.get("SOURCE_DATE_EPOCH")

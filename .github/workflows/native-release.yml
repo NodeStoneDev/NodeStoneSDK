@@ -417,11 +417,10 @@ jobs:
           # the bundle loses the distinction: commit + patches + compiler
           # determine the binary, and only the binary is what users run.
           #
-          # cygpath -m, not a bare /c/build/...: this python is a native Windows
-          # build, and MSYS path rewriting only applies to arguments that are a
-          # path on their own -- "libtorrent=/c/build/x.dll" is passed through
-          # verbatim, and the resulting "missing build output" failure looks like
-          # a broken build rather than a broken argument.
+          # cygpath -m because "libtorrent=/c/build/x.dll" is one argument, not a
+          # bare path: MSYS's automatic argument rewriting never touches it, so
+          # the script has to normalize it itself (scripts/msyspath.py). Both
+          # spellings work now; cygpath -m keeps the log readable.
           LT_BUILD_M="$(cygpath -m /c/build/lt-ucrt)"
           python scripts/hash-artifacts.py --out "$RUNNER_TEMP/lt-artifacts.json" \
             --tag "libtorrent=$LT_BUILD_M/libtorrent-rasterbar.dll" \

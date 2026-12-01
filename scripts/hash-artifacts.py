@@ -25,6 +25,8 @@ import json
 import os
 import sys
 
+import msyspath
+
 
 def sha256_of(path):
     h = hashlib.sha256()
@@ -39,7 +41,8 @@ def main(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--tag", action="append",
                     help="tag=path, repeatable; the tag groups outputs by project")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(
+        msyspath.normalize_all(sys.argv[1:] if argv is None else argv))
 
     rows = []
     for item in args.tag or []:

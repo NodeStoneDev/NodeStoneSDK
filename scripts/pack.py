@@ -39,6 +39,8 @@ import os
 import posixpath
 import stat
 import sys
+
+import msyspath
 import tarfile
 import zipfile
 
@@ -211,7 +213,8 @@ def main(argv=None):
                     help="default: inferred from --out")
     ap.add_argument("--level", type=int, default=6,
                     help="deflate level for zip members (fixed on purpose)")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(
+        msyspath.normalize_all(sys.argv[1:] if argv is None else argv))
 
     root = os.path.abspath(args.root)
     if not os.path.isdir(root):

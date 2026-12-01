@@ -55,6 +55,8 @@ import os
 import re
 import struct
 import sys
+
+import msyspath
 import uuid
 
 TOOL_NAME = "nodestone-gen-sbom"
@@ -861,7 +863,8 @@ def main(argv=None):
     ap.add_argument("--runner-image", dest="runner_image")
     ap.add_argument("--source-date-epoch", type=int,
                     help="timestamp for metadata (defaults to SOURCE_DATE_EPOCH)")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(
+        msyspath.normalize_all(sys.argv[1:] if argv is None else argv))
 
     if args.source_date_epoch is None:
         env = os.environ.get("SOURCE_DATE_EPOCH")

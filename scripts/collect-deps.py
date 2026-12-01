@@ -45,6 +45,8 @@ import shutil
 import subprocess
 import sys
 
+import msyspath
+
 # Headers whose macros give an authoritative version, with the component name
 # used in the SBOM / native.json.
 HEADER_PROBES = [
@@ -362,7 +364,8 @@ def main(argv=None):
     ap.add_argument("--cc", default="cc", help="compiler to query for --version")
     ap.add_argument("--json-only", action="store_true",
                     help="print the JSON document to stdout as well")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(
+        msyspath.normalize_all(sys.argv[1:] if argv is None else argv))
 
     unresolved = {}
 
