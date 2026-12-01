@@ -84,6 +84,16 @@ SRCDIR="$WORK/$NS_SQLITE_DIRNAME"
 [[ -f "$SRCDIR/sqlite3.c" ]] || die "sqlite3.c not found in $NS_SQLITE_DIRNAME"
 [[ -f "$SRCDIR/sqlite3.h" ]] || die "sqlite3.h not found in $NS_SQLITE_DIRNAME"
 
+# The pin names the release by its amalgamation number ("3510100"), which is an
+# encoding of the version rather than the version: 3.51.1, not 3510100. Anything
+# user-facing -- the SBOM, the notices, native.json -- has to say 3.51.1, so read
+# it from the header we are about to compile instead of decoding the pin.
+SQLITE_HUMAN_VERSION="$(
+    sed -n 's/^#define SQLITE_VERSION  *"\([^"]*\)".*/\1/p' "$SRCDIR/sqlite3.h" | head -n 1
+)"
+[[ -n "$SQLITE_HUMAN_VERSION" ]] \
+    || die "cannot read SQLITE_VERSION from $NS_SQLITE_DIRNAME/sqlite3.h"
+
 note "compiling sqlite3.c with: $NS_SQLITE_CFLAGS"
 EXTRA_CFLAGS="${EXTRA_CFLAGS:-}"
 CFLAGS_ALL="$NS_SQLITE_CFLAGS $EXTRA_CFLAGS"
@@ -102,7 +112,8 @@ cp "$SRCDIR/sqlite3.h" "$DEST/sqlite3.h"
 BYTES="$(stat -c%s "$ZIP" 2>/dev/null || wc -c < "$ZIP")"
 cat > "$DEST/.pin.json" <<JSON
 {
-  "sqlite_version": "$NS_SQLITE_VERSION",
+  "sqlite_version": "$SQLITE_HUMAN_VERSION",
+  "sqlite_amalgamation": "$NS_SQLITE_VERSION",
   "sqlite_url": "$NS_SQLITE_URL",
   "sqlite_archive_sha256": "$NS_SQLITE_SHA256",
   "sqlite_archive_bytes": $BYTES,
@@ -111,14 +122,14 @@ cat > "$DEST/.pin.json" <<JSON
 }
 JSON
 
-printf 'sqlite_version=%s\n' "$NS_SQLITE_VERSION"
+printf 'sqlite_version=%s\n' "$SQLITE_HUMAN_VERSION"
 printf 'sqlite_library=%s\n' "$DEST/libsqlite3ns.a"
 printf 'sqlite_include_dir=%s\n' "$DEST"
 printf 'sqlite_archive_sha256=%s\n' "$NS_SQLITE_SHA256"
 
 if [[ -n "${GITHUB_ENV:-}" ]]; then
     {
-        printf 'SQLITE_VERSION=%s\n' "$NS_SQLITE_VERSION"
+        printf 'SQLITE_VERSION=%s\n' "$SQLITE_HUMAN_VERSION"
         printf 'SQLITE_LIBRARY=%s\n' "$DEST/libsqlite3ns.a"
         printf 'SQLITE_INCLUDE_DIR=%s\n' "$DEST"
     } >> "$GITHUB_ENV"

@@ -84,6 +84,12 @@ PACKAGE_ALIASES = {
     "librtmp": ["rtmpdump", "librtmp1"],
 }
 
+# Distributions that put the architecture or ABI in front of the package name,
+# so that "openssl" is shipped as "mingw-w64-ucrt-x86_64-openssl". Only these
+# prefixes are allowed in front of an alias; a bare "lib" prefix would let
+# "libaprutil1-dbd-sqlite3" pass as "sqlite3".
+PACKAGE_PREFIXES = ("mingw-w64-", "lib32-", "lib64-")
+
 # Files inside a package's licence directory that are licence texts. Anything
 # else (README, examples) is left out: the notice file is not a source dump.
 # The optional digit group catches "COPYING3" and "COPYINGv2", which are how GCC
@@ -155,8 +161,15 @@ def read_licence_files(root, candidates):
             base = os.path.basename(entry)
             # MSYS2 names packages "mingw-w64-ucrt-x86_64-openssl"; Debian names
             # directories after the source package. A suffix match covers the
-            # first without also matching "libopenssl-foo".
-            if base != pkg and not base.endswith("-" + pkg):
+            # first, but it has to be gated on the prefix: an unanchored suffix
+            # match on "sqlite3" also selects "php8.1-sqlite3" and
+            # "libaprutil1-dbd-sqlite3" on a Debian runner, and "openssl"
+            # selects "python3-openssl" and "libxmlsec1-openssl". Those are
+            # packages the runner happens to have installed; shipping their
+            # licence texts would attribute code this bundle does not contain.
+            if base != pkg and not (
+                base.startswith(PACKAGE_PREFIXES) and base.endswith("-" + pkg)
+            ):
                 continue
             for rel in sorted(walk_licence_files(entry)):
                 found.append((base, rel))
