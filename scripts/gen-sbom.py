@@ -231,6 +231,30 @@ STATIC_COMPONENTS = [
 
 
 # ---------------------------------------------------------------------------
+# Components that a self-contained build links *into* the SDK library.
+#
+# These are the same projects that ship as separate objects in the default
+# bundle, so they must not vanish from the SBOM when they stop being separate
+# files: what a scanner reads is the inventory of code in the box, not the list
+# of files. The workflow names them explicitly (--linked-static) rather than
+# this script guessing from the build flags, so a bundle can never claim a
+# component its build did not actually link.
+# ---------------------------------------------------------------------------
+# name -> (licence, upstream, purl name)
+STATIC_LINK_KNOWLEDGE = {
+    "libtorrent": ("BSD-3-Clause", "https://github.com/NodeStoneDev/libtorrent-ns", "libtorrent"),
+    "OpenSSL": ("Apache-2.0", "https://github.com/openssl/openssl", "openssl"),
+    "SQLite": ("blessing", "https://sqlite.org/", "sqlite3"),
+    "GCC libstdc++": ("GPL-3.0-or-later WITH GCC-exception-3.1",
+                      "https://gcc.gnu.org/", "libstdc++"),
+    "GCC libgcc": ("GPL-3.0-or-later WITH GCC-exception-3.1",
+                   "https://gcc.gnu.org/", "libgcc"),
+    "mingw-w64 winpthreads": ("MIT AND BSD-3-Clause",
+                              "https://github.com/mingw-w64/mingw-w64", "winpthreads"),
+}
+
+
+# ---------------------------------------------------------------------------
 # PE (Windows DLL) parsing: version resource + import table.
 # ---------------------------------------------------------------------------
 
@@ -688,6 +712,45 @@ def build_bom(args):
     if not components:
         sys.exit("no identifiable runtime objects found under %s" % objdir)
 
+    # Components that were linked in rather than shipped as objects. The
+    # workflow lists them; anything it names but this table does not know is an
+    # error, because an SBOM that silently drops a component is worse than one
+    # that refuses to build.
+    shipped_names = {c["name"] for c in components if c["bom-ref"].startswith("obj:")}
+    for spec in getattr(args, "linked_static", None) or []:
+        name, _, version = spec.partition("@")
+        name = name.strip()
+        version = version.strip()
+        if not name:
+            sys.exit("--linked-static needs a component name")
+        if name not in STATIC_LINK_KNOWLEDGE:
+            sys.exit(
+                "--linked-static %s: add an entry to STATIC_LINK_KNOWLEDGE in %s "
+                "rather than declaring an unidentified component"
+                % (name, os.path.basename(__file__)))
+        if name in shipped_names:
+            sys.exit(
+                "--linked-static %s: the bundle already ships it as an object; "
+                "declaring it static as well would double-count it" % name)
+        lic, upstream, purl_name = STATIC_LINK_KNOWLEDGE[name]
+        ref = "static:" + re.sub(r"[^A-Za-z0-9._-]+", "-", name).lower().strip("-")
+        comp = {
+            "type": "library",
+            "bom-ref": ref,
+            "name": name,
+            "version": version or "unknown",
+            "licenses": [{"expression": lic}],
+            "externalReferences": [{"type": "website", "url": upstream}],
+            "properties": [
+                {"name": "nodestone:linkage", "value": "static"},
+                {"name": "nodestone:note",
+                 "value": "linked into the SDK library; no separate file exists to hash"},
+            ],
+        }
+        if purl_name and version:
+            comp["purl"] = "pkg:generic/%s@%s" % (purl_name, version)
+        components.append(comp)
+
     # Header-only / statically linked dependencies, as first-class components.
     for spec in STATIC_COMPONENTS:
         ref = "static:" + re.sub(r"[^A-Za-z0-9._-]+", "-", spec["name"]).lower()
@@ -861,6 +924,11 @@ def main(argv=None):
     ap.add_argument("--ca-bundle-sha256", dest="ca_bundle_sha256")
     ap.add_argument("--workflow-ref", dest="workflow_ref")
     ap.add_argument("--runner-image", dest="runner_image")
+    ap.add_argument("--linked-static", dest="linked_static", action="append",
+                    metavar="NAME[@VERSION]",
+                    help="component linked into the SDK library rather than shipped "
+                         "as a separate object (repeatable); the build must actually "
+                         "link it")
     ap.add_argument("--source-date-epoch", type=int,
                     help="timestamp for metadata (defaults to SOURCE_DATE_EPOCH)")
     args = ap.parse_args(
