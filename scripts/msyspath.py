@@ -14,6 +14,13 @@ interpreter understands:
 * ``D:\\a\\x`` and ``D:/a/x`` become ``/d/a/x`` under MSYS/Cygwin,
 * ``/c/Users/...`` becomes ``C:/Users/...`` under native Windows Python,
 * anything else is returned unchanged.
+
+Recognition is by *shape*, not by option name. An earlier version kept a list of
+which options name a path and only rewrote those; that list then drifted -- it
+was missing ``--bundle-dir`` in one call shape and ``--tag``/``--toolchain``
+entirely -- and every gap was silent. The drive-letter form is specific enough
+that matching it anywhere in a value is a reliable signal: a version, a commit
+SHA, a URL or a ``--workflow-ref`` never looks like ``X:/`` or ``X:\\``.
 """
 
 import os
@@ -48,41 +55,46 @@ def normalize(path):
     return path
 
 
-def normalize_all(argv=None):
-    """Normalize every argument that names a path, in place, and return argv.
+def normalize_value(value):
+    """Normalize a value that may be a bare path or ``name=path``.
 
-    Options are matched by name so that free-form values (a version, a commit)
-    are never rewritten; an unknown option's value is left alone.
+    ``--tag libtorrent=<path>``, ``--license-file Boost=<path>`` and
+    ``--toolchain cc=<path>`` carry a label before the path. Only the part after
+    the first ``=`` is a path, and the label must survive untouched. The path
+    half is rewritten only when ``normalize`` actually recognizes it, so a value
+    like ``ci=GitHub Actions`` or ``runner_image=ubuntu-22.04`` is left alone.
     """
-    argv = list(sys.argv if argv is None else argv)
-    path_options = {
-        "--bundle-dir", "--out", "--deps-json", "--sbom", "--notices",
-        "--ca-bundle", "--pin-json", "--libtorrent-artifacts", "--prefix",
-        "--root", "--licenses-dir", "--license-root", "--license-file",
-        "--checksums-out", "--tag", "--toolchain",
-    }
-    # Options whose value is "name=path": only the part after the first "=" is a
-    # path, and the name half must survive untouched (it is a component name, an
-    # artifact tag or a toolchain key).
-    component_prefixed = {"--license-file", "--tag", "--toolchain"}
-
-    index = 1
-    while index < len(argv):
-        token = argv[index]
-        name, sep, inline = token.partition("=")
-        if name in path_options:
-            if sep:
-                argv[index] = name + "=" + normalize_value(name, inline, component_prefixed)
-            elif index + 1 < len(argv):
-                argv[index + 1] = normalize_value(name, argv[index + 1], component_prefixed)
-                index += 1
-        index += 1
-    return argv
-
-
-def normalize_value(option, value, component_prefixed):
-    if option in component_prefixed:
-        component, sep, path = value.partition("=")
-        if sep:
-            return component + "=" + normalize(path)
+    if not value:
+        return value
+    label, sep, path = value.partition("=")
+    if sep:
+        normalized = normalize(path)
+        if normalized != path:
+            return label + "=" + normalized
     return normalize(value)
+
+
+def normalize_all(argv=None):
+    """Normalize every argument that looks like a filesystem path.
+
+    ``argv`` is the argument list *without* the program name -- the call sites
+    pass ``sys.argv[1:]``. Scanning therefore starts at index 0: skipping a
+    presumed program name here would silently leave the first option
+    unnormalized, which is exactly the shape CI uses
+    (``gen-sbom.py --bundle-dir "$DEST" ...``).
+
+    A token that is not a value is never rewritten, because the rewrite is a
+    no-op for anything that is not a drive-letter path -- option names,
+    ``store_true`` flags and their neighbours all fall through untouched.
+    """
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    for index, token in enumerate(argv):
+        if token.startswith("--") and "=" in token:
+            name, _, value = token.partition("=")
+            argv[index] = name + "=" + normalize_value(value)
+        elif token.startswith("-"):
+            continue
+        else:
+            argv[index] = normalize_value(token)
+    return argv

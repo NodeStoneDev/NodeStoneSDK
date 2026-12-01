@@ -62,6 +62,27 @@ jobs:
             || { echo "NS_LIBTORRENT_COMMIT is not a full 40-hex sha" >&2; exit 1; }
           echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
+      - name: Check the release scripts' path handling
+        run: |
+          set -euo pipefail
+          # The release toolchain runs under an MSYS python on the Windows runner
+          # but under a POSIX python on Linux, and the two disagree about whether
+          # "D:\a\_temp\x.json" is absolute. scripts/msyspath.py bridges that; this
+          # asserts both halves of the contract in a second, on both platforms,
+          # so a gap cannot reach a release run (it reached two).
+          #
+          # This step runs before the MSYS2 toolchain exists on Windows, so pick
+          # whichever interpreter is already on PATH rather than assuming one.
+          PY=""
+          for candidate in python3 python py; do
+            if command -v "$candidate" >/dev/null 2>&1; then PY="$candidate"; break; fi
+          done
+          if [[ -z "$PY" ]]; then
+            echo "no python on PATH; skipping the msyspath self-check" >&2
+            exit 0
+          fi
+          "$PY" scripts/test-msyspath.py
+
       # ------------------------------------------------------------------
       # Linux toolchain
       # ------------------------------------------------------------------
