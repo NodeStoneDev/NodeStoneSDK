@@ -109,7 +109,7 @@ tag 触发 `native-release.yml`：两个平台 job 并发编译打包，`gh rele
 
 ```json
 {
-  "sdk_version": "0.1.4",
+  "sdk_version": "0.2.0",
   "ncp_version": "v0.10",
   "libtorrent_version": "2.1.3.0",
   "libtorrent_commit": "<libtorrent-ns NS 分支上的 commit>",
@@ -185,7 +185,7 @@ grep -n 'VERSION [0-9]' CMakeLists.txt    # 与 release tag 的 native-v<x.y.z> 
 | 位置 | 值 | 谁来改 |
 | --- | --- | --- |
 | `.github/native-tag`（客户端仓库） | `native-v0.2.0` | 切原生包时手改，客户端侧**唯一来源** |
-| `Cargo.toml` 的 `[workspace.package] version` | `0.1.2` | 发版时手改 |
+| `Cargo.toml` 的 `[workspace.package] version` | `0.2.0` | 发版时手改 |
 | `native.json` 的 `sdk_version` | 取自 tag 名 | 自动 |
 
 `nodestone --version` 打印的 `nodestone-cli` 来自 `CARGO_PKG_VERSION`，而 `sdk`

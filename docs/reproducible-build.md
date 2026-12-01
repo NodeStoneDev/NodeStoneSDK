@@ -100,8 +100,8 @@ fork 上还没合并、但发布必须带的补丁放在这里：
   "target": "x86_64-pc-windows-gnu",
   "abi": "gnu-ucrt64",
   "ncp_version": "v0.10",
-  "sdk_version": "0.1.4",
-  "sdk_commit": "bd08b29aa...",
+  "sdk_version": "0.2.0",
+  "sdk_commit": "7a3412a19...",
   "sdk_tree_dirty": "false",
   "sdk_version_source": "CMakeLists.txt project(NodestoneSDK VERSION ...)",
   "libtorrent": {
