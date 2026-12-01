@@ -20,6 +20,7 @@
 #include "nodestone/c_api.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -760,6 +761,139 @@ NSTEST_CASE(version, the_default_user_agent_carries_the_sdk_version)
     ClientOptions const options;
     NSTEST_CHECK_EQ(options.user_agent,
                     std::string("NodestoneSDK/" NODESTONE_SDK_VERSION_STRING));
+}
+
+// ---------------------------------------------------------------------------
+// proxy configuration
+// ---------------------------------------------------------------------------
+
+NSTEST_CASE(proxy, a_non_http_scheme_is_refused_instead_of_ignored)
+{
+    // A socks:// or https:// value must not degrade into a direct connection:
+    // routing around an operator's proxy setting is worse than failing, because
+    // the traffic then leaves by a path nobody chose.
+    ProxyEndpoint endpoint;
+    std::string detail;
+
+    NSTEST_CHECK(!parse_proxy_endpoint("socks5://127.0.0.1:1080", "http_proxy",
+                                      endpoint, detail));
+    NSTEST_CHECK(detail.find("socks5://") != std::string::npos);
+    NSTEST_CHECK(detail.find("http_proxy") != std::string::npos);
+    NSTEST_CHECK(detail.find("only http://") != std::string::npos);
+
+    NSTEST_CHECK(!parse_proxy_endpoint("https://proxy.example.com:8080", "https_proxy",
+                                      endpoint, detail));
+    NSTEST_CHECK(detail.find("https://") != std::string::npos);
+
+    // An http:// prefix, with or without it, and with credentials, all parse.
+    NSTEST_CHECK(parse_proxy_endpoint("http://proxy.example.com:3128", "http_proxy",
+                                     endpoint, detail));
+    NSTEST_CHECK_EQ(endpoint.host, std::string("proxy.example.com"));
+    NSTEST_CHECK_EQ(endpoint.port, 3128);
+    NSTEST_CHECK_EQ(endpoint.source, std::string("http_proxy"));
+
+    NSTEST_CHECK(parse_proxy_endpoint("proxy.example.com:3128", "http_proxy",
+                                     endpoint, detail));
+    NSTEST_CHECK_EQ(endpoint.host, std::string("proxy.example.com"));
+    NSTEST_CHECK_EQ(endpoint.port, 3128);
+
+    // No port means 80, the http default, not 1080 or 8080.
+    NSTEST_CHECK(parse_proxy_endpoint("proxy.example.com", "http_proxy", endpoint, detail));
+    NSTEST_CHECK_EQ(endpoint.port, 80);
+}
+
+NSTEST_CASE(proxy, no_proxy_matches_wildcard_domain_and_host_port)
+{
+    // The three shapes curl documents. A wrong answer here silently sends
+    // intranet traffic through an external proxy, so each one is pinned.
+    NSTEST_CHECK(proxy_bypasses("*", "anything.example.com", 80));
+
+    // A bare domain covers itself and everything under it.
+    NSTEST_CHECK(proxy_bypasses("example.com", "example.com", 80));
+    NSTEST_CHECK(proxy_bypasses("example.com", "cdn.example.com", 443));
+    NSTEST_CHECK(!proxy_bypasses("example.com", "notexample.com", 80));
+    NSTEST_CHECK(!proxy_bypasses("example.com", "example.com.evil.net", 80));
+
+    // The leading dot is accepted, and optional; "*.example.com" is a common
+    // spelling of the same intent.
+    NSTEST_CHECK(proxy_bypasses(".example.com", "cdn.example.com", 80));
+    NSTEST_CHECK(proxy_bypasses("*.example.com", "cdn.example.com", 80));
+    NSTEST_CHECK(proxy_bypasses(".example.com", "example.com", 80));
+
+    // host:port only matches on that port; a bare host matches any port.
+    NSTEST_CHECK(proxy_bypasses("example.com:8080", "example.com", 8080));
+    NSTEST_CHECK(!proxy_bypasses("example.com:8080", "example.com", 80));
+    NSTEST_CHECK(proxy_bypasses("example.com", "example.com", 8080));
+
+    // Case-insensitive on both sides, and commas separate with spaces allowed.
+    NSTEST_CHECK(proxy_bypasses("EXAMPLE.COM", "cdn.example.com", 80));
+    NSTEST_CHECK(proxy_bypasses("other.net, Example.COM ,third.org", "example.com", 80));
+    NSTEST_CHECK(!proxy_bypasses("", "example.com", 80));
+}
+
+NSTEST_CASE(proxy, the_diagnostics_line_never_prints_a_password)
+{
+    // diagnostics() output ends up in bug reports, so a password in the proxy
+    // URL must never survive into it. The user name stays: it is not a secret
+    // and it tells support which account the proxy rejected.
+    //
+    // Every variable this test touches is saved and put back, so the ambient
+    // environment of whoever runs the suite is unchanged afterwards and no
+    // later case sees a half-cleared proxy configuration.
+    struct EnvGuard {
+        std::vector<std::pair<std::string, std::string>> saved;
+        std::vector<std::string> absent;
+
+        void clear_all()
+        {
+            for (char const* name : {"http_proxy", "HTTP_PROXY", "https_proxy",
+                                     "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy",
+                                     "NO_PROXY"}) {
+                if (char const* value = std::getenv(name)) saved.emplace_back(name, value);
+                else absent.emplace_back(name);
+                set(name, "");
+            }
+        }
+
+        static void set(char const* name, char const* value)
+        {
+#ifdef _WIN32
+            _putenv_s(name, value);
+#else
+            if (value[0] == '\0') unsetenv(name);
+            else setenv(name, value, 1);
+#endif
+        }
+
+        ~EnvGuard()
+        {
+            for (auto const& entry : saved) set(entry.first.c_str(), entry.second.c_str());
+            for (auto const& name : absent) set(name.c_str(), "");
+        }
+    };
+
+    EnvGuard guard;
+    guard.clear_all();
+
+    // With every variable unset, the line says so rather than printing blanks.
+    NSTEST_CHECK_EQ(proxy_status_summary(), std::string("none"));
+
+    // Credentials in the URL: the password is masked, the user name is not.
+    EnvGuard::set("https_proxy", "http://alice:s3cr3t@proxy.example.com:3128");
+    std::string const summary = proxy_status_summary();
+    NSTEST_CHECK_EQ(summary, std::string("http://alice:***@proxy.example.com:3128 "
+                                         "(from https_proxy)"));
+    NSTEST_CHECK(summary.find("s3cr3t") == std::string::npos);
+
+    // The parsing that feeds it, exercised directly.
+    ProxyEndpoint endpoint;
+    std::string detail;
+    NSTEST_CHECK(parse_proxy_endpoint("http://alice:s3cr3t@proxy.example.com:3128",
+                                     "https_proxy", endpoint, detail));
+    NSTEST_CHECK_EQ(endpoint.user, std::string("alice"));
+    NSTEST_CHECK_EQ(endpoint.password, std::string("s3cr3t"));
+    NSTEST_CHECK_EQ(endpoint.host, std::string("proxy.example.com"));
+    NSTEST_CHECK_EQ(endpoint.source, std::string("https_proxy"));
 }
 
 // ---------------------------------------------------------------------------

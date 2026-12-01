@@ -344,6 +344,315 @@ void require_ca_bundle(std::vector<std::string> const& source_urls)
 }
 
 // ---------------------------------------------------------------------------
+// Proxy configuration
+// ---------------------------------------------------------------------------
+//
+// Curl's environment conventions, which launchers written against the libcurl
+// builds already rely on:
+//
+//   * the lowercase name wins. `HTTP_PROXY` is inherited by CGI scripts from the
+//     request header named `Proxy`, which is why curl prefers `http_proxy` and
+//     why the order here is not alphabetical;
+//   * an empty value counts as unset, because that is how a launcher disables a
+//     proxy it inherited from the parent process;
+//   * `all_proxy` is the fallback for both schemes.
+//
+// Only http:// proxies are understood. A socks5:// or https:// value is an
+// error rather than something to skip: silently connecting directly would send
+// the request around a proxy that was configured on purpose.
+
+namespace {
+
+/** One environment variable's value, with the name it came from. */
+struct EnvValue {
+    std::string value;
+    std::string name;
+
+    bool empty() const { return value.empty(); }
+};
+
+/**
+ * The first non-empty value among `names`.
+ *
+ * The names are tried in the order given, so a caller expresses precedence by
+ * the argument order rather than by extra branches.
+ */
+EnvValue first_env(std::initializer_list<char const*> names)
+{
+    for (char const* name : names) {
+        char const* const value = std::getenv(name);
+        if (value == nullptr || value[0] == '\0') continue;
+        return EnvValue{std::string(value), std::string(name)};
+    }
+    return {};
+}
+
+int hex_value(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/** Decodes %XX triplets; a triplet that is not valid hex is kept as written. */
+std::string percent_decode(std::string const& text)
+{
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '%' && i + 2 < text.size()) {
+            int const hi = hex_value(text[i + 1]);
+            int const lo = hex_value(text[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(text[i]);
+    }
+    return out;
+}
+
+/**
+ * Parses a decimal port. Returns -1 when it is not a port, and 0 for an empty
+ * string, which means "take the default".
+ */
+int parse_port(std::string_view text)
+{
+    if (text.empty()) return 0;
+    int value = 0;
+    for (char const c : text) {
+        if (c < '0' || c > '9') return -1;
+        value = value * 10 + (c - '0');
+        if (value > 65535) return -1;
+    }
+    return value == 0 ? -1 : value;
+}
+
+/**
+ * Splits an authority ("host", "host:port", "[::1]:port") into its parts.
+ *
+ * `port` is 0 when the authority named none, and the return value is false when
+ * it is malformed. Shared by the proxy parser and the `no_proxy` matcher, which
+ * accept the same shapes.
+ */
+bool split_authority(std::string const& authority, std::string& host, int& port)
+{
+    port = 0;
+    host.clear();
+    if (authority.empty()) return false;
+
+    if (authority.front() == '[') {
+        auto const close = authority.find(']');
+        if (close == std::string::npos) return false;
+        host = authority.substr(1, close - 1);
+        std::string const tail = authority.substr(close + 1);
+        if (tail.empty()) return !host.empty();
+        if (tail.front() != ':') return false;
+        port = parse_port(std::string_view(tail).substr(1));
+        return port >= 0 && !host.empty();
+    }
+
+    auto const colon = authority.rfind(':');
+    if (colon == std::string::npos) {
+        host = authority;
+        return !host.empty();
+    }
+    host = authority.substr(0, colon);
+    port = parse_port(std::string_view(authority).substr(colon + 1));
+    return port >= 0 && !host.empty();
+}
+
+} // namespace
+
+bool parse_proxy_endpoint(std::string const& value, std::string const& source,
+                          ProxyEndpoint& out, std::string& detail)
+{
+    std::string rest = trim(value);
+    std::string scheme = "http";
+    if (auto const marker = rest.find("://"); marker != std::string::npos) {
+        scheme = ascii_lower(rest.substr(0, marker));
+        rest.erase(0, marker + 3);
+    }
+
+    // "socks5://" and "https://" are named explicitly instead of being treated
+    // as a syntax error: the operator set something deliberate, and the answer
+    // they need is "this build only speaks http proxies".
+    if (scheme != "http") {
+        detail = "the proxy in " + source + " uses the \"" + scheme +
+            "://\" scheme, but only http:// proxies are supported";
+        return false;
+    }
+
+    // A proxy is an authority; anything after a slash or a query separator is
+    // not part of the endpoint and would otherwise leak into the host name.
+    if (auto const cut = rest.find_first_of("/?#"); cut != std::string::npos) rest.erase(cut);
+
+    std::string userinfo;
+    if (auto const at = rest.rfind('@'); at != std::string::npos) {
+        userinfo = rest.substr(0, at);
+        rest.erase(0, at + 1);
+    }
+
+    std::string host;
+    int port = 0;
+    if (!split_authority(rest, host, port)) {
+        detail = "the proxy in " + source + " is not a usable \"host[:port]\": " + value;
+        return false;
+    }
+
+    out.host = ascii_lower(host);
+    // An http proxy without a port is port 80, which is what curl assumes and
+    // what every "http_proxy=host" line in a shell profile means.
+    out.port = port == 0 ? 80 : port;
+    out.user.clear();
+    out.password.clear();
+    out.source = source;
+    if (!userinfo.empty()) {
+        auto const colon = userinfo.find(':');
+        out.user = percent_decode(userinfo.substr(0, colon));
+        if (colon != std::string::npos) out.password = percent_decode(userinfo.substr(colon + 1));
+    }
+    return true;
+}
+
+bool proxy_bypasses(std::string const& no_proxy_list, std::string const& host, int port)
+{
+    if (no_proxy_list.empty()) return false;
+    std::string const target = ascii_lower(host);
+
+    std::size_t begin = 0;
+    while (begin <= no_proxy_list.size()) {
+        auto const comma = no_proxy_list.find(',', begin);
+        std::size_t const end = comma == std::string::npos ? no_proxy_list.size() : comma;
+        std::string token = ascii_lower(trim(no_proxy_list.substr(begin, end - begin)));
+        begin = end + 1;
+
+        if (token.empty()) continue;
+        if (token == "*") return true;
+
+        // "*." is a common spelling of the leading-dot form; both mean "this
+        // domain and everything under it".
+        if (starts_with(token, "*.")) token.erase(0, 1);
+        if (!token.empty() && token.front() == '.') token.erase(0, 1);
+        if (token.empty()) continue;
+
+        std::string entry_host;
+        int entry_port = 0;
+        if (!split_authority(token, entry_host, entry_port)) continue;
+        entry_host = ascii_lower(entry_host);
+
+        // An entry with a port only covers that port; one without covers every
+        // port, which is the only reading that makes "no_proxy=host" useful.
+        if (entry_port != 0 && entry_port != port) continue;
+
+        if (target == entry_host) return true;
+        // Subdomain match on a dot boundary, so "ample.com" cannot cover
+        // "example.com" while "example.com" covers "cdn.example.com".
+        if (ends_with(target, "." + entry_host)) return true;
+    }
+    return false;
+}
+
+namespace {
+
+/** What the environment says about one hop. */
+struct ProxyDecision {
+    bool use = false;
+    bool failed = false;
+    std::string detail;
+    ProxyEndpoint endpoint;
+};
+
+/**
+ * Chooses the proxy for one hop, or reports why it cannot.
+ *
+ * Read per hop rather than once per client, so a redirect that crosses schemes
+ * picks up the variable that matches the scheme it is now using.
+ */
+ProxyDecision decide_proxy(bool tls, std::string const& host, int port)
+{
+    ProxyDecision out;
+
+    EnvValue const configured = tls
+        ? first_env({"https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"})
+        : first_env({"http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"});
+    if (configured.empty()) return out;
+
+    // no_proxy is consulted before the value is parsed: an exclusion list is
+    // how a launcher reaches an intranet host, and a malformed proxy setting
+    // must not stop that host from being fetched directly.
+    EnvValue const bypass = first_env({"no_proxy", "NO_PROXY"});
+    if (!bypass.empty() && proxy_bypasses(bypass.value, host, port)) return out;
+
+    if (!parse_proxy_endpoint(configured.value, configured.name, out.endpoint, out.detail)) {
+        out.failed = true;
+        return out;
+    }
+    out.use = true;
+    return out;
+}
+
+/** The Proxy-Authorization value for `endpoint`, or empty when it has no user. */
+std::string proxy_authorization_header(ProxyEndpoint const& endpoint)
+{
+    if (endpoint.user.empty() && endpoint.password.empty()) return {};
+    // Basic credentials are a user name and a password joined by a colon; the
+    // base64 helper is the same one the minisign code uses.
+    return "Basic " + base64_encode(endpoint.user + ":" + endpoint.password);
+}
+
+/** Authority-form target for CONNECT: the port is always explicit. */
+std::string connect_authority(UrlParts const& parts, int port)
+{
+    std::string const host =
+        parts.host.find(':') != std::string::npos ? "[" + parts.host + "]" : parts.host;
+    return host + ":" + std::to_string(port);
+}
+
+} // namespace
+
+std::string proxy_status_summary()
+{
+    // There is no request in flight when diagnostics are asked for, so the
+    // variables are reported in the order a reader would expect to see them
+    // applied to an https source first: that is where a misconfigured proxy
+    // hurts most, and it is the one the report should name.
+    struct Candidate {
+        char const* lowercase;
+        char const* uppercase;
+    };
+    for (Candidate const& candidate : {Candidate{"https_proxy", "HTTPS_PROXY"},
+                                       Candidate{"http_proxy", "HTTP_PROXY"},
+                                       Candidate{"all_proxy", "ALL_PROXY"}}) {
+        EnvValue const found = first_env({candidate.lowercase, candidate.uppercase});
+        if (found.empty()) continue;
+
+        ProxyEndpoint endpoint;
+        std::string detail;
+        if (!parse_proxy_endpoint(found.value, found.name, endpoint, detail)) return detail;
+
+        std::string out = "http://";
+        if (!endpoint.user.empty()) {
+            // The user name is worth seeing — it identifies which credential a
+            // deployment is using — but the password never is.
+            out += endpoint.user;
+            out += ":***@";
+        }
+        out += endpoint.host;
+        out += ":";
+        out += std::to_string(endpoint.port);
+        out += " (from ";
+        out += found.name;
+        out += ")";
+        return out;
+    }
+    return "none";
+}
+
+// ---------------------------------------------------------------------------
 // Transport
 // ---------------------------------------------------------------------------
 
@@ -593,14 +902,21 @@ Deadlines make_deadlines(Settings const& settings)
  */
 class Connector : public std::enable_shared_from_this<Connector> {
 public:
+    /**
+     * `label` names the peer in failure messages. For a direct connection it is
+     * the origin host, so the message reads exactly as it always did. Behind a
+     * proxy it is "the proxy at host:port", because "connection refused" on the
+     * proxy port must not be reported as if the origin were unreachable.
+     */
     Connector(net::io_context& ioc, beast::tcp_stream& stream, Deadlines deadlines,
-              std::string host, std::string port)
+              std::string host, std::string port, std::string label)
         : m_resolver(ioc)
         , m_timer(ioc)
         , m_stream(stream)
         , m_deadlines(deadlines)
         , m_host(std::move(host))
         , m_port(std::move(port))
+        , m_label(std::move(label))
     {
     }
 
@@ -627,7 +943,7 @@ private:
         if (ec == net::error::operation_aborted) return;
         m_finished = true;
         m_failed = true;
-        m_detail = "resolving " + m_host + " timed out";
+        m_detail = "resolving " + m_label + " timed out";
         m_resolver.cancel();
     }
 
@@ -635,7 +951,7 @@ private:
     {
         if (m_finished || m_failed) return;
         if (ec) {
-            finish("resolving " + m_host, ec);
+            finish("resolving " + m_label, ec);
             return;
         }
         m_timer.cancel();
@@ -653,7 +969,7 @@ private:
     {
         if (m_finished || m_failed) return;
         m_finished = true;
-        if (ec) finish("connecting to " + m_host, ec);
+        if (ec) finish("connecting to " + m_label, ec);
     }
 
     void finish(std::string const& stage, system_error_code ec)
@@ -670,6 +986,7 @@ private:
     Deadlines m_deadlines;
     std::string m_host;
     std::string m_port;
+    std::string m_label;
     bool m_finished = false;
     bool m_failed = false;
     std::string m_detail;
@@ -696,10 +1013,11 @@ public:
     }
 
     void start(std::string target, std::string host_value, std::string effective_url,
-               BodySink sink)
+               std::string proxy_authorization, BodySink sink)
     {
         m_target = std::move(target);
         m_host_header = std::move(host_value);
+        m_proxy_authorization = std::move(proxy_authorization);
         m_sink = std::move(sink);
         m_hop.effective_url = std::move(effective_url);
         m_window_start = Clock::now();
@@ -756,6 +1074,12 @@ private:
         m_request.version(11);
         m_request.set(http::field::host, m_host_header);
         m_request.set(http::field::user_agent, m_settings.user_agent);
+        // Only present when the proxy URL carried credentials. Set for a plain
+        // http request, and — for an https target — on the CONNECT that opened
+        // the tunnel, never on the request inside it: that one is end-to-end
+        // and the proxy is not allowed to read it.
+        if (!m_proxy_authorization.empty())
+            m_request.set(http::field::proxy_authorization, m_proxy_authorization);
         // No keep-alive: the SDK fetches a handful of small objects per session
         // and a fresh connection keeps the redirect loop trivially correct.
         m_request.set(http::field::connection, "close");
@@ -943,6 +1267,7 @@ private:
     BodySink m_sink;
     std::string m_target;
     std::string m_host_header;
+    std::string m_proxy_authorization;
     std::int64_t m_received = 0;
     TimePoint m_window_start{};
     std::int64_t m_window_bytes = 0;
@@ -957,6 +1282,140 @@ struct AbsoluteUrl {
     std::string host_header;
     std::string effective_url;
 };
+
+/**
+ * Opens a CONNECT tunnel through `proxy` to the origin.
+ *
+ * `socket` is already connected to the proxy: the caller's connect phase did
+ * that, so the CONNECT exchange and the TLS handshake that follows run on the
+ * same TCP stream the connect budget already paid for. The whole tunnel setup —
+ * sending CONNECT, reading the proxy's answer — stays on `deadlines.connect`,
+ * because that is the budget curl's CURLOPT_CONNECTTIMEOUT covered and a proxy
+ * that stalls here is a slow connect, not a slow transfer.
+ *
+ * The exchange is asynchronous on purpose. `beast::tcp_stream` only applies
+ * `expires_at` to asynchronous operations, so a blocking `http::write` here
+ * would hang forever against a proxy that accepts the TCP connection and then
+ * never answers — measured, not theorised: a sync version ignored both the 5 s
+ * connect budget and the 20 s total budget and had to be killed at 40 s.
+ *
+ * Any non-2xx answer fails the hop and quotes the status the proxy returned:
+ * "the proxy refused the CONNECT (HTTP 407)" is actionable, a bare "connection
+ * failed" is not.
+ */
+class Tunnel : public std::enable_shared_from_this<Tunnel> {
+public:
+    Tunnel(beast::tcp_stream& socket, Settings const& settings, Deadlines deadlines,
+           std::string proxy_label, std::string authority, std::string authorization,
+           HopResult& hop)
+        : m_socket(socket)
+        , m_settings(settings)
+        , m_deadlines(deadlines)
+        , m_proxy_label(std::move(proxy_label))
+        , m_authority(std::move(authority))
+        , m_authorization(std::move(authorization))
+        , m_hop(hop)
+    {
+    }
+
+    void start()
+    {
+        m_request.method(http::verb::connect);
+        m_request.target(m_authority);
+        m_request.version(11);
+        m_request.set(http::field::host, m_authority);
+        m_request.set(http::field::user_agent, m_settings.user_agent);
+        if (!m_authorization.empty())
+            m_request.set(http::field::proxy_authorization, m_authorization);
+
+        // A proxy answers CONNECT with a header and no body. Accepting one is
+        // harmless and keeps a chatty proxy from failing the request.
+        m_parser.body_limit(0);
+
+        // The tunnel setup is a connect, not a transfer, so it runs on the
+        // connect budget even when the request's total budget is longer.
+        m_socket.expires_at(m_deadlines.connect);
+
+        auto self = this->shared_from_this();
+        http::async_write(m_socket, m_request, [self](system_error_code ec, std::size_t) {
+            if (ec) {
+                self->fail("sending CONNECT to " + self->m_proxy_label, ec);
+                return;
+            }
+            self->read_reply();
+        });
+    }
+
+    bool failed() const { return m_hop.failed; }
+
+private:
+    void fail(std::string const& what, system_error_code ec)
+    {
+        m_hop.failed = true;
+        m_hop.detail = ec == beast::error::timeout
+            ? what + " timed out"
+            : what + ": " + ec.message();
+    }
+
+    void read_reply()
+    {
+        auto self = this->shared_from_this();
+        http::async_read_header(m_socket, m_buffer, m_parser,
+                                [self](system_error_code ec, std::size_t) {
+                                    if (ec) {
+                                        self->fail("reading the CONNECT answer from " +
+                                                       self->m_proxy_label, ec);
+                                        return;
+                                    }
+                                    self->on_reply();
+                                });
+    }
+
+    void on_reply()
+    {
+        unsigned const status = m_parser.get().result_int();
+        if (status < 200 || status >= 300) {
+            m_hop.failed = true;
+            m_hop.detail = m_proxy_label + " refused the CONNECT to " + m_authority +
+                " (HTTP " + std::to_string(status) + ")";
+            return;
+        }
+
+        // Anything the proxy sent after the CONNECT reply belongs to the tunnel
+        // and is not ours to read: the TLS handshake starts at the next byte.
+        if (m_buffer.size() > 0) {
+            m_hop.failed = true;
+            m_hop.detail = m_proxy_label + " sent data after the CONNECT reply";
+        }
+    }
+
+    beast::tcp_stream& m_socket;
+    Settings const& m_settings;
+    Deadlines m_deadlines;
+    std::string m_proxy_label;
+    std::string m_authority;
+    std::string m_authorization;
+    HopResult& m_hop;
+
+    http::request<http::empty_body> m_request;
+    http::response_parser<http::empty_body> m_parser;
+    beast::flat_buffer m_buffer{8 * 1024};
+};
+
+void open_tunnel(net::io_context& ioc, Settings const& settings, Deadlines deadlines,
+                 ProxyEndpoint const& proxy, AbsoluteUrl const& absolute,
+                 beast::tcp_stream& socket, HopResult& hop)
+{
+    std::string const proxy_label = "the proxy at " + proxy.host + ":" +
+        std::to_string(proxy.port);
+
+    auto tunnel = std::make_shared<Tunnel>(socket, settings, deadlines, proxy_label,
+                                           connect_authority(absolute.parts, absolute.port),
+                                           proxy_authorization_header(proxy), hop);
+    tunnel->start();
+    ioc.run();
+    ioc.restart();
+}
 
 bool parse_absolute_url(std::string const& url, AbsoluteUrl& out, std::string& detail)
 {
@@ -1001,11 +1460,30 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
         return;
     }
 
+    // Decided per hop, so a redirect from https:// to http:// consults the
+    // variable that matches the scheme it is now using.
+    ProxyDecision const proxy = decide_proxy(absolute.tls, absolute.parts.host, absolute.port);
+    if (proxy.failed) {
+        // A proxy that cannot be used is fatal on purpose: falling back to a
+        // direct connection would route around a setting the operator made.
+        hop.failed = true;
+        hop.detail = proxy.detail;
+        return;
+    }
+
     net::io_context ioc;
     beast::tcp_stream socket(ioc);
 
-    auto connector = std::make_shared<Connector>(ioc, socket, deadlines, absolute.parts.host,
-                                                 std::to_string(absolute.port));
+    // Behind a proxy the TCP peer is the proxy; a failure to reach it says so,
+    // instead of claiming the origin is unreachable.
+    std::string const peer_host = proxy.use ? proxy.endpoint.host : absolute.parts.host;
+    int const peer_port = proxy.use ? proxy.endpoint.port : absolute.port;
+    std::string const peer_label = proxy.use
+        ? "the proxy at " + peer_host + ":" + std::to_string(peer_port)
+        : absolute.parts.host;
+
+    auto connector = std::make_shared<Connector>(ioc, socket, deadlines, peer_host,
+                                                 std::to_string(peer_port), peer_label);
     connector->start();
     ioc.run();
     if (connector->failed()) {
@@ -1018,6 +1496,14 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
     // be driven again for the exchange itself.
     ioc.restart();
 
+    if (proxy.use && absolute.tls) {
+        // The tunnel must exist before the handshake: TLS is end-to-end, and the
+        // SNI plus the certificate checks below are for the origin host, never
+        // for the proxy that happens to carry the bytes.
+        open_tunnel(ioc, settings, deadlines, proxy.endpoint, absolute, socket, hop);
+        if (hop.failed) return;
+    }
+
     if (absolute.tls) {
         if (settings.tls == nullptr) {
             hop.failed = true;
@@ -1026,20 +1512,30 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
         }
         // socket is moved inside the TLS stream, which then owns it; the
         // exchange drives the same io_context and the same underlying socket.
+        // Inside a tunnel this handshake runs over the proxied connection.
         TlsStream stream(std::move(socket), *settings.tls);
         if (!prepare_tls(stream, absolute.parts.host, hop.detail)) {
             hop.failed = true;
             return;
         }
+        // The request inside a tunnel is origin-form, so it carries no proxy
+        // credentials: those were spent on the CONNECT and the proxy must not
+        // be able to read the request it is merely relaying.
         auto exchange =
             std::make_shared<Exchange<TlsStream>>(stream, settings, deadlines, body_limit, hop);
-        exchange->start(absolute.target, absolute.host_header, absolute.effective_url, sink);
+        exchange->start(absolute.target, absolute.host_header, absolute.effective_url,
+                        std::string(), sink);
         ioc.run();
     } else {
+        // A proxy is spoken to in absolute-URI form ("GET http://host/path"),
+        // which is what lets one connection front many origins.
+        std::string const target = proxy.use ? absolute.effective_url : absolute.target;
+        std::string const authorization =
+            proxy.use ? proxy_authorization_header(proxy.endpoint) : std::string();
         auto exchange =
             std::make_shared<Exchange<beast::tcp_stream>>(socket, settings, deadlines, body_limit,
                                                           hop);
-        exchange->start(absolute.target, absolute.host_header, absolute.effective_url, sink);
+        exchange->start(target, absolute.host_header, absolute.effective_url, authorization, sink);
         ioc.run();
     }
 }

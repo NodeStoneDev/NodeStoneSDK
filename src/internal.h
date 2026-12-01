@@ -198,6 +198,58 @@ bool ca_bundle_ok(std::vector<std::string> const& source_urls, bool bundle_found
  * and older callers all bind the number 42; it is simply never produced now.
  * `bundle` is the resolved path, empty when none was found.
  */
+/**
+ * An http proxy read from the environment, as `http://[user:pass@]host[:port]`.
+ *
+ * Only http:// proxies are supported. A socks5:// or https:// value is rejected
+ * by parse_proxy_endpoint() instead of being ignored, because falling back to a
+ * direct connection would send the request around a proxy an operator
+ * configured on purpose — which is worse than failing.
+ */
+struct ProxyEndpoint {
+    std::string host;     // lowercase, no brackets, no port
+    int port = 0;
+    std::string user;     // percent-decoded, empty when the URL had no userinfo
+    std::string password; // percent-decoded, empty when absent
+    std::string source;   // the environment variable the value came from
+};
+
+/**
+ * Parses one proxy value. The `http://` prefix is optional, a trailing path is
+ * ignored, and an empty host or out-of-range port is rejected.
+ *
+ * `detail` receives a message that names `source`, so a failure reads
+ * "the proxy in https_proxy uses the "socks5://" scheme" rather than a bare
+ * syntax error the user cannot act on.
+ */
+bool parse_proxy_endpoint(std::string const& value, std::string const& source,
+                          ProxyEndpoint& out, std::string& detail);
+
+/**
+ * Whether a `no_proxy` list excludes `host:port`.
+ *
+ * The list is comma-separated and case-insensitive, `*` bypasses everything, an
+ * entry may carry a port, and a leading dot is accepted (and not required) for
+ * subdomain matching: "example.com" covers "cdn.example.com" either way.
+ */
+bool proxy_bypasses(std::string const& no_proxy_list, std::string const& host, int port);
+
+/**
+ * The proxy the environment would use, for `diagnostics()`.
+ *
+ * "none" when nothing is configured, otherwise `http://host:port (from NAME)`.
+ * A password never appears: it is printed as `***`.
+ */
+std::string proxy_status_summary();
+
+/**
+ * Kept for source compatibility, and deliberately does nothing.
+ *
+ * It used to throw `ErrorCode::CaBundleMissing` when an https source had no
+ * bundle. The enum value stays because the C ABI, the Java and .NET bindings
+ * and older callers all bind the number 42; it is simply never produced now.
+ * `bundle` is the resolved path, empty when none was found.
+ */
 void require_ca_bundle(std::vector<std::string> const& source_urls,
                        std::string const& bundle);
 
