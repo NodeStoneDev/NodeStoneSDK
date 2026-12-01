@@ -217,12 +217,12 @@ SQLite 和 MinGW 运行时都被静态链接进它。这对 SBOM 是个陷阱：
 所以工作流显式声明它们：
 
 ```bash
---linked-static "libtorrent=$LIBTORRENT_VERSION" \
---linked-static "OpenSSL=$(pkg-config --modversion libcrypto)" \
---linked-static "SQLite=$SQLITE_VERSION" \
---linked-static "GCC libstdc++=$(g++ -dumpversion)" \
---linked-static "GCC libgcc=$(gcc -dumpversion)" \
---linked-static "mingw-w64 winpthreads=$(pacman -Q ... | awk '{print $2}')"
+--linked-static "libtorrent@$LIBTORRENT_VERSION" \
+--linked-static "OpenSSL@$(pkg-config --modversion libcrypto)" \
+--linked-static "SQLite@$SQLITE_VERSION" \
+--linked-static "GCC libstdc++@$(g++ -dumpversion)" \
+--linked-static "GCC libgcc@$(gcc -dumpversion)" \
+--linked-static "mingw-w64 winpthreads@$(pacman -Q ... | awk '{print $2}')"
 ```
 
 分隔符是 `@`（`NAME@VERSION`），因为组件名里带空格（`GCC libstdc++`）。
