@@ -214,6 +214,12 @@ jobs:
           DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-x64"
           mkdir -p "$DEST/include/nodestone" "$DEST/lib" "$DEST/bin"
           cp include/nodestone/*.h "$DEST/include/nodestone/"
+          # export.h includes nodestone/nodestone_version.h, which CMake
+          # generates from project(VERSION) rather than keeping in the source
+          # tree. Shipping the four checked-in headers alone produces a bundle
+          # that cannot compile ("nodestone/nodestone_version.h: No such file").
+          cp /c/build/nodestone-sdk/include/nodestone/nodestone_version.h \
+             "$DEST/include/nodestone/"
           cp /c/build/nodestone-sdk/libnodestone.dll.a "$DEST/lib/"
           cp /c/build/nodestone-sdk/nodestone.dll "$DEST/bin/"
 
@@ -290,6 +296,20 @@ jobs:
           # Kept for consumers that read it instead of native.json; the value is
           # the one CMake configured, never the tag and never a default.
           printf '%s\n' "$SDK_VERSION" > "$DEST/VERSION"
+
+          # The headers are the half of the bundle that nothing else exercises:
+          # the SDK build compiles against the source tree plus the generated
+          # include directory, so a bundle can lose a header and still pass every
+          # other step. Compile a translation unit that includes the umbrella
+          # header, exactly as a consumer would.
+          cat > "$RUNNER_TEMP/header_check.cpp" <<'CPP'
+          #include "nodestone/client.h"
+          #include "nodestone/types.h"
+          #include "nodestone/export.h"
+          int main() { return NODESTONE_SDK_VERSION_MAJOR; }
+          CPP
+          g++ -std=c++17 -fsyntax-only -I "$DEST/include" "$RUNNER_TEMP/header_check.cpp"
+          echo "bundle headers compile against $DEST/include"
 
       - name: Strip bundled binaries
         run: |
@@ -644,6 +664,10 @@ jobs:
           DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-x64"
           mkdir -p "$DEST/include/nodestone" "$DEST/lib"
           cp include/nodestone/*.h "$DEST/include/nodestone/"
+          # The generated version header is part of the public interface: export.h
+          # includes it, so a bundle without it does not compile.
+          cp "$SDK_BUILD/include/nodestone/nodestone_version.h" \
+             "$DEST/include/nodestone/"
           # SDK + libtorrent shared libraries with their SONAME symlinks.
           cp -a "$SDK_BUILD"/libnodestone.so* "$DEST/lib/"
           cp -a "$LT_BUILD"/libtorrent-rasterbar.so* "$DEST/lib/"
@@ -840,6 +864,18 @@ jobs:
           fi
 
           printf '%s\n' "$SDK_VERSION" > "$DEST/VERSION"
+
+          # Same check as the Windows job: the bundle's headers must compile on
+          # their own, including the CMake-generated version header that export.h
+          # pulls in.
+          cat > "$RUNNER_TEMP/header_check.cpp" <<'CPP'
+          #include "nodestone/client.h"
+          #include "nodestone/types.h"
+          #include "nodestone/export.h"
+          int main() { return NODESTONE_SDK_VERSION_MAJOR; }
+          CPP
+          g++ -std=c++17 -fsyntax-only -I "$DEST/include" "$RUNNER_TEMP/header_check.cpp"
+          echo "bundle headers compile against $DEST/include"
 
       - name: Strip bundled binaries
         run: |
