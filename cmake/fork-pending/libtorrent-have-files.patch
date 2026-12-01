@@ -1,5 +1,5 @@
 diff --git a/include/libtorrent/aux_/torrent.hpp b/include/libtorrent/aux_/torrent.hpp
-index ed2492877..f25b69950 100644
+index ed24928..f25b699 100644
 --- a/include/libtorrent/aux_/torrent.hpp
 +++ b/include/libtorrent/aux_/torrent.hpp
 @@ -779,6 +779,14 @@ namespace libtorrent::aux {
@@ -18,7 +18,7 @@ index ed2492877..f25b69950 100644
  		{ return m_num_uploads < m_max_uploads; }
  
 diff --git a/src/torrent.cpp b/src/torrent.cpp
-index 6ca58f21a..895d36050 100644
+index 6ca58f2..895d360 100644
 --- a/src/torrent.cpp
 +++ b/src/torrent.cpp
 @@ -10676,26 +10676,44 @@ namespace {
@@ -99,7 +99,7 @@ index 6ca58f21a..895d36050 100644
  	{
  		TORRENT_ASSERT(is_single_thread());
 diff --git a/test/test_nodestone.cpp b/test/test_nodestone.cpp
-index 7f70e8a30..67ad6ba20 100644
+index 228e176..2c5830e 100644
 --- a/test/test_nodestone.cpp
 +++ b/test/test_nodestone.cpp
 @@ -33,12 +33,17 @@ see LICENSE file.
@@ -130,7 +130,7 @@ index 7f70e8a30..67ad6ba20 100644
  	{
  		add_torrent_params p;
  #if TORRENT_ABI_VERSION < 4
-@@ -269,9 +275,37 @@ namespace {
+@@ -274,9 +280,37 @@ namespace {
  		p.flags &= ~torrent_flags::auto_managed;
  		p.flags |= torrent_flags::paused;
  		p.flags |= torrent_flags::no_verify_files;
@@ -168,9 +168,9 @@ index 7f70e8a30..67ad6ba20 100644
  	void ns_print_seeds(std::set<std::string> const& seeds)
  	{
  		for (auto const& u : seeds) std::printf("  seed: %s\n", u.c_str());
-@@ -768,6 +802,68 @@ TORRENT_TEST(ns_web_seeds_existing_url_seed_not_downgraded)
- 	TEST_EQUAL(int(got.size()), 1);
- }
+@@ -744,6 +778,68 @@ TORRENT_TEST(ns_source_filter_mirrors_only_without_mirrors)
+ // ns_paths / have_files: the per-file invariant the injection relies on
+ // ---------------------------------------------------------------------------
  
 +TORRENT_TEST(ns_web_seeds_cover_every_file)
 +{

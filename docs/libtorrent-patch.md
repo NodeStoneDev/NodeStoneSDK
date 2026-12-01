@@ -244,7 +244,7 @@ apply 到锁文件 pin 的提交后以
 > 跑会随机 SEGFAULT，这是 fork 自带的缺陷」。那个崩溃的根因已经找到并修掉
 > （Boost.Asio 线程后端 ODR 不一致，见 `docs/building.md`「关于端到端套件曾经
 > 的随机退出」），修复在 fork 的 `405eed1a8`。**现在整套跑是稳定的**：修复后
-> 精确复刻 fork CI 配置 30 次全过、ABI 2 + 三份补丁 20 次全过，`win_thread`
+> 精确复刻 fork CI 配置 30 次全过、ABI 2 + 两份补丁 20 次全过，`win_thread`
 > 符号从 207 归零。原来的对照实验（pristine `cfdf9e5b6` 在 fork 自己 CI 的配置
 > 下 3 次里崩 2 次）保留在 `cmake/fork-pending/README.md`，作为「崩溃不是这些
 > 补丁引入的」的证据。
@@ -397,7 +397,7 @@ target_optional_compile_definitions(torrent-rasterbar PUBLIC FEATURE NAME deprec
 ```
 
 而 fork 的测试辅助函数（`test/test_nodestone.cpp:260`，即在
-`cfdf9e5b6` 里的形态）签名是
+`cfdf9e5b6` 里的形态；`405eed1a8` 之后已带 ABI 分支）签名是
 `torrent_handle ns_add(session& ses, std::shared_ptr<torrent_info const> const& ti)`，
 在 `:263` 直接 `p.ti = ti;`。
 
@@ -421,8 +421,8 @@ test/test_nodestone.cpp:263:24: error: no match for 'operator=' (operand types a
 （`TORRENT_ABI_VERSION=100`）全绿」**。这不影响库本身的行为（缺陷在测试代码里，
 不在 `src/`），但它削弱过"fork 是唯一真相"这句话的证据强度：唯一一套针对
 NCP 行为的自动化断言，和真正出货的二进制不在同一个 ABI 下。fork 的
-`405eed1a8` 之后这个缺口已经补上，但**锁文件 pin 还没移到那个提交**，所以
-在移 pin 之前，构建链上仍要靠 `fork-pending` 里的那份补丁。
+`405eed1a8` 之后这个缺口已经补上，**且锁文件 pin 已于 2026-12-01 移到该提交**，
+所以构建链上不再需要 `fork-pending` 里的那份补丁。
 
 **修复（已进 fork）。** fork 的 `405eed1a8` 直接给
 `test/test_nodestone.cpp` 的 `p.ti = ti;` 加上了与上游一致的 ABI 分支：
@@ -438,11 +438,12 @@ NCP 行为的自动化断言，和真正出货的二进制不在同一个 ABI �
 实测 fork 这个提交在 `-Ddeprecated-functions=ON`（ABI 2）下完整重编
 `test_nodestone` 并跑 20 次：**20/20 通过**。
 
-> **`cmake/fork-pending/libtorrent-abi2-test.patch` 因此变成历史。** 它修的是
-> **锁文件 pin 的 `cfdf9e5b6`**，那个提交里还没有这段分支。一旦
-> `cmake/libtorrent-ns.lock` 移到含 `405eed1a8` 的提交，这份补丁就会
-> apply 失败（`fetch-libtorrent.sh` 会 die），届时应当把它删掉——按
-> `cmake/fork-pending/README.md` 的退出条件，fork 合入即删。
+> **`cmake/fork-pending/libtorrent-abi2-test.patch` 已于 2026-12-01 删除。** 它修的是
+> 旧 pin 的 `cfdf9e5b6`，那个提交里还没有这段分支。`cmake/libtorrent-ns.lock`
+> 移到 `405eed1a8` 之后，这份补丁 apply 失败（`fetch-libtorrent.sh` 会 die），
+> 所以按 `cmake/fork-pending/README.md` 的退出条件（fork 合入即删）移除了它。
+> 现存的补丁只剩 `libtorrent-cert-store.patch` 与 `libtorrent-have-files.patch`，
+> 后者在移 pin 时按新基线重新生成过。
 
 ### 3. fork 未修 `SSL_CTX_set_cert_store()`：系统证书库导入会顶掉默认信任锚
 
@@ -457,7 +458,7 @@ NCP 行为的自动化断言，和真正出货的二进制不在同一个 ABI �
 `SSL_CTX_set_cert_store()` 的语义是**替换**（并接管所有权），所以第 1 步装进
 上下文的那些锚点在第 3 步全部被丢掉。最终生效的信任集只有"ROOT 导入"这一份。
 
-fork `cfdf9e5b6` 的 `src/session_impl.cpp:584-615` 就是上游原样的这三步
+fork `405eed1a8` 的 `src/session_impl.cpp:584-615` 就是上游原样的这三步
 （`X509_STORE* store = X509_STORE_new();` 在 `:592`，
 `SSL_CTX_set_cert_store(ssl_ctx, store);` 在 `:615`），
 `grep -c SSL_CTX_get_cert_store` 在 fork 里是 0——**这个修 fork 至今没有。**
@@ -501,7 +502,7 @@ fork `cfdf9e5b6` 的 `src/session_impl.cpp:584-615` 就是上游原样的这三�
 * **它是被记录、被校验的输入，不是暗改。** 每个补丁的文件名与 sha256 都写进
   `<DEST>/.pin.json`，并出现在发布包的 `native.json` 的
   `fork_pending_patches` 字段里。任何人拿到发布包都能反推出"这个二进制是
-  `cfdf9e5b6` + 哪三份补丁"。
+  `405eed1a8` + 哪几份补丁"。
 * **每份都有独立的退出条件。** 锁文件 pin 的提交带上某个修复之后，删掉对应
   那一个文件即可；`--check` 失败就是"fork 已经动过这段"的信号。
 * 这和「消除三份真相」不冲突：被删掉的那份 `libtorrent-nodestone-webseed.patch`
