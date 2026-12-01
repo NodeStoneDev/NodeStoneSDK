@@ -496,7 +496,14 @@ if(WIN32)
     # iphlpapi/mswsock are libtorrent's own (ip_notifier, AcceptEx); they were
     # only needed implicitly before, when libtorrent was a DLL that imported
     # them itself.
-    target_link_libraries(nodestone PRIVATE ws2_32 crypt32 iphlpapi mswsock)
+    #
+    # bcrypt is the same story one layer down: OpenSSL's Windows RNG calls
+    # BCryptGenRandom, and a shared libcrypto satisfied that from its own import
+    # table. Statically linked, those references land in nodestone.dll and need a
+    # provider here. It is cheap to always ask for -- bcrypt.dll is part of
+    # Windows -- and leaving it out links against some builds of libcrypto.a and
+    # fails on others, which is worse than the unconditional flag.
+    target_link_libraries(nodestone PRIVATE ws2_32 crypt32 iphlpapi mswsock bcrypt)
 endif()
 target_link_libraries(nodestone PRIVATE Boost::headers)
 

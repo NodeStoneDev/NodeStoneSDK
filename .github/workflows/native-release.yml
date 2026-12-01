@@ -691,6 +691,11 @@ jobs:
           # Same switches as the Windows job: static archive, the feature set
           # CMakeLists.txt's NODESTONE_TRIM_LIBTORRENT declares, and section
           # granularity so the linker can drop what the SDK never reaches.
+          #
+          # -fPIC is not optional here: this archive is linked into
+          # libnodestone.so, and a non-PIC object with thread-local state fails at
+          # link time with "relocation R_X86_64_TPOFF32 ... can not be used when
+          # making a shared object". Windows has no equivalent flag.
           cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_SHARED_LIBS=OFF \
@@ -698,8 +703,8 @@ jobs:
             -Dlogging=OFF -Dmutable-torrents=OFF -Dshare-mode=OFF \
             -Dstreaming=OFF -Dsuper-seeding=OFF -Di2p=OFF -Dmmap-disk-io=OFF \
             -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF \
-            -DCMAKE_C_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections" \
-            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections"
+            -DCMAKE_C_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections -fPIC" \
+            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections -fPIC"
           cmake --build "$LT_BUILD"
 
       - name: Build pinned SQLite
@@ -708,7 +713,11 @@ jobs:
           # Same pinned amalgamation as the Windows job, built with the same
           # switches; see cmake/sqlite-ns.lock for why the distro package is not
           # used. Appends SQLITE_LIBRARY/SQLITE_INCLUDE_DIR to $GITHUB_ENV.
-          scripts/fetch-sqlite.sh "$RUNNER_TEMP/sqlite-ns"
+          # EXTRA_CFLAGS: the amalgamation is linked into libnodestone.so, so on
+          # ELF platforms it has to be position independent. The lock file cannot
+          # carry -fPIC because Windows has no such flag and the same lock is used
+          # by both jobs.
+          EXTRA_CFLAGS=-fPIC scripts/fetch-sqlite.sh "$RUNNER_TEMP/sqlite-ns"
 
       - name: Build SDK
         run: |

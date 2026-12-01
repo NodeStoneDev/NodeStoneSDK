@@ -24,6 +24,10 @@
 #
 # Environment:
 #   CC          compiler to use (default: gcc on PATH)
+#   EXTRA_CFLAGS  appended after the lock's NS_SQLITE_CFLAGS. This is where
+#               -fPIC goes on ELF platforms, where the archive is linked into a
+#               shared library; it cannot live in the lock because the same lock
+#               is shared with Windows, which has no such flag.
 #   GITHUB_ENV  if set, the KEY=VALUE lines are additionally appended to it
 #
 # Exit codes: 1 on checksum mismatch, missing archive member, or compile failure.
@@ -81,8 +85,11 @@ SRCDIR="$WORK/$NS_SQLITE_DIRNAME"
 [[ -f "$SRCDIR/sqlite3.h" ]] || die "sqlite3.h not found in $NS_SQLITE_DIRNAME"
 
 note "compiling sqlite3.c with: $NS_SQLITE_CFLAGS"
+EXTRA_CFLAGS="${EXTRA_CFLAGS:-}"
+CFLAGS_ALL="$NS_SQLITE_CFLAGS $EXTRA_CFLAGS"
+note "extra cflags: ${EXTRA_CFLAGS:-<none>}"
 # shellcheck disable=SC2086  # the switch list is deliberately word-split
-( cd "$SRCDIR" && "$CC" -c sqlite3.c -o sqlite3-ns.o $NS_SQLITE_CFLAGS ) \
+( cd "$SRCDIR" && "$CC" -c sqlite3.c -o sqlite3-ns.o $CFLAGS_ALL ) \
     || die "sqlite3.c failed to compile"
 
 # A single-member archive: the amalgamation is one translation unit, so there is
@@ -100,7 +107,7 @@ cat > "$DEST/.pin.json" <<JSON
   "sqlite_archive_sha256": "$NS_SQLITE_SHA256",
   "sqlite_archive_bytes": $BYTES,
   "sqlite_dirname": "$NS_SQLITE_DIRNAME",
-  "sqlite_cflags": "$NS_SQLITE_CFLAGS"
+  "sqlite_cflags": "$CFLAGS_ALL"
 }
 JSON
 
