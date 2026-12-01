@@ -230,8 +230,14 @@ store 的处理方式相反，这正是「已知限制 / 3」要讲的问题。
 由 `scripts/fetch-libtorrent.sh` 在取完 pin 的提交后按序 apply），并且一起
 apply 到锁文件 pin 的提交后以
 `-Ddeprecated-functions=ON`（即 SDK 实际使用的 `TORRENT_ABI_VERSION=2`）重编
-`test_nodestone` 验证过：**21 passed / 0 failed，连续三次**。所以下面每一条的
+`test_nodestone` 验证过：23 个用例**逐个单跑全部通过**。所以下面每一条的
 "现状"描述的是**fork NS 分支**，不是这个仓库手里的东西。
+
+> **注意验收方式。** `test_nodestone` 整套一起跑会随机 SEGFAULT，这是 fork
+> 自带的缺陷，与这里的补丁无关——一个补丁都不打的 pristine `cfdf9e5b6` 在
+> fork 自己 CI 的配置下同样 3 次里崩 2 次。细节与对照实验见
+> `cmake/fork-pending/README.md` 的「验证状态」。所以"整套跑通过"不能当作
+> 验收依据，要按用例名逐个跑，或重跑到通过并记下次数。
 
 ### 1. `have_files` 的语义会静默降级一个「拥有全部文件」的 Web 种子
 
@@ -311,16 +317,42 @@ Web 种子，其 URL 与注入器要算出来的那个**逐字节相同**（例�
 
 **修复**：`cmake/fork-pending/libtorrent-have-files.patch`（已写好并验证）。
 
-取的是最小改动：在 `attach()` 里记录 `m_web_seeds.size()`，据此算出
-`created_here`，于是只有**本次新建**的条目才 `resize(..., false)` 与
-`set_bit()`；复用既有条目时只写 `ns_paths[file] = rel_path`，不动它的
-`have_files`。判据不能用"`have_files` 是否为空"，因为空恰好是"全部"的意思
-——这正是缺陷的根源，所以必须用容器尺寸的变化来判断归属。
+缺陷有两个方向，补丁必须同时覆盖，否则修一个造一个：
 
-回归测试是 `ns_web_seeds_existing_url_seed_not_downgraded`：先
-`p.url_seeds.push_back("https://origin.example/")`，再断言注入后该种子仍然
-覆盖全部文件。注意只断言"种子数量为 1"**不够**——降级后数量仍然是 1，那样
-写的测试即使缺陷存在也会通过。
+1. **降级既有种子**：`add_web_seed()` 按完整 URL 去重，种子顶层 `url-list` 已经
+   放进去的条目会被复用；此时把它的空 `have_files` 改成"只有当前文件"，就是
+   把"全部"降级成"一个"。
+2. **漏标自己新建的种子**：新建的种子在**第一个**文件时创建，之后每个文件都
+   走 `add_web_seed()` 的去重分支。如果用"本次调用是否新建"作判据，从第二个
+   文件起判据恒为假，位永远点不亮 —— 结果 `have_files` 只剩文件 #1，而
+   `web_peer_connection::on_connected()` 会把所有未标记文件对应的 piece 全部
+   `clear_bit()`，于是**除了第一个文件，其余全部回退到 BT 对等体**。这正是
+   `native-v0.2.0` 首发包里发生的事：客户端报
+   `no progress and no connected peers for 180s`，而镜像本身完好。
+
+所以补丁用一个 `std::set<std::string> ns_owned_seeds` 记录**本函数**创建过的
+seed URL（不是"本次调用"创建的），`ns_owned_seeds.count(base) != 0` 才
+`resize(..., false)` 与 `set_bit()`；`ns_paths[file] = rel_path` 两种情况都写。
+判据不能用"`have_files` 是否为空"（空恰好是"全部"），也不能用容器尺寸的
+**前后差**（那只回答"本次调用新建了吗"）。
+
+回归测试三个，缺一不可：
+
+* `ns_web_seeds_cover_every_file` —— 两文件 torrent，断言掩码覆盖每一个真实
+  文件。旧代码在这里给出 `1000…`，修好后是全 1。期望值必须按
+  `fs.file_range()` + `fs.pad_file_at(i)` 算，**不能硬编码**：pad 文件会插在
+  真实文件之间，本例实测掩码是 `1010` 而不是 `11`。
+* `ns_web_seeds_preexisting_keeps_all_files` —— 预置 `p.url_seeds` 同 URL，
+  断言掩码保持空串（= 全部文件）。
+* `ns_web_seeds_existing_url_seed_not_downgraded` —— 只断言"种子数量为 1"的
+  版本，保留作为冒烟；它**抓不到**上面的缺陷（降级后数量仍是 1），所以不能
+  作为唯一回归。
+
+为了让测试能看见掩码，补丁还给 `aux::torrent` 加了
+`ns_web_seed_masks()`（`aux_` 不在 ABI 内）。`url_seeds()` 只暴露 URL，看不出
+一个种子是"全部"还是"一个"，这是当初这个缺陷能溜过去的原因。读它必须
+`post()` 到 session 线程——`aux::torrent` 非线程安全，在测试线程直接读会让
+**其它**用例随机崩。
 
 留作上游化讨论的**更彻底方向**（本次不做）：给 `web_seed_t` 一个显式的
 `have_all_files` 语义位，或让 `have_files` 用 `std::optional` 表示
