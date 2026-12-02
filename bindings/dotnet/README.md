@@ -112,6 +112,8 @@ NodestoneOptions options = new NodestoneOptions
     ManifestTtlSeconds = 300,
     EnableLsd = false,                 // false -> explicitly disabled (-1 to native)
     ExtraTrackers = new[] { "udp://tracker.example:6969" },
+    MaxWebSeedConnections = 64,        // null or 0 -> SDK default (32)
+    SourceFilter = SourceFilterMode.MirrorsOnly,
 };
 
 using NodestoneClient client = NodestoneClient.Create(
@@ -147,6 +149,7 @@ foreach (var kv in batch.Failures)
 | --- | --- |
 | `Provider` | Trust root: namespace id, manifest source URLs, minisign public keys. `Provider.Minecraft()` is the built-in preset. |
 | `NodestoneOptions` | Optional tuning. Every numeric property is nullable: leave it `null` (or 0) for the SDK default; set a `bool?` to `false` to explicitly disable a feature (`-1` on the wire). |
+| `SourceFilterMode` | Which HTTP sources may act as web seeds: `All` (default), `MirrorsOnly`, `OriginOnly`. |
 | `NodestoneClient` | `IDisposable` session. `Create`, `RefreshManifest`, `LocalRevision`, `GetTorrentForUrl`, `GetTorrent`, `GetFile`, `GetFiles`, `DownloadFiles`, `FetchFiles`, `Prune`, `CacheSize`, `Diagnostics`, `Shutdown`, `SetLogCallback`, `SeedTorrent`, `SeedStatus`, `PauseSeed`, `ResumeSeed`, `ServiceSeed`, `StopSeed`. |
 | `SeedStatus` | Seeding snapshot: `TorrentHash`, `Name`, `State`, `Progress`, `TotalSize`, `TotalDone`, `TotalUpload`, `TotalDownload`, `UploadRate`, `DownloadRate`, `NumPeers`, `NumSeeds`, `NumComplete`, `Fraction`, `IsSeeding`. |
 | `TorrentMeta` / `TorrentFile` | Parsed `.torrent` metadata and its file list. |
@@ -162,6 +165,19 @@ foreach (var kv in batch.Failures)
 > namespace at the call site (`Nodestone.SdkVersion` would not compile from the
 > global namespace). `NodestoneSdk.SdkVersion` reads naturally and always
 > resolves.
+
+`MaxWebSeedConnections` is the single biggest lever on download throughput:
+Nodestone torrents are pure-HTTP and expose many URL seeds per version, so
+libtorrent's stock default of 3 leaves most of a fast source idle.
+`SourceFilter` decides which of those seeds may be contacted — `All` (the default)
+lets the origin and every mirror compete, `MirrorsOnly` never touches the origin,
+`OriginOnly` ignores mirrors.
+
+Because `NodestoneOptions` is marshalled field by field into the native struct,
+a field with no counterpart on one side is a real defect, not a no-op. The smoke
+test guards it: it creates the client with `MaxWebSeedConnections = 7` and
+`SourceFilter = OriginOnly`, then asserts that `client.Diagnostics()` reports
+both — a dropped or misaligned field fails the test.
 
 ### Seeding
 

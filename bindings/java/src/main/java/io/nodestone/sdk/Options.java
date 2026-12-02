@@ -21,6 +21,11 @@ import java.util.Objects;
  * a plain Java {@code boolean} would silently turn "default" into "off" for
  * DHT and fail-fast, so they are modelled as {@link TriState}.
  *
+ * <p>Fields here must stay in step with {@code NodestoneOptions} in
+ * {@code include/nodestone/c_api.h}: the JNI layer names every field
+ * explicitly, so a struct field with no counterpart here is simply
+ * unreachable from Java rather than silently wrong.
+ *
  * <p>Otherwise the defaults are the right answer for a launcher; these exist so
  * that tests can shrink timeouts and so a self-hosted deployment can be tuned
  * without forking the SDK.
@@ -67,6 +72,8 @@ public final class Options {
     private final List<String> extraTrackers;
     private final TriState enableDht;
     private final TriState enableLsd;
+    private final int maxWebSeedConnections;
+    private final SourceFilter sourceFilter;
     private final TriState failFast;
     private final String userAgent;
     private final String clientId;
@@ -84,6 +91,8 @@ public final class Options {
         this.extraTrackers = Collections.unmodifiableList(new ArrayList<>(builder.extraTrackers));
         this.enableDht = builder.enableDht;
         this.enableLsd = builder.enableLsd;
+        this.maxWebSeedConnections = builder.maxWebSeedConnections;
+        this.sourceFilter = builder.sourceFilter;
         this.failFast = builder.failFast;
         this.userAgent = builder.userAgent;
         this.clientId = builder.clientId;
@@ -113,6 +122,8 @@ public final class Options {
         builder.extraTrackers.addAll(extraTrackers);
         builder.enableDht = enableDht;
         builder.enableLsd = enableLsd;
+        builder.maxWebSeedConnections = maxWebSeedConnections;
+        builder.sourceFilter = sourceFilter;
         builder.failFast = failFast;
         builder.userAgent = userAgent;
         builder.clientId = clientId;
@@ -183,6 +194,23 @@ public final class Options {
     }
 
     /**
+     * How many HTTP web-seed connections one torrent may open at a time;
+     * 0 = default (32).
+     *
+     * <p>Nodestone torrents are pure-HTTP and expose many URL seeds, so this is
+     * the main lever on download throughput: raising it trades bandwidth and
+     * socket count for parallelism.
+     */
+    public int maxWebSeedConnections() {
+        return maxWebSeedConnections;
+    }
+
+    /** Which HTTP sources torrents may use as web seeds. */
+    public SourceFilter sourceFilter() {
+        return sourceFilter;
+    }
+
+    /**
      * When {@link TriState#ENABLED}, a single failed file fails the whole batch.
      * When {@link TriState#DISABLED}, failures are collected in
      * {@link BatchResult#failures()} instead.
@@ -205,7 +233,9 @@ public final class Options {
     public String toString() {
         return "Options[ttl=" + manifestTtlSeconds
                 + ", timeouts=" + connectTimeoutSeconds + "/" + requestTimeoutSeconds
-                + ", dht=" + enableDht + ", lsd=" + enableLsd + ", failFast=" + failFast
+                + ", dht=" + enableDht + ", lsd=" + enableLsd
+                + ", webSeeds=" + maxWebSeedConnections + ", sources=" + sourceFilter
+                + ", failFast=" + failFast
                 + ", trackers=" + extraTrackers.size() + "]";
     }
 
@@ -224,6 +254,8 @@ public final class Options {
         private final List<String> extraTrackers = new ArrayList<>();
         private TriState enableDht = TriState.DEFAULT;
         private TriState enableLsd = TriState.DEFAULT;
+        private int maxWebSeedConnections;
+        private SourceFilter sourceFilter = SourceFilter.ALL;
         private TriState failFast = TriState.DEFAULT;
         private String userAgent;
         private String clientId;
@@ -289,6 +321,17 @@ public final class Options {
 
         public Builder enableLsd(TriState state) {
             this.enableLsd = Objects.requireNonNull(state, "enableLsd");
+            return this;
+        }
+
+        /** 0 keeps the SDK default (32). */
+        public Builder maxWebSeedConnections(int count) {
+            this.maxWebSeedConnections = requireNonNegative(count, "maxWebSeedConnections");
+            return this;
+        }
+
+        public Builder sourceFilter(SourceFilter filter) {
+            this.sourceFilter = Objects.requireNonNull(filter, "sourceFilter");
             return this;
         }
 

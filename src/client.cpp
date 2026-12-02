@@ -53,6 +53,24 @@ std::string url_file_name(std::string const& url)
     return path.empty() ? std::string("download.bin") : path;
 }
 
+/**
+ * The `source_filter` knob in words, for diagnostics().
+ *
+ * `0` is a meaningful setting here (origin and mirrors), not "unset", so the
+ * switch has to name it rather than print a bare number the reader has to look
+ * up in the header.
+ */
+char const* source_filter_name(ClientOptions::SourceFilter filter)
+{
+    switch (filter)
+    {
+    case ClientOptions::SourceFilter::Both: return "origin and mirrors";
+    case ClientOptions::SourceFilter::MirrorOnly: return "mirrors only";
+    case ClientOptions::SourceFilter::OriginOnly: return "origin only";
+    }
+    return "unknown";
+}
+
 } // anonymous namespace
 
 // ---------------------------------------------------------------------------
@@ -1307,6 +1325,14 @@ std::string Client::diagnostics() const
         out += "none (using the system trust store)";
     out += "\n  proxy:         ";
     out += proxy_status_summary();
+    // Both of these change where bytes come from, so a bug report that omits
+    // them cannot be reasoned about: "the download is slow" and "the download
+    // never started" have different causes depending on the filter.
+    out += "\n  web seeds:     ";
+    out += std::to_string(d.options.max_web_seed_connections);
+    out += " connection(s) per torrent";
+    out += "\n  source filter: ";
+    out += source_filter_name(d.options.source_filter);
     out += "\n  cache dir:     ";
     out += d.store_root;
     out += "\n  download dir:  ";

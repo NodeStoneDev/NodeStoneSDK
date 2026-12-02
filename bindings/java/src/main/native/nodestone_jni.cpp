@@ -1062,7 +1062,8 @@ extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeC
     jint connect_timeout_seconds, jint request_timeout_seconds, jlong max_manifest_bytes,
     jlong max_torrent_bytes, jint max_sources_to_try, jstring session_state_path,
     jint listen_port_start, jint listen_port_end, jobjectArray extra_trackers, jint enable_dht,
-    jint enable_lsd, jint fail_fast, jstring user_agent, jstring client_id)
+    jint enable_lsd, jint max_web_seed_connections, jint source_filter, jint fail_fast,
+    jstring user_agent, jstring client_id)
 {
     if (!ensure_cache(env)) return 0;
 
@@ -1105,6 +1106,8 @@ extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeC
     options.extra_tracker_count = tracker_list.size();
     options.enable_dht = enable_dht;
     options.enable_lsd = enable_lsd;
+    options.max_web_seed_connections = max_web_seed_connections;
+    options.source_filter = source_filter;
     options.fail_fast = fail_fast;
 
     std::string state_path;

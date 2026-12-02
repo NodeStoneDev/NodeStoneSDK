@@ -237,6 +237,37 @@ OK
 > Both smoke tests call `toRealPath()` / `GetFullPath()` on their argument for
 > this reason.
 
+## Tuning: `Options`
+
+`NodestoneClient.create(provider, cacheDir, downloadDir, options)` takes an
+`Options` built from a fluent builder. Every field mirrors a knob in the C ABI's
+`NodestoneOptions`, and each one is handed to the native struct by name — so a
+field the binding never marshals is unreachable from Java rather than silently
+wrong. The two that matter for throughput:
+
+```java
+Options options = Options.builder()
+        .maxWebSeedConnections(64)          // 0 = SDK default (32)
+        .sourceFilter(SourceFilter.MIRRORS_ONLY)
+        .build();
+```
+
+* `maxWebSeedConnections(int)` — how many concurrent HTTP web-seed connections
+  one torrent may open. Nodestone torrents are pure-HTTP and expose many URL
+  seeds, so this is the single biggest lever on download throughput: libtorrent's
+  stock default of 3 leaves most of a fast HTTP source idle.
+* `sourceFilter(SourceFilter)` — which HTTP sources may act as web seeds.
+  `ALL` (the default, `0` on the wire) lets the origin and every mirror compete;
+  `MIRRORS_ONLY` never contacts the origin host; `ORIGIN_ONLY` ignores mirrors.
+
+Unlike the tri-state booleans (`enableDht`, `enableLsd`, `failFast`, which
+distinguish "default" from "explicitly off"), `SourceFilter` has no separate
+default value: `0` *is* the default and it is itself a meaningful setting.
+
+`client.diagnostics()` prints both knobs — `web seeds: N connection(s) per
+torrent` and `source filter: ...` — which is what the smoke test asserts against
+to prove the marshalling round-trips.
+
 ## Design notes
 
 * **Threading.** `downloadFiles`/`fetchFiles` may invoke the

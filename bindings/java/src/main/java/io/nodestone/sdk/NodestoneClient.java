@@ -99,6 +99,8 @@ public final class NodestoneClient implements AutoCloseable {
                 trackers,
                 effective.enableDht().wireValue(),
                 effective.enableLsd().wireValue(),
+                effective.maxWebSeedConnections(),
+                effective.sourceFilter().wireValue(),
                 effective.failFast().wireValue(),
                 effective.userAgent(),
                 effective.clientId());
@@ -584,7 +586,9 @@ public final class NodestoneClient implements AutoCloseable {
                                             long maxTorrentBytes, int maxSourcesToTry,
                                             String sessionStatePath, int listenPortStart,
                                             int listenPortEnd, String[] extraTrackers,
-                                            int enableDht, int enableLsd, int failFast,
+                                            int enableDht, int enableLsd,
+                                            int maxWebSeedConnections, int sourceFilter,
+                                            int failFast,
                                             String userAgent, String clientId);
 
     private static native void nativeDestroy(long handle);

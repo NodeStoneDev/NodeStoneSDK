@@ -78,7 +78,18 @@ namespace Nodestone.Sdk.Smoke
                 Console.WriteLine("Provider namespace:         " + provider.NamespaceId);
                 Console.WriteLine("Provider sources:           " + string.Join(", ", provider.Urls));
 
-                using (NodestoneClient client = NodestoneClient.Create(provider, cacheDir, downloadDir))
+                // Non-default options on purpose: each field is marshalled to
+                // the native struct individually, and a field that lands in the
+                // wrong slot — or is dropped — leaves every other assertion in
+                // this file green. Diagnostics() prints the two knobs that
+                // decide where bytes come from, so read them back.
+                var options = new NodestoneOptions
+                {
+                    MaxWebSeedConnections = 7,
+                    SourceFilter = SourceFilterMode.OriginOnly,
+                };
+
+                using (NodestoneClient client = NodestoneClient.Create(provider, cacheDir, downloadDir, options))
                 {
                     Console.WriteLine("Local revision (cold):      " + client.LocalRevision);
                     Console.WriteLine("Cache size (bytes):         " + client.CacheSize);
@@ -92,6 +103,10 @@ namespace Nodestone.Sdk.Smoke
 
                     string diagnostics = client.Diagnostics();
                     Console.WriteLine("Diagnostics length:         " + diagnostics.Length + " chars");
+
+                    RequireContains(diagnostics, "7 connection(s) per torrent", "MaxWebSeedConnections");
+                    RequireContains(diagnostics, "origin only", "SourceFilter");
+                    Console.WriteLine("Options round-trip:         ok");
 
                     client.Shutdown();
                     client.Dispose();
@@ -107,6 +122,15 @@ namespace Nodestone.Sdk.Smoke
             finally
             {
                 TryDelete(root);
+            }
+        }
+
+        private static void RequireContains(string haystack, string needle, string what)
+        {
+            if (haystack.IndexOf(needle, StringComparison.Ordinal) < 0)
+            {
+                throw new InvalidOperationException(
+                    what + ": Diagnostics() lacks \"" + needle + "\"" + Environment.NewLine + haystack);
             }
         }
 
