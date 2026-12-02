@@ -254,6 +254,16 @@ endif()
 message(STATUS "libtorrent headers : ${NODESTONE_LIBTORRENT_INCLUDE_DIR}")
 message(STATUS "libtorrent library : ${NODESTONE_LIBTORRENT_LIBRARY}")
 
+# Where libtorrent's runtime DLL lives. The bindings' smoke tests launch a JVM or
+# the .NET host with this directory on PATH, because neither loader searches the
+# MinGW directories the SDK links against. The import library and the DLL are
+# normally siblings; when they are not, the build tree's own output directory is
+# the fallback.
+get_filename_component(NODESTONE_LIBTORRENT_RUNTIME_DIR
+    "${NODESTONE_LIBTORRENT_LIBRARY}" DIRECTORY)
+set(NODESTONE_LIBTORRENT_RUNTIME_DIR "${NODESTONE_LIBTORRENT_RUNTIME_DIR}" CACHE PATH
+    "Directory containing libtorrent's runtime library, put on PATH by the binding smoke tests")
+
 # Boost is required, not incidental: libtorrent's public headers use Boost.Asio
 # types, and the SDK's own HTTP client is built on Boost.Beast. Only the headers
 # are needed (Beast is header-only), and they are normally already on the

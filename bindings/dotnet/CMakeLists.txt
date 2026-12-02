@@ -70,21 +70,93 @@ add_custom_target(nodestone_dotnet
     VERBATIM
     USES_TERMINAL)
 
-# Build the smoke test too when it exists: it is the cheapest end-to-end check
-# that the binding still compiles against the current public surface.
-set(NODESTONE_DOTNET_SMOKE_PROJECT
-    "${CMAKE_CURRENT_SOURCE_DIR}/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj")
-if(EXISTS "${NODESTONE_DOTNET_SMOKE_PROJECT}")
-    add_custom_target(nodestone_dotnet_smoke
-        COMMAND "${DOTNET_EXECUTABLE}" build "${NODESTONE_DOTNET_SMOKE_PROJECT}"
+# Build the smoke tests too when they exist: they are the cheapest end-to-end
+# check that the binding still compiles against the current public surface.
+#
+#   Nodestone.Sdk.Smoke          no network, no fixtures: proves the assembly
+#                                loads, a client is created, disposed twice.
+#   Nodestone.Sdk.SeedingSmoke   drives the whole seeding surface against the
+#                                checked-in fixture in bindings/test-fixtures.
+#
+# Canonical fixture path: the natural spelling carries a ".." segment, and a
+# path libtorrent cannot resolve makes seeding silently fail to re-check the
+# payload (see bindings/test-fixtures/seeding/README.md).
+file(REAL_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../test-fixtures/seeding"
+    _nodestone_seeding_fixture)
+
+# Whether the SDK provides a loadable native library at all. A generator
+# expression naming a target that does not exist breaks the configure, so this
+# is decided once, here, rather than inside the loop.
+set(_nodestone_native_dll_dir "")
+if(TARGET nodestone)
+    get_target_property(_nodestone_sdk_type nodestone TYPE)
+    if(_nodestone_sdk_type STREQUAL "SHARED_LIBRARY")
+        set(_nodestone_native_dll_dir "$<TARGET_FILE_DIR:nodestone>")
+    endif()
+endif()
+
+foreach(_nodestone_dotnet_smoke
+        "Nodestone.Sdk.Smoke;nodestone_dotnet_smoke;nodestone.dotnet.smoke"
+        "Nodestone.Sdk.SeedingSmoke;nodestone_dotnet_seeding_smoke;nodestone.dotnet.seeding")
+    list(GET _nodestone_dotnet_smoke 0 _smoke_dir)
+    list(GET _nodestone_dotnet_smoke 1 _smoke_target)
+    list(GET _nodestone_dotnet_smoke 2 _smoke_test_name)
+
+    set(_smoke_project
+        "${CMAKE_CURRENT_SOURCE_DIR}/${_smoke_dir}/${_smoke_dir}.csproj")
+    if(NOT EXISTS "${_smoke_project}")
+        continue()
+    endif()
+
+    # Pass the native directory through so the csproj can copy nodestone.dll next
+    # to the assembly — which is where the loader looks first. Undefined, the
+    # csproj copies nothing and the assembly resolves it the ordinary way.
+    set(_nodestone_native_prop "")
+    if(_nodestone_native_dll_dir)
+        set(_nodestone_native_prop
+            "-p:NODESTONE_NATIVE_DIR=$<TARGET_FILE_DIR:nodestone>")
+    endif()
+
+    add_custom_target("${_smoke_target}"
+        COMMAND "${DOTNET_EXECUTABLE}" build "${_smoke_project}"
                 --configuration "${NODESTONE_DOTNET_CONFIGURATION}"
                 "-p:NodestoneSdkVersion=${PROJECT_VERSION}"
+                ${_nodestone_native_prop}
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        COMMENT "Building the Nodestone .NET binding smoke test"
+        COMMENT "Building ${_smoke_dir}"
         VERBATIM
         USES_TERMINAL)
-    add_dependencies(nodestone_dotnet_smoke nodestone_dotnet)
-endif()
+    add_dependencies("${_smoke_target}" nodestone_dotnet)
+
+    if(NOT _nodestone_native_dll_dir)
+        continue()
+    endif()
+
+    # Locate the built assembly without hardcoding a target framework: read the
+    # one the csproj declares, so bumping it is a one-line change.
+    file(READ "${_smoke_project}" _smoke_csproj)
+    string(REGEX MATCH "<TargetFramework>([^<]+)</TargetFramework>"
+        _smoke_tfm_match "${_smoke_csproj}")
+    set(_smoke_tfm "${CMAKE_MATCH_1}")
+    if(NOT _smoke_tfm)
+        message(WARNING "Nodestone .NET binding: ${_smoke_dir} declares no "
+                        "TargetFramework; its CTest entry is not registered.")
+        continue()
+    endif()
+
+    # nodestone.dll must be findable at run time, and so must *its* dependencies:
+    # libtorrent is a separate DLL that neither the .NET host nor the Windows
+    # loader finds on its own. Both directories go on PATH.
+    add_test(NAME "${_smoke_test_name}"
+        COMMAND "${CMAKE_COMMAND}" -E env
+                "PATH=${_nodestone_native_dll_dir};${NODESTONE_LIBTORRENT_RUNTIME_DIR};$ENV{PATH}"
+                "${DOTNET_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/${_smoke_dir}/bin/${NODESTONE_DOTNET_CONFIGURATION}/${_smoke_tfm}/${_smoke_dir}.dll"
+                "${_nodestone_seeding_fixture}")
+    set_tests_properties("${_smoke_test_name}" PROPERTIES
+        TIMEOUT 300
+        LABELS "binding;dotnet")
+endforeach()
 
 # Both targets are custom targets, so they never participate in `all` and a
 # missing .NET SDK can never break the C++ build. State that explicitly in case a

@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Nodestone Client SDK — .NET binding: seeding smoke test.
+    Copyright (c) Nodestone contributors
+    SPDX-License-Identifier: Apache-2.0
+
+    A net8.0 exe that seeds a checked-in fixture torrent from a payload already
+    on disk, waits for libtorrent to re-hash it into the "seeding" state, then
+    exercises pause/resume/stop and the error paths. No network is involved:
+    reaching "seeding" only requires the bytes to match the torrent's own
+    Merkle roots.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Nodestone.Sdk.SeedingSmoke</RootNamespace>
+    <AssemblyName>Nodestone.Sdk.SeedingSmoke</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <!-- Roll forward so a machine with only .NET 10 installed can still run it. -->
+    <RollForward>LatestMajor</RollForward>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Nodestone.Sdk\Nodestone.Sdk.csproj" />
+  </ItemGroup>
+
+  <!--
+    Optional: set NODESTONE_NATIVE_DIR to a directory containing nodestone.dll
+    and it is copied next to the built exe, which is where the loader looks
+    first. Left undefined, the exe can still find the library through
+    NATIVE_DLL_SEARCH_DIRECTORIES or the system PATH.
+  -->
+  <ItemGroup Condition="'$(NODESTONE_NATIVE_DIR)' != ''">
+    <None Include="$(NODESTONE_NATIVE_DIR)\nodestone.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

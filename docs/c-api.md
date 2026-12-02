@@ -173,6 +173,10 @@ nodestone_string_free(hash);
 
 `NodestoneSeedStatus.state` 是以下静态字符串之一（无需释放）：`checking`（校验磁盘）、`downloading`（尚未完成）、`seeding`（已完成并对外做种）、`finished`（已完成但暂无对等体）、`stalled`（无对等体且无进展）、`error`。`NodestoneSeedStatus` 中的 `torrenthash` / `name` 指针在下一次对该 client 的种子状态调用前有效。
 
+错误码：`.torrent` 不存在或不可读返回 `NS_ERROR_STORAGE_FAILURE`（读文件在底层直接抛 `StorageFailure`，不是 NotFound）；`.torrent` 无法解析或不含 v2 info-hash 返回 `NS_ERROR_TORRENT_INVALID`；`hash` 不在会话中返回 `NS_ERROR_TORRENT_UNAVAILABLE`。载荷与种子不匹配不会让 `nodestone_client_seed_torrent` 失败——种子正常加入，`state` 停在 `downloading` 并去补齐缺失分片，校验失败是一个状态而不是异常。
+
+`bindings/test-fixtures/seeding/` 里有一个离线测试夹具（2 文件、65 字节的 BT v2 种子 + 已落盘的 payload），Java 与 .NET 的 `*SeedingSmokeTest` 都用它验证整条链路：传参时必须给**规范路径**（不能带 `..` 段），否则 libtorrent 无法解析该路径，种子的 payload 不会被重新哈希，`state` 会一直停在 `downloading` 且 `progress == 0`。
+
 ## 维护
 
 | 调用 | 效果 |

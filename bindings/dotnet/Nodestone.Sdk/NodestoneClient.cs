@@ -577,6 +577,237 @@ namespace Nodestone
         }
 
         // =====================================================================
+        // Seeding
+        // =====================================================================
+
+        /// <summary>
+        /// Seeds a torrent whose payload is already on disk and returns its v2
+        /// info-hash.
+        /// </summary>
+        /// <param name="torrentFile">
+        /// The .torrent to serve. As a convenience a bare 64-hex Target Hash is
+        /// also accepted, in which case the SDK's own cached copy is used.
+        /// </param>
+        /// <param name="savePath">
+        /// The directory the payload paths are relative to, or null to let the
+        /// SDK use the download directory.
+        /// </param>
+        /// <param name="contentPath">
+        /// The payload itself — the file for a single-file torrent, the root
+        /// directory for a multi-file one — or null. When given it overrides
+        /// <paramref name="savePath"/>.
+        /// </param>
+        /// <returns>The 64-hex v2 info-hash of the torrent now being seeded.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="torrentFile"/> is null.</exception>
+        /// <exception cref="NodestoneException">
+        /// <see cref="ErrorCode.InvalidArgument"/> for an empty or unusable
+        /// payload path, <see cref="ErrorCode.StorageFailure"/> when the
+        /// .torrent cannot be read, or <see cref="ErrorCode.TorrentInvalid"/>
+        /// when it does not parse or carries no BitTorrent v2 info-hash.
+        /// </exception>
+        /// <remarks>
+        /// This is the mirror image of <see cref="DownloadFiles"/>: the client
+        /// keeps a torrent loaded so other nodes can pull pieces from it. Adding
+        /// one is cheap — libtorrent re-checks the payload on its own thread — so
+        /// the interesting state lives in <see cref="SeedStatus(string)"/>, not
+        /// in this call's result. The payload is verified against the .torrent,
+        /// never trusted: a file that does not match simply never reaches a
+        /// complete state.
+        /// </remarks>
+        public string SeedTorrent(string torrentFile, string? savePath = null, string? contentPath = null)
+        {
+            if (torrentFile == null) throw new ArgumentNullException(nameof(torrentFile));
+
+            IntPtr handle = Handle;
+            IntPtr torrent = Utf8Helper.AllocString(torrentFile);
+            // AllocString yields IntPtr.Zero for null, which is exactly the C
+            // ABI's "derive it for me" signal for both optional paths.
+            IntPtr save = Utf8Helper.AllocString(savePath);
+            IntPtr content = Utf8Helper.AllocString(contentPath);
+            try
+            {
+                NativeMethods.NodestoneError error = NativeMethods.NewError();
+                IntPtr outHash = IntPtr.Zero;
+                try
+                {
+                    int status = NativeMethods.nodestone_client_seed_torrent(
+                        handle, torrent, save, content, out outHash, ref error);
+                    if (status != (int)ErrorCode.Ok) throw NativeMethods.DecodeError(error);
+                    return NativeMethods.ReadUtf8(outHash);
+                }
+                finally
+                {
+                    // "On success the returned string is owned by the caller and
+                    // must be released with nodestone_string_free()."
+                    if (outHash != IntPtr.Zero) NativeMethods.nodestone_string_free(outHash);
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(torrent);
+                if (save != IntPtr.Zero) Marshal.FreeHGlobal(save);
+                if (content != IntPtr.Zero) Marshal.FreeHGlobal(content);
+            }
+        }
+
+        /// <summary>
+        /// Reads the live state of a seeded torrent.
+        /// </summary>
+        /// <param name="torrentHash">The 64-hex v2 info-hash returned by <see cref="SeedTorrent"/>.</param>
+        /// <returns>A detached snapshot, safe to keep.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="torrentHash"/> is null.</exception>
+        /// <exception cref="NodestoneException">
+        /// <see cref="ErrorCode.TorrentUnavailable"/> when the hash is not one
+        /// this client is seeding.
+        /// </exception>
+        /// <remarks>
+        /// Cheap and non-blocking: it samples libtorrent's status, it does not
+        /// advance the torrent. A daemon polls this on a timer and calls
+        /// <see cref="ServiceSeed"/> when it has to give the session CPU time
+        /// itself.
+        /// </remarks>
+        public SeedStatus SeedStatus(string torrentHash)
+        {
+            if (torrentHash == null) throw new ArgumentNullException(nameof(torrentHash));
+
+            IntPtr handle = Handle;
+            IntPtr hash = Utf8Helper.AllocString(torrentHash);
+            try
+            {
+                NativeMethods.NodestoneSeedStatus native = default;
+                NativeMethods.NodestoneError error = NativeMethods.NewError();
+                int status = NativeMethods.nodestone_client_seed_status(
+                    handle, hash, ref native, ref error);
+                if (status != (int)ErrorCode.Ok) throw NativeMethods.DecodeError(error);
+                return ReadSeedStatus(ref native);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(hash);
+            }
+        }
+
+        /// <summary>
+        /// Stops serving a seeded torrent without unloading it.
+        /// </summary>
+        /// <param name="torrentHash">The torrent to pause.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="torrentHash"/> is null.</exception>
+        /// <exception cref="NodestoneException">The SDK could not pause the torrent.</exception>
+        /// <remarks>
+        /// Connected peers are dropped; reopening is <see cref="ResumeSeed"/> and
+        /// is immediate, because the torrent and its resume data stay in the
+        /// session.
+        /// </remarks>
+        public void PauseSeed(string torrentHash)
+        {
+            if (torrentHash == null) throw new ArgumentNullException(nameof(torrentHash));
+
+            IntPtr handle = Handle;
+            IntPtr hash = Utf8Helper.AllocString(torrentHash);
+            try
+            {
+                NativeMethods.NodestoneError error = NativeMethods.NewError();
+                int status = NativeMethods.nodestone_client_pause_seed(handle, hash, ref error);
+                if (status != (int)ErrorCode.Ok) throw NativeMethods.DecodeError(error);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(hash);
+            }
+        }
+
+        /// <summary>Resumes a seed paused by <see cref="PauseSeed"/>.</summary>
+        /// <param name="torrentHash">The torrent to resume.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="torrentHash"/> is null.</exception>
+        /// <exception cref="NodestoneException">The SDK could not resume the torrent.</exception>
+        public void ResumeSeed(string torrentHash)
+        {
+            if (torrentHash == null) throw new ArgumentNullException(nameof(torrentHash));
+
+            IntPtr handle = Handle;
+            IntPtr hash = Utf8Helper.AllocString(torrentHash);
+            try
+            {
+                NativeMethods.NodestoneError error = NativeMethods.NewError();
+                int status = NativeMethods.nodestone_client_resume_seed(handle, hash, ref error);
+                if (status != (int)ErrorCode.Ok) throw NativeMethods.DecodeError(error);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(hash);
+            }
+        }
+
+        /// <summary>
+        /// Advances one seeded torrent for at most <paramref name="runForMs"/>
+        /// milliseconds and returns its status.
+        /// </summary>
+        /// <param name="torrentHash">The torrent to service.</param>
+        /// <param name="runForMs">
+        /// How long to spend serving; the SDK clamps it to 0..60000.
+        /// </param>
+        /// <returns>The torrent's state after the slice.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="torrentHash"/> is null.</exception>
+        /// <exception cref="NodestoneException">
+        /// <see cref="ErrorCode.TorrentUnavailable"/> when the hash is not one
+        /// this client is seeding.
+        /// </exception>
+        /// <remarks>
+        /// Only useful in a process that does not otherwise give the session CPU
+        /// time — a dedicated seeder daemon loops on this so every torrent makes
+        /// progress without any single call blocking indefinitely. A launcher
+        /// with a live session running does not need it.
+        /// </remarks>
+        public SeedStatus ServiceSeed(string torrentHash, int runForMs = 1000)
+        {
+            if (torrentHash == null) throw new ArgumentNullException(nameof(torrentHash));
+
+            IntPtr handle = Handle;
+            IntPtr hash = Utf8Helper.AllocString(torrentHash);
+            try
+            {
+                NativeMethods.NodestoneSeedStatus native = default;
+                NativeMethods.NodestoneError error = NativeMethods.NewError();
+                int status = NativeMethods.nodestone_client_service_seed(
+                    handle, hash, runForMs, ref native, ref error);
+                if (status != (int)ErrorCode.Ok) throw NativeMethods.DecodeError(error);
+                return ReadSeedStatus(ref native);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(hash);
+            }
+        }
+
+        /// <summary>
+        /// Stops seeding a torrent and removes it from the session.
+        /// </summary>
+        /// <param name="torrentHash">The torrent to stop.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="torrentHash"/> is null.</exception>
+        /// <exception cref="NodestoneException">The SDK could not stop the torrent.</exception>
+        /// <remarks>
+        /// The payload on disk is kept: this is about stopping the upload, not
+        /// about reclaiming space. Use <see cref="Prune"/> for the latter.
+        /// </remarks>
+        public void StopSeed(string torrentHash)
+        {
+            if (torrentHash == null) throw new ArgumentNullException(nameof(torrentHash));
+
+            IntPtr handle = Handle;
+            IntPtr hash = Utf8Helper.AllocString(torrentHash);
+            try
+            {
+                NativeMethods.NodestoneError error = NativeMethods.NewError();
+                int status = NativeMethods.nodestone_client_stop_seed(handle, hash, ref error);
+                if (status != (int)ErrorCode.Ok) throw NativeMethods.DecodeError(error);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(hash);
+            }
+        }
+
+        // =====================================================================
         // Housekeeping
         // =====================================================================
 
@@ -815,6 +1046,29 @@ namespace Nodestone
                 return DeliveryResult.FromDirectFile(NativeMethods.ReadUtf8(native.LocalPath));
 
             return DeliveryResult.FromTorrent(ReadTorrentMeta(ref native.Torrent));
+        }
+
+        /// <summary>
+        /// Copies a native seed status out. Every field, including the three
+        /// strings, is detached here: the C struct's pointers belong to the
+        /// client and are only valid until its next seed-status or service call.
+        /// </summary>
+        private static SeedStatus ReadSeedStatus(ref NativeMethods.NodestoneSeedStatus native)
+        {
+            return new SeedStatus(
+                NativeMethods.ReadUtf8(native.Torrenthash),
+                NativeMethods.ReadUtf8(native.Name),
+                NativeMethods.ReadUtf8(native.State),
+                native.Progress,
+                native.TotalSize,
+                native.TotalDone,
+                native.TotalUpload,
+                native.TotalDownload,
+                native.UploadRate,
+                native.DownloadRate,
+                native.NumPeers,
+                native.NumSeeds,
+                native.NumComplete);
         }
 
         /// <summary>Copies a native torrent meta (including its file array) out.</summary>

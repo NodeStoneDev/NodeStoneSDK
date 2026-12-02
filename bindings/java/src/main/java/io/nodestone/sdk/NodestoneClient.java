@@ -99,6 +99,8 @@ public final class NodestoneClient implements AutoCloseable {
                 trackers,
                 effective.enableDht().wireValue(),
                 effective.enableLsd().wireValue(),
+                effective.maxWebSeedConnections(),
+                effective.sourceFilter().wireValue(),
                 effective.failFast().wireValue(),
                 effective.userAgent(),
                 effective.clientId());
@@ -291,6 +293,153 @@ public final class NodestoneClient implements AutoCloseable {
         return fetchFiles(origUrls, null);
     }
 
+    // -- seeding ----------------------------------------------------------
+
+    /**
+     * Seeds a torrent whose payload is already on disk and returns its v2
+     * info-hash.
+     *
+     * <p>This is the mirror image of {@link #downloadFiles}: the client keeps a
+     * torrent loaded so other nodes can pull pieces from it. Adding a torrent is
+     * cheap — libtorrent re-checks the payload on its own thread — so the
+     * interesting state is in {@link #seedStatus(String)}, not here.
+     *
+     * <p>The payload is verified against the .torrent, never trusted: a file
+     * that does not match simply never reaches a complete state.
+     *
+     * @param torrentFile the .torrent to serve. As a convenience a bare 64-hex
+     *                    Target Hash is also accepted, in which case the SDK's
+     *                    own cached copy is used
+     * @param savePath    the directory the payload paths are relative to, or
+     *                    null to let the SDK use the download directory
+     * @param contentPath the payload itself — the file for a single-file
+     *                    torrent, the root directory for a multi-file one — or
+     *                    null. When given it overrides {@code savePath}
+     * @return the 64-hex v2 info-hash of the torrent now being seeded
+     * @throws NodestoneException with {@link ErrorCode#INVALID_ARGUMENT} for an
+     *         empty path, {@link ErrorCode#STORAGE_FAILURE} when the .torrent
+     *         cannot be read, {@link ErrorCode#TORRENT_INVALID} when it does not
+     *         parse or has no BitTorrent v2 info-hash, and
+     *         {@link ErrorCode#INVALID_ARGUMENT} when the payload path is
+     *         unusable
+     */
+    public String seedTorrent(String torrentFile, String savePath, String contentPath) {
+        Objects.requireNonNull(torrentFile, "torrentFile");
+        long h = acquire();
+        try {
+            return nativeSeedTorrent(h, torrentFile, savePath, contentPath);
+        } finally {
+            release();
+        }
+    }
+
+    /** {@link #seedTorrent(String, String, String)} with {@code contentPath} only. */
+    public String seedTorrent(String torrentFile, String contentPath) {
+        return seedTorrent(torrentFile, null, contentPath);
+    }
+
+    /**
+     * {@link #seedTorrent(String, String, String)} letting the SDK place the
+     * payload itself — the form to use when the files sit where
+     * {@link #downloadFiles} wrote them.
+     */
+    public String seedTorrent(String torrentFile) {
+        return seedTorrent(torrentFile, null, null);
+    }
+
+    /**
+     * Reads the live state of a seeded torrent.
+     *
+     * <p>Cheap and non-blocking: it samples libtorrent's status, it does not
+     * advance the torrent. A daemon calls this on a timer and
+     * {@link #serviceSeed(String, int)} when it has to move bytes itself.
+     *
+     * @throws NodestoneException with {@link ErrorCode#TORRENT_UNAVAILABLE} when
+     *         the hash is not one this client is seeding
+     */
+    public SeedStatus seedStatus(String torrenthash) {
+        Objects.requireNonNull(torrenthash, "torrenthash");
+        long h = acquire();
+        try {
+            return nativeSeedStatus(h, torrenthash);
+        } finally {
+            release();
+        }
+    }
+
+    /**
+     * Stops serving a seeded torrent without unloading it.
+     *
+     * <p>Peers the client is connected to are dropped; reopening is
+     * {@link #resumeSeed(String)} and is immediate, because the torrent and its
+     * resume data stay in the session.
+     */
+    public void pauseSeed(String torrenthash) {
+        Objects.requireNonNull(torrenthash, "torrenthash");
+        long h = acquire();
+        try {
+            nativePauseSeed(h, torrenthash);
+        } finally {
+            release();
+        }
+    }
+
+    /** Resumes a seed paused by {@link #pauseSeed(String)}. */
+    public void resumeSeed(String torrenthash) {
+        Objects.requireNonNull(torrenthash, "torrenthash");
+        long h = acquire();
+        try {
+            nativeResumeSeed(h, torrenthash);
+        } finally {
+            release();
+        }
+    }
+
+    /**
+     * Advances one seeded torrent for at most {@code runForMs} milliseconds and
+     * returns its status.
+     *
+     * <p>Only useful in a process that does not otherwise give the session CPU
+     * time — a dedicated seeder daemon loops on this so every torrent makes
+     * progress without any single call blocking indefinitely. A launcher with a
+     * live session already running does not need it.
+     *
+     * @param runForMs how long to spend serving; clamped by the SDK to
+     *                 {@code [0, 60000]}
+     * @throws NodestoneException with {@link ErrorCode#TORRENT_UNAVAILABLE} when
+     *         the hash is not one this client is seeding
+     */
+    public SeedStatus serviceSeed(String torrenthash, int runForMs) {
+        Objects.requireNonNull(torrenthash, "torrenthash");
+        long h = acquire();
+        try {
+            return nativeServiceSeed(h, torrenthash, runForMs);
+        } finally {
+            release();
+        }
+    }
+
+    /** {@link #serviceSeed(String, int)} with the SDK's one-second default. */
+    public SeedStatus serviceSeed(String torrenthash) {
+        return serviceSeed(torrenthash, 1000);
+    }
+
+    /**
+     * Stops seeding a torrent and removes it from the session.
+     *
+     * <p>The payload on disk is kept: this is about stopping the upload, not
+     * about reclaiming space. Use {@link #prune()} for the latter.
+     */
+    public void stopSeed(String torrenthash) {
+        Objects.requireNonNull(torrenthash, "torrenthash");
+        long h = acquire();
+        try {
+            nativeStopSeed(h, torrenthash);
+        } finally {
+            release();
+        }
+    }
+
     // -- housekeeping -----------------------------------------------------
 
     /**
@@ -437,7 +586,9 @@ public final class NodestoneClient implements AutoCloseable {
                                             long maxTorrentBytes, int maxSourcesToTry,
                                             String sessionStatePath, int listenPortStart,
                                             int listenPortEnd, String[] extraTrackers,
-                                            int enableDht, int enableLsd, int failFast,
+                                            int enableDht, int enableLsd,
+                                            int maxWebSeedConnections, int sourceFilter,
+                                            int failFast,
                                             String userAgent, String clientId);
 
     private static native void nativeDestroy(long handle);
@@ -461,6 +612,20 @@ public final class NodestoneClient implements AutoCloseable {
 
     private static native BatchResult nativeFetchFiles(long handle, String[] origUrls,
                                                        ProgressListener listener);
+
+    private static native String nativeSeedTorrent(long handle, String torrentFile,
+                                                   String savePath, String contentPath);
+
+    private static native SeedStatus nativeSeedStatus(long handle, String torrenthash);
+
+    private static native void nativePauseSeed(long handle, String torrenthash);
+
+    private static native void nativeResumeSeed(long handle, String torrenthash);
+
+    private static native SeedStatus nativeServiceSeed(long handle, String torrenthash,
+                                                       int runForMs);
+
+    private static native void nativeStopSeed(long handle, String torrenthash);
 
     private static native void nativePrune(long handle);
 
