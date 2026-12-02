@@ -354,7 +354,8 @@ D:/W/B/src/mingw-w64/mingw-w64-crt/crt/tls_atexit.c
 | `libtorrent-rasterbar.dll`（v0.1.4，动态） | 12,005,713 | 6,342,656 |
 | `nodestone.dll`（v0.2.1，自包含单 DLL） | 29,570,693 | 14,630,400 |
 | `nodestone.dll`（v0.2.1，同上，CI runner 构建） | — | 14,841,344 |
-| `nodestone.dll`（自包含 + `NODESTONE_LTO=ON`） | 22,441,552 | 12,880,384 |
+| `nodestone.dll`（自包含 + `NODESTONE_LTO=ON`，本地） | 22,441,552 | 12,880,384 |
+| `nodestone.dll`（同上，CI runner 构建） | 22,314,197 | 13,089,792 |
 
 导出表完好：`objdump -p` 前后导出条目都是 **139** 条。strip 后的 `nodestone.dll` 仍可 `LoadLibrary` 并调用，`nodestone_ncp_version()` 返回 `v0.10`。
 

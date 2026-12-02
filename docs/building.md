@@ -322,11 +322,12 @@ OpenSSL、SQLite 和 MinGW 运行时全部链进 `nodestone.dll`，`bin/` 下只
 
 再叠一层 `-DNODESTONE_LTO=ON`（libtorrent 那边同样要
 `-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON`）还能再降一档：跨 libtorrent/SDK
-边界做内联后 raw 从 14,630,400 降到 **12,880,384**，同一棵包树打出的 zip 从
-5,832,592 降到 **5,311,092**（−10.1%）。默认关着，因为它让链接变成一次
-3 分钟、91 个 LTRANS 作业的串行编译，而 libtorrent 的归档中间产物会涨到
-100 MB。可复现性不受影响：同一个 `SOURCE_DATE_EPOCH` 下两次完整 LTO 链接
-逐字节相同。
+边界做内联后本地 raw 从 14,630,400 降到 12,880,384，同一棵包树打出的 zip 从
+5,832,592 降到 5,311,092（−10.1%）；CI 上 `.zip` 从 5,909,334 降到 5,395,077。
+默认关着，因为它让链接变成一次 3 分钟、91 个 LTRANS 作业的串行编译，而
+libtorrent 的归档中间产物会涨到 100 MB。可复现性不受影响：同一个
+`SOURCE_DATE_EPOCH` 下两次完整 LTO 链接逐字节相同，CI 连跑两次归档
+sha256 也一致。
 
 ## 6. TLS 根证书
 
