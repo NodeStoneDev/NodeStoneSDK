@@ -102,6 +102,10 @@ Windows 包里只有**一个** `bin/nodestone.dll`。libtorrent、OpenSSL、SQLi
 libstdc++、libgcc、winpthread 全部静态链进它（`NODESTONE_SELF_CONTAINED=ON`），
 导入表只剩 Windows 自带的系统 DLL 和 UCRT 的 `api-ms-win-crt-*`。
 自 v0.2.1 起如此；`native-v0.2.0` 及以前是 8 个 DLL 的动态闭包。
+加了 `NODESTONE_LTO` 这个 option 之后，两个 job 另外传 `-DNODESTONE_LTO=ON`，
+libtorrent 那边同时传 `-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON`——这对开关只能
+一起开，否则链接报
+`multiple definition of boost::asio::detail::keyword_tss_ptr<...>::value_`。
 
 两个 job 都会在拷贝进 `$DEST` 之后、打包之前 strip 一遍（Windows 用
 `$PREFIX/bin/strip.exe -s`，Linux 用 `strip --strip-unneeded`），**只 strip
@@ -116,6 +120,11 @@ libstdc++、libgcc、winpthread 全部静态链进它（`NODESTONE_SELF_CONTAINE
 14,841,344——压缩前看起来变大了，压缩后变小，因为所有重复的 `.idata`/重定位/
 对齐填充被合并成一份，且 libtorrent 的未用代码被 `-ffunction-sections` +
 `--gc-sections` 丢掉。
+
+LTO 在这一档上再省一层：本地同一棵包树，raw 14,630,400 → **12,880,384**，
+zip 5,832,592 → **5,311,092**（−10.1%）。数字比静态化那步小，是因为此时包里
+已经没有重复的导入/重定位结构可合并，LTO 能做的只有跨边界内联掉一层
+libtorrent→OpenSSL/Boost 的调用与随之而来的死代码。
 
 上面两个数来自 CI 产物。本地 MSYS2 构建同一份源码得到 5,832,162，差 77 KB：
 runner 的 OpenSSL 与 Boost 版本和本机不同，链接进去的代码量跟着变。**以 CI

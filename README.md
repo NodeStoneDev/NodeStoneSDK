@@ -209,12 +209,17 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DNODESTONE_LIBTORRENT_LIBRARY=C:/build/lt-ns/libtorrent-rasterbar.a \
   -DNODESTONE_LIBTORRENT_INCLUDE_DIR=D:/path/to/libtorrent-ns/include \
   -DNODESTONE_SELF_CONTAINED=ON -DNODESTONE_TRIM_LIBTORRENT=ON \
+  -DNODESTONE_LTO=ON \
   -DSQLite3_LIBRARY=... -DSQLite3_INCLUDE_DIR=... \
   -DCMAKE_PREFIX_PATH=C:/msys64/ucrt64 -DOPENSSL_ROOT_DIR=C:/msys64/ucrt64
 ```
 
-libtorrent 必须用同一套特性开关编成**静态归档**，否则类布局不一致；两个
-option 的含义与配套的 libtorrent 配置见 [`docs/release-playbook.md`](docs/release-playbook.md)。
+libtorrent 必须用同一套特性开关编成**静态归档**，否则类布局不一致；
+`NODESTONE_LTO` 同理，libtorrent 那边要同时传
+`-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON`，只开一边根本链接不过去（libtorrent
+内联进非 LTO 的编译单元会让 Boost.Asio 的 `keyword_tss_ptr<...>::value_`
+出现两个定义）。三个 option 的含义与配套的 libtorrent 配置见
+[`docs/release-playbook.md`](docs/release-playbook.md)。
 
 ## 测试
 

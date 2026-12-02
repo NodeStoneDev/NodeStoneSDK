@@ -243,6 +243,13 @@ def main(argv=None):
                     help="key=value, repeatable; overrides probed values")
     ap.add_argument("--builder", action="append",
                     help="key=value, repeatable; where this was built")
+    ap.add_argument("--linkage", action="append",
+                    help="key=value, repeatable; how each third-party component "
+                         "reaches the bundle (static vs dynamic, and with which "
+                         "optimisation). Recorded because an archive that only "
+                         "ships one file cannot show it: two bundles with the same "
+                         "sdk_commit and different --linkage values differ in "
+                         "size by megabytes, and nothing else about them says so.")
     ap.add_argument("--deps-json", dest="deps_json",
                     help="collect-deps.py output for the build environment")
     ap.add_argument("--sbom", help="sbom.cdx.json inside the bundle")
@@ -389,6 +396,7 @@ def main(argv=None):
     # on PATH.
     toolchain.update(explicit_toolchain)
     builder = parse_pairs(args.builder, "--builder")
+    linkage = parse_pairs(args.linkage, "--linkage")
 
     stamp = datetime.datetime.fromtimestamp(args.source_date_epoch, datetime.timezone.utc)
 
@@ -420,6 +428,7 @@ def main(argv=None):
         "built_utc": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "toolchain": toolchain,
         "builder": builder,
+        "linkage": linkage,
         "ca_bundle": ca,
         "sbom": sbom,
         "notices": notices,

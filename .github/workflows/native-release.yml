@@ -39,6 +39,10 @@ name: native-release
 #    the linker timestamp is suppressed, object files are stripped, and archives
 #    are packed by scripts/pack.py, which fixes every timestamp, owner and
 #    ordering field. Run the workflow twice and compare the .sha256 files.
+#    Link-time optimisation does not weaken this: two full LTO links of the SDK
+#    under one SOURCE_DATE_EPOCH are byte-identical (measured; without the
+#    variable they differ only in the PE timestamp and checksum, at 0x88 and
+#    0xd8, plus the export-table stamp at the head of .edata).
 #
 # Order matters and is not interchangeable: assemble -> strip -> hash -> write
 # metadata -> pack. Hashing a binary that is stripped afterwards publishes a
@@ -189,6 +193,12 @@ jobs:
           # -ffunction-sections here is what makes the static archive worth
           # linking: without it the linker can only drop whole objects and the
           # archive's unused code is paid for in full.
+          #
+          # CMAKE_INTERPROCEDURAL_OPTIMIZATION must match NODESTONE_LTO in the
+          # SDK configure below. It is not a quality knob that can be set on one
+          # side: libtorrent inlined into a non-LTO translation unit leaves two
+          # definitions of Boost.Asio's keyword_tss_ptr<...>::value_ and the
+          # link stops on "multiple definition".
           cmake -S /c/build/libtorrent-ns -B /c/build/lt-ucrt -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER="$PREFIX/bin/gcc.exe" \
@@ -198,6 +208,7 @@ jobs:
             -Dlogging=OFF -Dmutable-torrents=OFF -Dshare-mode=OFF \
             -Dstreaming=OFF -Dsuper-seeding=OFF -Di2p=OFF -Dmmap-disk-io=OFF \
             -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF \
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
             -DCMAKE_PREFIX_PATH="$PREFIX" \
             -DOPENSSL_ROOT_DIR="$PREFIX" \
             -DCMAKE_C_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections" \
@@ -235,6 +246,7 @@ jobs:
             -DNODESTONE_LIBTORRENT_INCLUDE_DIR=C:/build/libtorrent-ns/include \
             -DNODESTONE_SELF_CONTAINED=ON \
             -DNODESTONE_TRIM_LIBTORRENT=ON \
+            -DNODESTONE_LTO=ON \
             -DSQLite3_LIBRARY="$(cygpath -m "$SQLITE_LIBRARY")" \
             -DSQLite3_INCLUDE_DIR="$(cygpath -m "$SQLITE_INCLUDE_DIR")" \
             -DNODESTONE_BUILD_TESTS=OFF \
@@ -514,6 +526,11 @@ jobs:
             --builder runner_os="$RUNNER_OS" \
             --builder runner_arch="$RUNNER_ARCH" \
             --builder runner_image="$ImageOS-$ImageVersion" \
+            --linkage static_libtorrent=lto \
+            --linkage static_openssl=yes \
+            --linkage static_sqlite=pinned-amalgamation \
+            --linkage static_cxx_runtime=yes \
+            --linkage trimmed_libtorrent=yes \
             --builder workflow="$GITHUB_REPOSITORY/.github/workflows/native-release.yml"
 
           cat "$DEST/native.json"
@@ -703,6 +720,7 @@ jobs:
             -Dlogging=OFF -Dmutable-torrents=OFF -Dshare-mode=OFF \
             -Dstreaming=OFF -Dsuper-seeding=OFF -Di2p=OFF -Dmmap-disk-io=OFF \
             -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF \
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
             -DCMAKE_C_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections -fPIC" \
             -DCMAKE_CXX_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections -fPIC"
           cmake --build "$LT_BUILD"
@@ -740,6 +758,7 @@ jobs:
             -DNODESTONE_LIBTORRENT_INCLUDE_DIR="$LT_SRC/include" \
             -DNODESTONE_SELF_CONTAINED=ON \
             -DNODESTONE_TRIM_LIBTORRENT=ON \
+            -DNODESTONE_LTO=ON \
             -DSQLite3_LIBRARY="$SQLITE_LIBRARY" \
             -DSQLite3_INCLUDE_DIR="$SQLITE_INCLUDE_DIR" \
             -DNODESTONE_BUILD_TESTS=OFF \
@@ -1098,6 +1117,11 @@ jobs:
             --builder runner_os="$RUNNER_OS" \
             --builder runner_arch="$RUNNER_ARCH" \
             --builder runner_image="$ImageOS-$ImageVersion" \
+            --linkage static_libtorrent=lto \
+            --linkage static_openssl=yes \
+            --linkage static_sqlite=pinned-amalgamation \
+            --linkage static_cxx_runtime=yes \
+            --linkage trimmed_libtorrent=yes \
             --builder workflow="$GITHUB_REPOSITORY/.github/workflows/native-release.yml"
 
           cat "$DEST/native.json"

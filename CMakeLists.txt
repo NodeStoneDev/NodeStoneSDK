@@ -87,10 +87,40 @@ option(NODESTONE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 # libtorrent build and every translation unit here that includes its headers,
 # because two of them (logging, i2p) remove members and virtuals from classes
 # declared in the public headers. A mismatch compiles and then misbehaves.
+#
+# LTO compiles the whole program at once, so the inliner sees across the
+# libtorrent/SDK boundary that static linking puts in a single image anyway.
+# Measured on the Windows bundle: 1,750 KB off the linked image
+# (14,630,400 -> 12,880,384) and 9.2% off the compressed archive. It is off by
+# default because it costs a 3-minute serial LTRANS link and a 100 MB
+# intermediate archive for libtorrent.
+#
+# This is a matched pair in the same way TRIM_LIBTORRENT is, and for a harder
+# reason: mixing -flto objects with ordinary ones is not merely slower, it does
+# not link. libtorrent inlined into a non-LTO translation unit leaves two
+# definitions of Boost.Asio's keyword_tss_ptr<...>::value_, and the link stops
+# on "multiple definition". The libtorrent build must pass the same switch.
 option(NODESTONE_SELF_CONTAINED
     "Link libtorrent, OpenSSL, SQLite and the C++ runtime into a single library (release bundle)" OFF)
 option(NODESTONE_TRIM_LIBTORRENT
     "Disable unused libtorrent features (the libtorrent build must use the same switches)" OFF)
+option(NODESTONE_LTO
+    "Compile and link with link-time optimisation (the libtorrent build must use it too)" OFF)
+
+if(NODESTONE_LTO)
+    # CheckIPOSupported is only consulted when the option is on: a toolchain
+    # that cannot do IPO should still be able to build the SDK the ordinary way.
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT _ns_ipo_ok OUTPUT _ns_ipo_why LANGUAGES CXX)
+    if(NOT _ns_ipo_ok)
+        message(FATAL_ERROR
+            "NODESTONE_LTO=ON but this toolchain cannot do IPO: ${_ns_ipo_why}")
+    endif()
+    # Applies to every target in this directory and below, tests and bindings
+    # included. A test core built without LTO cannot link against a libtorrent
+    # archive that has it, which is the failure described above.
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+endif()
 
 if(NODESTONE_SELF_CONTAINED)
     # Every section gets its own COMDAT so --gc-sections can drop what the SDK

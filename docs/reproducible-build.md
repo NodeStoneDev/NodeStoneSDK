@@ -145,6 +145,13 @@ fork 上还没合并、但发布必须带的补丁放在这里：
     "runner_image": "win22-20251130",
     "workflow": "NodeStoneDev/NodeStoneSDK/.github/workflows/native-release.yml"
   },
+  "linkage": {
+    "static_cxx_runtime": "yes",
+    "static_libtorrent": "lto",
+    "static_openssl": "yes",
+    "static_sqlite": "pinned-amalgamation",
+    "trimmed_libtorrent": "yes"
+  },
   "ca_bundle": {
     "path": "bin/ca-bundle.crt",
     "bytes": 224851,
@@ -184,6 +191,11 @@ fork 上还没合并、但发布必须带的补丁放在这里：
 - **`dependencies` 从 SBOM 反推**，不是从 `collect-deps.py` 的探测列表枚举。探测器列表描述的是构建机上装了什么，会列出根本没进 bundle 的库；SBOM 描述的是盒子里的东西。
 - **`build_environment` 才是"构建机上装了什么"**，包括头部版本、pkg-config 版本、包管理器版本，以及三者之间的 `mismatches`。复现者需要的是这一块。
   这一块里会出现 `curl`、`zstd`、`libssh2` 之类**根本不在包里**的名字，那不是错误：MSYS2 的 `mingw-w64-ucrt-x86_64-cmake` 依赖 `curl`，所以只要有 cmake 就有 curl 头。Linux 侧因为把 `libcurl4-openssl-dev` 从安装列表里去掉而不会出现同样的条目——两侧的 `build_environment` 因此**本来就不对称**，比较时看 `dependencies` 而不是这一块。
+- **`linkage` 记录静态化的形状。** 只发一个文件的包看不出自己是怎么来的：同样
+  的 `sdk_commit`、同样的工具链，换一组链接开关，产物体积能差出几 MB，而
+  `files[]` 只有一个哈希，说不出差别在哪。这块是工作流传进来的显式声明
+  （`--linkage`），不是从二进制反推的——反推不出来，`strip -s` 之后静态库的
+  痕迹只剩代码本身。
 - **`ca_bundle.required` 恒为 `false`。** SDK 现在默认用平台信任库，CA 文件只是给调用方一个可以指过去的兜底。文件不存在时记 `null` 并打印 warning，不失败。
 - **`sdk_tree_dirty`**：从脏工作区编出来的东西对应不上任何 commit。tag 触发时不可能脏；`workflow_dispatch` 时可能，所以必须显式记下来而不是假装干净。
 
@@ -342,6 +354,7 @@ D:/W/B/src/mingw-w64/mingw-w64-crt/crt/tls_atexit.c
 | `libtorrent-rasterbar.dll`（v0.1.4，动态） | 12,005,713 | 6,342,656 |
 | `nodestone.dll`（v0.2.1，自包含单 DLL） | 29,570,693 | 14,630,400 |
 | `nodestone.dll`（v0.2.1，同上，CI runner 构建） | — | 14,841,344 |
+| `nodestone.dll`（自包含 + `NODESTONE_LTO=ON`） | 22,441,552 | 12,880,384 |
 
 导出表完好：`objdump -p` 前后导出条目都是 **139** 条。strip 后的 `nodestone.dll` 仍可 `LoadLibrary` 并调用，`nodestone_ncp_version()` 返回 `v0.10`。
 
@@ -356,6 +369,12 @@ D:/W/B/src/mingw-w64/mingw-w64-crt/crt/tls_atexit.c
 ```
 
 **不导出该变量而 strip，等于主动放弃可复现性。**
+
+LTO 没有破坏这条链路。同一个 `SOURCE_DATE_EPOCH` 下连续两次完整 LTO 构建
+（每次含 91 个 LTRANS 作业的串行编译）加 strip，产物逐字节相同、sha256 一致。
+不设 epoch 时两次之间只差 6 个字节：PE 头 `0x88` 的 `TimeDateStamp`、`0xd8` 的
+`CheckSum`，以及 `.edata` 开头 `0xc2fc04` 处的导出表时间戳——`strip` 不改写那
+一处，它是链接器写进去的，同样取自 epoch。
 
 ### 3.4 处理顺序（不可交换）
 

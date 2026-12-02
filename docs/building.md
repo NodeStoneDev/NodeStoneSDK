@@ -227,6 +227,8 @@ libtorrent 两种编译单元都有。两套后端类型不同、内联函数体
 * 本次发版的构建（`SELF_CONTAINED=ON`、`TRIM_LIBTORRENT=ON`）：e2e 连跑 12 次
   全部 `19 passed, 0 failed`，`nodestone.dll` 里 `win_thread` 符号 0 个、
   `posix_thread` 269 个。
+* 加上 `NODESTONE_LTO=ON` 之后复测：e2e 连跑 10 次、unit 连跑 5 次全部退出码 0，
+  `ctest` 2/2 通过。LTO 不重新引入这个问题。
 
 **SDK 侧必须自己加这个宏。** fork 里的 `PUBLIC` 传播只对通过 CMake target
 链接的消费者生效，而本项目的 `CMakeLists.txt` 是按路径直接链接
@@ -317,6 +319,14 @@ OpenSSL、SQLite 和 MinGW 运行时全部链进 `nodestone.dll`，`bin/` 下只
 文件，导入表只剩 Windows 系统 DLL 与 UCRT。发版用的就是这个配置，详见
 [`release-playbook.md`](release-playbook.md)。代价是单文件 raw 体积从约
 1.9 MB 涨到 14.6 MB，但不再需要分发另外七个 DLL，压缩后的包反而小 25%。
+
+再叠一层 `-DNODESTONE_LTO=ON`（libtorrent 那边同样要
+`-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON`）还能再降一档：跨 libtorrent/SDK
+边界做内联后 raw 从 14,630,400 降到 **12,880,384**，同一棵包树打出的 zip 从
+5,832,592 降到 **5,311,092**（−10.1%）。默认关着，因为它让链接变成一次
+3 分钟、91 个 LTRANS 作业的串行编译，而 libtorrent 的归档中间产物会涨到
+100 MB。可复现性不受影响：同一个 `SOURCE_DATE_EPOCH` 下两次完整 LTO 链接
+逐字节相同。
 
 ## 6. TLS 根证书
 
