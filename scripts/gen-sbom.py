@@ -245,6 +245,11 @@ STATIC_LINK_KNOWLEDGE = {
     "libtorrent": ("BSD-3-Clause", "https://github.com/NodeStoneDev/libtorrent-ns", "libtorrent"),
     "OpenSSL": ("Apache-2.0", "https://github.com/openssl/openssl", "openssl"),
     "SQLite": ("blessing", "https://sqlite.org/", "sqlite3"),
+    # zlib decodes gzip/deflate response bodies (src/inflate.cpp). A default
+    # build imports zlib1.dll and the object rule above catches it; a
+    # self-contained build links libz.a into nodestone.dll, which leaves no
+    # file to scan and makes this entry the only record of the component.
+    "zlib": ("Zlib", "https://github.com/madler/zlib", "zlib"),
     "GCC libstdc++": ("GPL-3.0-or-later WITH GCC-exception-3.1",
                       "https://gcc.gnu.org/", "libstdc++"),
     "GCC libgcc": ("GPL-3.0-or-later WITH GCC-exception-3.1",

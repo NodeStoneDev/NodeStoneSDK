@@ -20,10 +20,16 @@
 #include "nodestone/c_api.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 #include <vector>
+
+// The tests encode their own fixtures, so they need the same library the decoder
+// uses -- which also proves the zlib the SDK links against is the one tests see.
+#include <zlib.h>
 
 using namespace nodestone;
 using namespace nodestone::detail;
@@ -894,6 +900,256 @@ NSTEST_CASE(proxy, the_diagnostics_line_never_prints_a_password)
     NSTEST_CHECK_EQ(endpoint.password, std::string("s3cr3t"));
     NSTEST_CHECK_EQ(endpoint.host, std::string("proxy.example.com"));
     NSTEST_CHECK_EQ(endpoint.source, std::string("https_proxy"));
+}
+
+// ---------------------------------------------------------------------------
+// Content-Encoding decoding
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/** Deterministic, repetitive payload: what a piece of a jar or JSON looks like. */
+std::string compressible_payload(std::size_t size)
+{
+    static char const* const words[] = {"client", "assets", "objects", "libraries", "1.21",
+                                        "json", "jar", "index"};
+    std::string out;
+    out.reserve(size);
+    std::uint32_t state = 0x9E3779B9u;
+    while (out.size() < size) {
+        state = state * 1664525u + 1013904223u;
+        out += words[(state >> 24) % (sizeof words / sizeof words[0])];
+        out += ' ';
+    }
+    out.resize(size);
+    return out;
+}
+
+/**
+ * Deflates `body` with `bits` selecting the framing (15+16 gzip, 15 zlib,
+ * -15 bare), growing the output until the stream reports its end.
+ */
+std::string deflate_with(std::string const& body, int bits)
+{
+    z_stream stream{};
+    if (deflateInit2(&stream, Z_BEST_COMPRESSION, Z_DEFLATED, bits, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+        throw std::runtime_error("deflateInit2 failed");
+
+    std::string out;
+    char chunk[16 * 1024];
+    stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(body.data()));
+    stream.avail_in = static_cast<uInt>(body.size());
+
+    for (;;) {
+        stream.next_out = reinterpret_cast<Bytef*>(chunk);
+        stream.avail_out = static_cast<uInt>(sizeof chunk);
+        int const rc = deflate(&stream, Z_FINISH);
+        out.append(chunk, sizeof chunk - stream.avail_out);
+        if (rc == Z_STREAM_END) break;
+        if (rc != Z_OK) {
+            deflateEnd(&stream);
+            throw std::runtime_error("deflate failed");
+        }
+    }
+    deflateEnd(&stream);
+    return out;
+}
+
+/** gzip (RFC 1952) of `body`, as a server would produce it. */
+std::string gzip_encode(std::string const& body)
+{
+    return deflate_with(body, 15 + 16);
+}
+
+/** Same, with the zlib wrapper (RFC 1950) -- RFC 9110's `deflate`. */
+std::string zlib_encode(std::string const& body)
+{
+    return deflate_with(body, 15);
+}
+
+/** Same, with no wrapper at all (RFC 1951) -- what some servers mislabel. */
+std::string raw_deflate_encode(std::string const& body)
+{
+    return deflate_with(body, -15);
+}
+
+/** Feeds `body` to `decoder` in `step`-sized pieces and returns the result. */
+bool decode_all(ContentDecoder& decoder, std::string const& body, std::size_t step,
+                std::string& out, std::string& detail)
+{
+    for (std::size_t at = 0; at < body.size(); at += step) {
+        std::size_t const size = std::min(step, body.size() - at);
+        if (!decoder.push(body.data() + at, size, out, detail)) return false;
+    }
+    return decoder.finish(out, detail);
+}
+
+} // namespace
+
+NSTEST_CASE(content_encoding, splits_the_header_into_applied_transformations)
+{
+    NSTEST_CHECK(parse_content_encodings("").empty());
+    NSTEST_CHECK(parse_content_encodings("identity").empty());
+    NSTEST_CHECK(parse_content_encodings(" , ").empty());
+
+    auto one = parse_content_encodings("GZIP");
+    NSTEST_CHECK_EQ(one.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(one[0], std::string("gzip"));
+
+    // Several transformations, listed in the order the sender applied them.
+    auto many = parse_content_encodings("gzip, deflate");
+    NSTEST_CHECK_EQ(many.size(), std::size_t(2));
+    NSTEST_CHECK_EQ(many[0], std::string("gzip"));
+    NSTEST_CHECK_EQ(many[1], std::string("deflate"));
+
+    // identity is the absence of a transformation, and a parameter is not a
+    // token: neither may turn into a stage that then fails to decode.
+    auto mixed = parse_content_encodings("identity, gzip; q=1, identity");
+    NSTEST_CHECK_EQ(mixed.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(mixed[0], std::string("gzip"));
+}
+
+NSTEST_CASE(content_encoding, refuses_an_encoding_it_never_offered)
+{
+    ContentDecoder decoder;
+    std::string detail;
+    NSTEST_CHECK(!decoder.configure({"br"}, detail));
+    NSTEST_CHECK(detail.find("br") != std::string::npos);
+    NSTEST_CHECK(detail.find("never offered") != std::string::npos);
+}
+
+NSTEST_CASE(content_encoding, decodes_gzip_however_the_body_is_chunked)
+{
+    std::string const body = compressible_payload(200 * 1024);
+    std::string const encoded = gzip_encode(body);
+    // The whole point of offering compression: the wire form is much smaller.
+    NSTEST_CHECK(encoded.size() * 4 < body.size());
+
+    for (std::size_t step : {encoded.size(), std::size_t(64 * 1024), std::size_t(7), std::size_t(1)}) {
+        ContentDecoder decoder;
+        std::string detail;
+        NSTEST_CHECK(decoder.configure({"gzip"}, detail));
+        std::string out;
+        NSTEST_CHECK(decode_all(decoder, encoded, step, out, detail));
+        NSTEST_CHECK_EQ(out, body);
+        NSTEST_CHECK_EQ(decoder.decoded_bytes(), body.size());
+    }
+}
+
+NSTEST_CASE(content_encoding, decodes_both_shapes_of_deflate)
+{
+    // RFC 9110 says `deflate` means the zlib wrapper, and servers in the wild
+    // send the bare stream anyway. Both have to work, told apart by the header
+    // bytes rather than by trying one and hoping.
+    std::string const body = compressible_payload(64 * 1024);
+
+    ContentDecoder wrapped;
+    std::string detail;
+    NSTEST_CHECK(wrapped.configure({"deflate"}, detail));
+    std::string out_wrapped;
+    NSTEST_CHECK(decode_all(wrapped, zlib_encode(body), 997, out_wrapped, detail));
+    NSTEST_CHECK_EQ(out_wrapped, body);
+
+    ContentDecoder bare;
+    NSTEST_CHECK(bare.configure({"deflate"}, detail));
+    std::string out_bare;
+    NSTEST_CHECK(decode_all(bare, raw_deflate_encode(body), 997, out_bare, detail));
+    NSTEST_CHECK_EQ(out_bare, body);
+}
+
+NSTEST_CASE(content_encoding, decodes_a_chain_in_reverse_order)
+{
+    // `gzip, gzip` means the body was gzipped twice, so it has to be ungzipped
+    // twice; getting the order wrong produces discarded bytes, not an error.
+    std::string const body = compressible_payload(50 * 1024);
+    std::string const encoded = gzip_encode(gzip_encode(body));
+
+    ContentDecoder decoder;
+    std::string detail;
+    NSTEST_CHECK(decoder.configure({"gzip", "gzip"}, detail));
+    std::string out;
+    NSTEST_CHECK(decode_all(decoder, encoded, 4096, out, detail));
+    NSTEST_CHECK_EQ(out, body);
+}
+
+NSTEST_CASE(content_encoding, rejects_a_truncated_body)
+{
+    // The framing said the body was complete; the gzip trailer never arrived.
+    // Accepting this would store a short file that looks whole.
+    std::string const body = compressible_payload(40 * 1024);
+    std::string encoded = gzip_encode(body);
+    encoded.resize(encoded.size() - 20);
+
+    ContentDecoder decoder;
+    std::string detail;
+    NSTEST_CHECK(decoder.configure({"gzip"}, detail));
+    std::string out;
+    NSTEST_CHECK(!decode_all(decoder, encoded, encoded.size(), out, detail));
+    NSTEST_CHECK(detail.find("ended before the stream did") != std::string::npos);
+}
+
+NSTEST_CASE(content_encoding, rejects_a_corrupted_body)
+{
+    std::string const body = compressible_payload(40 * 1024);
+    std::string encoded = gzip_encode(body);
+    encoded[encoded.size() / 2] ^= 0xFF;
+
+    ContentDecoder decoder;
+    std::string detail;
+    NSTEST_CHECK(decoder.configure({"gzip"}, detail));
+    std::string out;
+    NSTEST_CHECK(!decode_all(decoder, encoded, encoded.size(), out, detail));
+    NSTEST_CHECK(detail.find("cannot decode the gzip-encoded body") != std::string::npos);
+}
+
+NSTEST_CASE(content_encoding, rejects_a_body_that_is_not_what_its_label_claims)
+{
+    // A gzip label on plain text: the decoder must not pass the bytes through.
+    std::string const body = compressible_payload(4096);
+
+    ContentDecoder decoder;
+    std::string detail;
+    NSTEST_CHECK(decoder.configure({"gzip"}, detail));
+    std::string out;
+    NSTEST_CHECK(!decode_all(decoder, body, body.size(), out, detail));
+
+    // ... and the zip-bomb-shaped inverse: a body shorter than any real stream.
+    ContentDecoder tiny;
+    NSTEST_CHECK(tiny.configure({"deflate"}, detail));
+    std::string out_tiny;
+    NSTEST_CHECK(!decode_all(tiny, "x", 1, out_tiny, detail));
+    NSTEST_CHECK(detail.find("too short") != std::string::npos);
+}
+
+NSTEST_CASE(content_encoding, rejects_trailing_bytes_after_the_stream)
+{
+    std::string const body = compressible_payload(8192);
+    std::string encoded = gzip_encode(body);
+    encoded += "surplus";
+
+    ContentDecoder decoder;
+    std::string detail;
+    NSTEST_CHECK(decoder.configure({"gzip"}, detail));
+    std::string out;
+    NSTEST_CHECK(!decode_all(decoder, encoded, encoded.size(), out, detail));
+    NSTEST_CHECK(detail.find("after the end") != std::string::npos);
+}
+
+NSTEST_CASE(content_encoding, an_identity_body_passes_through_untouched)
+{
+    // No stages configured means the decoder is transparent: this is what an
+    // uncompressed response (or a server that ignored Accept-Encoding) goes
+    // through, and it must not count as "not configured yet".
+    ContentDecoder decoder;
+    std::string detail;
+    NSTEST_CHECK(decoder.configure({}, detail));
+    NSTEST_CHECK(!decoder.active());
+
+    std::string out;
+    NSTEST_CHECK(decoder.push("plain bytes", 11, out, detail));
+    NSTEST_CHECK(decoder.finish(out, detail));
+    NSTEST_CHECK_EQ(out, std::string("plain bytes"));
+    NSTEST_CHECK_EQ(decoder.decoded_bytes(), std::size_t(11));
 }
 
 // ---------------------------------------------------------------------------

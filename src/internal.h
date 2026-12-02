@@ -20,6 +20,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace nodestone {
@@ -164,6 +165,57 @@ struct HttpResponse {
     long status = 0;
     std::string body;
     std::string effective_url;
+};
+
+/**
+ * Splits a `Content-Encoding` header value into the transformations it names,
+ * in the order the sender applied them, with `identity` and parameters dropped
+ * and tokens lowercased. An empty result means the body was not transformed.
+ */
+std::vector<std::string> parse_content_encodings(std::string_view value);
+
+/**
+ * Undoes `Content-Encoding` for a response body that arrives in pieces.
+ *
+ * Decoding is where the SDK earns the right to advertise `Accept-Encoding: gzip`
+ * (src/http.cpp), so it is not a best-effort pass: `push` and `finish` report a
+ * failure for a body that is truncated, corrupted, or not the encoding it was
+ * labelled with, and the caller is expected to fail the transfer rather than
+ * hand the bytes on. zlib validates the gzip CRC32 and ISIZE trailer as part of
+ * inflating, and `finish` additionally requires that the stream reached its end.
+ *
+ * A decoder is single-use per response: `configure` names the encodings, then
+ * every body chunk goes through `push`, then `finish` drains the tail.
+ */
+class ContentDecoder {
+public:
+    ContentDecoder();
+    ~ContentDecoder();
+    ContentDecoder(ContentDecoder const&) = delete;
+    ContentDecoder& operator=(ContentDecoder const&) = delete;
+
+    /**
+     * Prepares the stages for `encodings` (see parse_content_encodings).
+     * Returns false, with `detail` naming the offending token, for an encoding
+     * this client never offered — which is a server fault, not a client one.
+     */
+    bool configure(std::vector<std::string> const& encodings, std::string& detail);
+
+    /** Whether any stage was configured, i.e. whether bodies need decoding. */
+    bool active() const;
+
+    /** Decodes `size` bytes, appending the readable result to `out`. */
+    bool push(char const* data, std::size_t size, std::string& out, std::string& detail);
+
+    /** Completes the stream, appending anything still buffered to `out`. */
+    bool finish(std::string& out, std::string& detail);
+
+    /** Total number of decoded bytes handed out so far, for the size cap. */
+    std::size_t decoded_bytes() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
 };
 
 /**

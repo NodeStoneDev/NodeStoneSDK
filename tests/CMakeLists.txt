@@ -29,6 +29,7 @@ set(NODESTONE_TEST_CORE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/url.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/minisign.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/http.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/inflate.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/manifest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/store.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/torrent_engine.cpp
@@ -65,6 +66,7 @@ target_link_libraries(nodestone_test_core PUBLIC
     OpenSSL::Crypto
     OpenSSL::SSL
     SQLite3::SQLite3
+    ZLIB::ZLIB
     Boost::headers
     ${NODESTONE_LIBTORRENT_LIBRARY})
 if(WIN32)

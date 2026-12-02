@@ -4,6 +4,10 @@ include(CMakeFindDependencyMacro)
 find_dependency(OpenSSL)
 find_dependency(Boost CONFIG)
 find_dependency(SQLite3)
+# The installed target links zlib (src/inflate.cpp), so a consumer's configure
+# step has to locate it too. Static and shared consumers both need this: the
+# interface of a static nodestone.lib carries the archive path.
+find_dependency(ZLIB)
 
 include("${CMAKE_CURRENT_LIST_DIR}/NodestoneSDKTargets.cmake")
 

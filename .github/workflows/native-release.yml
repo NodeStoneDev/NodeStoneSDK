@@ -84,6 +84,7 @@ jobs:
             mingw-w64-ucrt-x86_64-openssl
             mingw-w64-ucrt-x86_64-curl
             mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-zlib
             mingw-w64-ucrt-x86_64-boost
             git
             unzip
@@ -432,6 +433,7 @@ jobs:
             --linked-static "libtorrent@$LIBTORRENT_VERSION" \
             --linked-static "OpenSSL@$(pkg-config --modversion libcrypto 2>/dev/null || echo unknown)" \
             --linked-static "SQLite@${SQLITE_VERSION:-unknown}" \
+            --linked-static "zlib@$(pkg-config --modversion zlib 2>/dev/null || echo unknown)" \
             --linked-static "GCC libstdc++@$("$PREFIX/bin/g++.exe" -dumpversion)" \
             --linked-static "GCC libgcc@$("$PREFIX/bin/gcc.exe" -dumpversion)" \
             --linked-static "mingw-w64 winpthreads@$(pacman -Q mingw-w64-ucrt-x86_64-winpthreads 2>/dev/null | awk '{print $2}' || true)" \
@@ -648,7 +650,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build libssl-dev libboost-dev \
-            libsqlite3-dev pkg-config ca-certificates \
+            libsqlite3-dev libz-dev pkg-config ca-certificates \
             patchelf
 
       - name: Determine build epoch, version and reproducible flags
@@ -1046,6 +1048,7 @@ jobs:
             --linked-static "libtorrent@$LIBTORRENT_VERSION" \
             --linked-static "OpenSSL@$(pkg-config --modversion libcrypto)" \
             --linked-static "SQLite@${SQLITE_VERSION:-unknown}" \
+            --linked-static "zlib@$(pkg-config --modversion zlib 2>/dev/null || echo unknown)" \
             --linked-static "GCC libstdc++@$(g++ -dumpversion)" \
             --linked-static "GCC libgcc@$(gcc -dumpversion)" \
             --workflow-ref "$GITHUB_REPOSITORY/.github/workflows/native-release.yml@$SDK_COMMIT" \

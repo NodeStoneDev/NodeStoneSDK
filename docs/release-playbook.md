@@ -99,7 +99,7 @@ tag 触发 `native-release.yml`：两个平台 job 并发编译打包，`gh rele
 - `nodestone-native-linux-x64.tar.gz` + `.tar.gz.sha256`
 
 Windows 包里只有**一个** `bin/nodestone.dll`。libtorrent、OpenSSL、SQLite、
-libstdc++、libgcc、winpthread 全部静态链进它（`NODESTONE_SELF_CONTAINED=ON`），
+zlib、libstdc++、libgcc、winpthread 全部静态链进它（`NODESTONE_SELF_CONTAINED=ON`），
 导入表只剩 Windows 自带的系统 DLL 和 UCRT 的 `api-ms-win-crt-*`。
 自 v0.2.1 起如此；`native-v0.2.0` 及以前是 8 个 DLL 的动态闭包。
 加了 `NODESTONE_LTO` 这个 option 之后，两个 job 另外传 `-DNODESTONE_LTO=ON`，

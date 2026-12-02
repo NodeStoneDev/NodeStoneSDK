@@ -8,6 +8,7 @@
 
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <zlib.h>
 
 #include <algorithm>
 #include <cctype>
@@ -198,6 +199,111 @@ void parse_range_header(std::string const& request, long long& first, long long&
             last = -1;
         }
     }
+}
+
+std::string ascii_lower(std::string value)
+{
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return value;
+}
+
+std::string trim(std::string const& value)
+{
+    std::size_t const first = value.find_first_not_of(" \t");
+    if (first == std::string::npos) return {};
+    std::size_t const last = value.find_last_not_of(" \t");
+    return value.substr(first, last - first + 1);
+}
+
+/** Value of a request header, trimmed, or "" when absent. */
+std::string header_value(std::string const& request, std::string const& name)
+{
+    std::string const needle = ascii_lower(name) + ":";
+    std::size_t at = 0;
+    while (at < request.size())
+    {
+        std::size_t const eol = request.find("\r\n", at);
+        std::string const line =
+            request.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
+        // The request line and the blank line both simply fail this test.
+        if (line.size() > needle.size() && ascii_lower(line.substr(0, needle.size())) == needle)
+            return trim(line.substr(needle.size()));
+        if (eol == std::string::npos) break;
+        at = eol + 2;
+    }
+    return {};
+}
+
+/**
+ * True when `value` offers gzip with a quality above zero.
+ *
+ * Deliberately as literal as a real server: `gzip`, `GZIP`, `gzip;q=0.5` and
+ * `deflate, gzip` all count; `gzip;q=0` and `identity` do not.
+ */
+bool accepts_gzip(std::string const& value)
+{
+    std::string const lowered = ascii_lower(value);
+    std::size_t at = 0;
+    while (at <= lowered.size())
+    {
+        std::size_t const comma = lowered.find(',', at);
+        std::string const element =
+            lowered.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+        at = comma == std::string::npos ? lowered.size() + 1 : comma + 1;
+
+        std::size_t const semi = element.find(';');
+        std::string const name = trim(element.substr(0, semi));
+        if (name != "gzip" && name != "x-gzip") continue;
+        if (semi == std::string::npos) return true;
+
+        // `;q=` may be absent on a gzip element that also carries other
+        // parameters (rare, but legal); only an explicit zero refuses.
+        std::string const params = element.substr(semi);
+        std::size_t const q = params.find("q=");
+        if (q == std::string::npos) return true;
+        std::string const number = trim(params.substr(q + 2));
+        try
+        {
+            if (std::stod(number) > 0.0) return true;
+        }
+        catch (...)
+        {
+            return true; // unparseable quality: treat as offered, the SDK decides
+        }
+    }
+    return false;
+}
+
+/** gzip (RFC 1952) of `body`. */
+std::string gzip_compress(std::string const& body)
+{
+    z_stream stream{};
+    if (deflateInit2(&stream, Z_BEST_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY)
+        != Z_OK)
+        throw std::runtime_error("deflateInit2 failed");
+
+    std::string out;
+    char chunk[16 * 1024];
+    stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(body.data()));
+    stream.avail_in = static_cast<uInt>(body.size());
+
+    for (;;)
+    {
+        stream.next_out = reinterpret_cast<Bytef*>(chunk);
+        stream.avail_out = static_cast<uInt>(sizeof chunk);
+        int const rc = deflate(&stream, Z_FINISH);
+        out.append(chunk, sizeof chunk - stream.avail_out);
+        if (rc == Z_STREAM_END) break;
+        if (rc != Z_OK)
+        {
+            deflateEnd(&stream);
+            throw std::runtime_error("deflate failed");
+        }
+    }
+    deflateEnd(&stream);
+    return out;
 }
 
 /** Percent-decodes a request target, rejecting anything that escapes the root. */
@@ -467,6 +573,12 @@ void HttpServer::handle_connection(std::uintptr_t socket_handle)
         return;
     }
 
+    std::string const accept_encoding = header_value(request, "Accept-Encoding");
+    {
+        std::lock_guard<std::mutex> guard(m_mutex);
+        m_last_accept_encoding = accept_encoding;
+    }
+
     long long first = 0;
     long long last = -1;
     parse_range_header(request, first, last);
@@ -484,8 +596,21 @@ void HttpServer::handle_connection(std::uintptr_t socket_handle)
     }
 
     if (last < 0 || last >= total) last = total - 1;
-    std::string const slice = body.substr(static_cast<std::size_t>(first),
-                                          static_cast<std::size_t>(last - first + 1));
+    std::string slice = body.substr(static_cast<std::size_t>(first),
+                                    static_cast<std::size_t>(last - first + 1));
+
+    // Compression, when the client asked for it and the request is not a range:
+    // a range addresses the stored resource, so its offsets would no longer
+    // mean anything after encoding.
+    Compression const mode = m_compress.load();
+    std::string const encoding =
+        (!partial && mode != Compression::off && accepts_gzip(accept_encoding)) ? "gzip" : "";
+    if (!encoding.empty())
+    {
+        slice = gzip_compress(slice);
+        if (mode == Compression::gzip_truncated && slice.size() > 12)
+            slice.resize(slice.size() - 8); // drop the CRC32 + ISIZE trailer
+    }
 
     std::ostringstream head;
     if (partial)
@@ -498,8 +623,9 @@ void HttpServer::handle_connection(std::uintptr_t socket_handle)
         head << "HTTP/1.1 200 OK\r\n";
     }
     head << "Content-Type: application/octet-stream\r\n"
-         << "Accept-Ranges: bytes\r\n"
-         << "Content-Length: " << slice.size() << "\r\n"
+         << "Accept-Ranges: bytes\r\n";
+    if (!encoding.empty()) head << "Content-Encoding: " << encoding << "\r\n";
+    head << "Content-Length: " << slice.size() << "\r\n"
          << "Date: " << http_date() << "\r\n"
          << "Connection: close\r\n\r\n";
 
@@ -535,6 +661,12 @@ int HttpServer::count_path(std::string const& path) const
 {
     std::lock_guard<std::mutex> guard(m_mutex);
     return static_cast<int>(std::count(m_log.begin(), m_log.end(), path));
+}
+
+std::string HttpServer::last_accept_encoding() const
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    return m_last_accept_encoding;
 }
 
 // ---------------------------------------------------------------------------

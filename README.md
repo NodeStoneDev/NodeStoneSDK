@@ -233,12 +233,12 @@ libtorrent 必须用同一套特性开关编成**静态归档**，否则类布�
 
 ## 测试
 
-* `nodestone_unit_tests` —— 50 个白盒用例，覆盖 URL 规范化、base64、
-  SHA-256、minisign 解析、清单校验和 SQLite 缓存。
-* `nodestone_e2e_tests` —— 19 个用例，在回环地址上搭建**真实的 HTTP 源和
+* `nodestone_unit_tests` —— 60 个白盒用例，覆盖 URL 规范化、base64、
+  SHA-256、minisign 解析、清单校验、SQLite 缓存和 `Content-Encoding` 解码。
+* `nodestone_e2e_tests` —— 21 个用例，在回环地址上搭建**真实的 HTTP 源和
   镜像**，构建已签名的 v2 种子，并端到端驱动公共 API：清单校验、篡改拒绝、
   回滚拒绝、通过 Web 种子进行镜像路由下载、显式 `target_path` 放置、
-  进度与取消、原始文件交付、完整性失败以及缓存清理。
+  进度与取消、原始文件交付、完整性失败、gzip 响应体以及缓存清理。
 
 端到端套件断言：文件树主机是选择服务器的依据，且种子名称永远不会出现在
 Web 种子请求路径中——即 fork 的扩展确实在发挥作用。

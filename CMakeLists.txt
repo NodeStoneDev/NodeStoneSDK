@@ -179,6 +179,66 @@ if(NOT TARGET SQLite3::SQLite3 AND TARGET SQLite::SQLite3)
     add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
 endif()
 
+# zlib: gzip/deflate response decoding (src/inflate.cpp).
+#
+# The SDK advertises `Accept-Encoding: gzip, deflate` unconditionally, so the
+# dependencies table said this had to be unconditional too. A build without
+# zlib would have to either stop offering compression -- a silent downgrade that
+# looks identical to a working client while every mirror transfer runs
+# uncompressed -- or fail at run time on the first compressed response. Neither
+# is acceptable, so a missing zlib is a configuration error and nothing else:
+#   * REQUIRED, so `find_package` itself fails with the full diagnostic.
+#   * A version floor is checked because zlib < 1.2.3 lacks the gzip window bits
+#     this decoder relies on, and an ancient zlib found by accident would
+#     otherwise fail at run time instead.
+#   * A self-contained bundle must link the static archive, and the variable
+#     that asks FindZLIB for one only exists from CMake 3.24 on. On an older
+#     CMake it would be ignored without a word, producing a "self-contained"
+#     bundle that still loads zlib1.dll at run time -- refused outright below.
+#
+# Deliberately NOT the zlib inside OpenSSL: OpenSSL 3's c_zlib loads zlib1.dll
+# at run time through its DSO layer, so `BIO_f_zlib()` returns NULL on a machine
+# without that DLL (measured) while the link still succeeded. That is precisely
+# the failure this check exists to prevent.
+if(NODESTONE_SELF_CONTAINED)
+    if(CMAKE_VERSION VERSION_LESS 3.24)
+        message(FATAL_ERROR
+            "NODESTONE_SELF_CONTAINED needs CMake >= 3.24 to link zlib statically "
+            "(ZLIB_USE_STATIC_LIBS was added in 3.24); this is CMake "
+            "${CMAKE_VERSION}. Either build with a newer CMake, or pass "
+            "-DZLIB_LIBRARY=<path to a static libz.a> explicitly.")
+    endif()
+    set(ZLIB_USE_STATIC_LIBS TRUE)
+endif()
+
+find_package(ZLIB REQUIRED)
+if(ZLIB_VERSION_STRING VERSION_LESS 1.2.3)
+    message(FATAL_ERROR
+        "zlib ${ZLIB_VERSION_STRING} is too old; the SDK needs >= 1.2.3 for the "
+        "gzip window bits that src/inflate.cpp uses. Found at ${ZLIB_INCLUDE_DIR} "
+        "(library ${ZLIB_LIBRARY}).")
+endif()
+# A self-contained bundle must not leave a load-time dependency behind. The
+# variable above asks FindZLIB for a static archive, but it only *prefers* one:
+# on a system that ships no libz.a it falls back to the import library and says
+# nothing, and the "self-contained" bundle then needs zlib1.dll at run time --
+# the same silent downgrade the REQUIRED above exists to prevent. A Windows
+# import library is the .dll.a suffix (WhatWG builds use .lib), so that is what
+# is checked; on ELF the module already restricts the search to .a.
+if(NODESTONE_SELF_CONTAINED AND WIN32)
+    get_filename_component(_zlib_library_name "${ZLIB_LIBRARY}" NAME)
+    if(_zlib_library_name MATCHES "\\.(dll\\.a|lib)$")
+        message(FATAL_ERROR
+            "NODESTONE_SELF_CONTAINED found the zlib import library "
+            "${_zlib_library_name}, not a static archive. The bundle would still "
+            "need zlib1.dll at run time. Install a static zlib (e.g. "
+            "mingw-w64-ucrt-x86_64-zlib provides libz.a) or pass "
+            "-DZLIB_LIBRARY=<path to libz.a>.")
+    endif()
+    unset(_zlib_library_name)
+endif()
+message(STATUS "zlib               : ${ZLIB_LIBRARY} (${ZLIB_VERSION_STRING})")
+
 # libtorrent: the caller points at a build tree (or an install prefix).
 #
 # A libtorrent *build tree* (as produced by `cmake -B build` on the source) has
@@ -458,6 +518,7 @@ set(NODESTONE_SOURCES
     src/url.cpp
     src/minisign.cpp
     src/http.cpp
+    src/inflate.cpp
     src/manifest.cpp
     src/store.cpp
     src/torrent_engine.cpp
@@ -526,7 +587,10 @@ target_link_libraries(nodestone
         # library is now a direct dependency and not just something libtorrent
         # happened to pull in.
         OpenSSL::SSL
-        SQLite3::SQLite3)
+        SQLite3::SQLite3
+        # src/inflate.cpp decodes gzip/deflate response bodies; see the
+        # find_package(ZLIB) block above for why this is not optional.
+        ZLIB::ZLIB)
 if(WIN32)
     # libtorrent's headers pull in Winsock through Boost.Asio; the SDK's own
     # translation units end up referencing WSAStartup/WSACleanup.

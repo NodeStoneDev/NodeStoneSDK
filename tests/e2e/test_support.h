@@ -35,6 +35,20 @@ namespace nodestone_test {
 // ---------------------------------------------------------------------------
 
 /**
+ * How the fixture server encodes the responses it can safely encode.
+ *
+ * The mode is process-wide state on a server that lives for the whole run, so
+ * the cases that use it restore it; see CompressionGuard in e2e_test.cpp.
+ */
+enum class Compression {
+    off,
+    /** gzip, as a real mirror does for a client that offered it. */
+    gzip,
+    /** gzip with the trailer cut off: a body that claims to be whole. */
+    gzip_truncated,
+};
+
+/**
  * Serves a directory over HTTP on 127.0.0.1, on an ephemeral port.
  *
  * Supports single `Range` requests (web seeds issue those) and closes the
@@ -63,6 +77,19 @@ public:
     bool saw_path(std::string const& path) const;
     int count_path(std::string const& path) const;
 
+    /**
+     * Serves whole-file responses gzip-encoded when the request advertises
+     * `Accept-Encoding: gzip` -- the way a real mirror does, which is the only
+     * way to exercise the decode path end to end.
+     *
+     * A range request is never compressed, because the byte range a client asks
+     * for addresses the resource and not its stored form.
+     */
+    void set_compression(Compression mode) { m_compress = mode; }
+    Compression compression() const { return m_compress.load(); }
+    /** The Accept-Encoding header of the last request, or "" when absent. */
+    std::string last_accept_encoding() const;
+
 private:
     void accept_loop();
     void handle_connection(std::uintptr_t socket_handle);
@@ -72,9 +99,11 @@ private:
     int m_port = 0;
     std::uintptr_t m_listener = static_cast<std::uintptr_t>(-1);
     std::atomic<bool> m_stopping{false};
+    std::atomic<Compression> m_compress{Compression::off};
     std::thread m_thread;
     std::vector<std::string> m_log;
     mutable std::mutex m_mutex;
+    std::string m_last_accept_encoding;
 };
 
 // ---------------------------------------------------------------------------

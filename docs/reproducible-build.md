@@ -222,9 +222,15 @@ rather than shipping an unidentified binary
 ### 2.2.1 静态链接的组件也要进 SBOM
 
 自 v0.2.1 起 bundle 里只有 `bin/nodestone.dll` 一个二进制，libtorrent、OpenSSL、
-SQLite 和 MinGW 运行时都被静态链接进它。这对 SBOM 是个陷阱：那四个库不再以
+SQLite、zlib 和 MinGW 运行时都被静态链接进它。这对 SBOM 是个陷阱：那五个库不再以
 文件形式存在，枚举文件的做法会把它们**静默丢掉**，于是 SBOM 比 bundle 少了
 一半组件，而它看起来完全正常。
+
+zlib 是新加进来的那一层，它还有一个只有它会踩的坑：**默认（非自包含）构建里
+它是动态的**，`zlib1.dll` 会作为独立对象出现在 bundle 里，由 2.1 节的对象规则
+（`^(zlib1|libz)([-.].*)?\.(dll|so)`）认领；一旦改成自包含构建，那个文件消失，
+`--linked-static "zlib@..."` 就成了唯一记录。两者同时出现会被"已经随包发了"
+那条检查拦下来，所以工作流的声明只对自包含配置成立——而工作流只跑这一种配置。
 
 所以工作流显式声明它们：
 
@@ -232,6 +238,7 @@ SQLite 和 MinGW 运行时都被静态链接进它。这对 SBOM 是个陷阱：
 --linked-static "libtorrent@$LIBTORRENT_VERSION" \
 --linked-static "OpenSSL@$(pkg-config --modversion libcrypto)" \
 --linked-static "SQLite@$SQLITE_VERSION" \
+--linked-static "zlib@$(pkg-config --modversion zlib)" \
 --linked-static "GCC libstdc++@$(g++ -dumpversion)" \
 --linked-static "GCC libgcc@$(gcc -dumpversion)" \
 --linked-static "mingw-w64 winpthreads@$(pacman -Q ... | awk '{print $2}')"

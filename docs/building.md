@@ -13,7 +13,8 @@ SDK、其测试和绑定。
 | Ninja | 生成器 | 任意 |
 | MinGW-w64 GCC | 编译器 | 16.2.0（MSYS2 **`ucrt64`** 环境） |
 | Boost 头文件 | 公共头文件要用 Boost.Asio，HTTP 走 Boost.Beast | 1.92.0 |
-| OpenSSL | SHA-256、Ed25519、BLAKE2b | 3.6.2（`libcrypto`；`mingw64` 线为 4.1.0） |
+| OpenSSL | SHA-256、Ed25519、BLAKE2b、TLS | 3.6.2（`libcrypto`；`mingw64` 线为 4.1.0） |
+| zlib | 解 gzip/deflate 响应体（`src/inflate.cpp`） | 1.3.2（要求 `>= 1.2.3`） |
 | SQLite3 | NSCI 缓存 | 3.53.0 |
 | JDK（可选） | Java 绑定 | Zulu 21 |
 | .NET SDK（可选） | .NET 绑定 | 8.0 |
@@ -33,7 +34,8 @@ export PATH=/c/msys64/ucrt64/bin:$PATH
 # 所需包：
 #   /c/msys64/usr/bin/pacman.exe -S \
 #       mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja \
-#       mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-sqlite3
+#       mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-sqlite3 \
+#       mingw-w64-ucrt-x86_64-zlib
 ```
 
 Boost 头文件需要单独取（`ucrt64` 的完整 boost 包会与已安装的 `gcc-libs`
@@ -192,7 +194,7 @@ CMake 自动找到了头文件和库，没有任何 `LIBRARY`/`INCLUDE_DIR` 参�
 ctest --test-dir /c/build/nodestone-sdk --output-on-failure
 ```
 
-预期：47 个单元测试用例和 19 个端到端测试用例，全部通过。（下面的稳定性
+预期：60 个单元测试用例和 21 个端到端测试用例，全部通过。（下面的稳定性
 观察是在端到端套件还只有 17 个用例时做的，用例数量变了，但结论没变。）
 
 ### 关于端到端套件曾经的随机退出（已修复）
@@ -303,21 +305,23 @@ cmake -S . -B build -G Ninja \
   -DOPENSSL_ROOT_DIR="C:/msys64/ucrt64"
 ```
 
-`NodestoneSDKConfig.cmake` 会为 OpenSSL、Boost 和
-SQLite3 重新运行 `find_dependency()`，并导出其构建所针对的 libtorrent 位置为
+`NodestoneSDKConfig.cmake` 会为 OpenSSL、Boost、SQLite3 和 zlib 重新运行
+`find_dependency()`，并导出其构建所针对的 libtorrent 位置为
 `NodestoneSDK_LIBTORRENT_ROOT` / `NodestoneSDK_LIBTORRENT_INCLUDE_DIR`。这些
 是信息性的：已安装的目标已携带 libtorrent 头文件所需的所有编译
 定义，且 SDK 的公共头文件不包含任何 libtorrent 头文件。
 
 请记得随启动器一起分发 `nodestone.dll` **及其**依赖闭包（libtorrent、
-OpenSSL、SQLite3、MinGW C/C++ 运行时），或将它们保留在
+OpenSSL、SQLite3、zlib、MinGW C/C++ 运行时），或将它们保留在
 `PATH` 上；Windows 启动器不能依赖构建机器上的 MSYS2
 安装存在。
 
 **用 `-DNODESTONE_SELF_CONTAINED=ON` 构建则没有闭包这回事**：libtorrent、
-OpenSSL、SQLite 和 MinGW 运行时全部链进 `nodestone.dll`，`bin/` 下只有它一个
+OpenSSL、SQLite、zlib 和 MinGW 运行时全部链进 `nodestone.dll`，`bin/` 下只有它一个
 文件，导入表只剩 Windows 系统 DLL 与 UCRT。发版用的就是这个配置，详见
-[`release-playbook.md`](release-playbook.md)。代价是单文件 raw 体积从约
+[`release-playbook.md`](release-playbook.md)。该配置要求 zlib 的**静态库**
+（`libz.a`）：`ZLIB_USE_STATIC_LIBS` 只是"优先"，找不到静态库时会退回导入库
+而不作声，配置阶段会据此直接报错。代价是单文件 raw 体积从约
 1.9 MB 涨到 14.6 MB，但不再需要分发另外七个 DLL，压缩后的包反而小 25%。
 
 再叠一层 `-DNODESTONE_LTO=ON`（libtorrent 那边同样要
@@ -442,7 +446,7 @@ sidecar 都这么用），自动豁免会让那类部署静默失效。要在本
 
 这一条对 SDK 自己的端到端测试同样成立，所以 `tests/e2e/e2e_test.cpp` 在启动
 本地源之前会清掉全部八个代理变量（`clear_proxy_environment()`）。否则开发者
-shell 里导出的代理会让 19 个用例全部报"连不上代理"，看起来像是代理功能坏了，
+shell 里导出的代理会让整套用例全部报"连不上代理"，看起来像是代理功能坏了，
 实际只是环境被污染。清变量的是测试，不是客户端——客户端保持与 curl 一致。
 
 ### 两种代理方式
@@ -493,6 +497,69 @@ shell 里导出的代理会让 19 个用例全部报"连不上代理"，看起�
   `HttpClient`，本节的环境变量对它无效。需要时用 libtorrent 自己的
   `settings_pack::proxy_*`。
 
+## 8. HTTP 压缩（`Accept-Encoding`）
+
+`HttpClient` 发出的**每一个**请求都带 `Accept-Encoding: gzip, deflate`，解压在
+`src/inflate.cpp` 里，用的是 zlib 本身。
+
+为什么值得开：SDK 拉的东西重复度极高——NSCI 载荷大半是同样几个输入的派生
+产物，清单源发的 JSON 是文本、压缩比常常一个数量级——而镜像的吞吐才是会话里
+真正变化的部分。压缩省下的是那一段。
+
+### 解码在做什么
+
+* `gzip` / `x-gzip`：按 RFC 1952 解，zlib 校验 CRC32 与 ISIZE 尾部。
+* `deflate`：RFC 9110 说是 zlib 包装（RFC 1950），但线上相当一部分服务器发
+  裸 deflate（RFC 1951）。两者**按头两个字节区分**（CM=8、CINFO≤7、BE 字模
+  31），两种都收。这个嗅探是单向的：判成 zlib 就只按 zlib 解，判错时报错而
+  不是改口去试另一种——反过来的误判会静默产出垃圾字节。
+* 多重编码（`gzip, gzip`）按头部顺序**逆序**剥。
+* `identity` 与缺头部都表示"原样"。
+
+失败即失败，不留"看起来合理"的半成品：流截断（`ended before the stream
+did`）、CRC 不符（`cannot decode the gzip-encoded body`）、标签与内容不符、
+流结束后还有字节，全部让这次传输失败，而不是把短了的字节交给清单解析器或
+写进 piece 缓存。
+
+### 拒绝不是自己请求的编码
+
+收到 `br`、`zstd` 之类没在 `Accept-Encoding` 里出现过的编码时直接失败，而不是
+存下来。这类响应要么来自会自作主张改编码的中间层，要么来自配置错乱的源；两种
+情况下把字节当成载荷都是错的。
+
+### 解压炸弹
+
+解析器的 `body_limit`（`get` 默认 32 MiB）数的是 **socket 上的字节**，看不到
+解压后的体积，所以解码器另有一份计数：解出的字节数超过同一个上限即失败
+（`the decoded body is larger than the configured limit of N bytes`）。
+
+### 进度与 `Content-Length`
+
+`Content-Length` 是线上字节数，解压后对不上。响应一旦带编码，`on_total`
+回调拿到的就是 `-1`（长度未知），而不是一个会让进度条跑过 100% 的数字。
+低速中止用的仍然是线上字节数。
+
+### 与 `Range` 的关系
+
+SDK 的 HTTP 请求不设 `Range`（分片由 libtorrent 的 Web 种子那条腿做，不走
+`HttpClient`）。e2e 的本地源在收到 `Range` 时也不会压缩，因为字节区间寻址的是
+资源本身，编码之后偏移就没有意义了——那条规则写进了本地源，作为一项回归检查。
+
+### 构建期不变式
+
+zlib 是**硬依赖**：`find_package(ZLIB REQUIRED)`，缺了配置阶段直接失败。
+没有"悄悄不发 `Accept-Encoding`"这条退路——那样的构建看起来和正常的完全一样，
+代价要等到有人抱怨"CDN 慢"才显形。
+
+`NODESTONE_SELF_CONTAINED=ON` 还要求的是**静态库**：`ZLIB_USE_STATIC_LIBS` 只是
+"优先"，找不到 `libz.a` 时会退回导入库且不作声，于是"自包含"包里又冒出
+`zlib1.dll`。所以那种情况在配置阶段就被拒绝（见
+`CMakeLists.txt` 里的 import-library 守卫）。
+
+不用 OpenSSL 自带的 zlib：OpenSSL 3 的 `c_zlib` 是**运行期**通过 DSO 加载
+`zlib1.dll` 的，机器上没有那个 DLL 时 `BIO_f_zlib()` 返回 NULL 而链接照样
+成功——正是上面那条检查要防的形态。
+
 ## 故障排除
 
 | 症状 | 原因 | 修复 |
@@ -509,6 +576,10 @@ shell 里导出的代理会让 19 个用例全部报"连不上代理"，看起�
 | HTTPS Web 种子 `certificate verify failed` / `unable to get local issuer certificate`，但普通 https 请求正常 | libtorrent 那条腿的信任锚被替换掉了（受限账户下归零） | 把 `ca-bundle.crt` 放到 `nodestone.dll` 旁，或设置 `NODESTONE_CA_BUNDLE`；根因见 `docs/libtorrent-patch.md`「已知限制 / 3」，修复在 `cmake/fork-pending/` |
 | `cannot load the CA certificate bundle <路径>`，或 HTTPS Web 种子 `certificate verify failed` | 显式指定的 bundle 文件读不了/格式坏掉 | 修正 `NODESTONE_CA_BUNDLE` 指向的文件，或删掉该变量改走系统信任库（见第 6 节） |
 | `SQLite::SQLite3` 目标缺失 | CMake ≥ 3.31 重命名了它 | CMake 已使用 `SQLite3::SQLite3` |
+| 配置时 `Could NOT find ZLIB` | 没装 zlib 开发包 | 安装 `mingw-w64-ucrt-x86_64-zlib`（Windows）或 `libz-dev`（Debian/Ubuntu）；故意不在可选项里，见第 8 节 |
+| 配置时报 `NODESTONE_SELF_CONTAINED found the zlib import library ...` | 只找到 `libz.dll.a`，没有静态 `libz.a` | 装带静态库的 zlib 包，或传 `-DZLIB_LIBRARY=<path to libz.a>` |
+| 响应解码失败，报 `cannot decode the gzip-encoded body` / `ended before the stream did` | 镜像给的压缩体坏了，或被中间层截断/篡改 | 不是客户端问题：重试或换源。这两条**故意**不让字节过关（见第 8 节） |
+| 请求失败并报 `the server sent a br-encoded body` | 中间层自作主张改了编码 | 把它关掉（SDK 只声明 `gzip, deflate`），或换源 |
 | 设了代理却仍然直连，或错误里出现 `socks5://` / `only http:// proxies are supported` | 只支持 http 代理；非 http scheme 是显式错误 | 把变量改成 `http://host:port`，或清掉它（见第 7 节） |
 | 请求走了代理，但本应直连的内网主机 | `no_proxy` 没覆盖到该主机 | 按第 7 节补一条 `no_proxy`（`example.com` 已覆盖其子域，别写成裸后缀以外的形式） |
 | `the proxy at host:port refused the CONNECT ... (HTTP 407)` | 代理要认证，但变量里没有 userinfo | 写成 `http://user:pass@host:port`（见第 7 节） |

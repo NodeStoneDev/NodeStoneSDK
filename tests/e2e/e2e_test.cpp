@@ -64,6 +64,7 @@
 namespace lt = libtorrent;
 
 using namespace nodestone;
+using nodestone_test::Compression;
 using nodestone_test::HttpServer;
 
 namespace {
@@ -1140,6 +1141,110 @@ NSTEST_CASE(e2e, lists_every_published_torrent_from_the_verified_manifest)
     }
     NSTEST_CHECK(saw_url);
     NSTEST_CHECK(saw_raw);
+}
+
+// ---------------------------------------------------------------------------
+// Content encoding
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/**
+ * Sets the origin's compression mode for the duration of a case.
+ *
+ * The servers live for the whole process, so a case that forgot to restore this
+ * would change what every later case receives.
+ */
+struct CompressionGuard {
+    CompressionGuard(HttpServer& server, Compression mode)
+        : m_server(server), m_previous(server.compression())
+    {
+        m_server.set_compression(mode);
+    }
+    ~CompressionGuard() { m_server.set_compression(m_previous); }
+    CompressionGuard(CompressionGuard const&) = delete;
+    CompressionGuard& operator=(CompressionGuard const&) = delete;
+
+private:
+    HttpServer& m_server;
+    Compression m_previous;
+};
+
+} // namespace
+
+NSTEST_CASE(e2e, decodes_a_gzip_encoded_torrent_from_an_http_source)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1,
+        {{w.small_torrent.torrenthash,
+          nlohmann::json{{"url", {"http://127.0.0.1:" + std::to_string(w.origin.port()) +
+                                      "/torrents/small.torrent"}}}}},
+        {{"url:" + nodestone_test::base64_encode("https://127.0.0.1/assets/objects/1/1a/1abc"),
+          w.small_torrent.torrenthash}});
+
+    // Encoding is on for the manifest fetch too, so the small documents the
+    // client reads on every launch are covered by the same code path as the
+    // torrent itself.
+    CompressionGuard const compression(w.origin, Compression::gzip);
+    Sandbox sandbox("gzip", w.publish("gzip", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    // The offer is what makes the server encode at all; without it this case
+    // would silently test nothing.
+    NSTEST_CHECK(w.origin.last_accept_encoding().find("gzip") != std::string::npos);
+
+    BatchResult const result =
+        sandbox.client->fetchFiles({"https://127.0.0.1/assets/objects/1/1a/1abc"});
+    NSTEST_CHECK(result.failures.empty());
+    NSTEST_CHECK_EQ(nodestone_test::read_file(result.files.begin()->second.local_path),
+                    std::string("small asset\n"));
+
+    // The decoded torrent still had to hash to its advertised Target Hash, so
+    // reaching this point means the bytes were reconstructed exactly.
+    std::string const cached = join(sandbox.cache_dir, ".nodestone/torrents/" +
+                                                           w.small_torrent.torrenthash +
+                                                           ".torrent");
+    NSTEST_CHECK(nodestone_test::file_exists(cached));
+    NSTEST_CHECK_EQ(nodestone_test::read_file(cached), w.small_torrent.bytes);
+}
+
+NSTEST_CASE(e2e, refuses_a_compressed_body_that_ended_early)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1,
+        {{w.small_torrent.torrenthash,
+          nlohmann::json{{"url", {"http://127.0.0.1:" + std::to_string(w.origin.port()) +
+                                      "/torrents/small.torrent"}}}}},
+        {{"url:" + nodestone_test::base64_encode("https://127.0.0.1/assets/objects/1/1a/1abc"),
+          w.small_torrent.torrenthash}});
+
+    Sandbox sandbox("gzip-truncated", w.publish("gzip-truncated", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    // Only from here on is the body truncated: the manifest above had to load
+    // normally or this case would fail for the wrong reason.
+    CompressionGuard const compression(w.origin, Compression::gzip_truncated);
+
+    try
+    {
+        sandbox.client->getTorrent(w.small_torrent.torrenthash, {});
+        NSTEST_FAIL("getTorrent() should have rejected a body that ended mid-stream");
+    }
+    catch (Error const& error)
+    {
+        // The gzip stream never reported its end, so the payload is not known
+        // to be complete and must not be cached as if it were.
+        NSTEST_CHECK_EQ(error.code(), ErrorCode::TorrentUnavailable);
+        NSTEST_CHECK(std::string(error.what()).find("ended before the stream did")
+                     != std::string::npos);
+    }
+
+    std::string const cached = join(sandbox.cache_dir, ".nodestone/torrents/" +
+                                                           w.small_torrent.torrenthash +
+                                                           ".torrent");
+    NSTEST_CHECK(!nodestone_test::file_exists(cached));
 }
 
 // ---------------------------------------------------------------------------

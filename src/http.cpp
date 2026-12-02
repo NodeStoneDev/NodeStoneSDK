@@ -1157,9 +1157,13 @@ private:
         // No keep-alive: the SDK fetches a handful of small objects per session
         // and a fresh connection keeps the redirect loop trivially correct.
         m_request.set(http::field::connection, "close");
-        // Deliberately no Accept-Encoding. Nothing here can inflate a body, and
-        // a body that was never negotiated arrives as plain bytes, which is
-        // what keeps a zlib dependency out of the release bundle.
+        // Compression is offered because the traffic is repetitive and a
+        // mirror's throughput is the slow part of a session; it is offered
+        // unconditionally because a build that silently stopped offering it
+        // would look exactly like a working one. Every body is decoded through
+        // ContentDecoder (src/inflate.cpp), which verifies the gzip trailer
+        // rather than trusting the bytes it produces.
+        m_request.set(http::field::accept_encoding, "gzip, deflate");
 
         arm_deadline();
         auto self = this->shared_from_this();
@@ -1206,28 +1210,38 @@ private:
             }
         }
 
-        // Nothing negotiated a Content-Encoding, so anything other than
-        // identity means the server compressed uninvited. Storing those bytes
-        // as if they were the payload would corrupt the cache, so fail loudly
-        // instead of handing the caller something it cannot verify.
+        // The body may arrive compressed. Any token this client did not offer is
+        // a server fault — storing those bytes as if they were the payload would
+        // corrupt the cache — so it fails here, before a single body byte is
+        // consumed. `identity` and an absent header both mean "as sent".
+        std::string encoding_value;
         if (auto const encoding = response.find(http::field::content_encoding);
             encoding != response.end()) {
-            std::string const value = ascii_lower(trim(to_std_string(encoding->value())));
-            if (!value.empty() && value != "identity") {
-                m_hop.failed = true;
-                m_hop.detail = "the server sent a " + value +
-                    "-encoded body although no Accept-Encoding was offered";
-                close();
-                return;
-            }
+            encoding_value = to_std_string(encoding->value());
+        }
+        std::string decode_detail;
+        if (!m_decoder.configure(parse_content_encodings(encoding_value), decode_detail)) {
+            m_hop.failed = true;
+            m_hop.detail = decode_detail;
+            close();
+            return;
         }
 
-        if (auto const length = m_parser.content_length())
+        // Content-Length counts the bytes on the wire. With a decoder in play
+        // that is not the size the caller will receive, and progress reported
+        // against it would run past 100%; indeterminate is the truthful answer.
+        if (m_decoder.active())
+            m_hop.total = -1;
+        else if (auto const length = m_parser.content_length())
             m_hop.total = static_cast<std::int64_t>(*length);
         if (m_sink.on_total) m_sink.on_total(m_hop.total);
 
         if (m_parser.is_done()) {
-            // 204, 304, or a Content-Length of zero: nothing will be read.
+            // 204, 304, or a Content-Length of zero: nothing will be read. A 304
+            // legitimately carries the Content-Encoding of the representation it
+            // stands in for, so an encoding here means "no body", not "empty
+            // stream" -- close() without finishing the decoder is the honest
+            // reading, and a decoder that never saw a byte has nothing to flush.
             close();
             return;
         }
@@ -1256,11 +1270,12 @@ private:
 
         if (produced > 0) {
             m_received += produced;
-            if (m_sink.on_data && !m_sink.on_data(m_chunk.data(), produced)) {
-                m_hop.cancelled = true;
-                close();
-                return;
-            }
+            // `m_received` is the wire count, which is what the low-speed abort
+            // has to measure; the sink only ever sees decoded bytes. With no
+            // decoder in play the chunk goes straight through: pushing it would
+            // copy it twice for nothing, on the path that carries the payload.
+            bool const delivered = m_decoder.active() ? push_decoded(produced) : deliver(m_chunk.data(), produced);
+            if (!delivered) return;
             if (!speed_is_acceptable()) return;
         }
 
@@ -1269,10 +1284,80 @@ private:
             return;
         }
         if (m_parser.is_done()) {
+            // The transfer is framed as complete either way (Content-Length or
+            // the chunked terminator), which says nothing about whether the
+            // compressed stream inside it was. That is finish()'s question, and
+            // a truncated body has to fail here rather than be stored as a
+            // short-but-plausible file.
+            if (!flush_decoder()) return;
             close();
             return;
         }
         read_body();
+    }
+
+    /**
+     * Hands one decoded (or, without a decoder, one raw) block to the sink.
+     * Returns false when the transfer must stop, having already recorded why.
+     */
+    bool deliver(char const* data, std::size_t size)
+    {
+        if (size == 0 || !m_sink.on_data) return true;
+        if (m_sink.on_data(data, size)) return true;
+        m_hop.cancelled = true;
+        close();
+        return false;
+    }
+
+    /** Runs one wire chunk through the decode chain and on to the sink. */
+    bool push_decoded(std::size_t produced)
+    {
+        std::string text;
+        if (!m_decoder.push(m_chunk.data(), produced, text, m_decode_detail)) {
+            fail_decode();
+            return false;
+        }
+        if (!decoded_within_limit()) return false;
+        return deliver(text.data(), text.size());
+    }
+
+    /**
+     * Holds a decoded body to the same cap the parser applies to the wire
+     * bytes. Without this a small compressed body could expand without bound,
+     * which is exactly the shape of a decompression bomb; the parser's own
+     * `body_limit` cannot see it, because it counts bytes off the socket.
+     */
+    bool decoded_within_limit()
+    {
+        if (m_body_limit <= 0) return true;
+        if (static_cast<std::int64_t>(m_decoder.decoded_bytes()) <= m_body_limit) return true;
+
+        m_hop.failed = true;
+        m_hop.detail = "the decoded body is larger than the configured limit of " +
+            std::to_string(m_body_limit) + " bytes";
+        close();
+        return false;
+    }
+
+    /** Runs the tail of the decode chain and hands it to the sink. */
+    bool flush_decoder()
+    {
+        if (!m_decoder.active()) return true;
+
+        std::string text;
+        if (!m_decoder.finish(text, m_decode_detail)) {
+            fail_decode();
+            return false;
+        }
+        if (!decoded_within_limit()) return false;
+        return deliver(text.data(), text.size());
+    }
+
+    void fail_decode()
+    {
+        m_hop.failed = true;
+        m_hop.detail = m_decode_detail;
+        close();
     }
 
     /**
@@ -1339,6 +1424,8 @@ private:
     std::array<char, 64 * 1024> m_chunk{};
 
     BodySink m_sink;
+    ContentDecoder m_decoder;
+    std::string m_decode_detail;
     std::string m_target;
     std::string m_host_header;
     std::string m_proxy_authorization;
