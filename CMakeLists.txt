@@ -39,7 +39,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(NodestoneSDK
-    VERSION 0.2.1
+    VERSION 0.2.2
     DESCRIPTION "Nodestone Compass Protocol (NCP) client SDK for Minecraft launchers"
     LANGUAGES CXX)
 

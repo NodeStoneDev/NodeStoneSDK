@@ -893,12 +893,33 @@ Deadlines make_deadlines(Settings const& settings)
 }
 
 /**
+ * How long the first address family gets before the other one is tried, when a
+ * name resolves to both IPv4 and IPv6. This is the head start RFC 8305 asks a
+ * client to give its preferred family; 250 ms is within the range that document
+ * recommends and is also roughly one retransmit of a SYN.
+ */
+constexpr auto kFirstFamilySlice = std::chrono::milliseconds(250);
+
+/**
  * Resolves a host and connects to it under a real connect deadline.
  *
  * DNS gets its own timer because Beast's stream expiry only covers the socket
  * operations it performs itself; a resolver that never answers (a black-holed
  * DNS server is the common case behind a broken VPN) would otherwise hang the
  * call for the operating system's own multi-second retry budget.
+ *
+ * A dual-stack answer is connected the way a browser does it (RFC 8305,
+ * "Happy Eyeballs"): the first family gets a short head start and the other one
+ * is tried the moment that slice expires. Handing the whole list to a single
+ * async_connect looks equivalent and is not — the composed operation walks the
+ * list one address at a time, spending the *whole* connect budget on the first
+ * entry. On a machine that has a global IPv6 address and a default route but a
+ * black-holed IPv6 uplink (common on home connections and on VPS networks with
+ * a broken tunnel), that entry is an AAAA, the v4 addresses listed right behind
+ * it are never reached, and a host that answers in 3 ms is reported as
+ * unreachable. Measured here: 10 s of budget burned on the first AAAA, then
+ * "connecting to compass.nodestone.asxz.one timed out", while the same request
+ * over v4 completed in 3 ms.
  */
 class Connector : public std::enable_shared_from_this<Connector> {
 public:
@@ -955,11 +976,41 @@ private:
             return;
         }
         m_timer.cancel();
-        // beast::tcp_stream's own async_connect honours the expiry set here,
-        // which is what makes the connect deadline actually fire.
-        m_stream.expires_at(m_deadlines.connect);
+
+        // The list is split by family, keeping the resolver's own order inside
+        // each group: that order is what the operating system means by "prefer
+        // this one", and it must survive the split.
+        for (auto const& entry : results) {
+            tcp::endpoint const& endpoint = entry.endpoint();
+            (endpoint.address().is_v6() ? m_v6 : m_v4).push_back(endpoint);
+        }
+
+        if (m_v6.empty() || m_v4.empty()) {
+            // A single-family answer has nothing to race against, so the whole
+            // remaining budget goes to it and the failure reads exactly as it
+            // always did.
+            begin_attempt(m_v6.empty() ? m_v4 : m_v6, m_deadlines.connect);
+            return;
+        }
+
+        // Both families answered: give the first one the short head start.
+        begin_attempt(m_v6, std::min(Clock::now() + kFirstFamilySlice, m_deadlines.connect));
+    }
+
+    /**
+     * Starts one connect attempt with `until` as its expiry, over `endpoints`.
+     *
+     * Each slice needs its own beast expiry. The stream's expiry is not a
+     * budget that survives a cancelled operation — the timeout handler closes
+     * the socket, so the next attempt has to re-arm it or it fires the instant
+     * it is polled and every later family is reported as a slow connect.
+     */
+    void begin_attempt(std::vector<tcp::endpoint> const& endpoints, TimePoint until)
+    {
+        m_stream.expires_at(until);
+        m_attempts += 1;
         auto self = shared_from_this();
-        m_stream.async_connect(results,
+        m_stream.async_connect(endpoints,
                                [self](system_error_code connect_ec, tcp::endpoint const&) {
                                    self->on_connect(connect_ec);
                                });
@@ -968,8 +1019,28 @@ private:
     void on_connect(system_error_code ec)
     {
         if (m_finished || m_failed) return;
+
+        // A failed attempt that still had budget was either the head-start
+        // slice running out or the preferred family refusing outright; both
+        // mean "try the other family", not "give up". A single-family answer
+        // has no other family, so it ends here.
+        if (ec && m_attempts < 2 && !next_family().empty()
+            && Clock::now() < m_deadlines.connect) {
+            // The timeout handler closed the socket, so the next attempt needs
+            // a fresh one before it can connect at all.
+            system_error_code ignored;
+            m_stream.socket().close(ignored);
+            begin_attempt(next_family(), m_deadlines.connect);
+            return;
+        }
+
         m_finished = true;
         if (ec) finish("connecting to " + m_label, ec);
+    }
+
+    std::vector<tcp::endpoint> const& next_family() const
+    {
+        return m_attempts == 1 ? m_v4 : m_v6;
     }
 
     void finish(std::string const& stage, system_error_code ec)
@@ -987,6 +1058,9 @@ private:
     std::string m_host;
     std::string m_port;
     std::string m_label;
+    std::vector<tcp::endpoint> m_v6;
+    std::vector<tcp::endpoint> m_v4;
+    int m_attempts = 0;
     bool m_finished = false;
     bool m_failed = false;
     std::string m_detail;
