@@ -171,7 +171,17 @@ cmake --build <build> --target nodestone_jni jar
 cmake --build <build> --target nodestone_dotnet
 ```
 
-两者都附带一个冒烟测试，在不触及网络的情况下演练原生库：
+两者都附带冒烟测试，在不触及网络的情况下演练原生库。每个绑定有两个：一个是基础的
+（创建/关闭客户端），另一个 `SeedingSmokeTest` / `Nodestone.Sdk.SeedingSmoke` 用
+`bindings/test-fixtures/seeding/` 里已落盘的载荷跑完整的做种链路（校验 → seeding →
+暂停 → 恢复 → 停止）。四个都由 CTest 注册：
+
+```bash
+cmake --build <build> --target nodestone_java_test_classes nodestone_dotnet_smoke nodestone_dotnet_seeding_smoke
+ctest --test-dir <build> -R "nodestone.java|nodestone.dotnet" --output-on-failure
+```
+
+单独跑时：
 
 ```bash
 cmake --build <build> --target nodestone_dotnet_smoke && ./Nodestone.Sdk.Smoke.exe

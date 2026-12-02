@@ -147,7 +147,8 @@ foreach (var kv in batch.Failures)
 | --- | --- |
 | `Provider` | Trust root: namespace id, manifest source URLs, minisign public keys. `Provider.Minecraft()` is the built-in preset. |
 | `NodestoneOptions` | Optional tuning. Every numeric property is nullable: leave it `null` (or 0) for the SDK default; set a `bool?` to `false` to explicitly disable a feature (`-1` on the wire). |
-| `NodestoneClient` | `IDisposable` session. `Create`, `RefreshManifest`, `LocalRevision`, `GetTorrentForUrl`, `GetTorrent`, `GetFile`, `GetFiles`, `DownloadFiles`, `FetchFiles`, `Prune`, `CacheSize`, `Diagnostics`, `Shutdown`, `SetLogCallback`. |
+| `NodestoneClient` | `IDisposable` session. `Create`, `RefreshManifest`, `LocalRevision`, `GetTorrentForUrl`, `GetTorrent`, `GetFile`, `GetFiles`, `DownloadFiles`, `FetchFiles`, `Prune`, `CacheSize`, `Diagnostics`, `Shutdown`, `SetLogCallback`, `SeedTorrent`, `SeedStatus`, `PauseSeed`, `ResumeSeed`, `ServiceSeed`, `StopSeed`. |
+| `SeedStatus` | Seeding snapshot: `TorrentHash`, `Name`, `State`, `Progress`, `TotalSize`, `TotalDone`, `TotalUpload`, `TotalDownload`, `UploadRate`, `DownloadRate`, `NumPeers`, `NumSeeds`, `NumComplete`, `Fraction`, `IsSeeding`. |
 | `TorrentMeta` / `TorrentFile` | Parsed `.torrent` metadata and its file list. |
 | `DeliveryResult` | Union: `Kind` is `Torrent` (has `Torrent`) or `DirectFile` (has `LocalPath`). |
 | `BatchResult` | `Files` written plus `Failures` (`Nsfid → ErrorCode`). |
@@ -161,6 +162,103 @@ foreach (var kv in batch.Failures)
 > namespace at the call site (`Nodestone.SdkVersion` would not compile from the
 > global namespace). `NodestoneSdk.SdkVersion` reads naturally and always
 > resolves.
+
+### Seeding
+
+`NodestoneClient` can also act as a BitTorrent v2 seed. The six seeding methods
+mirror the C ABI one-for-one; `SeedStatus` is the returned snapshot.
+
+```csharp
+using Nodestone;
+
+using NodestoneClient client = NodestoneClient.Create(provider, cacheDir, downloadDir);
+
+// Join a torrent and re-hash whatever is already on disk. The optional
+// contentPath points at a directory laid out like the torrent's file tree, so a
+// payload downloaded earlier is verified instead of re-fetched.
+string hash = client.SeedTorrent("pack.torrent", contentPath: payloadDir);
+
+// Drive the torrent forward, then read where it got to.
+SeedStatus status = client.ServiceSeed(hash, 1000);
+if (status.IsSeeding)
+    Console.WriteLine($"{hash} is serving {status.TotalSize} bytes");
+
+client.PauseSeed(hash);    // stays loaded, stops talking to peers
+client.ResumeSeed(hash);   // back to seeding
+client.StopSeed(hash);     // removed from the session; files stay on disk
+```
+
+| Method | Purpose |
+| --- | --- |
+| `SeedTorrent(torrentFile, savePath, contentPath)` | Join and verify a torrent; returns its v2 info-hash. `savePath` and `contentPath` are optional (`null`). |
+| `SeedStatus(hash)` | Current status. Does not advance the torrent. |
+| `ServiceSeed(hash, runForMs = 1000)` | Advance that torrent for up to `runForMs` ms (clamped to 60 000) and return the status. |
+| `PauseSeed(hash)` / `ResumeSeed(hash)` | Pause and resume. Immediate: no re-verification. |
+| `StopSeed(hash)` | Remove from the session. The payload stays on disk. |
+
+`SeedStatus` exposes `TorrentHash`, `Name`, `State`, `Progress`, `TotalSize`,
+`TotalDone`, `TotalUpload`, `TotalDownload`, `UploadRate`, `DownloadRate`,
+`NumPeers`, `NumSeeds`, `NumComplete`, plus `Fraction` (progress clamped to 0..1)
+and `IsSeeding`.
+
+`State` is one of `SeedStatus.StateChecking` (`"checking"`, re-hashing the disk),
+`StateDownloading` (`"downloading"`, not complete yet), `StateSeeding`
+(`"seeding"`, complete and being announced), `StateFinished` (`"finished"`,
+complete but no peers right now), `StateStalled` (`"stalled"`, no peers and no
+progress) or `StateError` (`"error"`).
+
+#### Error codes worth knowing
+
+| Situation | `ErrorCode` (on `NodestoneException.Code`) |
+| --- | --- |
+| `.torrent` file missing or unreadable | `StorageFailure` |
+| `.torrent` unparseable, or carries no v2 info-hash | `TorrentInvalid` |
+| `hash` is not in the session (never seeded, paused-out, or stopped) | `TorrentUnavailable` |
+
+A `SeedTorrent` whose content does **not** match the torrent does not throw: the
+torrent joins and `State` stays `downloading` while it fetches the missing
+pieces. Verification failure is a status, not an exception.
+
+#### Seeding smoke test
+
+`Nodestone.Sdk.SeedingSmoke` drives the whole surface against the checked-in
+fixture in `bindings/test-fixtures/seeding`. No network is involved — the payload
+is already on disk, so reaching `State == "seeding"` only requires libtorrent to
+re-hash and agree. It prints `SKIP` and exits 0 when the fixture is absent.
+
+```sh
+dotnet run --project Nodestone.Sdk.SeedingSmoke -- ../test-fixtures/seeding
+```
+
+```
+== Nodestone .NET seeding smoke test ==
+Fixture:                    .../bindings/test-fixtures/seeding
+Missing .torrent:           StorageFailure
+Torrenthash:                a3a3a7…ee0
+State:                      seeding (1.000 done)
+Total:                      65/65 bytes, 0 peers
+SeedStatus:                 agrees with ServiceSeed
+Paused
+Paused again (idempotent)
+Resumed
+Stopped
+SeedStatus after stop:      TorrentUnavailable
+SeedTorrent(null):          ArgumentNullException
+== seeding smoke test passed ==
+```
+
+Both smoke tests are registered with CTest:
+
+```sh
+ctest -R nodestone.dotnet --output-on-failure
+```
+
+> **Fixture paths must be canonical.** Pass `bindings/test-fixtures/seeding`, not
+> a path with a `..` segment in it. libtorrent does not resolve such a path, and
+> the failure is silent and confusing: the torrent joins, reports `downloading`
+> with `Progress == 0`, and never re-hashes the bytes that are plainly on disk.
+> Both smoke tests call `GetFullPath()` / `toRealPath()` on their argument for
+> this reason.
 
 ## Ownership and threading
 
@@ -190,15 +288,24 @@ foreach (var kv in batch.Failures)
 and simply returns (with a `STATUS` message) when no `dotnet` is present, so a
 machine that only wants the C++ library still configures and builds cleanly.
 
-When `dotnet` is found it adds two custom targets. They are custom (not `ALL`)
+When `dotnet` is found it adds three custom targets. They are custom (not `ALL`)
 targets, so they never run on a plain `cmake --build` — you ask for them by
 name:
 
 ```bash
-cmake --build . --target nodestone_dotnet        # builds Nodestone.Sdk
-cmake --build . --target nodestone_dotnet_smoke  # builds + references the smoke project
+cmake --build . --target nodestone_dotnet                # builds Nodestone.Sdk
+cmake --build . --target nodestone_dotnet_smoke          # the no-network smoke test
+cmake --build . --target nodestone_dotnet_seeding_smoke  # the seeding smoke test
 ```
 
-Both invoke `dotnet build` with the configuration derived from
+Both smoke targets invoke `dotnet build` with the configuration derived from
 `CMAKE_BUILD_TYPE` (`Release` for Release/RelWithDebInfo/MinSizeRel, `Debug`
 otherwise).
+
+Each smoke project is also registered with CTest. The test entry puts the SDK's
+output directory and `NODESTONE_LIBTORRENT_RUNTIME_DIR` on `PATH` — nodestone.dll
+needs libtorrent, and the CLR's own probing does not look there:
+
+```bash
+ctest -R nodestone.dotnet --output-on-failure
+```

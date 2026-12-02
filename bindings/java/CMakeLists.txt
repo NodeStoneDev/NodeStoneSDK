@@ -149,6 +149,74 @@ if(Java_JAVAC_EXECUTABLE)
     add_dependencies(nodestone_jni nodestone_java_classes)
 
     # -----------------------------------------------------------------------
+    # Smoke tests
+    # -----------------------------------------------------------------------
+    #
+    # Two entry points, sourced from the same directory:
+    #
+    #   SmokeTest        no network, no fixtures — proves the JNI library loads
+    #                    and a client can be created and closed.
+    #   SeedingSmokeTest exercises the whole seeding surface against the
+    #                    checked-in fixture in bindings/test-fixtures/seeding.
+    #                    Without the fixture it prints SKIP and exits 0.
+    #
+    # The tests live in src/test and are compiled into their own output
+    # directory so they never end up in the shipped jar.
+    set(NODESTONE_JAVA_TEST_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/test/java")
+    if(EXISTS "${NODESTONE_JAVA_TEST_SOURCE_DIR}")
+        set(NODESTONE_JAVA_TEST_CLASSES_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-classes")
+        file(GLOB_RECURSE NODESTONE_JAVA_TEST_SOURCES CONFIGURE_DEPENDS
+            "${NODESTONE_JAVA_TEST_SOURCE_DIR}/*.java")
+
+        add_custom_target(nodestone_java_test_classes
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${NODESTONE_JAVA_TEST_CLASSES_DIR}"
+            COMMAND "${Java_JAVAC_EXECUTABLE}" -d "${NODESTONE_JAVA_TEST_CLASSES_DIR}"
+                    -cp "${NODESTONE_JAVA_CLASSES_DIR}"
+                    ${NODESTONE_JAVA_TEST_SOURCES}
+            DEPENDS nodestone_java_classes
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            COMMENT "Compiling io.nodestone.sdk smoke tests"
+            VERBATIM)
+
+        # The JVM is told where nodestone_jni lives through a system property,
+        # not java.library.path: the loader's own path handling does not resolve
+        # an absolute Windows path reliably, while a property handed straight to
+        # System.load() does. The classpath needs BOTH directories — the main
+        # classes the tests refer to, and the tests themselves.
+        #
+        # PATH carries the directories of every DLL the loader must resolve
+        # transitively: nodestone_jni's own dependencies (libstdc++/libwinpthread
+        # live in the MinGW bin directory) and nodestone.dll's (libtorrent).
+        set(_nodestone_java_test_path
+            "$<TARGET_FILE_DIR:nodestone_jni>;${NODESTONE_LIBTORRENT_RUNTIME_DIR};$ENV{PATH}")
+        set(_nodestone_java_test_cp
+            "${NODESTONE_JAVA_TEST_CLASSES_DIR};${NODESTONE_JAVA_CLASSES_DIR}")
+
+        # Canonical path: this one is built with a ".." in it, and a path that
+        # libtorrent cannot resolve makes seeding silently fail to re-check.
+        file(REAL_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../test-fixtures/seeding"
+            _nodestone_seeding_fixture)
+
+        foreach(_nodestone_java_test
+                "io.nodestone.sdk.SmokeTest;nodestone.java.smoke"
+                "io.nodestone.sdk.SeedingSmokeTest;nodestone.java.seeding")
+            list(GET _nodestone_java_test 0 _test_class)
+            list(GET _nodestone_java_test 1 _test_name)
+            add_test(NAME "${_test_name}"
+                COMMAND "${CMAKE_COMMAND}" -E env
+                        "PATH=${_nodestone_java_test_path}"
+                        "${Java_JAVA_EXECUTABLE}"
+                        "-Dnodestone.jni.path=$<TARGET_FILE:nodestone_jni>"
+                        -cp "${_nodestone_java_test_cp}"
+                        "${_test_class}"
+                        "${_nodestone_seeding_fixture}")
+            set_tests_properties("${_test_name}" PROPERTIES
+                TIMEOUT 300
+                LABELS "binding;java")
+        endforeach()
+    endif()
+
+    # -----------------------------------------------------------------------
     # Packaging (best effort)
     # -----------------------------------------------------------------------
     #

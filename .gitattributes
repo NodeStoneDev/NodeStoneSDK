@@ -81,6 +81,13 @@ NOTICE       text eol=lf
 *.p12        binary
 *.pfx        binary
 
+# Test fixtures that are byte-exact by construction. A .torrent is a bencoded
+# blob whose SHA-1/SHA-256 info-hashes are computed over the payload files, so
+# an end-of-line conversion on either side silently invalidates the torrent:
+# the fixture would still parse and the recheck would simply never complete.
+# Nothing under test-fixtures/ is meant to be diffed as text.
+/bindings/test-fixtures/** binary
+
 # Generated build output and dependency caches never belong in a commit; if one
 # is ever added by accident, mark it binary so a stray eol conversion cannot
 # silently rewrite it.

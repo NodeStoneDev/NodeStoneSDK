@@ -82,6 +82,20 @@ namespace Nodestone
         public bool? EnableLsd { get; set; }
 
         /// <summary>
+        /// Max concurrent HTTP web-seed connections per torrent. Null or 0 = SDK
+        /// default (32). Nodestone torrents are pure-HTTP and expose many URL
+        /// seeds, so this is the main lever on download throughput.
+        /// </summary>
+        public int? MaxWebSeedConnections { get; set; }
+
+        /// <summary>
+        /// Which HTTP sources a torrent may use as web seeds: null or
+        /// <see cref="SourceFilterMode.All"/> (the default) for origin and
+        /// mirrors, otherwise an explicit restriction.
+        /// </summary>
+        public SourceFilterMode? SourceFilter { get; set; }
+
+        /// <summary>
         /// When true, a failed file download fails the whole download call. When
         /// false, per-file failures are collected in the <see cref="BatchResult"/>
         /// instead. Null = SDK default (enabled).
@@ -182,6 +196,10 @@ namespace Nodestone
                         native.EnableDht = options.EnableDht.Value ? 1 : -1;
                     if (options.EnableLsd.HasValue)
                         native.EnableLsd = options.EnableLsd.Value ? 1 : -1;
+                    if (options.MaxWebSeedConnections.HasValue)
+                        native.MaxWebSeedConnections = options.MaxWebSeedConnections.Value;
+                    if (options.SourceFilter.HasValue)
+                        native.SourceFilter = (int)options.SourceFilter.Value;
                     if (options.FailFast.HasValue)
                         native.FailFast = options.FailFast.Value ? 1 : -1;
 

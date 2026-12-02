@@ -291,6 +291,9 @@ struct JavaCache
     jclass batch_result_class = nullptr;
     jmethodID batch_result_from_native = nullptr;
 
+    jclass seed_status_class = nullptr;
+    jmethodID seed_status_from_native = nullptr;
+
     jclass progress_class = nullptr;
     jmethodID progress_ctor = nullptr;
 
@@ -329,10 +332,12 @@ bool ensure_cache(JNIEnv* env)
     g_cache.torrent_meta_class = global("io/nodestone/sdk/TorrentMeta");
     g_cache.batch_result_class = global("io/nodestone/sdk/BatchResult");
     g_cache.progress_class = global("io/nodestone/sdk/Progress");
+    g_cache.seed_status_class = global("io/nodestone/sdk/SeedStatus");
 
     if (g_cache.exception_class == nullptr || g_cache.string_class == nullptr ||
         g_cache.delivery_result_class == nullptr || g_cache.torrent_meta_class == nullptr ||
-        g_cache.batch_result_class == nullptr || g_cache.progress_class == nullptr)
+        g_cache.batch_result_class == nullptr || g_cache.progress_class == nullptr ||
+        g_cache.seed_status_class == nullptr)
     {
         // FindClass has thrown; the caller returns to Java with it pending.
         g_cache.failure = "one or more io.nodestone.sdk classes were not found";
@@ -359,10 +364,15 @@ bool ensure_cache(JNIEnv* env)
         "[Ljava/lang/String;[I)Lio/nodestone/sdk/BatchResult;");
     g_cache.progress_ctor = env->GetMethodID(g_cache.progress_class, "<init>",
                                              "(IIJJLjava/lang/String;D)V");
+    g_cache.seed_status_from_native = env->GetStaticMethodID(
+        g_cache.seed_status_class, "fromNative",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;FJJJJDDIII)"
+        "Lio/nodestone/sdk/SeedStatus;");
 
     if (g_cache.exception_ctor == nullptr || g_cache.delivery_of_torrent == nullptr ||
         g_cache.delivery_of_file == nullptr || g_cache.torrent_meta_from_native == nullptr ||
-        g_cache.batch_result_from_native == nullptr || g_cache.progress_ctor == nullptr)
+        g_cache.batch_result_from_native == nullptr || g_cache.progress_ctor == nullptr ||
+        g_cache.seed_status_from_native == nullptr)
     {
         g_cache.failure = "a method of io.nodestone.sdk no longer matches the JNI glue";
         return false;
@@ -837,6 +847,42 @@ jobject make_batch_result(JNIEnv* env, NodestoneBatchResult const& batch)
     env->DeleteLocalRef(hashes);
     env->DeleteLocalRef(failed);
     env->DeleteLocalRef(codes);
+    return result;
+}
+
+/**
+ * Builds an io.nodestone.sdk.SeedStatus from a filled-in C struct.
+ *
+ * <p>All three string fields are copied into Java strings here. The C ABI
+ * documents them as owned by the client and valid only until the next
+ * seed-status or service call on it, so holding on to the pointers — or
+ * letting Java hold a String built from them lazily — would be a
+ * use-after-reallocate bug the moment a daemon polls twice.
+ */
+jobject make_seed_status(JNIEnv* env, NodestoneSeedStatus const& status)
+{
+    if (!ensure_cache(env)) return nullptr;
+
+    jstring hash = make_jstring(env, status.torrenthash == nullptr ? std::string()
+                                                                   : status.torrenthash);
+    jstring name = make_jstring(env, status.name == nullptr ? std::string() : status.name);
+    jstring state = make_jstring(env, status.state == nullptr ? std::string() : status.state);
+
+    jobject result = nullptr;
+    if (hash != nullptr && name != nullptr && state != nullptr && !env->ExceptionCheck())
+    {
+        result = env->CallStaticObjectMethod(
+            g_cache.seed_status_class, g_cache.seed_status_from_native, hash, name, state,
+            static_cast<jfloat>(status.progress), static_cast<jlong>(status.total_size),
+            static_cast<jlong>(status.total_done), static_cast<jlong>(status.total_upload),
+            static_cast<jlong>(status.total_download), static_cast<jdouble>(status.upload_rate),
+            static_cast<jdouble>(status.download_rate), static_cast<jint>(status.num_peers),
+            static_cast<jint>(status.num_seeds), static_cast<jint>(status.num_complete));
+    }
+
+    if (hash != nullptr) env->DeleteLocalRef(hash);
+    if (name != nullptr) env->DeleteLocalRef(name);
+    if (state != nullptr) env->DeleteLocalRef(state);
     return result;
 }
 
@@ -1341,6 +1387,110 @@ extern "C" JNIEXPORT jobject JNICALL Java_io_nodestone_sdk_NodestoneClient_nativ
     jobject built = make_batch_result(env, result);
     nodestone_batch_result_free(&result);
     return built;
+}
+
+// ---------------------------------------------------------------------------
+// io.nodestone.sdk.NodestoneClient — seeding
+// ---------------------------------------------------------------------------
+
+extern "C" JNIEXPORT jstring JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeSeedTorrent(
+    JNIEnv* env, jclass, jlong handle, jstring torrent_file, jstring save_path,
+    jstring content_path)
+{
+    std::string const torrent = to_utf8(env, torrent_file);
+    std::string save;
+    bool const has_save = to_utf8_optional(env, save_path, save);
+    std::string content;
+    bool const has_content = to_utf8_optional(env, content_path, content);
+    if (env->ExceptionCheck()) return nullptr;
+
+    char* hash = nullptr;
+    NodestoneError error = fresh_error();
+    int const status = nodestone_client_seed_torrent(
+        to_client(handle), torrent.c_str(), has_save ? save.c_str() : nullptr,
+        has_content ? content.c_str() : nullptr, &hash, &error);
+    if (status != NS_OK)
+    {
+        nodestone_string_free(hash);
+        throw_status(env, status, error);
+        return nullptr;
+    }
+
+    jstring result = make_jstring(env, hash == nullptr ? std::string() : hash);
+    nodestone_string_free(hash);
+    return result;
+}
+
+extern "C" JNIEXPORT jobject JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeSeedStatus(
+    JNIEnv* env, jclass, jlong handle, jstring torrenthash)
+{
+    std::string const hash = to_utf8(env, torrenthash);
+    if (env->ExceptionCheck()) return nullptr;
+
+    NodestoneSeedStatus status_values;
+    std::memset(&status_values, 0, sizeof(status_values));
+    NodestoneError error = fresh_error();
+    int const status = nodestone_client_seed_status(to_client(handle), hash.c_str(),
+                                                    &status_values, &error);
+    if (status != NS_OK)
+    {
+        throw_status(env, status, error);
+        return nullptr;
+    }
+    return make_seed_status(env, status_values);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativePauseSeed(
+    JNIEnv* env, jclass, jlong handle, jstring torrenthash)
+{
+    std::string const hash = to_utf8(env, torrenthash);
+    if (env->ExceptionCheck()) return;
+
+    NodestoneError error = fresh_error();
+    int const status = nodestone_client_pause_seed(to_client(handle), hash.c_str(), &error);
+    if (status != NS_OK) throw_status(env, status, error);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeResumeSeed(
+    JNIEnv* env, jclass, jlong handle, jstring torrenthash)
+{
+    std::string const hash = to_utf8(env, torrenthash);
+    if (env->ExceptionCheck()) return;
+
+    NodestoneError error = fresh_error();
+    int const status = nodestone_client_resume_seed(to_client(handle), hash.c_str(), &error);
+    if (status != NS_OK) throw_status(env, status, error);
+}
+
+extern "C" JNIEXPORT jobject JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeServiceSeed(
+    JNIEnv* env, jclass, jlong handle, jstring torrenthash, jint run_for_ms)
+{
+    std::string const hash = to_utf8(env, torrenthash);
+    if (env->ExceptionCheck()) return nullptr;
+
+    NodestoneSeedStatus status_values;
+    std::memset(&status_values, 0, sizeof(status_values));
+    NodestoneError error = fresh_error();
+    int const status = nodestone_client_service_seed(to_client(handle), hash.c_str(),
+                                                     static_cast<int>(run_for_ms),
+                                                     &status_values, &error);
+    if (status != NS_OK)
+    {
+        throw_status(env, status, error);
+        return nullptr;
+    }
+    return make_seed_status(env, status_values);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeStopSeed(
+    JNIEnv* env, jclass, jlong handle, jstring torrenthash)
+{
+    std::string const hash = to_utf8(env, torrenthash);
+    if (env->ExceptionCheck()) return;
+
+    NodestoneError error = fresh_error();
+    int const status = nodestone_client_stop_seed(to_client(handle), hash.c_str(), &error);
+    if (status != NS_OK) throw_status(env, status, error);
 }
 
 // ---------------------------------------------------------------------------

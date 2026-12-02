@@ -106,6 +106,17 @@ namespace Nodestone
         /// Mirror of <c>NodestoneOptions</c>. See NodestoneOptions.cs for the
         /// "0 / NULL means default, -1 means explicitly off" convention.
         /// </summary>
+        /// <remarks>
+        /// <b>Field order is load-bearing.</b> <c>nodestone_options_init()</c>
+        /// writes the whole struct through a native pointer, so a struct that is
+        /// one field short does not merely read the wrong value — the write runs
+        /// past the managed buffer and corrupts whatever the GC happened to place
+        /// after it. That is exactly how <c>max_web_seed_connections</c> and
+        /// <c>source_filter</c> going missing showed up: not as a wrong port or
+        /// timeout, but as a NullReferenceException several frames away.
+        /// The CTest smoke tests are the regression guard; keep this in step with
+        /// <c>include/nodestone/c_api.h</c> field for field.
+        /// </remarks>
         [StructLayout(LayoutKind.Sequential)]
         internal struct NativeOptions
         {
@@ -122,6 +133,8 @@ namespace Nodestone
             internal UIntPtr ExtraTrackerCount; // size_t
             internal int EnableDht;
             internal int EnableLsd;
+            internal int MaxWebSeedConnections;
+            internal int SourceFilter;
             internal int FailFast;
             internal IntPtr UserAgent;          // const char*
             internal IntPtr ClientId;           // const char*
@@ -203,6 +216,32 @@ namespace Nodestone
             internal long BytesTotal;
             internal IntPtr CurrentNsfid; // const char*, valid during the callback only
             internal double Rate;
+        }
+
+        /// <summary>Mirror of <c>NodestoneSeedStatus</c>.</summary>
+        /// <remarks>
+        /// <see cref="Progress"/> is a C <c>float</c>, hence 4 bytes, not 8: the
+        /// struct's layout depends on it, and widening it to double here would
+        /// shift every following field and read peer counts out of the byte
+        /// totals. All three string fields point into buffers the client owns,
+        /// valid only until its next seed-status or service call.
+        /// </remarks>
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct NodestoneSeedStatus
+        {
+            internal IntPtr Torrenthash;    // const char*, owned by the client
+            internal IntPtr Name;           // const char*, owned by the client
+            internal IntPtr State;          // const char* static literal, never freed
+            internal float Progress;
+            internal long TotalSize;
+            internal long TotalDone;
+            internal long TotalUpload;
+            internal long TotalDownload;
+            internal double UploadRate;
+            internal double DownloadRate;
+            internal int NumPeers;
+            internal int NumSeeds;
+            internal int NumComplete;
         }
 
         // =====================================================================
@@ -313,6 +352,42 @@ namespace Nodestone
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern int nodestone_client_prune(IntPtr client, ref NodestoneError outError);
+
+        // =====================================================================
+        // Seeding
+        // =====================================================================
+
+        /// <summary>
+        /// Seeds a torrent already on disk. On success <paramref name="outTorrenthash"/>
+        /// receives a string owned by the caller: release it with
+        /// <c>nodestone_string_free</c>.
+        /// </summary>
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int nodestone_client_seed_torrent(
+            IntPtr client, IntPtr torrentFile, IntPtr savePath, IntPtr contentPath,
+            out IntPtr outTorrenthash, ref NodestoneError outError);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int nodestone_client_seed_status(
+            IntPtr client, IntPtr torrenthash, ref NodestoneSeedStatus outStatus,
+            ref NodestoneError outError);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int nodestone_client_pause_seed(
+            IntPtr client, IntPtr torrenthash, ref NodestoneError outError);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int nodestone_client_resume_seed(
+            IntPtr client, IntPtr torrenthash, ref NodestoneError outError);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int nodestone_client_service_seed(
+            IntPtr client, IntPtr torrenthash, int runForMs, ref NodestoneSeedStatus outStatus,
+            ref NodestoneError outError);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int nodestone_client_stop_seed(
+            IntPtr client, IntPtr torrenthash, ref NodestoneError outError);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern long nodestone_client_cache_size(IntPtr client);
