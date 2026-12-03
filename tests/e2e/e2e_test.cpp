@@ -1203,14 +1203,19 @@ NSTEST_CASE(e2e, prune_and_cache_size_reflect_the_torrent_store)
     NSTEST_CHECK(fetched.failures.empty());
 
     std::int64_t const with_torrent = sandbox.client->cacheSize();
+    std::int64_t const with_torrent_dir = torrent_dir_size(sandbox.cache_dir);
     NSTEST_CHECK(with_torrent > 0);
-    NSTEST_CHECK(torrent_dir_size(sandbox.cache_dir) > 0);
+    NSTEST_CHECK(with_torrent_dir > 0);
 
     // `prune()` is the "reclaim disk space" button. There is nothing to reclaim
     // here because the current manifest still references this torrent, so the
     // store must survive intact rather than being emptied.
     sandbox.client->prune();
-    NSTEST_CHECK_EQ(sandbox.client->cacheSize(), with_torrent);
+    // Compared on the torrent store, not on `cacheSize()`: pruning re-applies
+    // the providers' state first, which writes manifest bookkeeping into the
+    // SQLite database, so the cache total legitimately grows while the store
+    // that matters here is left untouched.
+    NSTEST_CHECK_EQ(torrent_dir_size(sandbox.cache_dir), with_torrent_dir);
     NSTEST_CHECK(nodestone_test::file_exists(
         join(sandbox.cache_dir, ".nodestone/torrents/" + w.torrent.torrenthash + ".torrent")));
 
