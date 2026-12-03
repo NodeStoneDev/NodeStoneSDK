@@ -335,12 +335,12 @@ sha256 也一致。
 
 ## 6. TLS 根证书
 
-SDK 有**两条独立的 TLS 链路**，两边都以操作系统自己的信任库为默认信任
-来源，随包的 `ca-bundle.crt` 是可选的补充，不再是必需条件。
+SDK 有**两条独立的 TLS 链路**，两边都以操作系统自己的信任库为唯一信任
+来源：没有随包的 CA 证书文件，也没有需要配置的 bundle。
 
 ### A 段：`HttpClient`（清单、`.torrent`、raw_file、镜像探测）
 
-`HttpClient` 的 `ssl::context` 按这个顺序装载信任锚，**每一步都是追加**，
+`HttpClient` 的 `ssl::context` 只从这两步装载信任锚，**每一步都是追加**，
 任何一步失败都不影响已装载的部分：
 
 1. OpenSSL 编译期默认路径（`set_default_verify_paths()`）。Unix 上这通常
@@ -352,35 +352,23 @@ SDK 有**两条独立的 TLS 链路**，两边都以操作系统自己的信任�
    丢掉（libtorrent fork 早年正是踩了这个坑）。受限账户下
    `CertOpenSystemStoreA()` 返回 NULL（`GetLastError() == 5`），此时该步
    静默跳过，不作致命错误。
-3. 可选的 CA bundle：找得到就用 `load_verify_file()` 追加。搜索顺序见下。
 
 本机实测（OpenSSL 3.6.2 / Windows 10）：仅第 2 步导入 **59** 张系统根证书，
 `www.example.com` 与 `piston-meta.mojang.com` 的完整校验链均通过
-（`X509_V_OK`）。把 `ucrt64` 和 `mingw64` 两个环境的 `ca-bundle.crt` 全部
-移走、并清空三个 CA 环境变量后，`HttpClient::get()` 对
+（`X509_V_OK`）。`HttpClient::get()` 对
 `https://piston-meta.mojang.com/...`、`https://www.example.com/`、
-`https://api.github.com/` 仍返回 200——即**没有随包 bundle 也能工作**。
+`https://api.github.com/` 均返回 200。
 同时 `self-signed.badssl.com`、`expired.badssl.com`、`wrong.host.badssl.com`
 仍然被拒绝（`certificate verify failed`），说明放宽的只是锚点来源，不是
 校验本身。
 
-CA bundle 的搜索顺序保持不变（仍然只是"如果存在就追加"）：
-
-* 环境变量 `NODESTONE_CA_BUNDLE`、`CURL_CA_BUNDLE`、`SSL_CERT_FILE`
-  （`CURL_CA_BUNDLE` 仍然认，因为对着 libcurl 版本写过的启动器已经设了它）；
-* DLL/EXE 自身目录、其 `../runtime` 兄弟目录及其**上一级目录**（覆盖
-  `bin/`、`lib/` 的发布布局和平铺布局），文件名依次为 `ca-bundle.crt`、
-  `cacert.pem`、`certs/ca-bundle.crt`、`etc/ssl/certs/ca-bundle.crt`；
-* 平台默认位置（Windows 上是 MSYS2 各环境的
-  `etc/ssl/certs/ca-bundle.crt`，Unix 上是
-  `/etc/ssl/certs/ca-certificates.crt`、`/etc/pki/tls/certs/ca-bundle.crt`
-  等发行版路径）。
+TLS 校验使用操作系统的信任库，没有需要配置的 bundle：SDK 不读
+`NODESTONE_CA_BUNDLE` / `CURL_CA_BUNDLE` / `SSL_CERT_FILE`，也不在
+DLL 所在目录或平台默认路径里搜索任何 CA 文件。
 
 `ErrorCode::CaBundleMissing`（C ABI 的 `NS_ERROR_CA_BUNDLE_MISSING`，值 **42**）
-的枚举值保留不动（C ABI / Java / .NET / Rust 都绑了这个数字），但
-`Client::create()` 不再因为它拒绝创建客户端：系统信任库是无条件装载的，
-缺一个 bundle 并不能推导出握手会失败。`diagnostics()` 的 `ca bundle:` 行
-在找不到时显示 `none (using the system trust store)`。
+的枚举值保留不动（C ABI / Java / .NET / Rust 都绑了这个数字），只是为了 ABI
+兼容：TLS 不再读任何 bundle，`Client::create()` 也不会因为它拒绝创建客户端。
 
 ### B 段：libtorrent 的 HTTPS Web 种子
 
@@ -395,11 +383,11 @@ Windows 账户下 121 个锚点塌成 56 个，`CertOpenSystemStoreA` 本身失�
 里导入，只有确实没有 store 时才自建。修复随 `cmake/libtorrent-ns.lock` 的 pin
 一起进来（`7e53019e7`），不再是一份 `cmake/fork-pending/` 补丁。
 
-`Client::create()` 仍会把找到的 bundle 路径发布到 `NODESTONE_CA_BUNDLE`
-（fork 读这个变量），所以有 bundle 时两段都会用它。发行包**可以**仍然带上
-`ca-bundle.crt`（185 KB，`/c/msys64/ucrt64/etc/ssl/certs/ca-bundle.crt`）：A
-段不缺它也能工作，但在受限账户下它仍是 B 段最省事的兜底。若选择不带，
-`native-release.yml` 与 `nodestone-sys/build.rs` 都必须继续按"可选"处理。
+发行包不再附带 `ca-bundle.crt`，SDK 的 `Client::create()` 也不再向环境发布任何
+bundle 路径：两段都只从操作系统信任库取信任锚，没有 bundle 可以配置。B 段的锚点
+合并修复已随 fork 的 pin 进入构建（`7e53019e7`），所以受限账户下也不再需要 bundle
+兜底；`native-release.yml` 与 `nodestone-sys/build.rs` 里不再有与 bundle 相关的
+打包或校验步骤。
 
 ## 7. HTTP 代理
 
@@ -644,8 +632,7 @@ ABI 里），一个回调也带不了多个种子名。
 | 测试以 `-1073741515` 退出 | 找不到运行时 DLL | 将 `C:/msys64/ucrt64/bin` 添加到 `PATH` |
 | 创建客户端即抛 `CaBundleMissing`（42） | 旧版本（≤ v0.1.4）在缺 bundle 时拒绝启动 | 已不再抛出：TLS 默认用系统信任库，见第 6 节；升级 SDK 即可 |
 | 进程退出阶段偶发 `0xC0000005`，栈里是 `tls_atexit.c` / `run_dtor_list` 或 `boost::asio` 的线程入口 | 不是 `thread_local` 析构缺陷，也不是工具链问题：是 Boost.Asio 线程后端 ODR 不一致破坏堆之后的后果（详见「关于端到端套件曾经的随机退出」） | 换工具链没有用（`mingw64` 和 `ucrt64` 都复现）。用带 `BOOST_ASIO_HAS_PTHREADS=1` 修复的 libtorrent fork 重建，见 `docs/libtorrent-patch.md` |
-| HTTPS Web 种子 `certificate verify failed` / `unable to get local issuer certificate`，但普通 https 请求正常 | libtorrent 那条腿的信任锚被替换掉了（受限账户下归零） | 把 `ca-bundle.crt` 放到 `nodestone.dll` 旁，或设置 `NODESTONE_CA_BUNDLE`；根因见 `docs/libtorrent-patch.md`「已知限制 / 3」，修复在 `cmake/fork-pending/` |
-| `cannot load the CA certificate bundle <路径>`，或 HTTPS Web 种子 `certificate verify failed` | 显式指定的 bundle 文件读不了/格式坏掉 | 修正 `NODESTONE_CA_BUNDLE` 指向的文件，或删掉该变量改走系统信任库（见第 6 节） |
+| HTTPS Web 种子 `certificate verify failed` / `unable to get local issuer certificate`，但普通 https 请求正常 | libtorrent 那条腿的信任锚被替换掉了（受限账户下归零） | 没有可配置的 bundle：SDK 只从操作系统信任库取锚点，这个缺口只能靠修复本身填上。根因见 `docs/libtorrent-patch.md`「已知限制 / 3」，修复在 `cmake/fork-pending/` |
 | `SQLite::SQLite3` 目标缺失 | CMake ≥ 3.31 重命名了它 | CMake 已使用 `SQLite3::SQLite3` |
 | 配置时 `Could NOT find ZLIB` | 没装 zlib 开发包 | 安装 `mingw-w64-ucrt-x86_64-zlib`（Windows）或 `libz-dev`（Debian/Ubuntu）；故意不在可选项里，见第 8 节 |
 | 配置时报 `NODESTONE_SELF_CONTAINED found the zlib import library ...` | 只找到 `libz.dll.a`，没有静态 `libz.a` | 装带静态库的 zlib 包，或传 `-DZLIB_LIBRARY=<path to libz.a>` |

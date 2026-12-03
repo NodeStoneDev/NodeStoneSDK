@@ -100,6 +100,9 @@ namespace Nodestone
             internal UIntPtr UrlCount;     // size_t
             internal IntPtr MinisignKeys;  // const char**
             internal UIntPtr KeyCount;     // size_t
+            // Appended after every original field, so the offsets above are
+            // unchanged; 1 = also accept the legacy "Ed" minisign signature.
+            internal int AllowLegacySignatures;
         }
 
         /// <summary>
@@ -140,6 +143,42 @@ namespace Nodestone
             internal IntPtr ClientId;           // const char*
             internal int StallTimeoutSeconds;
             internal int MaxParallelTorrents;
+            internal int UploadRateLimit;       // bytes/s, 0 = unlimited;
+                                                // deprecated alias for UploadLimits.RateLimit
+            internal NodestoneUploadLimits UploadLimits;
+        }
+
+        /// <summary>
+        /// Mirror of <c>NodestoneUploadLimits</c>: two 64-bit fields, 16 bytes,
+        /// 8-byte aligned. The C side spells them <c>long long</c>, which is the
+        /// same width as a C# <c>long</c> on every supported platform.
+        /// </summary>
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct NodestoneUploadLimits
+        {
+            internal long RateLimit;   // long long: bytes/s, 0 = unlimited
+            internal long DailyLimit;  // long long: bytes per UTC day, 0 = unlimited
+        }
+
+        /// <summary>
+        /// Mirror of <c>NodestoneProviderInfo</c>.
+        ///
+        /// <para>
+        /// Unlike <see cref="NodestoneProvider"/>, every pointer here is owned by
+        /// the descriptor and must be released with
+        /// <c>nodestone_provider_info_free()</c> — the strings are copies the SDK
+        /// made for the caller.
+        /// </para>
+        /// </summary>
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct NodestoneProviderInfo
+        {
+            internal IntPtr NamespaceId;         // const char*, owned by the descriptor
+            internal IntPtr Urls;                // const char**, owned by the descriptor
+            internal UIntPtr UrlCount;           // size_t
+            internal IntPtr MinisignKeys;        // const char**, owned by the descriptor
+            internal UIntPtr KeyCount;           // size_t
+            internal int AllowLegacySignatures;  // 1 = legacy "Ed" signatures accepted
         }
 
         /// <summary>Mirror of <c>NodestoneTorrentFile</c>.</summary>
@@ -218,6 +257,13 @@ namespace Nodestone
             internal long BytesTotal;
             internal IntPtr CurrentNsfid; // const char*, valid during the callback only
             internal double Rate;
+            internal double UploadRate;
+            internal double DownloadRate;
+            internal int NumPeers;
+            internal int NumSeeds;
+            internal int TorrentCount;
+            internal long TotalUpload;
+            internal long TotalDownload;
         }
 
         /// <summary>Mirror of <c>NodestoneSeedStatus</c>.</summary>
@@ -309,6 +355,42 @@ namespace Nodestone
             IntPtr downloadDir,
             ref NativeOptions options,
             ref NodestoneError outError);
+
+        /// <summary>
+        /// Multi-provider creation. <paramref name="providers"/> points at an
+        /// array of <see cref="NodestoneProvider"/> laid out by hand in unmanaged
+        /// memory (see NodestoneClient.Create): a managed array of a struct that
+        /// holds <see cref="IntPtr"/> fields cannot be passed as a blittable
+        /// block without pinning it.
+        /// </summary>
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern IntPtr nodestone_client_create_multi(
+            IntPtr providers,      // const NodestoneProvider*
+            UIntPtr providerCount, // size_t
+            IntPtr cacheDir,
+            IntPtr downloadDir,
+            ref NativeOptions options,
+            ref NodestoneError outError);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int nodestone_client_add_provider(
+            IntPtr client, ref NodestoneProvider provider, ref NodestoneError outError);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern UIntPtr nodestone_client_provider_count(IntPtr client);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int nodestone_client_provider_at(
+            IntPtr client, UIntPtr index, ref NodestoneProviderInfo outInfo,
+            ref NodestoneError outError);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern void nodestone_provider_info_free(
+            ref NodestoneProviderInfo info);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern long nodestone_client_provider_revision(
+            IntPtr client, IntPtr namespaceId);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern void nodestone_client_destroy(IntPtr client);
@@ -404,6 +486,24 @@ namespace Nodestone
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern int nodestone_client_diagnostics(
             IntPtr client, out IntPtr outText, ref NodestoneError outError);
+
+        // =====================================================================
+        // Upload budget
+        // =====================================================================
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int nodestone_client_set_upload_limits(
+            IntPtr client, ref NodestoneUploadLimits limits, ref NodestoneError outError);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int nodestone_client_upload_limits(
+            IntPtr client, out NodestoneUploadLimits outLimits, ref NodestoneError outError);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern long nodestone_client_uploaded_today(IntPtr client);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern long nodestone_client_remaining_daily_upload(IntPtr client);
 
         // =====================================================================
         // Utilities

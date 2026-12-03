@@ -14,6 +14,13 @@
  *   4. client->getFile(url) / client->getFiles(urls) for everything the
  *      launcher needs to download, passing Mojang's ORIGINAL URLs.
  *   5. client->downloadFiles(requests) to fetch the bytes.
+ *   6. optionally client->seedTorrent() plus setUploadLimits() to give
+ *      something back without blowing a metered uplink.
+ *
+ * A client can hold several providers at once. Each provider pins its own
+ * namespace and trust root, so a launcher that ships the official Minecraft
+ * manifest and a self-hosted one registers both and the SDK resolves every
+ * URL against whichever provider publishes it, in registration order.
  *
  * Two rules the SDK cannot enforce for the launcher, and which the protocol
  * requires:
@@ -62,7 +69,7 @@ struct NS_API Provider {
     /**
      * Ordered list of manifest base URLs, e.g.
      * "https://compass.nodestone.asxz.one". The SDK requests
-     * `<base>/v010/<namespace>/latest.json` from each in turn until one
+     * `<base>/v011/<namespace>/latest.json` from each in turn until one
      * verifies.
      */
     std::vector<std::string> urls;
@@ -74,8 +81,40 @@ struct NS_API Provider {
      */
     std::vector<std::string> minisign_keys;
 
+    /**
+     * Whether a legacy minisign signature may sign this provider's manifest.
+     *
+     * NCP v0.11 signs the BLAKE2b-512 prehash of `latest.json` (minisign's
+     * "ED" algorithm). The legacy "Ed" variant, which signs the file bytes
+     * directly, is exactly what an attacker can produce without re-hashing a
+     * manifest they tampered with, so the protocol requires rejecting it. The
+     * switch exists only so an operator running an old publisher can opt back
+     * in; leave it off.
+     */
+    bool allow_legacy_signatures = false;
+
     /** The provider used for the official Minecraft namespace. */
     static Provider minecraft();
+};
+
+/**
+ * The upload budget a launcher may set at runtime.
+ *
+ * Both limits are enforced against the BitTorrent session, so they cover peer
+ * uploads for every torrent the client seeds. Web-seed traffic is
+ * download-only and is never affected.
+ *
+ * `daily_limit` is counted in UTC days and persists across process restarts,
+ * so restarting a launcher does not hand a user a fresh upload allowance. When
+ * the day's budget is exhausted the session keeps its connections but stops
+ * uploading until the next UTC midnight, at which point the configured
+ * `rate_limit` is restored automatically.
+ */
+struct NS_API UploadLimits {
+    /** Aggregate upload payload cap in bytes per second. 0 = unlimited. */
+    std::int64_t rate_limit = 0;
+    /** Maximum payload bytes uploaded per UTC day. 0 = unlimited. */
+    std::int64_t daily_limit = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -162,6 +201,13 @@ struct NS_API ClientOptions {
     int max_parallel_torrents = 8;
 
     /**
+     * Upload budget applied when the client starts. Launchers normally leave
+     * this alone at construction time and call `Client::setUploadLimits()`
+     * once the user's settings are known.
+     */
+    UploadLimits upload_limits;
+
+    /**
      * Which HTTP sources a torrent may use as web seeds when a launcher wants
      * to constrain delivery to one path.
      *
@@ -229,6 +275,26 @@ struct NS_API Progress {
     std::string current_nsfid;
     /** Downloads per second, smoothed. */
     double rate = 0.0;
+
+    // -- aggregate swarm state (all torrents in this client's session) -----
+    //
+    // Refreshed a few times per second by the transfer loop. These exist so a
+    // launcher can show BitTorrent-specific detail (peers, seeds, upload rate)
+    // without having to add a second, cross-thread query API: the download
+    // holds the client's mutex for its whole duration, so anything that called
+    // into the client from the UI thread would block until the batch finished.
+    /** Current upload payload rate, in bytes per second. */
+    double upload_rate = 0.0;
+    /** Current download payload rate, in bytes per second. */
+    double download_rate = 0.0;
+    /** Connected peers and connected seeds across the session. */
+    int num_peers = 0;
+    int num_seeds = 0;
+    /** Torrents currently loaded in the session. */
+    int torrents = 0;
+    /** Lifetime uploaded / downloaded payload, in bytes. */
+    std::int64_t total_upload = 0;
+    std::int64_t total_download = 0;
 };
 
 /**
@@ -340,9 +406,72 @@ public:
                                           std::string const& download_dir,
                                           ClientOptions const& options = ClientOptions{});
 
+    /**
+     * Creates a client that serves several providers at once.
+     *
+     * Providers are consulted in the order given: a URL published by an
+     * earlier provider is resolved against it, and only if no provider knows
+     * it does the lookup fail. Every provider keeps its own namespace, source
+     * list and trust root, so one client can serve the official Minecraft
+     * manifest alongside a self-hosted one without either being able to
+     * impersonate the other.
+     *
+     * @throws Error(InvalidArgument) when `providers` is empty, two entries
+     *         share a namespace, or a provider is otherwise malformed.
+     */
+    static std::unique_ptr<Client> create(std::vector<Provider> const& providers,
+                                          std::string const& cache_dir,
+                                          std::string const& download_dir,
+                                          ClientOptions const& options = ClientOptions{});
+
     ~Client();
     Client(Client const&) = delete;
     Client& operator=(Client const&) = delete;
+
+    // -- providers --------------------------------------------------------
+
+    /**
+     * Registers one more provider.
+     *
+     * Its manifest is not fetched until the next `refreshManifest()`, but its
+     * cached state (if any) is usable immediately.
+     *
+     * @throws Error(InvalidArgument) when a provider with the same namespace is
+     *         already registered.
+     */
+    void addProvider(Provider const& provider);
+
+    /** The providers this client serves, in resolution order. */
+    std::vector<Provider> providers() const;
+
+    /** The revision cached for one namespace, or -1 when nothing is cached. */
+    long long providerRevision(std::string const& namespace_id) const;
+
+    // -- upload budget ----------------------------------------------------
+
+    /**
+     * Sets the upload budget and applies it to the running session.
+     *
+     * `rate_limit` takes effect immediately. `daily_limit` is checked on every
+     * progress/service tick and against the persisted counter for the current
+     * UTC day, so lowering it mid-day can stop uploading at once and raising it
+     * resumes without a restart. Persisted state lives in the cache directory,
+     * which is why restarting a launcher does not reset the day's allowance.
+     */
+    void setUploadLimits(UploadLimits const& limits);
+
+    /** The limits currently in force. */
+    UploadLimits uploadLimits() const;
+
+    /** Payload bytes uploaded during the current UTC day, across all torrents. */
+    std::int64_t uploadedToday() const;
+
+    /**
+     * Payload bytes still allowed today, or -1 when no daily limit is set.
+     *
+     * Returns 0 once the budget is spent.
+     */
+    std::int64_t remainingDailyUpload() const;
 
     // -- manifest ---------------------------------------------------------
 
@@ -352,10 +481,16 @@ public:
      * Applies all four protocol checks (signature, filetype, namespace, and
      * the anti-rollback revision comparison) against every configured source
      * until one passes. A source that fails any check is abandoned and the
-     * next is tried; when every source fails, Error(NoUsableSource) is
-     * thrown.
+     * next is tried.
      *
-     * @return the revision that is now in effect.
+     * With several providers registered, each one is refreshed independently:
+     * a provider whose sources are all unreachable keeps its cached manifest
+     * and logs a warning, because offline tolerance matters more than
+     * freshness for a launcher. When no provider ends up with a usable
+     * manifest — every source failed and nothing was cached — the error from
+     * the first provider is thrown (NoUsableSource, ManifestRejected, ...).
+     *
+     * @return the highest revision now in effect, or 0 when nothing is cached.
      * @throws Error(Cancelled) when `cancel` trips.
      */
     long long refreshManifest(CancellationToken const& cancel = CancellationToken{});

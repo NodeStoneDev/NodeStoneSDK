@@ -42,7 +42,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <mutex>
 #include <set>
@@ -138,6 +141,9 @@ std::string absolute_target(std::string const& path)
 // Impl
 // ---------------------------------------------------------------------------
 
+/** Today's date in UTC as `YYYY-MM-DD`: the day boundary the upload quota uses. */
+std::string utc_day();
+
 struct TorrentEngine::Impl {
     std::unique_ptr<lt::session> session;
     std::string state_dir;
@@ -184,6 +190,32 @@ struct TorrentEngine::Impl {
      */
     int stall_timeout_seconds = 30;
 
+    /**
+     * The upload limits in force for this session. `rate_limit` is applied to
+     * libtorrent directly; `daily_limit` has no libtorrent counterpart, so the
+     * SDK meters it itself (see `accumulate_upload_usage`).
+     */
+    UploadLimits limits;
+
+    /**
+     * How many bytes this client uploaded during `day` (a UTC date).
+     *
+     * libtorrent's own counters are per-torrent and restart at zero whenever a
+     * handle is re-added, so metering needs an SDK-side watermark per torrent:
+     * each pass adds the growth since the previous watermark to `bytes`.
+     */
+    struct UploadUsage
+    {
+        std::string day;
+        std::int64_t bytes = 0;
+        std::map<std::string, std::int64_t> watermark;
+        std::chrono::steady_clock::time_point saved_at{};
+    };
+    UploadUsage usage;
+
+    /** True while the daily allowance is spent and uploads are throttled. */
+    bool budget_spent = false;
+
     lt::torrent_handle const* find(std::string const& torrenthash) const
     {
         auto const i = torrents.find(torrenthash);
@@ -191,7 +223,139 @@ struct TorrentEngine::Impl {
         if (!i->second.is_valid()) return nullptr;
         return &i->second;
     }
+
+    std::string usage_path() const
+    {
+        if (state_dir.empty()) return std::string();
+        return join_path(state_dir, "upload-usage.txt");
+    }
+
+    /** Reads the persisted usage for today, ignoring anything from another day. */
+    void load_upload_usage()
+    {
+        usage = UploadUsage{};
+        usage.day = utc_day();
+        std::string const path = usage_path();
+        if (path.empty() || !path_exists(path)) return;
+        try
+        {
+            std::string const text = read_file(path);
+            char const* const first_line_end = std::strchr(text.c_str(), '\n');
+            std::string const line =
+                first_line_end == nullptr ? text : text.substr(0, std::size_t(first_line_end - text.c_str()));
+            auto const space = line.find(' ');
+            if (space == std::string::npos) return;
+            std::string const day = line.substr(0, space);
+            if (day != usage.day) return; // a new UTC day starts from zero
+            usage.bytes = std::strtoll(line.c_str() + space + 1, nullptr, 10);
+            if (usage.bytes < 0) usage.bytes = 0;
+        }
+        catch (Error const&)
+        {
+            // An unreadable usage file only costs the caller its used-up quota
+            // accounting for this run; it must not stop the session.
+        }
+    }
+
+    void save_upload_usage(bool force)
+    {
+        std::string const path = usage_path();
+        if (path.empty() || usage.day.empty()) return;
+        auto const now = std::chrono::steady_clock::now();
+        if (!force && usage.saved_at.time_since_epoch().count() != 0
+            && now - usage.saved_at < std::chrono::seconds(5))
+            return;
+        try
+        {
+            write_file_atomic(path, usage.day + " " + std::to_string(usage.bytes) + "\n");
+            usage.saved_at = now;
+        }
+        catch (Error const&)
+        {
+            // Persisting metering is best effort; the in-memory figure stands.
+        }
+    }
+
+    /**
+     * Folds the bytes uploaded since the last call into today's total, rolling
+     * the counter over at a UTC midnight and re-applying the rate limit when
+     * the daily allowance is spent or restored.
+     */
+    void accumulate_upload_usage()
+    {
+        std::string const today = utc_day();
+        if (today != usage.day)
+        {
+            usage.day = today;
+            usage.bytes = 0;
+            usage.watermark.clear();
+            save_upload_usage(true);
+        }
+
+        for (auto const& entry : torrents)
+        {
+            lt::torrent_handle const& handle = entry.second;
+            if (!handle.is_valid()) continue;
+            std::int64_t const uploaded =
+                static_cast<std::int64_t>(handle.status(lt::torrent_handle::query_accurate_download_counters).total_upload);
+            auto const previous = usage.watermark.find(entry.first);
+            if (previous == usage.watermark.end())
+            {
+                // First sighting: the handle's counter starts at zero when it
+                // is added, so whatever it reports now predates this session
+                // and must not be billed against today.
+                usage.watermark[entry.first] = uploaded;
+                continue;
+            }
+            if (uploaded > previous->second) usage.bytes += uploaded - previous->second;
+            previous->second = uploaded;
+        }
+
+        save_upload_usage(false);
+        apply_budget();
+    }
+
+    /** Pushes `limits` into libtorrent, honouring a spent daily allowance. */
+    void apply_budget()
+    {
+        if (!running || !session) return;
+        budget_spent = limits.daily_limit > 0 && usage.bytes >= limits.daily_limit;
+
+        int rate = limits.rate_limit > 0 ? static_cast<int>(limits.rate_limit) : 0;
+        if (budget_spent)
+        {
+            // libtorrent treats 0 as "unlimited", so a spent allowance is
+            // expressed as the slowest rate it can enforce rather than as 0:
+            // the torrents stay live (peers, trackers, rechecks keep working)
+            // but essentially no payload leaves the machine.
+            rate = 1;
+        }
+
+        // Settings packs are the ABI-stable way to change this at runtime; the
+        // member setters are deprecated shims.
+        lt::settings_pack pack;
+        pack.set_int(lt::settings_pack::upload_rate_limit, rate);
+        session->apply_settings(std::move(pack));
+    }
 };
+
+/** Today's date in UTC as `YYYY-MM-DD`, the day boundary the quota uses. */
+std::string utc_day()
+{
+    std::time_t const now = std::time(nullptr);
+    std::tm parts{};
+    // gmtime, not localtime: a launcher's quota must not depend on the host's
+    // time zone, or it would reset at an arbitrary hour of the day.
+#ifdef _WIN32
+    gmtime_s(&parts, &now);
+#else
+    gmtime_r(&now, &parts);
+#endif
+    char buffer[16] = {};
+    std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02d", parts.tm_year + 1900,
+                  parts.tm_mon + 1, parts.tm_mday);
+    return buffer;
+}
 
 TorrentEngine::TorrentEngine() : m_impl(new Impl()) {}
 
@@ -257,6 +421,10 @@ void TorrentEngine::start(ClientOptions const& options, std::string const& state
                  options.max_web_seed_connections > 0
                      ? options.max_web_seed_connections
                      : 32);
+    // Optional user-facing upload cap. 0 leaves libtorrent's default (no cap).
+    // Applied at session level, so it covers every torrent the client loads.
+    if (options.upload_limits.rate_limit > 0)
+        pack.set_int(lt::settings_pack::upload_rate_limit, options.upload_limits.rate_limit);
 
     // A Nodestone download is nothing but HTTP web seed traffic, so the engine
     // is the one that actually needs the proxy an operator configured — the
@@ -330,38 +498,24 @@ void TorrentEngine::start(ClientOptions const& options, std::string const& state
         }
     }
 
-    // Publish the CA bundle this process resolved, so libtorrent's web seeds
-    // pick the same trust anchors up when they open their TLS sessions. The
-    // SDK's own HTTP client no longer needs this -- it builds its own
-    // ssl::context -- but libtorrent reads the variable in its session setup,
-    // and without it an operator who points NODESTONE_CA_BUNDLE at a private
-    // bundle would get it honoured for manifest fetches and ignored for web
-    // seeds, which is the worst of both.
-    //
-    // This happens exactly once per process: _putenv_s mutates the CRT
-    // environment, and libtorrent's worker threads read it through getenv, so
-    // re-running it for every client would be a data race for no benefit.
-    static std::once_flag ca_bundle_published;
-    std::call_once(ca_bundle_published, [] {
-        std::string const& ca_bundle = ca_bundle_path();
-        if (ca_bundle.empty()) return;
-        if (std::getenv("NODESTONE_CA_BUNDLE") != nullptr) return;
-#ifdef _WIN32
-        _putenv_s("NODESTONE_CA_BUNDLE", ca_bundle.c_str());
-#else
-        ::setenv("NODESTONE_CA_BUNDLE", ca_bundle.c_str(), 0);
-#endif
-    });
-
     m_impl->session.reset(new lt::session(std::move(params)));
     m_impl->running = true;
     m_impl->torrents.clear();
+    m_impl->limits = options.upload_limits;
+    m_impl->load_upload_usage();
+    m_impl->apply_budget();
 }
 
 void TorrentEngine::stop()
 {
     if (!m_impl->running) return;
     m_impl->running = false;
+
+    // Sampling the handles one last time keeps the persisted daily usage exact
+    // when the last tick was more than a second ago. Both calls are no-ops when
+    // no limit is configured, and neither can throw.
+    m_impl->accumulate_upload_usage();
+    m_impl->save_upload_usage(true);
 
     // Torrent handles must all be gone before the session they point into is
     // destroyed. Destroying the session first and dropping handles afterwards
@@ -1341,6 +1495,39 @@ TorrentSeedState TorrentEngine::seed_service(std::string const& torrenthash, int
         }
     }
     return seed_status(torrenthash);
+}
+
+// ---------------------------------------------------------------------------
+// Upload budget
+// ---------------------------------------------------------------------------
+
+void TorrentEngine::set_upload_limits(UploadLimits const& limits)
+{
+    if (limits.rate_limit < 0 || limits.daily_limit < 0)
+        throw Error(ErrorCode::InvalidArgument, "upload limits cannot be negative");
+
+    m_impl->limits = limits;
+    // Re-deriving the effective rate here is what lets a launcher lift a spent
+    // allowance (or tighten the rate) while the session is already seeding.
+    m_impl->apply_budget();
+    m_impl->save_upload_usage(true);
+}
+
+UploadLimits TorrentEngine::upload_limits() const
+{
+    return m_impl->limits;
+}
+
+std::int64_t TorrentEngine::service_upload_budget()
+{
+    if (!m_impl->running) return m_impl->usage.bytes;
+    m_impl->accumulate_upload_usage();
+    return m_impl->usage.bytes;
+}
+
+std::int64_t TorrentEngine::uploaded_today() const
+{
+    return m_impl->usage.bytes;
 }
 
 } // namespace detail

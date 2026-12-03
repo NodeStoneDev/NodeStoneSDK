@@ -31,8 +31,22 @@ namespace Nodestone
             long bytesDone,
             long bytesTotal,
             string currentNsfid,
-            double rate)
+            double rate,
+            double uploadRate = 0.0,
+            double downloadRate = 0.0,
+            int numPeers = 0,
+            int numSeeds = 0,
+            int torrentCount = 0,
+            long totalUpload = 0,
+            long totalDownload = 0)
         {
+            UploadRate = uploadRate;
+            DownloadRate = downloadRate;
+            NumPeers = numPeers;
+            NumSeeds = numSeeds;
+            TorrentCount = torrentCount;
+            TotalUpload = totalUpload;
+            TotalDownload = totalDownload;
             FilesDone = filesDone;
             FilesTotal = filesTotal;
             BytesDone = bytesDone;
@@ -58,6 +72,27 @@ namespace Nodestone
 
         /// <summary>Downloads per second, smoothed by the SDK.</summary>
         public double Rate { get; }
+
+        /// <summary>Upload payload rate across the session, in bytes per second.</summary>
+        public double UploadRate { get; }
+
+        /// <summary>Download payload rate across the session, in bytes per second.</summary>
+        public double DownloadRate { get; }
+
+        /// <summary>Connected BitTorrent peers across the session.</summary>
+        public int NumPeers { get; }
+
+        /// <summary>Connected seeds across the session.</summary>
+        public int NumSeeds { get; }
+
+        /// <summary>Torrents currently loaded in the session.</summary>
+        public int TorrentCount { get; }
+
+        /// <summary>Lifetime uploaded payload in bytes.</summary>
+        public long TotalUpload { get; }
+
+        /// <summary>Lifetime downloaded payload in bytes.</summary>
+        public long TotalDownload { get; }
 
         /// <summary>
         /// Completion in the range 0..1, or 0 when <see cref="BytesTotal"/> is

@@ -104,8 +104,60 @@ namespace Nodestone
             NodestoneOptions? options = null)
         {
             if (provider == null) throw new ArgumentNullException(nameof(provider));
+
+            // The multi-provider path marshals exactly this descriptor, so the
+            // single-provider case is that call with one entry: one copy of the
+            // allocation and error handling rather than two that can drift.
+            return Create(new[] { provider }, cacheDir, downloadDir, options);
+        }
+
+        /// <summary>
+        /// Creates a client that serves several providers at once.
+        /// </summary>
+        /// <param name="providers">
+        /// The providers to serve, in resolution order. At least one; their
+        /// namespaces must all be distinct.
+        /// </param>
+        /// <param name="cacheDir">Where <c>.nodestone/</c> lives (database and torrent files).</param>
+        /// <param name="downloadDir">Where resolved files are written.</param>
+        /// <param name="options">Tuning, or null for the SDK defaults.</param>
+        /// <returns>A live client.</returns>
+        /// <exception cref="ArgumentNullException">A required argument is null.</exception>
+        /// <exception cref="ArgumentException">
+        /// The sequence is empty or contains a null entry.
+        /// </exception>
+        /// <exception cref="NodestoneException">
+        /// <see cref="ErrorCode.InvalidArgument"/> when two providers share a
+        /// namespace, or <see cref="ErrorCode.StorageFailure"/> when the cache
+        /// cannot be opened.
+        /// </exception>
+        /// <remarks>
+        /// A URL published by an earlier provider is resolved against it, and only
+        /// when no provider knows it does the lookup fail. Each provider keeps its
+        /// own namespace, source list and trust root, so one client can serve the
+        /// official Minecraft manifest alongside a self-hosted one without either
+        /// being able to impersonate the other.
+        /// </remarks>
+        public static NodestoneClient Create(
+            IEnumerable<Provider> providers,
+            string cacheDir,
+            string downloadDir,
+            NodestoneOptions? options = null)
+        {
+            if (providers == null) throw new ArgumentNullException(nameof(providers));
             if (cacheDir == null) throw new ArgumentNullException(nameof(cacheDir));
             if (downloadDir == null) throw new ArgumentNullException(nameof(downloadDir));
+
+            List<Provider> providerList = new List<Provider>();
+            foreach (Provider provider in providers)
+            {
+                if (provider == null)
+                    throw new ArgumentException(
+                        "A provider sequence cannot contain null entries.", nameof(providers));
+                providerList.Add(provider);
+            }
+            if (providerList.Count == 0)
+                throw new ArgumentException("At least one provider is required.", nameof(providers));
 
             // Every buffer the native call borrows is allocated here and released
             // in the finally block, which runs only after the SDK has copied what
@@ -116,15 +168,21 @@ namespace Nodestone
 
             try
             {
-                NativeMethods.NodestoneProvider nativeProvider =
-                    new NativeMethods.NodestoneProvider
-                    {
-                        NamespaceId = AllocUtf8(owned, provider.NamespaceId),
-                        Urls = AllocStringArray(owned, provider.Urls),
-                        UrlCount = Count(provider.Urls.Count),
-                        MinisignKeys = AllocStringArray(owned, provider.MinisignKeys),
-                        KeyCount = Count(provider.MinisignKeys.Count),
-                    };
+                // The native side takes an array of NodestoneProvider, which is not
+                // blittable (it holds pointers), so the array is laid out by hand at
+                // the native element size. Marshal.SizeOf is used rather than
+                // hand-counted bytes so the stride always matches what the native
+                // side will read.
+                int elementSize = Marshal.SizeOf<NativeMethods.NodestoneProvider>();
+                IntPtr nativeProviders = Marshal.AllocHGlobal(elementSize * providerList.Count);
+                owned.Add(nativeProviders);
+
+                for (int i = 0; i < providerList.Count; ++i)
+                {
+                    NativeMethods.NodestoneProvider entry =
+                        ToNativeProvider(owned, providerList[i]);
+                    Marshal.StructureToPtr(entry, nativeProviders + (i * elementSize), false);
+                }
 
                 marshalledOptions = NodestoneOptions.Marshalled.Create(options);
                 NativeMethods.NativeOptions nativeOptions = marshalledOptions.Native;
@@ -133,8 +191,9 @@ namespace Nodestone
                 IntPtr downloadDirPtr = AllocUtf8(owned, downloadDir);
 
                 NativeMethods.NodestoneError error = NativeMethods.NewError();
-                IntPtr handle = NativeMethods.nodestone_client_create(
-                    ref nativeProvider, cacheDirPtr, downloadDirPtr, ref nativeOptions, ref error);
+                IntPtr handle = NativeMethods.nodestone_client_create_multi(
+                    nativeProviders, Count(providerList.Count), cacheDirPtr, downloadDirPtr,
+                    ref nativeOptions, ref error);
 
                 if (handle == IntPtr.Zero) throw NativeMethods.DecodeError(error);
 
@@ -258,6 +317,115 @@ namespace Nodestone
         /// Does not throw and does not report errors.
         /// </summary>
         public long LocalRevision => NativeMethods.nodestone_client_local_revision(Handle);
+
+        // =====================================================================
+        // Providers
+        // =====================================================================
+
+        /// <summary>
+        /// Registers one more provider on this client.
+        /// </summary>
+        /// <param name="provider">The provider to add.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="provider"/> is null.</exception>
+        /// <exception cref="NodestoneException">
+        /// <see cref="ErrorCode.InvalidArgument"/> when a provider with the same
+        /// namespace is already registered.
+        /// </exception>
+        /// <remarks>
+        /// The new provider's manifest is not fetched until the next
+        /// <see cref="RefreshManifest"/>; its cached state, if any, is usable at
+        /// once.
+        /// </remarks>
+        public void AddProvider(Provider provider)
+        {
+            if (provider == null) throw new ArgumentNullException(nameof(provider));
+
+            IntPtr handle = Handle;
+            List<IntPtr> owned = new List<IntPtr>();
+            try
+            {
+                NativeMethods.NodestoneProvider nativeProvider =
+                    ToNativeProvider(owned, provider);
+                NativeMethods.NodestoneError error = NativeMethods.NewError();
+                int status = NativeMethods.nodestone_client_add_provider(
+                    handle, ref nativeProvider, ref error);
+                if (status != (int)ErrorCode.Ok) throw NativeMethods.DecodeError(error);
+            }
+            finally
+            {
+                foreach (IntPtr block in owned)
+                {
+                    if (block != IntPtr.Zero) Marshal.FreeHGlobal(block);
+                }
+            }
+        }
+
+        /// <summary>
+        /// The providers this client serves, in resolution order.
+        /// </summary>
+        /// <remarks>
+        /// A snapshot: each call walks the native provider table and copies every
+        /// descriptor out, so the returned list does not change when
+        /// <see cref="AddProvider"/> runs later.
+        /// </remarks>
+        public IReadOnlyList<Provider> Providers
+        {
+            get
+            {
+                IntPtr handle = Handle;
+                int count = ToInt(NativeMethods.nodestone_client_provider_count(handle));
+                List<Provider> providers = new List<Provider>(count);
+
+                for (int i = 0; i < count; ++i)
+                {
+                    NativeMethods.NodestoneProviderInfo info = default;
+                    NativeMethods.NodestoneError error = NativeMethods.NewError();
+                    int status = NativeMethods.nodestone_client_provider_at(
+                        handle, Count(i), ref info, ref error);
+
+                    try
+                    {
+                        if (status != (int)ErrorCode.Ok) throw NativeMethods.DecodeError(error);
+
+                        providers.Add(new Provider(
+                            NativeMethods.ReadUtf8(info.NamespaceId),
+                            ReadStringArray(info.Urls, info.UrlCount),
+                            ReadStringArray(info.MinisignKeys, info.KeyCount),
+                            info.AllowLegacySignatures != 0));
+                    }
+                    finally
+                    {
+                        // Documented safe on a zeroed descriptor, so this runs on the
+                        // failure path too and the ownership rule stays in one place.
+                        NativeMethods.nodestone_provider_info_free(ref info);
+                    }
+                }
+
+                return providers.AsReadOnly();
+            }
+        }
+
+        /// <summary>
+        /// The manifest revision cached for one namespace, or -1 when nothing is
+        /// cached. Does not throw and does not report errors.
+        /// </summary>
+        /// <param name="namespaceId">The namespace to look up, e.g. <c>minecraft</c>.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="namespaceId"/> is null.</exception>
+        public long ProviderRevision(string namespaceId)
+        {
+            if (namespaceId == null) throw new ArgumentNullException(nameof(namespaceId));
+
+            IntPtr handle = Handle;
+            IntPtr name = Utf8Helper.AllocString(namespaceId);
+            try
+            {
+                return NativeMethods.nodestone_client_provider_revision(handle, name);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(name);
+            }
+        }
 
         // =====================================================================
         // Resolution
@@ -857,6 +1025,66 @@ namespace Nodestone
         }
 
         // =====================================================================
+        // Upload budget
+        // =====================================================================
+
+        /// <summary>
+        /// Applies an upload budget to the running session.
+        /// </summary>
+        /// <param name="limits">The budget to put into force.</param>
+        /// <exception cref="NodestoneException">
+        /// <see cref="ErrorCode.InvalidArgument"/> when the client is gone or the
+        /// limits are negative.
+        /// </exception>
+        /// <remarks>
+        /// The rate cap takes effect immediately. The daily cap is checked against
+        /// the persisted counter for the current UTC day, so lowering it mid-day
+        /// can stop uploading at once and raising it resumes without a restart.
+        /// Seeded torrents are never removed; they simply stop uploading.
+        /// </remarks>
+        public void SetUploadLimits(UploadLimits limits)
+        {
+            IntPtr handle = Handle;
+            NativeMethods.NodestoneUploadLimits native = new NativeMethods.NodestoneUploadLimits
+            {
+                RateLimit = limits.RateLimit,
+                DailyLimit = limits.DailyLimit,
+            };
+            NativeMethods.NodestoneError error = NativeMethods.NewError();
+            int status = NativeMethods.nodestone_client_set_upload_limits(
+                handle, ref native, ref error);
+            if (status != (int)ErrorCode.Ok) throw NativeMethods.DecodeError(error);
+        }
+
+        /// <summary>
+        /// The upload limits currently in force.
+        /// </summary>
+        public UploadLimits UploadLimits
+        {
+            get
+            {
+                IntPtr handle = Handle;
+                NativeMethods.NodestoneError error = NativeMethods.NewError();
+                int status = NativeMethods.nodestone_client_upload_limits(
+                    handle, out NativeMethods.NodestoneUploadLimits native, ref error);
+                if (status != (int)ErrorCode.Ok) throw NativeMethods.DecodeError(error);
+                return new UploadLimits(native.RateLimit, native.DailyLimit);
+            }
+        }
+
+        /// <summary>
+        /// Payload bytes uploaded during the current UTC day, across all torrents.
+        /// </summary>
+        public long UploadedToday => NativeMethods.nodestone_client_uploaded_today(Handle);
+
+        /// <summary>
+        /// Payload bytes still allowed today, or -1 when no daily limit is set.
+        /// Returns 0 once the budget is spent.
+        /// </summary>
+        public long RemainingDailyUpload =>
+            NativeMethods.nodestone_client_remaining_daily_upload(Handle);
+
+        // =====================================================================
         // Diagnostics sink
         // =====================================================================
 
@@ -943,7 +1171,14 @@ namespace Nodestone
                     native.BytesDone,
                     native.BytesTotal,
                     NativeMethods.ReadUtf8(native.CurrentNsfid),
-                    native.Rate);
+                    native.Rate,
+                    native.UploadRate,
+                    native.DownloadRate,
+                    native.NumPeers,
+                    native.NumSeeds,
+                    native.TorrentCount,
+                    native.TotalUpload,
+                    native.TotalDownload);
 
                 ProgressEventArgs args = new ProgressEventArgs(snapshot);
                 bool keepGoing = callback(this, args);
@@ -1227,6 +1462,56 @@ namespace Nodestone
                 if (!string.IsNullOrEmpty(url)) list.Add(url);
             }
             return list;
+        }
+
+        /// <summary>
+        /// Marshals one managed <see cref="Provider"/> into the blittable native
+        /// descriptor.
+        /// </summary>
+        /// <remarks>
+        /// Every block it points at is recorded in <paramref name="owned"/>; the
+        /// caller must keep those alive until the native call has returned, which
+        /// is why this always pairs with a finally that frees them.
+        /// </remarks>
+        private static NativeMethods.NodestoneProvider ToNativeProvider(
+            List<IntPtr> owned, Provider provider)
+        {
+            return new NativeMethods.NodestoneProvider
+            {
+                NamespaceId = AllocUtf8(owned, provider.NamespaceId),
+                Urls = AllocStringArray(owned, provider.Urls),
+                UrlCount = Count(provider.Urls.Count),
+                MinisignKeys = AllocStringArray(owned, provider.MinisignKeys),
+                KeyCount = Count(provider.MinisignKeys.Count),
+                AllowLegacySignatures = provider.AllowLegacySignatures ? 1 : 0,
+            };
+        }
+
+        /// <summary>
+        /// Copies a native <c>const char**</c> plus its explicit count into managed
+        /// strings. The count is what the ABI documents, so it is authoritative; the
+        /// NULL terminator is only a belt-and-braces guard.
+        /// </summary>
+        private static List<string> ReadStringArray(IntPtr array, UIntPtr count)
+        {
+            List<string> items = new List<string>();
+            if (array == IntPtr.Zero) return items;
+
+            int length = ToInt(count);
+            for (int i = 0; i < length; ++i)
+            {
+                items.Add(NativeMethods.ReadUtf8(Marshal.ReadIntPtr(array, i * IntPtr.Size)));
+            }
+            return items;
+        }
+
+        /// <summary>
+        /// Converts a native <c>size_t</c> to an <see cref="int"/>, saturating.
+        /// </summary>
+        private static int ToInt(UIntPtr value)
+        {
+            ulong raw = UIntPtr.Size == 4 ? value.ToUInt32() : value.ToUInt64();
+            return raw > int.MaxValue ? int.MaxValue : (int)raw;
         }
     }
 }

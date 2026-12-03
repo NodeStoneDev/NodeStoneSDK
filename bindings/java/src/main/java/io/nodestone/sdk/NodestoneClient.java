@@ -6,7 +6,9 @@
 package io.nodestone.sdk;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
@@ -72,17 +74,71 @@ public final class NodestoneClient implements AutoCloseable {
     public static NodestoneClient create(Provider provider, Path cacheDir, Path downloadDir,
                                          Options options) {
         Objects.requireNonNull(provider, "provider");
+        // One provider is the multi-provider call with one entry: there is then
+        // a single path that marshals a Provider, so the two cannot drift apart.
+        return create(Collections.singletonList(provider), cacheDir, downloadDir, options);
+    }
+
+    /** Creates a client that serves several providers, with the default {@link Options}.
+     *
+     * @param providers   the providers to serve, in resolution order; at least one,
+     *                    with distinct namespaces
+     * @param cacheDir    where the SDK keeps {@code .nodestone/}; created if absent
+     * @param downloadDir where resolved files are written; created if absent
+     * @throws NodestoneException when the arguments are unusable or the cache
+     *         cannot be opened
+     */
+    public static NodestoneClient create(List<Provider> providers, Path cacheDir,
+                                         Path downloadDir) {
+        return create(providers, cacheDir, downloadDir, Options.defaults());
+    }
+
+    /**
+     * Creates a client that serves several providers.
+     *
+     * <p>A URL published by an earlier provider is resolved against it, and only
+     * when no provider knows the URL does the lookup fail. Each provider keeps its
+     * own namespace, source list and trust root, so the official Minecraft
+     * manifest can be served alongside a self-hosted one without either being able
+     * to impersonate the other.
+     *
+     * @param providers   the providers to serve, in resolution order; at least one,
+     *                    with distinct namespaces
+     * @param cacheDir    where the SDK keeps {@code .nodestone/}; created if absent
+     * @param downloadDir where resolved files are written; created if absent
+     * @param options     tuning, or null for the defaults
+     * @throws IllegalArgumentException when the list is empty or holds a null entry
+     * @throws NodestoneException when the arguments are unusable — including two
+     *         providers sharing a namespace — or the cache cannot be opened
+     */
+    public static NodestoneClient create(List<Provider> providers, Path cacheDir,
+                                         Path downloadDir, Options options) {
+        Objects.requireNonNull(providers, "providers");
         Objects.requireNonNull(cacheDir, "cacheDir");
         Objects.requireNonNull(downloadDir, "downloadDir");
+        if (providers.isEmpty()) {
+            throw new IllegalArgumentException("at least one provider is required");
+        }
         Nodestone.ensureLoaded();
 
+        int count = providers.size();
+        String[] namespaces = new String[count];
+        String[][] urls = new String[count][];
+        String[][] keys = new String[count][];
+        boolean[] legacy = new boolean[count];
+        for (int i = 0; i < count; ++i) {
+            Provider provider = Objects.requireNonNull(providers.get(i), "providers[" + i + "]");
+            namespaces[i] = provider.namespaceId();
+            urls[i] = provider.urls().toArray(new String[0]);
+            keys[i] = provider.minisignKeys().toArray(new String[0]);
+            legacy[i] = provider.allowLegacySignatures();
+        }
+
         Options effective = options == null ? Options.defaults() : options;
-        String[] urls = provider.urls().toArray(new String[0]);
-        String[] keys = provider.minisignKeys().toArray(new String[0]);
+        UploadLimits limits = effective.uploadLimits();
         String[] trackers = effective.extraTrackers().toArray(new String[0]);
 
-        long handle = nativeCreate(
-                provider.namespaceId(), urls, keys,
+        long handle = nativeCreateMulti(namespaces, urls, keys, legacy,
                 // Absolute, because the SDK turns this into `.nodestone/` and a
                 // relative path would then depend on the process working directory.
                 cacheDir.toAbsolutePath().toString(),
@@ -103,7 +159,9 @@ public final class NodestoneClient implements AutoCloseable {
                 effective.sourceFilter().wireValue(),
                 effective.failFast().wireValue(),
                 effective.userAgent(),
-                effective.clientId());
+                effective.clientId(),
+                limits.rateLimit(),
+                limits.dailyLimit());
         return new NodestoneClient(handle);
     }
 
@@ -134,6 +192,62 @@ public final class NodestoneClient implements AutoCloseable {
         long h = acquire();
         try {
             return nativeLocalRevision(h);
+        } finally {
+            release();
+        }
+    }
+
+    // -- providers --------------------------------------------------------
+
+    /**
+     * Registers one more provider on this client.
+     *
+     * <p>The new provider is usable at once for whatever it already has cached; its
+     * manifest is fetched by the next {@link #refreshManifest()}.
+     *
+     * @param provider the provider to add
+     * @throws IllegalArgumentException when {@code provider} is null
+     * @throws NodestoneException with {@link ErrorCode#INVALID_ARGUMENT} when a
+     *         provider with the same namespace is already registered
+     */
+    public void addProvider(Provider provider) {
+        Objects.requireNonNull(provider, "provider");
+        long h = acquire();
+        try {
+            nativeAddProvider(h, provider.namespaceId(), provider.urls().toArray(new String[0]),
+                    provider.minisignKeys().toArray(new String[0]),
+                    provider.allowLegacySignatures());
+        } finally {
+            release();
+        }
+    }
+
+    /**
+     * The providers this client serves, in resolution order.
+     *
+     * <p>A snapshot, rebuilt from the native provider table on every call, so it
+     * does not change when {@link #addProvider(Provider)} runs later.
+     */
+    public List<Provider> providers() {
+        long h = acquire();
+        try {
+            return decodeProviders(nativeProviderRecords(h));
+        } finally {
+            release();
+        }
+    }
+
+    /**
+     * The manifest revision cached for one namespace, or -1 when nothing is
+     * cached. Does not throw.
+     *
+     * @param namespaceId the namespace to look up, e.g. {@code "minecraft"}
+     */
+    public long providerRevision(String namespaceId) {
+        Objects.requireNonNull(namespaceId, "namespaceId");
+        long h = acquire();
+        try {
+            return nativeProviderRevision(h, namespaceId);
         } finally {
             release();
         }
@@ -571,6 +685,68 @@ public final class NodestoneClient implements AutoCloseable {
         }
     }
 
+    // -- upload budget ----------------------------------------------------
+
+    /**
+     * Applies an upload budget to the running session.
+     *
+     * <p>The rate cap takes effect immediately. The daily cap is checked against
+     * the persisted counter for the current UTC day, so lowering it mid-day can
+     * stop uploading at once and raising it resumes without a restart. Seeded
+     * torrents are never removed; they simply stop uploading.
+     *
+     * @param limits the budget to put into force
+     * @throws IllegalArgumentException when {@code limits} is null
+     * @throws NodestoneException with {@link ErrorCode#INVALID_ARGUMENT} when the
+     *         limits are negative
+     */
+    public void setUploadLimits(UploadLimits limits) {
+        Objects.requireNonNull(limits, "limits");
+        long h = acquire();
+        try {
+            nativeSetUploadLimits(h, limits.rateLimit(), limits.dailyLimit());
+        } finally {
+            release();
+        }
+    }
+
+    /** The upload limits currently in force.
+     *
+     * @throws NodestoneException when the client is gone or the SDK cannot answer
+     */
+    public UploadLimits uploadLimits() {
+        long h = acquire();
+        try {
+            long[] raw = nativeUploadLimits(h);
+            return UploadLimits.of(raw[0], raw[1]);
+        } finally {
+            release();
+        }
+    }
+
+    /** Payload bytes uploaded during the current UTC day, across all torrents. */
+    public long uploadedToday() {
+        long h = acquire();
+        try {
+            return nativeUploadedToday(h);
+        } finally {
+            release();
+        }
+    }
+
+    /**
+     * Payload bytes still allowed today, or -1 when no daily limit is set. Returns
+     * 0 once the budget is spent.
+     */
+    public long remainingDailyUpload() {
+        long h = acquire();
+        try {
+            return nativeRemainingDailyUpload(h);
+        } finally {
+            release();
+        }
+    }
+
     // -- native -----------------------------------------------------------
 
     /*
@@ -578,18 +754,29 @@ public final class NodestoneClient implements AutoCloseable {
      * needs no reflective field access; the object graphs are rebuilt on the
      * Java side of the boundary instead.
      */
-
-    private static native long nativeCreate(String namespaceId, String[] urls, String[] minisignKeys,
-                                            String cacheDir, String downloadDir,
-                                            int manifestTtlSeconds, int connectTimeoutSeconds,
-                                            int requestTimeoutSeconds, long maxManifestBytes,
-                                            long maxTorrentBytes, int maxSourcesToTry,
-                                            String sessionStatePath, int listenPortStart,
-                                            int listenPortEnd, String[] extraTrackers,
-                                            int enableDht, int enableLsd,
-                                            int maxWebSeedConnections, int sourceFilter,
-                                            int failFast,
-                                            String userAgent, String clientId);
+    /*
+     * Providers are passed as parallel arrays — namespace ids, then one String[]
+     * per provider for its URLs and for its keys, then the legacy-signature flags.
+     * That keeps the JNI side free of reflective field access, at the cost of the
+     * arrays having to stay index-aligned; the Java factories above build them in
+     * one loop so they cannot disagree.
+     */
+    private static native long nativeCreateMulti(String[] namespaceIds, String[][] urls,
+                                                 String[][] minisignKeys,
+                                                 boolean[] allowLegacySignatures,
+                                                 String cacheDir, String downloadDir,
+                                                 int manifestTtlSeconds,
+                                                 int connectTimeoutSeconds,
+                                                 int requestTimeoutSeconds,
+                                                 long maxManifestBytes,
+                                                 long maxTorrentBytes, int maxSourcesToTry,
+                                                 String sessionStatePath, int listenPortStart,
+                                                 int listenPortEnd, String[] extraTrackers,
+                                                 int enableDht, int enableLsd,
+                                                 int maxWebSeedConnections, int sourceFilter,
+                                                 int failFast,
+                                                 String userAgent, String clientId,
+                                                 long uploadRateLimit, long uploadDailyLimit);
 
     private static native void nativeDestroy(long handle);
 
@@ -636,4 +823,43 @@ public final class NodestoneClient implements AutoCloseable {
     private static native void nativeShutdown(long handle);
 
     private static native void nativeSetLogCallback(long handle, LogListener listener);
+
+    private static native void nativeAddProvider(long handle, String namespaceId,
+                                                 String[] urls, String[] minisignKeys,
+                                                 boolean allowLegacySignatures);
+
+    /*
+     * One record per provider, flattened: {namespaceId, legacy flag ("1"/"0"),
+     * urlCount, urls..., keys...}. The counts are what make the flat form
+     * unambiguous, and decodeProviders() below is the only reader.
+     */
+    private static native String[][] nativeProviderRecords(long handle);
+
+    private static native long nativeProviderRevision(long handle, String namespaceId);
+
+    private static native void nativeSetUploadLimits(long handle, long rateLimit,
+                                                     long dailyLimit);
+
+    /** Returns {rateLimit, dailyLimit}. */
+    private static native long[] nativeUploadLimits(long handle);
+
+    private static native long nativeUploadedToday(long handle);
+
+    private static native long nativeRemainingDailyUpload(long handle);
+
+    // -- private helpers --------------------------------------------------
+
+    /** Rebuilds {@link Provider} objects from {@link #nativeProviderRecords(long)}. */
+    private static List<Provider> decodeProviders(String[][] records) {
+        List<Provider> providers = new ArrayList<>(records.length);
+        for (String[] record : records) {
+            String namespaceId = record[0];
+            boolean legacy = "1".equals(record[1]);
+            int urlCount = Integer.parseInt(record[2]);
+            List<String> urls = Arrays.asList(record).subList(3, 3 + urlCount);
+            List<String> keys = Arrays.asList(record).subList(3 + urlCount, record.length);
+            providers.add(new Provider(namespaceId, urls, keys, legacy));
+        }
+        return Collections.unmodifiableList(providers);
+    }
 }

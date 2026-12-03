@@ -5,8 +5,11 @@
  * "client recommended implementation" document:
  *
  *   * manifest fetch with the four verification checks and source failover,
+ *     performed independently for every registered provider,
+ *   * NCP v0.11 entry-index (`nsci`) resolution, digest-verified and cached,
  *   * NSFID computation and the three-step cache-miss recovery,
- *   * torrent acquisition for all three delivery shapes,
+ *   * torrent acquisition for all three delivery shapes, plus whole-file
+ *     `direct_file` payloads,
  *   * `file tree` expansion committed in the same transaction as
  *     `torrents_state.is_expanded = 1`,
  *   * batched downloads grouped by torrent so each torrent's file priorities
@@ -19,6 +22,9 @@
 #include "internal.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
+#include <fstream>
 #include <mutex>
 #include <set>
 
@@ -30,13 +36,22 @@ namespace {
 
 /**
  * The path a manifest lives at below its source:
- * `<base>/v010/<namespace>/latest.json`.
+ * `<base>/<NCP path version>/<namespace>/latest.json`.
+ *
+ * The version segment comes from `NODESTONE_NCP_PATH_VERSION` rather than being
+ * spelled out, because it tracks the protocol revision that `filetype` names:
+ * an SDK that fetches one generation's path and accepts another generation's
+ * document would be a subtle way of accepting a downgrade. It is deliberately
+ * not `NODESTONE_NCP_VERSION`: the path has always dropped the dot (`/v010/`),
+ * so an SDK that asked for `/v0.11/` would get a 404 from every server.
  */
 std::string manifest_url(std::string const& base, std::string const& namespace_id)
 {
     std::string url = base;
     while (!url.empty() && url.back() == '/') url.pop_back();
-    url += "/v010/";
+    url += "/";
+    url += NODESTONE_NCP_PATH_VERSION;
+    url += "/";
     url += namespace_id;
     url += "/latest.json";
     return url;
@@ -71,6 +86,107 @@ char const* source_filter_name(ClientOptions::SourceFilter filter)
     return "unknown";
 }
 
+/**
+ * Whether a declared `filetype` is one this SDK can read.
+ *
+ * `parse_manifest()` has already refused anything it does not understand; this
+ * gate exists so a document that verifies but describes a protocol generation
+ * this build cannot apply is refused with a message naming what was expected,
+ * instead of being half-applied. The bare `nscl` is accepted because every
+ * pre-v0.11 publisher still writes it, and the two documents are structurally
+ * distinguishable (`Manifest::v011`).
+ */
+bool is_supported_filetype(std::string const& filetype)
+{
+    return filetype == NODESTONE_NCP_FILETYPE || filetype == NODESTONE_NCP_FILETYPE_LEGACY;
+}
+
+/** True when `text` is exactly 64 lowercase hex characters. */
+bool is_hex64(std::string const& text)
+{
+    if (text.size() != 64) return false;
+    for (char const c : text)
+    {
+        bool const digit = c >= '0' && c <= '9';
+        bool const lower = c >= 'a' && c <= 'f';
+        if (!digit && !lower) return false;
+    }
+    return true;
+}
+
+/**
+ * The 64-hex digest out of a v0.11 `nsci` reference, which the protocol spells
+ * `sha256:<hex>`.
+ *
+ * The parser validates the shape too, but this digest is what the lookup and
+ * the on-disk cache are keyed on, so it is re-checked here rather than trusted:
+ * a malformed pointer has to fail the refresh, not quietly index nothing.
+ */
+std::string nsci_digest(std::string const& reference)
+{
+    std::string const prefix = "sha256:";
+    if (!starts_with(reference, prefix))
+        throw Error(ErrorCode::ManifestRejected,
+                    "the manifest's entry index is not a 'sha256:' reference: " + reference);
+
+    std::string const digest = ascii_lower(trim(reference.substr(prefix.size())));
+    if (!is_hex64(digest))
+        throw Error(ErrorCode::ManifestRejected,
+                    "the manifest's entry index is not a 64-hex SHA-256: " + reference);
+    return digest;
+}
+
+/**
+ * Lowercase-hex SHA-256 of a file, or "" when it cannot be read.
+ *
+ * Streamed in 64 KiB blocks: a direct file may be an entire version jar, so
+ * reading it into memory just to hash it would defeat the point of keeping it
+ * on disk in the first place.
+ */
+std::string file_sha256(std::string const& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+
+    Sha256Stream hasher;
+    std::array<char, 64 * 1024> buffer{};
+    while (in)
+    {
+        in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        std::streamsize const got = in.gcount();
+        if (got > 0) hasher.update(buffer.data(), static_cast<std::size_t>(got));
+    }
+    if (in.bad()) return {};
+    return to_hex(hasher.final());
+}
+
+/**
+ * Whether an HTTP status means "this link is gone or no longer authorized".
+ *
+ * A direct file's URL may carry a query-string signature, so a launcher that
+ * wakes up after a long sleep gets a clean 401/403 rather than a broken
+ * transfer. Those statuses — plus 404/410 for a mirror that dropped the payload
+ * — are exactly the ones a fresh `latest.json` can fix.
+ */
+bool is_expired_link_status(long status)
+{
+    return status == 401 || status == 403 || status == 404 || status == 410;
+}
+
+/** A cached integer meta value, or `fallback` when absent or malformed. */
+long long meta_number(std::optional<std::string> const& value, long long fallback)
+{
+    if (!value) return fallback;
+    try
+    {
+        return std::stoll(*value);
+    }
+    catch (std::exception const&)
+    {
+        return fallback;
+    }
+}
+
 } // anonymous namespace
 
 // ---------------------------------------------------------------------------
@@ -92,7 +208,8 @@ Provider Provider::minecraft()
 
 /**
  * What `Impl::obtain()` produced for one Target Hash: either a fully expanded
- * torrent, or the path of a single raw file that was delivered inline.
+ * torrent, or the path of a single whole file that was delivered inline,
+ * downloaded, or already present on disk.
  */
 struct Obtained {
     bool direct_file = false;
@@ -102,8 +219,42 @@ struct Obtained {
     std::string delivery_kind;
 };
 
-struct Client::Impl {
+/**
+ * The thing the caller asked for, together with whatever the index knew about
+ * it.
+ *
+ * `rel_path` and `orig_url` come from `nsci_cache` and may both be empty:
+ * `getTorrent()` is called with a bare Target Hash, so there is nothing to
+ * describe it with, and a direct file then has to be named from its URL.
+ */
+struct Target {
+    std::string hash;
+    std::string nsfid;
+    std::string rel_path;
+    std::string orig_url;
+};
+
+/**
+ * One provider's live state.
+ *
+ * `revision` is deliberately kept next to, rather than only inside, `manifest`:
+ * it is the anti-rollback floor and must survive on its own, because a cached
+ * body can be missing (an interrupted write, an SDK upgrade) while the revision
+ * that body asserted is still the newest thing this client may accept.
+ */
+struct ProviderState {
     Provider provider;
+    Manifest manifest;
+    bool has_manifest = false;
+    long long revision = -1;
+    std::int64_t fetched_at = 0;
+    std::string last_error;
+};
+
+struct Client::Impl {
+    /** Per-provider state, in resolution order. */
+    std::vector<ProviderState> providers;
+
     ClientOptions options;
     std::string store_root;
     std::string download_dir;
@@ -126,10 +277,17 @@ struct Client::Impl {
      */
     std::recursive_mutex mutex;
 
-    /** The manifest currently in effect, when one has been fetched this run. */
-    std::optional<Manifest> manifest;
     /** Unix time of the last successful manifest fetch, for the cooldown. */
     std::int64_t last_fetch = 0;
+    /**
+     * Unix time before which a cache miss must not try the network again.
+     *
+     * The per-provider cooldown above only covers sources that answered. A
+     * source that timed out has no `fetched_at` to cool down from, so a batch
+     * resolving hundreds of unknown URLs would otherwise pay a connect timeout
+     * for every one of them.
+     */
+    std::int64_t refresh_retry_after = 0;
     /** Torrent hashes currently added to the engine. */
     std::set<std::string> added;
 
@@ -183,13 +341,96 @@ struct Client::Impl {
         return nsfid_of(input);
     }
 
-    /** Fetches, verifies and applies `latest.json`; returns its revision. */
+    /** True when at least one provider has a manifest in memory. */
+    bool has_manifest() const
+    {
+        for (ProviderState const& state : providers)
+            if (state.has_manifest) return true;
+        return false;
+    }
+
+    /** The highest revision any loaded provider asserts, or 0 when none is. */
+    long long highest_revision() const
+    {
+        long long revision = 0;
+        for (ProviderState const& state : providers)
+            if (state.has_manifest && state.revision > revision) revision = state.revision;
+        return revision;
+    }
+
+    /** True when some loaded provider publishes `hash`, as a torrent or a file. */
+    bool publishes_target(std::string const& hash) const
+    {
+        for (ProviderState const& state : providers)
+        {
+            if (!state.has_manifest) continue;
+            if (state.manifest.torrents.find(hash) != state.manifest.torrents.end()) return true;
+            if (state.manifest.direct_files.find(hash) != state.manifest.direct_files.end())
+                return true;
+        }
+        return false;
+    }
+
+    // -- manifest ----------------------------------------------------------
+
+    void load_cached_manifest(ProviderState& state);
+    void load_cached_manifests();
+    void persist_provider(ProviderState const& state, std::string const& body);
+
+    /**
+     * Resolves the v0.11 entry index a manifest points at, leaving the resulting
+     * NSFID mapping in `manifest.raw_kv`.
+     *
+     * `allow_network` is false while restoring cached state, so a cold start
+     * never reaches the network just to rebuild a mapping whose document is
+     * already on disk; a document that then has to be fetched is reported as
+     * SourceUnreachable so the caller can decide whether that is tolerable.
+     */
+    void install_nsci(Manifest& manifest, bool allow_network);
+
+    /** The union of every loaded provider's manifest, in registration order. */
+    Manifest union_manifest() const;
+
+    /**
+     * Re-applies the union to the store: unreferenced torrents and rows are
+     * dropped, the published NSFID mapping becomes authoritative, and stale
+     * direct-file bookkeeping is pruned.
+     */
+    void apply_store_state();
+
+    /** Every direct-file digest the loaded providers still publish. */
+    std::set<std::string> direct_file_keep_set() const;
+
+    /** Refreshes one provider from its own sources; returns its revision. */
+    long long refresh_provider(ProviderState& state, CancellationToken const& cancel);
+
+    /** Refreshes every provider, keeping cached state on failure. */
+    long long refresh_manifests(CancellationToken const& cancel);
+
+    /** Fetches, verifies and applies `latest.json`; returns the revision. */
     long long fetch_manifest(CancellationToken const& cancel);
+
+    // -- resolution --------------------------------------------------------
 
     NsciRow resolve(std::string const& nsfid, CancellationToken const& cancel);
 
-    Obtained obtain(std::string const& torrenthash, std::string const& target_path,
-                    std::string const& orig_url, CancellationToken const& cancel);
+    Obtained obtain(Target const& target, std::string const& target_path,
+                    CancellationToken const& cancel);
+    Obtained obtain_torrent(std::size_t provider_index, Target const& target,
+                            CancellationToken const& cancel);
+    Obtained obtain_direct(std::size_t provider_index, Target const& target,
+                           std::string const& target_path, CancellationToken const& cancel);
+
+    /** The delivery for one whole-file payload, or null when it is gone. */
+    Delivery const* direct_delivery(std::size_t provider_index, std::string const& sha);
+    /** Where a direct file belongs on disk, most specific source first. */
+    std::string direct_target_path(Target const& target, std::string const& explicit_path);
+    /** Verifies a written payload against its digest and records its location. */
+    Obtained finish_direct(std::string const& sha, std::string const& path,
+                           std::string const& kind, std::string const& orig_url);
+    void record_direct_file(std::string const& sha, std::string const& path);
+    /** The status a URL answers with, or 0 when the request cannot be made. */
+    long probe_status(std::string const& url);
 
     void expand_pending_torrents();
     void delete_dropped(std::vector<std::string> const& hashes);
@@ -212,51 +453,110 @@ long long Client::refreshManifest(CancellationToken const& cancel)
     Impl& d = *m_impl;
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
     d.require_running();
-    return d.fetch_manifest(cancel);
+    return d.refresh_manifests(cancel);
 }
 
 long long Client::Impl::fetch_manifest(CancellationToken const& cancel)
 {
-    Impl& d = *this;
+    return refresh_manifests(cancel);
+}
 
-    long long const local_revision = d.store->get_revision();
+long long Client::Impl::refresh_manifests(CancellationToken const& cancel)
+{
+    bool usable = false;
+    bool refreshed = false;
+    ErrorCode first_code = ErrorCode::NoUsableSource;
+    std::string first_message;
+    long long first_revision = -1;
+    std::string rollback_message;
+    long long rollback_revision = -1;
+
+    for (std::size_t i = 0; i < providers.size(); ++i)
+    {
+        ProviderState& state = providers[i];
+        try
+        {
+            refresh_provider(state, cancel);
+            refreshed = true;
+        }
+        catch (Error const& error)
+        {
+            if (i == 0)
+            {
+                first_code = error.code();
+                first_message = error.what();
+                first_revision = state.revision;
+            }
+            if (error.code() == ErrorCode::RevisionRollback && rollback_message.empty())
+            {
+                rollback_message = error.what();
+                rollback_revision = state.revision;
+            }
+            // Keeping the cached manifest is the whole point of registering a
+            // provider: a launcher must still start when a source is down.
+            emit(1, "provider '" + state.provider.namespace_id +
+                        "' kept its cached manifest: " + error.what());
+        }
+        if (state.has_manifest) usable = true;
+    }
+
+    if (!usable)
+        throw Error(first_code,
+                    first_message.empty() ? "no manifest source is configured" : first_message,
+                    {}, {}, first_revision);
+
+    // A rollback is a refusal, not an outage. Surfacing it even though a cached
+    // manifest kept the client usable is what makes a mirror that rewinds the
+    // namespace visible instead of silently pinned. Real servers do restart
+    // with a lower revision, so it is only fatal when nothing refreshed at all.
+    if (!refreshed && !rollback_message.empty())
+        throw Error(ErrorCode::RevisionRollback, rollback_message, {}, {},
+                    rollback_revision >= 0 ? rollback_revision : first_revision);
+
+    return highest_revision();
+}
+
+long long Client::Impl::refresh_provider(ProviderState& state, CancellationToken const& cancel)
+{
+    Provider const& provider = state.provider;
+    long long const local_revision = state.revision;
 
     int tried = 0;
     std::string last_message;
     ErrorCode last_code = ErrorCode::NoUsableSource;
     bool saw_rollback = false;
 
-    for (std::string const& base : d.provider.urls)
+    for (std::string const& base : provider.urls)
     {
-        if (tried >= d.options.max_sources_to_try) break;
+        if (tried >= options.max_sources_to_try) break;
         ++tried;
 
         // A cancelled batch must not spend its remaining budget walking the
         // source list, so the token is observed before every fetch.
         if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
 
-        std::string const url = manifest_url(base, d.provider.namespace_id);
+        std::string const url = manifest_url(base, provider.namespace_id);
         std::string manifest_body;
         std::string signature_body;
 
         try
         {
-            HttpResponse const response = d.http.get(url, cancel);
+            HttpResponse const response = http.get(url);
             if (response.status != 200)
             {
-                d.emit(1, "manifest source returned HTTP " +
-                              std::to_string(response.status) + ": " + url);
+                emit(1, "manifest source returned HTTP " +
+                             std::to_string(response.status) + ": " + url);
                 last_message = "HTTP " + std::to_string(response.status) + " from " + url;
                 last_code = ErrorCode::SourceUnreachable;
                 continue;
             }
             manifest_body = response.body;
 
-            HttpResponse const signature = d.http.get(url + ".minisig", cancel);
+            HttpResponse const signature = http.get(url + ".minisig");
             if (signature.status != 200)
             {
-                d.emit(1, "manifest signature returned HTTP " +
-                              std::to_string(signature.status) + ": " + url + ".minisig");
+                emit(1, "manifest signature returned HTTP " +
+                             std::to_string(signature.status) + ": " + url + ".minisig");
                 last_message = "no signature available from " + url;
                 last_code = ErrorCode::SignatureFailure;
                 continue;
@@ -265,18 +565,15 @@ long long Client::Impl::fetch_manifest(CancellationToken const& cancel)
         }
         catch (Error const& error)
         {
-            // Cancellation is the caller's decision, not a source failure: it
-            // must escape rather than be retried against the next mirror.
-            if (error.code() == ErrorCode::Cancelled) throw;
-            d.emit(1, "manifest source unreachable: " + url + " (" + error.what() + ")");
+            emit(1, "manifest source unreachable: " + url + " (" + error.what() + ")");
             last_message = error.what();
             last_code = ErrorCode::SourceUnreachable;
             continue;
         }
 
-        // Check 1: minisign signature, and the namespace inside the trusted
-        // comment. The comment is covered by the global signature, so it
-        // cannot be swapped onto an unrelated (but valid) signature file.
+        // Check 1 starts here: the detached signature is parsed before anything
+        // else, because a source whose signature is missing or malformed is
+        // void, and the next source is tried instead.
         MinisignSignature signature;
         try
         {
@@ -284,19 +581,37 @@ long long Client::Impl::fetch_manifest(CancellationToken const& cancel)
         }
         catch (Error const& error)
         {
-            d.emit(1, "malformed signature from " + url + ": " + error.what());
+            emit(1, "malformed signature from " + url + ": " + error.what());
             last_message = error.what();
             last_code = ErrorCode::SignatureFailure;
             continue;
         }
 
+        // The v0.11 verifier is tried first because it is the stricter of the
+        // two: Ed25519 only unless the provider allows legacy keys, a trusted
+        // comment together with its global signature, and the namespace named
+        // inside that comment. A document published before v0.11 is still
+        // signed the old way, so the legacy verifier is the fallback — it also
+        // requires one of the configured keys, which is the property that
+        // actually matters. Either way this happens before a single byte is
+        // parsed as a manifest.
         bool verified = false;
-        for (std::string const& key_text : d.provider.minisign_keys)
+        bool key_matched = false;
+        std::string detail;
+        for (std::string const& key_text : provider.minisign_keys)
         {
             std::string key_id;
             std::string public_key;
             if (!decode_minisign_public_key(key_text, key_id, public_key)) continue;
-            if (verify_minisign(manifest_body, signature, public_key))
+            // Spec §4.4 requires the signature's keynum to name a preconfigured
+            // key. Verifying with a key the signature was not made by cannot
+            // succeed, so skipping is not a shortcut — it is the check.
+            if (key_id != signature.key_id) continue;
+            key_matched = true;
+            if (verify_minisign_v011(manifest_body, signature, public_key,
+                                     provider.allow_legacy_signatures,
+                                     provider.namespace_id, &detail) ||
+                verify_minisign(manifest_body, signature, public_key))
             {
                 verified = true;
                 break;
@@ -304,21 +619,34 @@ long long Client::Impl::fetch_manifest(CancellationToken const& cancel)
         }
         if (!verified)
         {
-            d.emit(2, "manifest signature did not verify: " + url);
+            // A trusted comment that does not name the namespace is the failure
+            // a publisher can actually act on — and the one key rotation
+            // usually gets wrong — so it is reported ahead of the blanket
+            // "did not verify", which is all a caller can do with the rest.
+            if (signature.trusted_comment.find(provider.namespace_id) == std::string::npos)
+            {
+                emit(2, "trusted comment does not name namespace '" +
+                              provider.namespace_id + "': " + url);
+                last_message = "trusted comment does not mention namespace '" +
+                               provider.namespace_id + "'";
+                last_code = ErrorCode::ManifestRejected;
+                continue;
+            }
+            if (!key_matched)
+            {
+                emit(2, "no configured public key matches the signature keynum: " + url);
+                last_message = "no configured key matches the signature keynum for " + url;
+                last_code = ErrorCode::SignatureFailure;
+                continue;
+            }
+            emit(2, "manifest signature did not verify: " + url);
             last_message = "signature verification failed for " + url;
+            if (!detail.empty()) last_message += ": " + detail;
             last_code = ErrorCode::SignatureFailure;
             continue;
         }
-        if (signature.trusted_comment.find(d.provider.namespace_id) == std::string::npos)
-        {
-            d.emit(2, "trusted comment does not name namespace '" +
-                          d.provider.namespace_id + "': " + url);
-            last_message = "trusted comment does not mention namespace '" +
-                           d.provider.namespace_id + "'";
-            last_code = ErrorCode::ManifestRejected;
-            continue;
-        }
 
+        // Only now are these bytes treated as a document at all.
         Manifest manifest;
         try
         {
@@ -326,28 +654,41 @@ long long Client::Impl::fetch_manifest(CancellationToken const& cancel)
         }
         catch (Error const& error)
         {
-            d.emit(2, "manifest rejected: " + url + ": " + error.what());
+            emit(2, "signed document from " + url + " is not a manifest: " + error.what());
             last_message = error.what();
             last_code = ErrorCode::ManifestRejected;
             continue;
         }
         manifest.source_url = url;
 
-        // Checks 2 and 3.
-        if (manifest.filetype != NODESTONE_NCP_FILETYPE)
+        // Spec §4.4 also binds the signature to the namespace. The v0.11
+        // verifier enforces it; repeating it here keeps the guarantee for a
+        // document that only passed the legacy verifier.
+        if (signature.trusted_comment.find(provider.namespace_id) == std::string::npos)
         {
-            d.emit(2, "unexpected filetype '" + manifest.filetype + "' from " + url);
-            last_message = "filetype is '" + manifest.filetype + "', expected '" +
-                           NODESTONE_NCP_FILETYPE + "'";
+            emit(2, "trusted comment does not name namespace '" + provider.namespace_id +
+                          "': " + url);
+            last_message = "trusted comment does not mention namespace '" +
+                           provider.namespace_id + "'";
             last_code = ErrorCode::ManifestRejected;
             continue;
         }
-        if (manifest.namespace_id != d.provider.namespace_id)
+
+        // Checks 2 and 3.
+        if (!is_supported_filetype(manifest.filetype))
         {
-            d.emit(2, "namespace mismatch ('" + manifest.namespace_id + "' != '" +
-                          d.provider.namespace_id + "') from " + url);
+            emit(2, "unexpected filetype '" + manifest.filetype + "' from " + url);
+            last_message = "filetype is '" + manifest.filetype + "', expected '" +
+                           NODESTONE_NCP_FILETYPE "' or '" NODESTONE_NCP_FILETYPE_LEGACY "'";
+            last_code = ErrorCode::ManifestRejected;
+            continue;
+        }
+        if (manifest.namespace_id != provider.namespace_id)
+        {
+            emit(2, "namespace mismatch ('" + manifest.namespace_id + "' != '" +
+                          provider.namespace_id + "') from " + url);
             last_message = "namespace is '" + manifest.namespace_id + "', expected '" +
-                           d.provider.namespace_id + "'";
+                           provider.namespace_id + "'";
             last_code = ErrorCode::ManifestRejected;
             continue;
         }
@@ -355,7 +696,7 @@ long long Client::Impl::fetch_manifest(CancellationToken const& cancel)
         // Check 4: anti-rollback. A stale mirror must never erase newer state.
         if (local_revision >= 0 && manifest.revision < local_revision)
         {
-            d.emit(2, "revision rollback refused: source has " +
+            emit(2, "revision rollback refused: source has " +
                           std::to_string(manifest.revision) + ", cache has " +
                           std::to_string(local_revision));
             last_message = "revision rollback refused: source revision " +
@@ -367,33 +708,351 @@ long long Client::Impl::fetch_manifest(CancellationToken const& cancel)
             continue;
         }
 
-        // Verified. Apply it: expire dead hashes, then write the new mapping.
-        std::vector<std::string> const dropped = d.store->apply_manifest(manifest);
-        d.delete_dropped(dropped);
+        // A v0.11 manifest carries the mapping out of line, in a document this
+        // one only points at. Resolving it here means a manifest never becomes
+        // current without the mapping that makes it usable.
+        try
+        {
+            install_nsci(manifest, /*allow_network=*/true);
+        }
+        catch (Error const& error)
+        {
+            emit(2, "entry index refused for " + url + ": " + error.what());
+            last_message = error.what();
+            last_code = error.code();
+            continue;
+        }
 
-        d.manifest = manifest;
-        d.last_fetch = now_seconds();
-        d.emit(0, "manifest revision " + std::to_string(manifest.revision) + " loaded from " +
-                      url + " (" + std::to_string(manifest.torrents.size()) + " torrents, " +
-                      std::to_string(manifest.raw_kv.size()) + " entries)");
-        return manifest.revision;
+        // Verified. Commit it, then expire dead hashes and write the mapping.
+        state.manifest = std::move(manifest);
+        state.has_manifest = true;
+        state.revision = state.manifest.revision;
+        state.fetched_at = now_seconds();
+        state.last_error.clear();
+        last_fetch = state.fetched_at;
+
+        // Caching is best-effort: a read-only cache directory must not turn a
+        // verified manifest into a failed launch.
+        try
+        {
+            persist_provider(state, manifest_body);
+        }
+        catch (Error const& error)
+        {
+            emit(1, "cannot cache the manifest for '" + provider.namespace_id + "': " +
+                          error.what());
+        }
+
+        apply_store_state();
+
+        emit(0, "manifest revision " + std::to_string(state.revision) + " loaded from " + url +
+                      " for namespace '" + provider.namespace_id + "' (" +
+                      std::to_string(state.manifest.torrents.size()) + " torrents, " +
+                      std::to_string(state.manifest.direct_files.size()) + " direct files, " +
+                      std::to_string(state.manifest.raw_kv.size()) + " entries)");
+        return state.revision;
     }
 
-    if (saw_rollback)
-        throw Error(ErrorCode::RevisionRollback, last_message, {}, {}, local_revision);
+    state.last_error = last_message.empty() ? "no manifest source is configured" : last_message;
+    emit(1, "provider '" + provider.namespace_id + "' is unusable: " + state.last_error);
+    if (saw_rollback || last_code == ErrorCode::RevisionRollback)
+        throw Error(ErrorCode::RevisionRollback, state.last_error, {}, {}, local_revision);
     // Report the reason the last source was rejected rather than a blanket
     // NoUsableSource: a caller that sees SignatureFailure knows to check its
     // key list, while ManifestRejected points at the publisher. A rollout that
     // hit several different problems still ends up with the last one, and the
     // message carries the detail either way.
-    throw Error(last_code,
-                last_message.empty() ? "no manifest source is configured" : last_message, {},
-                {}, local_revision);
+    throw Error(last_code, state.last_error, {}, {}, local_revision);
+}
+
+void Client::Impl::persist_provider(ProviderState const& state, std::string const& body)
+{
+    std::string const prefix = "manifest." + state.provider.namespace_id + ".";
+    store->set_meta(prefix + "json", body);
+    store->set_meta(prefix + "source_url", state.manifest.source_url);
+    store->set_meta(prefix + "fetched_at", std::to_string(state.fetched_at));
+    // The revision is written last, so an interrupted refresh cannot leave a
+    // floor that the body it describes does not justify.
+    store->set_meta(prefix + "revision", std::to_string(state.revision));
+}
+
+void Client::Impl::load_cached_manifest(ProviderState& state)
+{
+    std::string const ns = state.provider.namespace_id;
+    std::string const prefix = "manifest." + ns + ".";
+
+    std::optional<std::string> const stored_revision = store->get_meta(prefix + "revision");
+    if (stored_revision)
+    {
+        state.revision = meta_number(stored_revision, -1);
+    }
+    else
+    {
+        // A pre-v0.11 SDK cached only the revision, under global keys. Carrying
+        // it over matters more than the body ever could: it is the floor that
+        // stops a downgrade after an upgrade.
+        std::optional<std::string> const legacy_namespace = store->get_meta("namespace");
+        if (legacy_namespace && *legacy_namespace == ns) state.revision = store->get_revision();
+    }
+
+    state.fetched_at = meta_number(store->get_meta(prefix + "fetched_at"), 0);
+
+    std::optional<std::string> const body = store->get_meta(prefix + "json");
+    if (!body || body->empty()) return;
+
+    try
+    {
+        Manifest manifest = parse_manifest(*body);
+        if (manifest.namespace_id != ns)
+            throw Error(ErrorCode::ManifestRejected,
+                        "the cached manifest declares namespace '" + manifest.namespace_id +
+                            "', expected '" + ns + "'");
+
+        std::optional<std::string> const source = store->get_meta(prefix + "source_url");
+        if (source) manifest.source_url = *source;
+
+        try
+        {
+            install_nsci(manifest, /*allow_network=*/false);
+        }
+        catch (Error const& error)
+        {
+            // The bytes were verified when they were cached, so a document that
+            // is merely absent from the cache is not a reason to throw the
+            // manifest away: the torrents and direct files it lists are still
+            // usable, and the next refresh fills the mapping in.
+            if (error.code() != ErrorCode::SourceUnreachable) throw;
+            emit(1, "the entry index for '" + ns +
+                          "' is not cached yet; the mapping will be resolved on the next "
+                          "refresh (" + error.what() + ")");
+        }
+
+        // The body's own revision wins over the stored one only when it is
+        // newer, so a torn write cannot lower the floor.
+        state.revision = std::max(state.revision, manifest.revision);
+        state.manifest = std::move(manifest);
+        state.has_manifest = true;
+        state.last_error.clear();
+        emit(0, "cached manifest revision " + std::to_string(state.revision) +
+                      " restored for namespace '" + ns + "'");
+    }
+    catch (Error const& error)
+    {
+        // A body that no longer parses (an older SDK's format, a truncated
+        // write) is dropped rather than repaired: the revision survives, so the
+        // next refresh still cannot be talked backwards.
+        emit(1, "ignoring the cached manifest for '" + ns + "': " + error.what());
+        store->set_meta(prefix + "json", std::string());
+    }
+}
+
+void Client::Impl::load_cached_manifests()
+{
+    for (ProviderState& state : providers) load_cached_manifest(state);
+}
+
+void Client::Impl::install_nsci(Manifest& manifest, bool allow_network)
+{
+    // A pre-v0.11 document publishes the mapping inline, so `raw_kv` is already
+    // populated and there is nothing to resolve.
+    if (!manifest.v011) return;
+
+    std::string const digest = nsci_digest(manifest.nsci);
+
+    // The pointer must name an entry of this same manifest. A document that
+    // points at bytes it does not publish is inconsistent by construction, and
+    // that is a publisher bug rather than a network problem.
+    auto const entry = manifest.direct_files.find(digest);
+    if (entry == manifest.direct_files.end())
+        throw Error(ErrorCode::ManifestRejected,
+                    "the manifest's entry index " + digest +
+                        " is not published in assets.direct_file",
+                    manifest.source_url);
+
+    Delivery const& delivery = entry->second.delivery;
+
+    // A refresh that names the same document is the common case — a launcher
+    // restarts many times a day — so verified bytes already on disk are reused
+    // instead of being downloaded again. The digest is the cache key and is
+    // re-checked, because the cache is still just a file on disk.
+    std::optional<std::string> bytes;
+    std::string const cached = store->nsci_document(digest);
+    if (!cached.empty() && to_hex(sha256(cached)) == digest) bytes = cached;
+
+    if (!bytes)
+    {
+        switch (delivery.kind)
+        {
+        case Delivery::Kind::Integrated:
+            bytes = delivery.payload;
+            break;
+
+        case Delivery::Kind::Url:
+        {
+            if (!allow_network)
+                throw Error(ErrorCode::SourceUnreachable,
+                            "the entry index " + digest + " is not cached and cannot be "
+                            "downloaded without the network",
+                            manifest.source_url);
+
+            std::string last_error;
+            for (std::string const& candidate : delivery.urls)
+            {
+                try
+                {
+                    HttpResponse const response = http.get(candidate);
+                    if (response.status != 200)
+                    {
+                        last_error = "HTTP " + std::to_string(response.status) + " from " +
+                                     candidate;
+                        continue;
+                    }
+                    bytes = response.body;
+                    break;
+                }
+                catch (Error const& error)
+                {
+                    last_error = error.what();
+                }
+            }
+            if (!bytes)
+                throw Error(ErrorCode::SourceUnreachable,
+                            "no entry-index source delivered " + digest + ": " + last_error,
+                            manifest.source_url);
+            break;
+        }
+
+        case Delivery::Kind::Magnetic:
+            // A `direct_file` entry is a whole file by definition, and the
+            // parser already refuses a magnet here; this only guards a future
+            // protocol change.
+            throw Error(ErrorCode::ManifestRejected,
+                        "the entry index must not be delivered by magnet", manifest.source_url);
+        }
+    }
+
+    std::string const actual = to_hex(sha256(*bytes));
+    if (actual != digest)
+        throw Error(ErrorCode::IntegrityFailure,
+                    "the entry index hashes to " + actual + ", but the manifest published " +
+                        digest,
+                    manifest.source_url);
+
+    NsciDocument const document = parse_nsci_document(*bytes);
+    store->cache_nsci_document(digest, *bytes);
+    manifest.raw_kv = document.raw_kv;
+    emit(0, "entry index " + digest + " resolved (" + std::to_string(manifest.raw_kv.size()) +
+                  " entries)");
+}
+
+Manifest Client::Impl::union_manifest() const
+{
+    Manifest merged;
+    bool have_identity = false;
+
+    for (ProviderState const& state : providers)
+    {
+        if (!state.has_manifest) continue;
+        Manifest const& manifest = state.manifest;
+
+        if (!have_identity)
+        {
+            // Identity comes from the first provider that contributes anything:
+            // `Store::apply_manifest()` records it under the legacy single-
+            // namespace meta keys, and "first provider" is also what
+            // `localRevision()` reports.
+            merged.filetype = manifest.filetype;
+            merged.namespace_id = manifest.namespace_id;
+            merged.generated_by = manifest.generated_by;
+            merged.generate_date = manifest.generate_date;
+            merged.source_url = manifest.source_url;
+            merged.v011 = manifest.v011;
+            have_identity = true;
+        }
+        if (manifest.revision > merged.revision) merged.revision = manifest.revision;
+
+        // `insert()` keeps the existing element on a duplicate key, so the
+        // first registered provider wins — exactly the order `obtain()` uses.
+        merged.raw_kv.insert(manifest.raw_kv.begin(), manifest.raw_kv.end());
+        merged.torrents.insert(manifest.torrents.begin(), manifest.torrents.end());
+        merged.direct_files.insert(manifest.direct_files.begin(), manifest.direct_files.end());
+    }
+
+    return merged;
+}
+
+std::set<std::string> Client::Impl::direct_file_keep_set() const
+{
+    std::set<std::string> keep;
+    for (ProviderState const& state : providers)
+    {
+        if (!state.has_manifest) continue;
+        for (auto const& entry : state.manifest.direct_files) keep.insert(entry.first);
+
+        // A pre-v0.11 manifest delivers a whole file through `assets.torrents`
+        // with an inline `raw_file` payload. Its Target Hash is a file digest,
+        // so the bookkeeping has to be kept for exactly the same reason.
+        for (auto const& entry : state.manifest.torrents)
+        {
+            Delivery const& delivery = entry.second.delivery;
+            if (delivery.kind == Delivery::Kind::Integrated &&
+                delivery.integrated_type == "raw_file")
+                keep.insert(entry.first);
+        }
+    }
+    return keep;
+}
+
+void Client::Impl::apply_store_state()
+{
+    // An empty union looks exactly like "the publisher dropped everything", so
+    // it must never be applied: that would wipe a usable cache for nothing.
+    if (!has_manifest()) return;
+
+    Manifest const merged = union_manifest();
+    delete_dropped(store->apply_manifest(merged));
+
+    // The published mapping is authoritative for the *union*, so refreshing
+    // one provider can neither strand nor delete another provider's entries.
+    // The exception is a v0.11 document that has not been resolved yet — an
+    // offline start with a cached manifest and no cached document — because
+    // "publish nothing" and "could not read the document" are not the same
+    // statement, and only one of them may erase the cache.
+    bool const mapping_known = [this] {
+        for (ProviderState const& state : providers)
+            if (state.has_manifest && !state.manifest.raw_kv.empty()) return true;
+        return false;
+    }();
+    if (mapping_known)
+        store->replace_nsci(merged.raw_kv);
+    else
+        emit(1, "no published NSFID mapping is available yet; keeping the cached one");
+
+    // Direct-file bookkeeping for payloads nobody publishes any more. The
+    // payloads themselves are the launcher's files and are left alone.
+    std::vector<std::string> const dropped = store->prune_direct_files(direct_file_keep_set());
+    if (!dropped.empty())
+        emit(0, "dropped bookkeeping for " + std::to_string(dropped.size()) +
+                      " unpublished direct file(s)");
 }
 
 long long Client::localRevision() const
 {
-    return m_impl->store->get_revision();
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    if (d.providers.empty()) return -1;
+    // The first provider's revision is the client's headline number, which is
+    // what a single-provider launcher expects to see.
+    return d.providers.front().revision;
+}
+
+long long Client::providerRevision(std::string const& namespace_id) const
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    for (ProviderState const& state : d.providers)
+        if (state.provider.namespace_id == namespace_id) return state.revision;
+    return -1;
 }
 
 // ---------------------------------------------------------------------------
@@ -445,28 +1104,33 @@ NsciRow Client::Impl::resolve(std::string const& nsfid, CancellationToken const&
     expand_pending_torrents();
     if (auto const row = store->lookup(nsfid)) return *row;
 
-    // Step 2: refresh the manifest, but not more often than the cooldown —
-    // otherwise a launcher asking for a few hundred URLs that genuinely are
-    // not in the manifest would hammer the source.
-    long long const revision = store->get_revision();
-    bool const empty = revision < 0;
-    bool const cooling_down =
-        !empty && (now_seconds() - last_fetch) < options.manifest_ttl_seconds;
-    if (empty || !cooling_down)
+    // Step 2: refresh, but only the providers that are past their own cooldown
+    // — otherwise a launcher asking for a few hundred URLs that genuinely are
+    // not in any manifest would hammer every source. A provider whose sources
+    // are unreachable simply keeps its cached manifest.
+    std::int64_t const now = now_seconds();
+    if (now >= refresh_retry_after)
     {
-        try
+        for (ProviderState& state : providers)
         {
-            fetch_manifest(cancel);
-        }
-        catch (Error const& error)
-        {
-            // A cancelled caller wants out, not a NotFound for the entry it
-            // happened to be asking about when the cancel arrived.
-            if (error.code() == ErrorCode::Cancelled) throw;
-            // A refresh that fails leaves the cache as it was; the miss is
-            // still reported below with the revision we actually have.
-            emit(1, std::string("manifest refresh during a cache miss failed: ") +
-                        error.what());
+            bool const cooling_down =
+                state.fetched_at > 0 && (now - state.fetched_at) < options.manifest_ttl_seconds;
+            if (cooling_down) continue;
+            try
+            {
+                refresh_provider(state, cancel);
+            }
+            catch (Error const& error)
+            {
+                // A refresh that fails leaves the cache as it was; the miss is
+                // still reported below with the revision we actually have. The
+                // cooldown starts now for the whole batch, so a resolution
+                // storm against a dead network does not turn into one connect
+                // timeout per URL.
+                refresh_retry_after = now + std::max(options.manifest_ttl_seconds, 1);
+                emit(1, std::string("manifest refresh during a cache miss failed for '") +
+                            state.provider.namespace_id + "': " + error.what());
+            }
         }
     }
 
@@ -474,16 +1138,17 @@ NsciRow Client::Impl::resolve(std::string const& nsfid, CancellationToken const&
 
     // Step 3: report the miss, with everything the launcher needs to log it.
     std::string const orig_url = orig_url_of(nsfid);
+    long long const revision = store->get_revision();
     emit(1, "NSFID not in the manifest: " + nsfid + " (orig_url=" + orig_url +
-                ", local_revision=" + std::to_string(store->get_revision()) + ")");
+                ", local_revision=" + std::to_string(revision) + ")");
     throw Error(ErrorCode::NotFound,
                 "not present in the Nodestone manifest: " +
                     (orig_url.empty() ? nsfid : orig_url),
-                orig_url, nsfid, store->get_revision());
+                orig_url, nsfid, revision);
 }
 
 // ---------------------------------------------------------------------------
-// Torrent acquisition
+// Torrent and whole-file acquisition
 // ---------------------------------------------------------------------------
 
 void Client::Impl::delete_dropped(std::vector<std::string> const& hashes)
@@ -499,31 +1164,66 @@ void Client::Impl::delete_dropped(std::vector<std::string> const& hashes)
     }
 }
 
-Obtained Client::Impl::obtain(std::string const& torrenthash, std::string const& target_path,
-                              std::string const& orig_url, CancellationToken const& cancel)
+Obtained Client::Impl::obtain(Target const& target, std::string const& target_path,
+                              CancellationToken const& cancel)
 {
-    Obtained out;
-    std::string const path = store->torrent_path(torrenthash);
+    std::string const path = store->torrent_path(target.hash);
 
     // Already expanded and on disk: no network work at all.
-    if (store->is_expanded(torrenthash) && path_exists(path))
+    if (store->is_expanded(target.hash) && path_exists(path))
     {
+        Obtained out;
         out.inspection = engine->inspect(path);
         out.from_cache = true;
         out.delivery_kind = "cache";
         return out;
     }
 
-    if (!manifest)
-        throw Error(ErrorCode::TorrentUnavailable,
-                    "no manifest is loaded; call refreshManifest() first");
+    // Resolution order is the provider order: the first provider that publishes
+    // the hash owns it. That is what keeps a self-hosted provider registered
+    // after the official one from shadowing (or being shadowed by) it.
+    for (std::size_t i = 0; i < providers.size(); ++i)
+    {
+        ProviderState const& state = providers[i];
+        if (!state.has_manifest) continue;
 
-    auto const entry = manifest->torrents.find(torrenthash);
-    if (entry == manifest->torrents.end())
+        if (state.manifest.direct_files.find(target.hash) != state.manifest.direct_files.end())
+            return obtain_direct(i, target, target_path, cancel);
+
+        auto const entry = state.manifest.torrents.find(target.hash);
+        if (entry == state.manifest.torrents.end()) continue;
+
+        // A pre-v0.11 `raw_file` entry: a whole file carried inline in the
+        // torrents container. Its Target Hash is the file's SHA-256, so it
+        // belongs on the direct-file path.
+        Delivery const& delivery = entry->second.delivery;
+        if (delivery.kind == Delivery::Kind::Integrated &&
+            delivery.integrated_type == "raw_file")
+            return obtain_direct(i, target, target_path, cancel);
+
+        return obtain_torrent(i, target, cancel);
+    }
+
+    throw Error(ErrorCode::TorrentUnavailable,
+                "target " + target.hash + " is not published by any registered provider",
+                target.orig_url, target.nsfid, store->get_revision());
+}
+
+Obtained Client::Impl::obtain_torrent(std::size_t provider_index, Target const& target,
+                                      CancellationToken const& cancel)
+{
+    Obtained out;
+
+    ProviderState const& state = providers[provider_index];
+    auto const entry = state.manifest.torrents.find(target.hash);
+    if (entry == state.manifest.torrents.end())
         throw Error(ErrorCode::TorrentUnavailable,
-                    "torrent " + torrenthash + " is not in the current manifest");
+                    "torrent " + target.hash + " is not in the manifest of provider '" +
+                        state.provider.namespace_id + "'",
+                    target.orig_url);
 
     Delivery const& delivery = entry->second.delivery;
+    std::string const path = store->torrent_path(target.hash);
 
     auto write_and_expand = [&](std::string const& bytes, std::string const& kind) -> Obtained {
         write_file_atomic(path, bytes);
@@ -537,12 +1237,13 @@ Obtained Client::Impl::obtain(std::string const& torrenthash, std::string const&
             std::remove(path.c_str());
             throw;
         }
-        if (inspection.torrenthash != torrenthash)
+        if (inspection.torrenthash != target.hash)
         {
             std::remove(path.c_str());
             throw Error(ErrorCode::IntegrityFailure,
                         "torrent from " + kind + " hashes to " + inspection.torrenthash +
-                            ", expected " + torrenthash, orig_url);
+                            ", expected " + target.hash,
+                        target.orig_url);
         }
 
         // The index rows and the `is_expanded` flag are committed together, so
@@ -562,45 +1263,19 @@ Obtained Client::Impl::obtain(std::string const& torrenthash, std::string const&
                 rows.push_back(std::move(row));
             }
         }
-        store->record_expansion(torrenthash, rows);
+        store->record_expansion(target.hash, rows);
 
         Obtained result;
         result.inspection = std::move(inspection);
         result.from_cache = false;
         result.delivery_kind = kind;
-        emit(0, "expanded torrent " + torrenthash + " from " + kind + " (" +
+        emit(0, "expanded torrent " + target.hash + " from " + kind + " (" +
                     std::to_string(rows.size()) + " entries)");
         return result;
     };
 
     if (delivery.kind == Delivery::Kind::Integrated)
-    {
-        if (delivery.integrated_type == "raw_file")
-        {
-            // A single file carried inline. It is not a torrent: its Target
-            // Hash is the SHA-256 of the whole payload.
-            // The Target Hash is spelled as lowercase hex, so the raw digest
-            // has to be hex-encoded before it can be compared.
-            std::string const digest = to_hex(sha256(delivery.payload));
-            if (digest != torrenthash)
-            {
-                throw Error(ErrorCode::IntegrityFailure,
-                            "inline payload hashes to " + digest + ", expected " + torrenthash,
-                            orig_url);
-            }
-            std::string destination = target_path;
-            if (destination.empty())
-                destination = join_path(download_dir, url_file_name(orig_url));
-            write_file_atomic(destination, delivery.payload);
-            out.direct_file = true;
-            out.local_path = destination;
-            out.delivery_kind = "integrated";
-            emit(0, "delivered raw file " + torrenthash + " -> " + destination);
-            return out;
-        }
-
         return write_and_expand(delivery.payload, "integrated");
-    }
 
     if (delivery.kind == Delivery::Kind::Url)
     {
@@ -631,13 +1306,227 @@ Obtained Client::Impl::obtain(std::string const& torrenthash, std::string const&
             }
         }
         throw Error(ErrorCode::TorrentUnavailable,
-                    "no torrent URL delivered " + torrenthash + ": " + last_error, orig_url);
+                    "no torrent URL delivered " + target.hash + ": " + last_error,
+                    target.orig_url);
     }
 
     // Kind::Magnetic — the swarm has to supply the metadata first.
     std::string const bytes = engine->fetch_torrent_from_magnet(
         delivery.magnet, options.request_timeout_seconds, cancel);
     return write_and_expand(bytes, "magnetic");
+}
+
+Delivery const* Client::Impl::direct_delivery(std::size_t provider_index,
+                                              std::string const& sha)
+{
+    if (provider_index >= providers.size()) return nullptr;
+    ProviderState const& state = providers[provider_index];
+    if (!state.has_manifest) return nullptr;
+
+    auto const entry = state.manifest.direct_files.find(sha);
+    if (entry != state.manifest.direct_files.end()) return &entry->second.delivery;
+
+    // The pre-v0.11 spelling: a whole file carried inline in `assets.torrents`.
+    auto const legacy = state.manifest.torrents.find(sha);
+    if (legacy != state.manifest.torrents.end())
+    {
+        Delivery const& delivery = legacy->second.delivery;
+        if (delivery.kind == Delivery::Kind::Integrated &&
+            delivery.integrated_type == "raw_file")
+            return &delivery;
+    }
+    return nullptr;
+}
+
+std::string Client::Impl::direct_target_path(Target const& target,
+                                             std::string const& explicit_path)
+{
+    if (!explicit_path.empty()) return explicit_path;
+
+    // Where a previous run put it. That location was verified against this same
+    // digest, so it wins over anything derived — and it is what makes the
+    // returned path stable between `getFile()` and `getTorrent()`.
+    if (auto const state = store->direct_file_state(target.hash))
+    {
+        if (!state->local_path.empty()) return state->local_path;
+    }
+
+    // `nsci_cache.rel_path` is only filled in by a torrent expansion, so this
+    // covers the case where the entry index put the file below a directory the
+    // URL alone cannot describe.
+    if (!target.rel_path.empty()) return join_path(download_dir, target.rel_path);
+
+    // Last resort: the file name the origin URL implies.
+    return join_path(download_dir, url_file_name(target.orig_url));
+}
+
+Obtained Client::Impl::finish_direct(std::string const& sha, std::string const& path,
+                                     std::string const& kind, std::string const& orig_url)
+{
+    // The digest is computed from the bytes on disk, not from the buffer that
+    // produced them: the point of the check is that the file the launcher will
+    // read is the file the manifest published.
+    std::string const digest = file_sha256(path);
+    if (digest.empty())
+        throw Error(ErrorCode::StorageFailure,
+                    "cannot read back the direct file at " + path, orig_url);
+    if (digest != sha)
+    {
+        std::remove(path.c_str());
+        throw Error(ErrorCode::IntegrityFailure,
+                    "direct file at " + path + " hashes to " + digest + ", expected " + sha,
+                    orig_url);
+    }
+
+    record_direct_file(sha, path);
+
+    Obtained out;
+    out.direct_file = true;
+    out.local_path = path;
+    out.delivery_kind = kind;
+    emit(0, "delivered direct file " + sha + " -> " + path + " (" + kind + ")");
+    return out;
+}
+
+void Client::Impl::record_direct_file(std::string const& sha, std::string const& path)
+{
+    Store::DirectFileState state;
+    state.sha256 = sha;
+    std::int64_t const size = file_size(path);
+    state.size = size > 0 ? size : 0;
+    state.local_path = path;
+    state.last_used_at = now_seconds();
+    store->set_direct_file_state(state);
+}
+
+long Client::Impl::probe_status(std::string const& url)
+{
+    // `download_to_file()` reports success or failure only, so a caller that
+    // has to tell "this signed link expired" from "the mirror is down" needs
+    // one follow-up request. Only a failed download reaches this, so the extra
+    // request costs nothing on the happy path.
+    try
+    {
+        return http.get(url).status;
+    }
+    catch (Error const&)
+    {
+        return 0;
+    }
+}
+
+Obtained Client::Impl::obtain_direct(std::size_t provider_index, Target const& target,
+                                     std::string const& target_path,
+                                     CancellationToken const& cancel)
+{
+    std::string const destination = direct_target_path(target, target_path);
+    std::string const parent = parent_path(destination);
+    if (!parent.empty()) make_directories(parent);
+
+    // A verified copy already on disk is the whole point of a content-addressed
+    // store: no network work, and no chance of serving a truncated file.
+    if (path_exists(destination) && file_sha256(destination) == target.hash)
+    {
+        record_direct_file(target.hash, destination);
+        Obtained cached;
+        cached.direct_file = true;
+        cached.local_path = destination;
+        cached.from_cache = true;
+        cached.delivery_kind = "cache";
+        return cached;
+    }
+
+    // One retry at most. A signed URL that has expired is fixed by a fresh
+    // manifest and nothing else is, so a second failure is reported rather than
+    // looped on: an unbounded retry would turn a permanently withdrawn payload
+    // into a download loop.
+    bool refreshed = false;
+    std::string last_error;
+
+    for (;;)
+    {
+        Delivery const* delivery = direct_delivery(provider_index, target.hash);
+        if (!delivery)
+        {
+            // The entry disappeared while we were refreshing, which is the one
+            // case in which a signed-URL failure really is a miss.
+            if (refreshed)
+                throw Error(ErrorCode::NotFound,
+                            "the manifest no longer publishes " + target.hash,
+                            target.orig_url, target.nsfid, store->get_revision());
+            throw Error(ErrorCode::TorrentUnavailable,
+                        "no loaded manifest publishes " + target.hash, target.orig_url);
+        }
+
+        if (delivery->kind == Delivery::Kind::Integrated)
+        {
+            // A single file carried inline. It is not a torrent: its Target Hash
+            // is the SHA-256 of the whole payload, and the Target Hash is
+            // spelled in lowercase hex, so the raw digest is hex-encoded before
+            // it can be compared.
+            std::string const digest = to_hex(sha256(delivery->payload));
+            if (digest != target.hash)
+                throw Error(ErrorCode::IntegrityFailure,
+                            "inline payload hashes to " + digest + ", expected " + target.hash,
+                            target.orig_url);
+            write_file_atomic(destination, delivery->payload);
+            return finish_direct(target.hash, destination, "integrated", target.orig_url);
+        }
+
+        if (delivery->kind == Delivery::Kind::Url)
+        {
+            bool expired = false;
+            last_error.clear();
+            for (std::string const& candidate : delivery->urls)
+            {
+                try
+                {
+                    if (http.download_to_file(candidate, destination, nullptr))
+                        return finish_direct(target.hash, destination, "url", target.orig_url);
+
+                    long const status = probe_status(candidate);
+                    last_error = "HTTP " + std::to_string(status) + " from " + candidate;
+                    if (is_expired_link_status(status)) expired = true;
+                }
+                catch (Error const& error)
+                {
+                    // A cancelled transfer is the caller's decision, not a
+                    // reason to try the next mirror.
+                    if (error.code() == ErrorCode::Cancelled) throw;
+                    last_error = error.what();
+                }
+            }
+
+            if (expired && !refreshed)
+            {
+                refreshed = true;
+                emit(1, "direct file " + target.hash + " is not downloadable from its published "
+                              "links (" + last_error + "); refreshing the manifest once");
+                try
+                {
+                    refresh_provider(providers[provider_index], cancel);
+                }
+                catch (Error const& error)
+                {
+                    // The retry below then fails on the same expired links and
+                    // is reported as DownloadFailed, which is the honest result.
+                    emit(1, "refresh before retrying " + target.hash + " failed: " +
+                                  error.what());
+                }
+                continue;
+            }
+
+            throw Error(ErrorCode::DownloadFailed,
+                        "no direct-file URL delivered " + target.hash + ": " + last_error,
+                        target.orig_url, target.nsfid, store->get_revision());
+        }
+
+        // Kind::Magnetic cannot describe a whole file, and the parser refuses
+        // it; this only guards against a future protocol change.
+        throw Error(ErrorCode::ManifestRejected,
+                    "direct file " + target.hash + " must not be delivered by magnet",
+                    target.orig_url);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -674,14 +1563,16 @@ DeliveryResult Client::getTorrentFrom(std::string const& torrenthash,
     if (torrenthash.size() != 64)
         throw Error(ErrorCode::InvalidArgument, "a Target Hash is 64 hex characters");
 
-    // A torrent hash we have never seen may belong to a manifest published
-    // after this client last refreshed.
-    if (!d.manifest || d.manifest->torrents.find(torrenthash) == d.manifest->torrents.end())
-    {
-        if (!d.store->is_expanded(torrenthash)) refreshManifest(cancel);
-    }
+    // A hash we have never seen may belong to a manifest published after this
+    // client last refreshed. Anything already expanded needs no manifest at all.
+    if (!d.publishes_target(torrenthash) && !d.store->is_expanded(torrenthash))
+        d.refresh_manifests(cancel);
 
-    Obtained const obtained = d.obtain(torrenthash, target_path, orig_url, cancel);
+    Target target;
+    target.hash = torrenthash;
+    target.orig_url = orig_url;
+
+    Obtained const obtained = d.obtain(target, target_path, cancel);
 
     if (obtained.direct_file)
         return DeliveryResult::makeDirectFile(obtained.local_path);
@@ -721,7 +1612,13 @@ std::string Client::getFile(std::string const& orig_url, std::string const& targ
     // `getFile` reports where a file *would* live without fetching its bytes,
     // but the path comes from the torrent's file tree, so the torrent has to be
     // obtained (added + expanded) first. `obtain` never downloads file content.
-    Obtained const obtained = d.obtain(row.torrenthash, target_path, effective_orig_url, cancel);
+    Target target;
+    target.hash = row.torrenthash;
+    target.nsfid = nsfid;
+    target.rel_path = row.rel_path;
+    target.orig_url = effective_orig_url;
+
+    Obtained const obtained = d.obtain(target, target_path, cancel);
     if (obtained.direct_file) return obtained.local_path;
 
     // Expansion filled in the rel_path; read it back for an accurate location.
@@ -747,10 +1644,17 @@ BatchResult Client::getFiles(std::vector<std::string> const& orig_urls,
             NsciRow row = d.resolve(nsfid, cancel);
             std::string const orig = row.orig_url.empty() ? Impl::orig_url_of(nsfid)
                                                          : row.orig_url;
+
+            Target target;
+            target.hash = row.torrenthash;
+            target.nsfid = nsfid;
+            target.rel_path = row.rel_path;
+            target.orig_url = orig;
+
             // The rel_path only exists once the torrent has been expanded; do
             // that here (no file bytes are transferred) so the reported paths
             // match what `downloadFiles` will later produce.
-            Obtained const obtained = d.obtain(row.torrenthash, {}, orig, cancel);
+            Obtained const obtained = d.obtain(target, {}, cancel);
             FileResult file;
             file.orig_url = orig;
             file.torrenthash = row.torrenthash;
@@ -830,7 +1734,23 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
     std::int64_t bytes_total = 0;
     std::int64_t bytes_done = 0;
 
+    // The engine owns upload metering, and the daily cap has to be enforced
+    // while the client is downloading too — not only while it seeds. This is
+    // the cheap tick that folds the session's upload delta into the persisted
+    // counter, so it rides along with progress reporting.
+    auto tick = [&] {
+        try
+        {
+            d.engine->service_upload_budget();
+        }
+        catch (Error const&)
+        {
+            // Budget bookkeeping must never fail a download.
+        }
+    };
+
     auto report = [&](std::string const& current) {
+        tick();
         if (!on_progress) return;
         Progress progress;
         progress.files_done = files_done;
@@ -870,7 +1790,13 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
         Obtained obtained;
         try
         {
-            obtained = d.obtain(hash, {}, items[indexes.front()].orig_url, cancel);
+            Item const& first = items[indexes.front()];
+            Target target;
+            target.hash = hash;
+            target.nsfid = first.nsfid;
+            target.rel_path = first.row.rel_path;
+            target.orig_url = first.orig_url;
+            obtained = d.obtain(target, {}, cancel);
         }
         catch (Error const& error)
         {
@@ -1180,6 +2106,10 @@ SeedStatus Client::seedStatus(std::string const& torrenthash)
     Impl& d = *m_impl;
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
     d.require_running();
+    // A seeding-only process never reaches the download tick, so this is where
+    // its uploaded bytes are sampled. Without it the daily allowance would read
+    // as untouched no matter how much this client uploaded.
+    d.engine->service_upload_budget();
     return to_seed_status(d.engine->seed_status(torrenthash));
 }
 
@@ -1204,7 +2134,11 @@ SeedStatus Client::serviceSeed(std::string const& torrenthash, int run_for_ms)
     Impl& d = *m_impl;
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
     d.require_running();
-    return to_seed_status(d.engine->seed_service(torrenthash, run_for_ms));
+    SeedStatus status = to_seed_status(d.engine->seed_service(torrenthash, run_for_ms));
+    // The seeding daemon loop is the only tick a seed-only client has, so the
+    // upload meter is advanced here as well as on the download path.
+    d.engine->service_upload_budget();
+    return status;
 }
 
 void Client::stopSeed(std::string const& torrenthash)
@@ -1215,6 +2149,49 @@ void Client::stopSeed(std::string const& torrenthash)
     d.engine->remove(torrenthash);
     d.added.erase(torrenthash);
     d.emit(0, "stopped seeding torrent " + torrenthash);
+}
+
+// ---------------------------------------------------------------------------
+// Upload budget
+// ---------------------------------------------------------------------------
+
+void Client::setUploadLimits(UploadLimits const& limits)
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    d.require_running();
+    // The engine owns enforcement, including rejecting a negative value, so
+    // nothing is re-validated here: a second opinion would only invent a
+    // different message for the same argument.
+    d.engine->set_upload_limits(limits);
+}
+
+UploadLimits Client::uploadLimits() const
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    if (!d.engine) return d.options.upload_limits;
+    return d.engine->upload_limits();
+}
+
+std::int64_t Client::uploadedToday() const
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    if (!d.engine) return 0;
+    return d.engine->uploaded_today();
+}
+
+std::int64_t Client::remainingDailyUpload() const
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+
+    UploadLimits const limits = d.engine ? d.engine->upload_limits() : d.options.upload_limits;
+    if (limits.daily_limit <= 0) return -1;
+
+    std::int64_t const used = d.engine ? d.engine->uploaded_today() : 0;
+    return used >= limits.daily_limit ? 0 : limits.daily_limit - used;
 }
 
 // ---------------------------------------------------------------------------
@@ -1269,20 +2246,19 @@ std::vector<TorrentListing> Client::listTorrents()
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
     d.require_running();
 
-    // Listing is a local read; it has no token, so an un-cancellable one is
-    // fine here and keeps the signature stable for launchers that poll it.
-    if (!d.manifest) d.fetch_manifest(CancellationToken{});
+    if (!d.has_manifest()) d.refresh_manifests(CancellationToken{});
 
     std::vector<TorrentListing> out;
-    if (!d.manifest) return out;
-    out.reserve(d.manifest->torrents.size());
+    Manifest const manifest = d.union_manifest();
+    out.reserve(manifest.torrents.size());
 
-    for (auto const& [hash, entry] : d.manifest->torrents)
+    for (auto const& entry : manifest.torrents)
     {
+        std::string const& hash = entry.first;
         TorrentListing listing;
         listing.torrenthash = hash;
 
-        Delivery const& delivery = entry.delivery;
+        Delivery const& delivery = entry.second.delivery;
         switch (delivery.kind)
         {
         case Delivery::Kind::Integrated:
@@ -1302,7 +2278,7 @@ std::vector<TorrentListing> Client::listTorrents()
     }
 
     d.emit(0, "listed " + std::to_string(out.size()) + " torrents from manifest revision " +
-                  std::to_string(d.manifest->revision));
+                  std::to_string(manifest.revision));
     return out;
 }
 
@@ -1315,6 +2291,13 @@ void Client::prune()
     Impl& d = *m_impl;
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
     d.require_running();
+
+    // Re-apply what the providers still publish first, so the sweep below runs
+    // against the union rather than against whatever a single provider last
+    // wrote. This is also where direct-file bookkeeping nobody references any
+    // more is dropped — the payloads themselves belong to the launcher and are
+    // never deleted here.
+    d.apply_store_state();
 
     std::set<std::string> const known = [&] {
         std::set<std::string> set;
@@ -1387,7 +2370,8 @@ void Client::setLogCallback(LogCallback callback)
 
 std::string Client::diagnostics() const
 {
-    Impl const& d = *m_impl;
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
 
     std::string out;
     out += "Nodestone SDK ";
@@ -1396,21 +2380,9 @@ std::string Client::diagnostics() const
     out += NODESTONE_NCP_VERSION;
     out += "\n  libtorrent:    ";
     out += TorrentEngine::libtorrent_version();
-    out += "\n  namespace:     ";
-    out += d.provider.namespace_id;
-    out += "\n  sources:       ";
-    for (std::size_t i = 0; i < d.provider.urls.size(); ++i)
-    {
-        if (i > 0) out += ", ";
-        out += d.provider.urls[i];
-    }
-    out += "\n  public keys:   ";
-    out += std::to_string(d.provider.minisign_keys.size());
-    out += "\n  ca bundle:     ";
-    if (std::string const& bundle = ca_bundle_path(); !bundle.empty())
-        out += bundle;
-    else
-        out += "none (using the system trust store)";
+    // TLS trust comes from the operating system, so there is no bundle path to
+    // report any more; what a bug report needs is which trust store was used.
+    out += "\n  TLS:           system trust store";
     out += "\n  proxy:         ";
     out += proxy_status_summary();
     // The engine (web seeds) reads the same variables but keeps its own
@@ -1461,31 +2433,83 @@ std::string Client::diagnostics() const
     out += d.download_dir;
     out += "\n  revision:      ";
     out += std::to_string(d.store->get_revision());
-    if (d.manifest)
+
+    out += "\n  providers:     ";
+    out += std::to_string(d.providers.size());
+    for (std::size_t i = 0; i < d.providers.size(); ++i)
     {
-        out += "\n  manifest:      ";
-        out += d.manifest->source_url;
+        ProviderState const& state = d.providers[i];
+        out += "\n    [";
+        out += std::to_string(i);
+        out += "] namespace ";
+        out += state.provider.namespace_id;
+        out += ", revision ";
+        out += std::to_string(state.revision);
+        out += state.has_manifest ? ", manifest loaded" : ", no manifest";
+        if (!state.last_error.empty())
+        {
+            out += ", last error: ";
+            out += state.last_error;
+        }
+        out += "\n        sources: ";
+        for (std::size_t j = 0; j < state.provider.urls.size(); ++j)
+        {
+            if (j > 0) out += ", ";
+            out += state.provider.urls[j];
+        }
+        out += "\n        public keys: ";
+        out += std::to_string(state.provider.minisign_keys.size());
+    }
+
+    Manifest const manifest = d.union_manifest();
+    if (d.has_manifest())
+    {
+        out += "\n  manifest:      revision ";
+        out += std::to_string(manifest.revision);
         out += " (generated ";
-        out += d.manifest->generate_date;
+        out += manifest.generate_date;
         out += " by ";
-        out += d.manifest->generated_by;
+        out += manifest.generated_by;
         out += ")\n  torrents:      ";
-        out += std::to_string(d.manifest->torrents.size());
+        out += std::to_string(manifest.torrents.size());
         out += " (";
         bool first_hash = true;
-        for (auto const& torrent : d.manifest->torrents)
+        for (auto const& torrent : manifest.torrents)
         {
             if (!first_hash) out += ", ";
             out += torrent.first;
             first_hash = false;
         }
-        out += ")\n  entries:       ";
-        out += std::to_string(d.manifest->raw_kv.size());
+        out += ")";
+        out += "\n  direct files:  ";
+        out += std::to_string(manifest.direct_files.size());
+        out += "\n  entries:       ";
+        out += std::to_string(manifest.raw_kv.size());
+        out += "\n  entry index:   ";
+        out += !manifest.nsci.empty() ? manifest.nsci : std::string("inline (pre-v0.11)");
     }
     else
     {
         out += "\n  manifest:      not loaded this session";
     }
+
+    out += "\n  upload:        ";
+    if (d.engine)
+    {
+        UploadLimits const limits = d.engine->upload_limits();
+        out += std::to_string(d.engine->uploaded_today());
+        out += " bytes today, rate ";
+        out += limits.rate_limit > 0 ? std::to_string(limits.rate_limit) + " B/s"
+                                     : std::string("unlimited");
+        out += ", daily ";
+        out += limits.daily_limit > 0 ? std::to_string(limits.daily_limit) + " B"
+                                      : std::string("unlimited");
+    }
+    else
+    {
+        out += "unknown (no session)";
+    }
+
     out += "\n  state:         ";
     out += d.shut_down ? "shut down" : "running";
     return out;
@@ -1501,30 +2525,51 @@ std::unique_ptr<Client> Client::create(Provider const& provider, std::string con
                                        std::string const& download_dir,
                                        ClientOptions const& options)
 {
-    if (provider.namespace_id.empty())
-        throw Error(ErrorCode::InvalidArgument, "provider.namespace_id must not be empty");
-    if (provider.urls.empty())
-        throw Error(ErrorCode::InvalidArgument, "provider.urls must list at least one source");
-    if (provider.minisign_keys.empty())
+    // The single-provider form is the common case and stays a thin wrapper: one
+    // implementation means the two entry points cannot drift apart.
+    std::vector<Provider> providers;
+    providers.push_back(provider);
+    return create(providers, cache_dir, download_dir, options);
+}
+
+std::unique_ptr<Client> Client::create(std::vector<Provider> const& providers,
+                                       std::string const& cache_dir,
+                                       std::string const& download_dir,
+                                       ClientOptions const& options)
+{
+    if (providers.empty())
         throw Error(ErrorCode::InvalidArgument,
-                    "provider.minisign_keys must list at least one public key");
+                    "at least one provider must be registered");
+
+    std::set<std::string> namespaces;
+    for (Provider const& provider : providers)
+    {
+        if (provider.namespace_id.empty())
+            throw Error(ErrorCode::InvalidArgument, "provider.namespace_id must not be empty");
+        if (provider.urls.empty())
+            throw Error(ErrorCode::InvalidArgument, "provider '" + provider.namespace_id +
+                                                        "' must list at least one source");
+        if (provider.minisign_keys.empty())
+            throw Error(ErrorCode::InvalidArgument, "provider '" + provider.namespace_id +
+                                                        "' must list at least one public key");
+        if (!namespaces.insert(provider.namespace_id).second)
+            throw Error(ErrorCode::InvalidArgument, "two providers share the namespace '" +
+                                                        provider.namespace_id + "'");
+    }
     if (cache_dir.empty())
         throw Error(ErrorCode::InvalidArgument, "cache_dir must not be empty");
     if (download_dir.empty())
         throw Error(ErrorCode::InvalidArgument, "download_dir must not be empty");
 
-    // Kept as a hook, and deliberately silent: TLS verification now starts
-    // from the operating system's trust store, so a missing ca-bundle.crt no
-    // longer predicts a failed handshake and must not refuse to create a
-    // client. A deployment without network-level trust surfaces as
-    // SourceUnreachable from fetch_manifest(), with the OpenSSL reason in the
-    // error text, which is the honest report.
-    require_ca_bundle(provider.urls);
+    // TLS verification now starts from the operating system's trust store, so
+    // there is no ca-bundle.crt to insist on: a deployment without
+    // network-level trust surfaces as SourceUnreachable from the manifest
+    // fetch, with the OpenSSL reason in the error text, which is the honest
+    // report.
 
     std::unique_ptr<Client> client(new Client());
     Impl& d = *client->m_impl;
 
-    d.provider = provider;
     d.options = options;
     // The protocol's on-disk layout: everything lives under `.nodestone/`.
     d.store_root = join_path(cache_dir, ".nodestone");
@@ -1540,14 +2585,74 @@ std::unique_ptr<Client> Client::create(Provider const& provider, std::string con
                      options.request_timeout_seconds,
                      std::max(options.max_manifest_bytes, options.max_torrent_bytes));
 
+    for (Provider const& provider : providers)
+    {
+        ProviderState state;
+        state.provider = provider;
+        d.providers.push_back(std::move(state));
+    }
+
+    // Whatever the previous run verified is usable immediately, so a launch that
+    // cannot reach any source still resolves yesterday's mapping.
+    d.load_cached_manifests();
+
     std::string const state_dir =
         options.session_state_path.empty() ? join_path(d.store_root, "session")
                                            : options.session_state_path;
     d.engine->start(options, state_dir);
+    // The engine enforces the budget, so the options apply as soon as the
+    // session exists — before any torrent can be added.
+    d.engine->set_upload_limits(options.upload_limits);
 
     d.emit(0, "Nodestone SDK " NODESTONE_SDK_VERSION_STRING " ready (libtorrent " +
                   TorrentEngine::libtorrent_version() + ")");
     return client;
+}
+
+void Client::addProvider(Provider const& provider)
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    d.require_running();
+
+    if (provider.namespace_id.empty())
+        throw Error(ErrorCode::InvalidArgument, "provider.namespace_id must not be empty");
+    for (ProviderState const& state : d.providers)
+    {
+        if (state.provider.namespace_id == provider.namespace_id)
+            throw Error(ErrorCode::InvalidArgument, "a provider with the namespace '" +
+                                                        provider.namespace_id +
+                                                        "' is already registered");
+    }
+    if (provider.urls.empty())
+        throw Error(ErrorCode::InvalidArgument,
+                    "provider '" + provider.namespace_id + "' must list at least one source");
+    if (provider.minisign_keys.empty())
+        throw Error(ErrorCode::InvalidArgument, "provider '" + provider.namespace_id +
+                                                    "' must list at least one public key");
+
+    d.providers.push_back(ProviderState{});
+    ProviderState& state = d.providers.back();
+    state.provider = provider;
+
+    // Its cached state is usable right away and nothing is fetched here: the
+    // next `refreshManifest()` is what talks to the new provider.
+    d.load_cached_manifest(state);
+    d.apply_store_state();
+
+    d.emit(0, "provider '" + provider.namespace_id + "' registered (cached revision " +
+                  std::to_string(state.revision) + ")");
+}
+
+std::vector<Provider> Client::providers() const
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+
+    std::vector<Provider> out;
+    out.reserve(d.providers.size());
+    for (ProviderState const& state : d.providers) out.push_back(state.provider);
+    return out;
 }
 
 Client::~Client()

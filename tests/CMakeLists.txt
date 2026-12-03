@@ -62,13 +62,18 @@ if(WIN32)
         WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 NOMINMAX)
 endif()
 
+# libtorrent comes first on purpose. It is a static archive whose objects
+# reference OpenSSL, and GNU ld resolves archives left to right, so an OpenSSL
+# import library listed before it is already spent by the time the linker pulls
+# the libtorrent objects that need it. Listing libtorrent first keeps the
+# OpenSSL libraries downstream of those references.
 target_link_libraries(nodestone_test_core PUBLIC
+    ${NODESTONE_LIBTORRENT_LIBRARY}
     OpenSSL::Crypto
     OpenSSL::SSL
     SQLite3::SQLite3
     ZLIB::ZLIB
-    Boost::headers
-    ${NODESTONE_LIBTORRENT_LIBRARY})
+    Boost::headers)
 if(WIN32)
     # iphlpapi/mswsock are libtorrent's own (ip_notifier, AcceptEx). They only
     # need listing here because the test core links libtorrent statically; when

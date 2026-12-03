@@ -57,7 +57,7 @@ public enum ErrorCode {
     STORAGE_FAILURE(40, "StorageFailure"),
     /** A signature could not be verified with any configured key. */
     SIGNATURE_FAILURE(41, "SignatureFailure"),
-    /** An https source is configured but no CA certificate bundle was found. */
+    /** Retained for ABI compatibility; this SDK never returns it (TLS trusts the OS store). */
     CA_BUNDLE_MISSING(42, "CaBundleMissing"),
 
     /** Anything not covered above. */

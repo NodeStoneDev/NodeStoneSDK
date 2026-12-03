@@ -199,5 +199,57 @@ bool verify_minisign(std::string_view message, MinisignSignature const& signatur
     return true;
 }
 
+bool verify_minisign_v011(std::string_view message, MinisignSignature const& signature,
+                          std::string const& public_key, bool allow_legacy,
+                          std::string_view required_namespace, std::string* detail)
+{
+    auto const fail = [detail](std::string reason) {
+        if (detail != nullptr) *detail = std::move(reason);
+        return false;
+    };
+
+    // The protocol pins the algorithm to "ED", the pre-hashed form: the
+    // signature covers BLAKE2b-512(message). The legacy "Ed" form signs the
+    // message itself, which is what lets an attacker who can rewrite
+    // `latest.json` keep a genuine signature attached to a forged document.
+    if (signature.algorithm == "Ed" && !allow_legacy)
+        return fail("manifest is signed with the legacy 'Ed' algorithm, which NCP "
+                    "v0.11 rejects; re-sign with minisign's default 'ED' mode");
+
+    // The trusted comment carries the namespace, so without it (and without the
+    // signature over it) the manifest is not bound to any namespace at all.
+    if (signature.trusted_comment.empty())
+        return fail("signature has no trusted comment, so it cannot bind a namespace");
+
+    if (signature.global_signature.empty())
+        return fail("signature has no global signature over its trusted comment");
+
+    if (!required_namespace.empty()
+        && signature.trusted_comment.find(std::string(required_namespace)) == std::string::npos)
+        return fail("trusted comment does not name the namespace '" +
+                    std::string(required_namespace) + "'");
+
+    std::string signed_payload;
+    if (signature.algorithm == "ED") {
+        if (!blake2b512(message, signed_payload))
+            return fail("BLAKE2b-512 of the manifest could not be computed");
+    } else {
+        signed_payload.assign(message.data(), message.size());
+    }
+
+    if (!ed25519_verify(signed_payload, signature.signature, public_key))
+        return fail("signature does not verify against any configured public key");
+
+    std::string global_message;
+    global_message.reserve(signature.signature.size() + signature.trusted_comment.size());
+    global_message += signature.signature;
+    global_message += signature.trusted_comment;
+    if (!ed25519_verify(global_message, signature.global_signature, public_key))
+        return fail("global signature over the trusted comment does not verify");
+
+    if (detail != nullptr) detail->clear();
+    return true;
+}
+
 } // namespace detail
 } // namespace nodestone

@@ -67,12 +67,13 @@ enum class ErrorCode : int {
     /** A signature could not be verified with any configured key. */
     SignatureFailure = 41,
     /**
-     * An https source is configured but no CA certificate bundle was found.
+     * Retained for ABI compatibility only; the SDK no longer emits it.
      *
-     * This is a packaging fault, not a network fault: without a bundle every
-     * TLS handshake fails with a certificate error, which is otherwise
-     * indistinguishable from the source being down. Set NODESTONE_CA_BUNDLE,
-     * ship `ca-bundle.crt` next to the library, or use plain HTTP sources.
+     * Earlier releases shipped and searched for a `ca-bundle.crt` and reported
+     * this when none was found. TLS verification now starts from the operating
+     * system trust store, so there is no bundle to ship, find or configure. The
+     * enumerator keeps its value (and its name in `error_code_name()`) so that
+     * binaries built against an older header keep working.
      */
     CaBundleMissing = 42,
 

@@ -28,6 +28,7 @@ public final class Provider {
     private final String namespaceId;
     private final List<String> urls;
     private final List<String> minisignKeys;
+    private final boolean allowLegacySignatures;
 
     /**
      * Builds a provider.
@@ -42,9 +43,30 @@ public final class Provider {
      *         failing at construction says which field was forgotten
      */
     public Provider(String namespaceId, List<String> urls, List<String> minisignKeys) {
+        this(namespaceId, urls, minisignKeys, false);
+    }
+
+    /**
+     * Builds a provider that may also accept legacy signatures.
+     *
+     * @param namespaceId          the namespace every manifest must declare,
+     *                             e.g. {@code "minecraft"}
+     * @param urls                 ordered manifest base URLs; any one may fail
+     *                             over
+     * @param minisignKeys         Base64 minisign public keys ({@code "RW..."}),
+     *                             any one of which may sign the manifest
+     * @param allowLegacySignatures when true, a manifest signed with the legacy
+     *                             scheme is accepted as well; leave it false
+     *                             unless a publisher still has old clients in
+     *                             the field, because the legacy scheme is weaker
+     * @throws IllegalArgumentException when a field is missing
+     */
+    public Provider(String namespaceId, List<String> urls, List<String> minisignKeys,
+                    boolean allowLegacySignatures) {
         this.namespaceId = requireText(namespaceId, "namespaceId");
         this.urls = requireNonEmpty(urls, "urls");
         this.minisignKeys = requireNonEmpty(minisignKeys, "minisignKeys");
+        this.allowLegacySignatures = allowLegacySignatures;
     }
 
     /**
@@ -77,6 +99,17 @@ public final class Provider {
     /** Base64 minisign public keys. */
     public List<String> minisignKeys() {
         return minisignKeys;
+    }
+
+    /**
+     * Whether this provider also accepts manifests signed with the legacy
+     * scheme.
+     *
+     * <p>False for everything that does not explicitly opt in, which keeps the
+     * stronger signature check in force by default.
+     */
+    public boolean allowLegacySignatures() {
+        return allowLegacySignatures;
     }
 
     @Override
@@ -113,6 +146,7 @@ public final class Provider {
         private String namespaceId;
         private final List<String> urls = new ArrayList<>();
         private final List<String> minisignKeys = new ArrayList<>();
+        private boolean allowLegacySignatures;
 
         private Builder() {
         }
@@ -142,8 +176,14 @@ public final class Provider {
             return this;
         }
 
+        /** Accept legacy-scheme signatures from this provider as well. */
+        public Builder allowLegacySignatures(boolean allow) {
+            this.allowLegacySignatures = allow;
+            return this;
+        }
+
         public Provider build() {
-            return new Provider(namespaceId, urls, minisignKeys);
+            return new Provider(namespaceId, urls, minisignKeys, allowLegacySignatures);
         }
     }
 }

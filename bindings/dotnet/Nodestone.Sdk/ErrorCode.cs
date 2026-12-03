@@ -66,7 +66,7 @@ namespace Nodestone
         /// <summary>A signature could not be verified with any configured key.</summary>
         SignatureFailure = 41,
 
-        /// <summary>An https source is configured but no CA certificate bundle was found.</summary>
+        /// <summary>Retained for ABI compatibility; this SDK never returns it (TLS trusts the OS store).</summary>
         CaBundleMissing = 42,
 
         /// <summary>Anything not covered above.</summary>

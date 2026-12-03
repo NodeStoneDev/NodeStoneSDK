@@ -14,6 +14,10 @@
  *   - a minisign key pair, so `latest.json` can actually be signed and the
  *     client's verification path is the real one rather than a bypass.
  *
+ *   - an HTTP tracker, so two clients in this process can find each other and
+ *     the peer-to-peer path can be proven without a web seed, the DHT or the
+ *     internet being involved at all.
+ *
  * Everything here is deliberately independent of the SDK's own helpers: the
  * test must not pass because the code under test agrees with itself.
  */
@@ -165,6 +169,66 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// A tiny HTTP tracker
+// ---------------------------------------------------------------------------
+
+/**
+ * Answers `GET /announce` with a compact peer list, on 127.0.0.1, ephemeral
+ * port.
+ *
+ * The SDK's peer-to-peer path needs a rendezvous point: both clients announce,
+ * each learns the other's listening address, and libtorrent connects to it
+ * directly. Only the sliver of BEP 3 a swarm of two needs is implemented — the
+ * `info_hash`, `peer_id` and `port` parameters, and a compact `peers` string —
+ * which is exactly the contract the client under test has to honour.
+ *
+ * The `info_hash` (and `peer_id`) arrive as raw binary bytes, percent-encoded.
+ * They are decoded byte for byte rather than assumed to be ASCII: a v2
+ * info-hash is 32 random bytes and its first 20 are almost never printable.
+ */
+class TrackerServer {
+public:
+    /** One decoded announce. `info_hash` keeps its raw 20 bytes. */
+    struct Announce {
+        std::string info_hash;
+        std::string peer_id;
+        int port = 0;
+    };
+
+    TrackerServer();
+    ~TrackerServer();
+    TrackerServer(TrackerServer const&) = delete;
+    TrackerServer& operator=(TrackerServer const&) = delete;
+
+    /** Binds an ephemeral port on 127.0.0.1 and starts answering. Throws. */
+    void start();
+    void stop();
+
+    int port() const { return m_port; }
+    /** The announce endpoint a client is configured with, e.g. `http://127.0.0.1:1/announce`. */
+    std::string announce_url() const;
+
+    /** Snapshot of the announces decoded so far, in arrival order. */
+    std::vector<Announce> announces() const;
+    /** How many announces named this torrent (identified by 40 hex chars). */
+    int announce_count(std::string const& info_hash_hex) const;
+    /** Distinct listening ports that announced this torrent, sorted. */
+    std::vector<int> announcing_ports(std::string const& info_hash_hex) const;
+
+private:
+    void accept_loop();
+    void handle_connection(std::uintptr_t socket_handle);
+    void record(Announce const& announce);
+
+    int m_port = 0;
+    std::uintptr_t m_listener = static_cast<std::uintptr_t>(-1);
+    std::atomic<bool> m_stopping{false};
+    std::thread m_thread;
+    std::vector<Announce> m_announces;
+    mutable std::mutex m_mutex;
+};
+
+// ---------------------------------------------------------------------------
 // Ed25519 + minisign
 // ---------------------------------------------------------------------------
 
@@ -203,6 +267,18 @@ std::string minisign_sign(std::string const& message, Ed25519Key const& key,
 
 std::string base64_encode(std::string const& bytes);
 std::string url_encode_path_segment(std::string const& segment);
+
+/**
+ * Finds a port that is free *right now* on 127.0.0.1.
+ *
+ * Binds an ephemeral socket, reads the assigned port back and closes it again.
+ * Nothing keeps the port reserved — another process may claim it a microsecond
+ * later — so the result is a hint, not a guarantee. A caller that needs a
+ * specific listening port must therefore tolerate the OS giving it another one
+ * (the torrent engine falls back to an ephemeral port when its bind fails, and
+ * announces whatever it actually bound).
+ */
+int free_loopback_port();
 
 void write_file(std::string const& path, std::string const& bytes);
 std::string read_file(std::string const& path);

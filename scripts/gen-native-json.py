@@ -254,8 +254,6 @@ def main(argv=None):
                     help="collect-deps.py output for the build environment")
     ap.add_argument("--sbom", help="sbom.cdx.json inside the bundle")
     ap.add_argument("--notices", help="THIRD-PARTY-NOTICES.txt inside the bundle")
-    ap.add_argument("--ca-bundle", dest="ca_bundle",
-                    help="bundled CA file, if the build shipped one (optional)")
 
     args = ap.parse_args(
         msyspath.normalize_all(sys.argv[1:] if argv is None else argv))
@@ -325,26 +323,6 @@ def main(argv=None):
             has_runtime = True
     if not has_runtime:
         die("bundle contains no .dll/.so objects: %s" % bundle)
-
-    # ---- optional CA bundle -------------------------------------------------
-    # The SDK now prefers the system trust store, so a shipped CA file is a
-    # convenience for old builds, not a runtime requirement. Record it when it is
-    # there, and say plainly that it is absent when it is not, instead of leaving
-    # the reader to infer it from a missing key.
-    ca = None
-    if args.ca_bundle:
-        if os.path.isfile(args.ca_bundle):
-            ca = {
-                "path": os.path.relpath(os.path.abspath(args.ca_bundle), bundle).replace(os.sep, "/"),
-                "bytes": os.path.getsize(args.ca_bundle),
-                "sha256": sha256_of(args.ca_bundle),
-                "required": False,
-                "note": "optional: the SDK verifies against the platform trust "
-                        "store; this file is only used when a caller points at it",
-            }
-        else:
-            sys.stderr.write("gen-native-json: CA bundle %s not found; recording "
-                             "it as absent\n" % args.ca_bundle)
 
     # ---- SBOM / notices sidecars -------------------------------------------
     sbom = None
@@ -429,7 +407,6 @@ def main(argv=None):
         "toolchain": toolchain,
         "builder": builder,
         "linkage": linkage,
-        "ca_bundle": ca,
         "sbom": sbom,
         "notices": notices,
         "dependencies": dependencies,

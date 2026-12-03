@@ -77,6 +77,7 @@ public final class Options {
     private final TriState failFast;
     private final String userAgent;
     private final String clientId;
+    private final UploadLimits uploadLimits;
 
     private Options(Builder builder) {
         this.manifestTtlSeconds = builder.manifestTtlSeconds;
@@ -96,6 +97,7 @@ public final class Options {
         this.failFast = builder.failFast;
         this.userAgent = builder.userAgent;
         this.clientId = builder.clientId;
+        this.uploadLimits = builder.uploadLimits;
     }
 
     /** Everything left at {@link TriState#DEFAULT} and zero, i.e. the SDK's own defaults. */
@@ -127,6 +129,7 @@ public final class Options {
         builder.failFast = failFast;
         builder.userAgent = userAgent;
         builder.clientId = clientId;
+        builder.uploadLimits = uploadLimits;
         return builder;
     }
 
@@ -229,6 +232,17 @@ public final class Options {
         return clientId;
     }
 
+    /**
+     * The upload budget this client starts with; never null.
+     *
+     * <p>Unlike the numeric knobs above this is not a "0 means default"
+     * field: {@link UploadLimits#unlimited()} is itself a meaningful value, so
+     * the type carries the whole answer and a null would only be ambiguous.
+     */
+    public UploadLimits uploadLimits() {
+        return uploadLimits;
+    }
+
     @Override
     public String toString() {
         return "Options[ttl=" + manifestTtlSeconds
@@ -236,7 +250,7 @@ public final class Options {
                 + ", dht=" + enableDht + ", lsd=" + enableLsd
                 + ", webSeeds=" + maxWebSeedConnections + ", sources=" + sourceFilter
                 + ", failFast=" + failFast
-                + ", trackers=" + extraTrackers.size() + "]";
+                + ", trackers=" + extraTrackers.size() + ", upload=" + uploadLimits + "]";
     }
 
     /** Mutable builder; every field left untouched means "SDK default". */
@@ -259,6 +273,7 @@ public final class Options {
         private TriState failFast = TriState.DEFAULT;
         private String userAgent;
         private String clientId;
+        private UploadLimits uploadLimits = UploadLimits.unlimited();
 
         private Builder() {
         }
@@ -347,6 +362,14 @@ public final class Options {
 
         public Builder clientId(String clientId) {
             this.clientId = clientId;
+            return this;
+        }
+
+        /**
+         * The upload budget the client starts with; null means unlimited.
+         */
+        public Builder uploadLimits(UploadLimits limits) {
+            this.uploadLimits = limits == null ? UploadLimits.unlimited() : limits;
             return this;
         }
 

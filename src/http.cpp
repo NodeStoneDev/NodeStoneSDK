@@ -5,12 +5,10 @@
  *
  * Two unrelated responsibilities live here, in this order:
  *
- *   1. Trust anchors. TLS verification starts from the operating system's own
- *      trust store — the Windows ROOT store on Windows, the compiled-in
- *      default paths elsewhere — and an optional CA bundle found on disk (or
- *      named by an environment variable) is added on top. A bundle is a
- *      convenience for deployments that cannot read the system store, not a
- *      requirement: see tls_context() below.
+ *   1. Trust anchors. TLS verification starts from, and only from, the
+ *      operating system's own trust store — the Windows ROOT store on Windows,
+ *      the compiled-in default paths elsewhere. Nothing has to be shipped or
+ *      configured for HTTPS to verify: see load_trust_anchors() below.
  *
  *   2. The transport. HTTP/1.1 over Boost.Beast, which the SDK already depends
  *      on for libtorrent's public headers — Beast is header-only, so it costs
@@ -64,284 +62,16 @@
 namespace nodestone {
 namespace detail {
 
-namespace {
-
-namespace fs = std::filesystem;
-
-/** Directory that holds the loaded module containing \c symbol, or empty. */
-fs::path module_directory(void* symbol)
-{
-#ifdef _WIN32
-    HMODULE module = nullptr;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                               | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(symbol), &module)
-        == 0)
-        return {};
-    wchar_t buffer[MAX_PATH] = {0};
-    DWORD const length = GetModuleFileNameW(module, buffer, MAX_PATH);
-    if (length == 0 || length >= MAX_PATH) return {};
-    return fs::path(std::wstring(buffer, buffer + length)).parent_path();
-#else
-    // On POSIX systems we cannot ask for "the shared object containing this
-    // address" without dladdr(), and the answer would be useless anyway: the
-    // release layout puts the library in `lib/` next to the bundle, not on top
-    // of it. Returning the empty path leaves the search to the executable
-    // below, which is where both the release archives and a launcher put it.
-    (void)symbol;
-    return {};
-#endif
-}
-
-/** Directory that holds the running executable, or empty. */
-fs::path executable_directory()
-{
-#ifdef _WIN32
-    wchar_t buffer[MAX_PATH] = {0};
-    DWORD const length = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
-    if (length == 0 || length >= MAX_PATH) return {};
-    return fs::path(std::wstring(buffer, buffer + length)).parent_path();
-#else
-    // Linux: /proc/self/exe. Fall back to the current directory, which is what
-    // a launcher that does not want to depend on /proc would expect.
-    std::error_code ec;
-    fs::path exe = fs::read_symlink("/proc/self/exe", ec);
-    if (!ec) return exe.parent_path();
-    fs::path cwd = fs::current_path(ec);
-    return ec ? fs::path{} : cwd;
-#endif
-}
-
-bool is_readable_file(fs::path const& candidate)
-{
-    if (candidate.empty()) return false;
-    std::error_code ec;
-    return fs::is_regular_file(candidate, ec);
-}
-
-fs::path first_existing(std::vector<fs::path> const& candidates)
-{
-    for (fs::path const& candidate : candidates) {
-        if (is_readable_file(candidate)) return candidate;
-    }
-    return {};
-}
-
-/** The file names a bundle is published under, relative to a search root. */
-std::vector<fs::path> bundle_relative_paths()
-{
-    std::vector<fs::path> out;
-    for (std::string const& name : ca_bundle_file_names()) out.emplace_back(name);
-    return out;
-}
-
-/**
- * The per-machine locations a bundle may live at when the application did not
- * ship one. These are the distribution defaults of the platforms the SDK
- * supports, not developer-machine paths: MSYS2 (whose OpenSSL build points at
- * a prefix that only exists inside the MSYS2 installation), and the Debian and
- * RHEL bundle names on Unix.
- */
-std::vector<fs::path> system_bundle_candidates()
-{
-    std::vector<fs::path> out;
-#ifdef _WIN32
-    // MSYS2 / MinGW-w64. The SDK is built against the UCRT64 environment, which
-    // is where its OpenSSL comes from; the other MSYS2 environments follow.
-    for (char const* root : {"C:/msys64/ucrt64", "C:/msys64/mingw64", "C:/msys64/clang64",
-                             "D:/msys64/ucrt64", "D:/msys64/mingw64", "D:/msys64/clang64"}) {
-        out.emplace_back(fs::path(root) / "etc/ssl/certs/ca-bundle.crt");
-        out.emplace_back(fs::path(root) / "ssl/certs/ca-bundle.crt");
-    }
-#else
-    // Debian/Ubuntu/Alpine: only /etc/ssl/certs/ca-certificates.crt carries the
-    // full set on these distributions.
-    out.emplace_back("/etc/ssl/certs/ca-certificates.crt");
-    // RHEL/Fedora/CentOS.
-    out.emplace_back("/etc/pki/tls/certs/ca-bundle.crt");
-    // Upstream OpenSSL, Alpine, and anything using the SSL_CERT_FILE default.
-    out.emplace_back("/etc/ssl/certs/ca-bundle.crt");
-    out.emplace_back("/etc/ssl/cert.pem");
-    // macOS: OpenSSL never reads the keychain, and Homebrew ships its own file.
-    out.emplace_back("/usr/local/etc/ca-certificates/cert.pem");
-    out.emplace_back("/opt/homebrew/etc/ca-certificates/cert.pem");
-#endif
-    return out;
-}
-
-/** Directories that are searched for a bundle published beside the binary. */
-std::vector<fs::path> application_bundle_directories(void* symbol)
-{
-    std::vector<fs::path> directories;
-    fs::path const module_dir = module_directory(symbol);
-    fs::path const exe_dir = executable_directory();
-    for (fs::path const& directory : {module_dir, exe_dir}) {
-        if (directory.empty()) continue;
-        directories.push_back(directory);
-        // A launcher may lay the runtime out either beside the library or in a
-        // `runtime/` sibling directory.
-        directories.push_back(directory.parent_path() / "runtime");
-        // The native release archives put the bundle one level up from `bin/`
-        // (Windows) or `lib/` (Linux), and the Rust and .NET bindings stage it
-        // next to the managed assemblies. Cover both.
-        directories.push_back(directory.parent_path());
-        // A Linux launcher runs from `<prefix>/bin` while the archive publishes
-        // the bundle as `<prefix>/lib/ca-bundle.crt`, which is two levels
-        // sideways rather than up. module_directory() cannot help there, so the
-        // conventional library directories are probed explicitly.
-        directories.push_back(directory.parent_path() / "lib");
-        directories.push_back(directory.parent_path() / "lib64");
-    }
-    return directories;
-}
-
-/**
- * Probes every candidate and returns the first bundle that exists.
- *
- * Split out from locate_ca_bundle() so a test can drive the search with a
- * private list of directories instead of mutating the process environment.
- */
-fs::path resolve_ca_bundle(std::vector<fs::path> const& candidates)
-{
-    return first_existing(candidates);
-}
-
-/** Every file the search will consider, in resolution order. */
-std::vector<fs::path> ca_bundle_candidates(void* symbol)
-{
-    std::vector<fs::path> candidates;
-    for (fs::path const& directory : application_bundle_directories(symbol)) {
-        for (fs::path const& name : bundle_relative_paths()) candidates.push_back(directory / name);
-    }
-    for (fs::path const& candidate : system_bundle_candidates()) candidates.push_back(candidate);
-    return candidates;
-}
-
-/**
- * Locates a CA certificate bundle.
- *
- * Historical note, kept because it explains why this search is shaped the way
- * it is: MSYS2's *libcurl* baked a configure-time prefix (originally
- * "/mingw64/...") into the binary, and Windows resolves that against the
- * current drive, so the value was wrong for anyone not running from the MSYS2
- * installation root. That is what made a shipped bundle necessary in the first
- * place. The current code path does not go through libcurl and does not inherit
- * that defect -- OpenSSL's own default paths resolve correctly here (121
- * anchors on a stock MSYS2 install) -- so the bundle is now additive.
- *
- * A bundle is now an *optional overlay*, not a requirement: the trust anchors
- * come from the platform (see load_trust_anchors()), and a bundle only adds to
- * them. This function still exists because an operator may want a private CA
- * honoured, and because existing launchers already point these variables at a
- * file. Resolution order:
- *   1. NODESTONE_CA_BUNDLE, then CURL_CA_BUNDLE, then SSL_CERT_FILE
- *      (the CURL_CA_BUNDLE name is still honoured: it is what launchers written
- *      against the libcurl-based builds already set)
- *   2. conventional file names beside the loaded nodestone library, its parent
- *      (so the example binary next to "nodestone.dll" also finds "runtime/"),
- *      and beside the executable
- *   3. the platform's own well-known locations
- *
- * An empty result means "no overlay configured", which is the normal case on
- * a stock machine: the platform anchors are already loaded by
- * load_trust_anchors(), so nothing here treats an empty path as an error.
- */
-fs::path locate_ca_bundle()
-{
-    for (char const* name : {"NODESTONE_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE"}) {
-        char const* value = std::getenv(name);
-        if (value == nullptr || value[0] == '\0') continue;
-        if (fs::path const path(value); is_readable_file(path)) return path;
-    }
-
-    return resolve_ca_bundle(ca_bundle_candidates(reinterpret_cast<void*>(&locate_ca_bundle)));
-}
-
-/**
- * Converts a path to the UTF-8 narrow form every consumer expects.
- *
- * Two properties matter. The bytes must be UTF-8, because `path::string()`
- * narrows with the ANSI code page and silently mangles any non-ASCII directory
- * ("C:\Users\张三\...") into a path that does not exist. And the separators are
- * `/`, so the value is a valid path on every platform and reads the same in
- * diagnostics as it does in `NODESTONE_CA_BUNDLE`; Windows accepts forward
- * slashes in every API the path reaches.
- */
-std::string path_to_utf8(fs::path const& path)
-{
-#ifdef _WIN32
-    // In C++17 `u8string()` returns std::string holding exactly those bytes.
-    return path.generic_u8string();
-#else
-    return path.generic_string();
-#endif
-}
-
-} // namespace
-
-std::string const& ca_bundle_path()
-{
-    static std::string const path = path_to_utf8(locate_ca_bundle());
-    return path;
-}
-
-std::vector<std::string> const& ca_bundle_file_names()
-{
-    static std::vector<std::string> const names = {
-        "ca-bundle.crt",
-        "cacert.pem",
-        "certs/ca-bundle.crt",
-        "etc/ssl/certs/ca-bundle.crt",
-    };
-    return names;
-}
-
-std::string ca_bundle_in_directories(std::vector<std::string> const& directories)
-{
-    std::vector<fs::path> candidates;
-    for (std::string const& directory : directories) {
-        if (directory.empty()) continue;
-        for (std::string const& name : ca_bundle_file_names())
-            candidates.push_back(fs::path(directory) / name);
-    }
-    return path_to_utf8(first_existing(candidates));
-}
-
-bool ca_bundle_ok(std::vector<std::string> const& source_urls, bool bundle_found)
-{
-    // TLS is always possible now: verification starts from the operating
-    // system's trust store, which every supported platform provides, so a
-    // bundle sitting next to the library is a convenience rather than a
-    // precondition. The parameters are kept because the question "is TLS
-    // possible here?" is still the right one to ask — a platform without a
-    // usable system store would answer differently — and because callers and
-    // tests already pass them.
-    (void)source_urls;
-    (void)bundle_found;
-    return true;
-}
-
-bool ca_bundle_ok(std::vector<std::string> const& source_urls)
-{
-    return ca_bundle_ok(source_urls, !ca_bundle_path().empty());
-}
-
-void require_ca_bundle(std::vector<std::string> const& source_urls, std::string const& bundle)
-{
-    // Deliberately a no-op. This used to throw CaBundleMissing when an
-    // https:// source was configured and no bundle could be found, on the
-    // theory that the alternative was a silent "every source is unreachable".
-    // That reasoning no longer holds: the system trust store is loaded first
-    // and unconditionally, so the absence of a bundle says nothing about
-    // whether a handshake will succeed.
-    (void)source_urls;
-    (void)bundle;
-}
-
-void require_ca_bundle(std::vector<std::string> const& source_urls)
-{
-    require_ca_bundle(source_urls, ca_bundle_path());
-}
+// TLS trust anchors come from the operating system, and only from it: the
+// Windows ROOT store on Windows, OpenSSL's compiled-in default paths elsewhere
+// (see load_trust_anchors() below). There is no CA bundle to ship, find or
+// configure any more; the old search over NODESTONE_CA_BUNDLE, CURL_CA_BUNDLE
+// and SSL_CERT_FILE, and the bundle files probed beside the library, are gone.
+//
+// ErrorCode::CaBundleMissing (= 42) stays in the public enums and in
+// error_code_name(): the number is part of the C ABI and launchers already
+// handle it, so it is retained for ABI compatibility only and no code path
+// produces it any more.
 
 // ---------------------------------------------------------------------------
 // Proxy configuration
@@ -713,7 +443,7 @@ using system_error_code = boost::system::error_code;
  *
  * A store that cannot be opened is not an error. CertOpenSystemStoreA() returns
  * NULL for a restricted or non-interactive account (GetLastError() == 5), and
- * the caller still has the default paths and any bundle. Refusing to start
+ * the caller still has the default paths. Refusing to start
  * there would turn "fewer anchors than usual" into "no TLS at all".
  *
  * Returns the number of certificates added, for diagnostics and tests.
@@ -748,34 +478,28 @@ int add_windows_root_certificates(::X509_STORE* store, char const* store_name)
 #endif
 
 /**
- * Seeds `context` with every trust anchor the platform offers.
+ * Seeds `context` with the operating system's trust anchors.
  *
- * Order matters only in that nothing here is destructive: the compiled-in
- * default paths go in first, then the operating system's own store, then an
- * optional bundle. Each step can fail without invalidating the previous ones,
- * which is what makes a machine with an unreadable bundle still able to reach
- * an https source.
+ * This is the only source of roots: the compiled-in default paths go in first,
+ * then the Windows ROOT store. Both steps are additive and either can fail
+ * without invalidating the other, so a restricted account still ends up with
+ * whatever the other step found instead of with no TLS at all.
  */
 void load_trust_anchors(ssl::context& context)
 {
-    // 1. OpenSSL's compiled-in default paths. On a normal Unix install this is
-    //    the whole answer; on Windows it usually finds nothing.
+    // OpenSSL's compiled-in default paths. On a normal Unix install this is the
+    // whole answer; on Windows it usually finds nothing.
     system_error_code ignored;
     context.set_default_verify_paths(ignored);
 
-    // 2. The platform store. This is the difference between "works on the
-    //    developer's machine" and "works on a user's machine": a launcher
-    //    ships on machines that have no MSYS2 installation and therefore no
-    //    ca-bundle.crt at any of the paths the search below knows about.
+    // The platform store. This is the difference between "works on the
+    // developer's machine" and "works on a user's machine": a launcher ships on
+    // machines with no MSYS2 installation, so the CA file MSYS2 bakes into
+    // OpenSSL is often absent and the ROOT store is all there is.
 #ifdef _WIN32
     if (::X509_STORE* store = ::SSL_CTX_get_cert_store(context.native_handle()))
         add_windows_root_certificates(store, "ROOT");
 #endif
-
-    // 3. An explicit bundle, when one was found or named. load_verify_file()
-    //    adds to the store rather than replacing it.
-    if (std::string const& bundle = ca_bundle_path(); !bundle.empty())
-        context.load_verify_file(bundle); // throws when the file is unusable
 }
 namespace http = beast::http;
 using tcp = net::ip::tcp;
@@ -1802,32 +1526,15 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
 }
 
 } // namespace
-
-int trust_anchor_count()
-{
-    // Built through the same path a real client uses, so this counts exactly
-    // the anchors a handshake would have available. A zero here means no
-    // https:// source can ever verify, which is worth catching in a test rather
-    // than in a bug report that reads "every source is unreachable".
-    ssl::context context(ssl::context::tls_client);
-    load_trust_anchors(context);
-    ::X509_STORE* const store = ::SSL_CTX_get_cert_store(context.native_handle());
-    if (store == nullptr) return 0;
-    // STACK_OF() pastes its argument into a type name, so it cannot be given a
-    // qualified id: the macro would form "stack_st_::X509_OBJECT".
-    STACK_OF(X509_OBJECT)* const objects = ::X509_STORE_get0_objects(store);
-    return objects == nullptr ? 0 : ::sk_X509_OBJECT_num(objects);
-}
-
 struct HttpClient::Impl {
     Settings settings;
     std::unique_ptr<ssl::context> tls;
 
     /**
      * The TLS context is built once per client, on first use. Doing it lazily
-     * keeps an HTTP-only deployment from paying for (or failing on) a CA load it
-     * never needs, and keeping it alive across requests shares OpenSSL's loaded
-     * trust store and session cache between them.
+     * keeps an HTTP-only deployment from paying for (or failing on) a trust-store
+     * load it never needs, and keeping it alive across requests shares OpenSSL's
+     * loaded trust store and session cache between them.
      */
     ssl::context& tls_context()
     {
@@ -1846,15 +1553,16 @@ struct HttpClient::Impl {
                  BodySink const& sink, HopResult& hop, CancellationToken const& cancel)
     {
         Settings local = settings;
-        // run_hop dispatches on the scheme; the context is built here so a CA
-        // bundle that cannot be loaded reports the path it tried.
+        // run_hop dispatches on the scheme; the context is built here so a
+        // failure to seed it from the OS trust store is reported as a TLS
+        // problem instead of surfacing later as a mysterious transport error.
         if (starts_with(ascii_lower(url), "https://")) {
             try {
                 local.tls = &tls_context();
             } catch (std::exception const& error) {
                 hop.failed = true;
-                hop.detail = "cannot load the CA certificate bundle " + ca_bundle_path() + ": " +
-                    error.what();
+                hop.detail = std::string("cannot load the operating system trust store: ")
+                    + error.what();
                 return;
             }
         }

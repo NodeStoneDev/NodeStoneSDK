@@ -19,7 +19,7 @@ provider.urls         = { "https://compass.nodestone.asxz.one", "https://mirror.
 provider.minisign_keys = { "<key 1>", "<key 2>" };
 ```
 
-`urls` 是有序的：每个未能通过四项检查中任意一项的源都会被放弃，转而尝试下一个。
+`urls` 是有序的：每个未能通过清单检查（见第 2 节）的源都会被放弃，转而尝试下一个。
 
 ## 1. 创建客户端
 
@@ -37,14 +37,17 @@ auto client = Client::create(provider,
 long long revision = client->refreshManifest();
 ```
 
-这会获取 `<source>/v010/minecraft/latest.json` 及其 `.minisig`，并应用四项检查，任何一项失败都会使其转到下一个源：
+这会获取 `<source>/v011/minecraft/latest.json` 及其 `.minisig`，并应用下面的检查，任何一项失败都会使其转到下一个源：
 
-1. **签名**——`provider.minisign_keys` 中的某个条目验证 `latest.json.minisig`，且其 `trusted comment` 包含 `minecraft`。
-2. **文件类型**——`filetype == "nscl/v0.10"`。
+1. **签名**——先验签，再解析，顺序不可颠倒。`latest.json.minisig` 必须是 `ED` 形式（minisign 的默认：Ed25519 over BLAKE2b-512 预哈希）；旧的 `Ed` 形式只有把 `provider.allow_legacy_signatures` 打开才接受。签名里的 keynum 必须命中 `provider.minisign_keys` 中的某一把，`trusted comment` 必须点名 `minecraft`，覆盖 `trusted comment` 的 `global_sig` 必须存在且通过。
+2. **文件类型**——`filetype == "nscl/v0.11"`。裸的 `"nscl"` 仍被接受，按 v0.10 的内联形状解析，供过渡期的旧文档使用。
 3. **命名空间**——`namespace == provider.namespace_id`。
 4. **防回滚**——`revision >= 本地缓存的修订版本`。
+5. **结构**——`assets.direct_file` 必须存在：空对象 `{}` 是“没有直接文件”的显式写法，省略这个键则判无效（`assets.torrents` 可省略，缺席与 `{}` 等价）。同一个哈希同时出现在两个容器里、`delivery` 里出现未知成员、`integrated` 与 `url`/`magnetic` 并存、`magnetic` 出现在直接文件条目里，都判该清单无效。
 
-成功后，它**先清理再写入**：新清单不再列出的种子哈希会从 SQLite 缓存中删除（其 `.torrent` 文件也会被移除），然后对 `nsci.raw_kv` 进行 upsert（重复条目会覆盖哈希，但保留已知的 `rel_path`/`orig_url`）。每次启动调用一次是安全的；如果查找未命中，SDK 也会按需刷新。
+v0.11 把入口索引（`NSFID → 哈希`）移出了清单：`latest.json` 里只有 `"nsci": "sha256:<64 位小写十六进制>"`，指向一份 `{"raw_kv": {...}}` 文档，而这份文档以真身发布在 `assets.direct_file` 中同名 SHA-256 的条目下，由 `integrated`（Base64 内联）或 `url` 交付。SDK 在清单通过上面五项检查之后取回它，核对整份文件的 SHA-256 与指针一致，再缓存其中的 `raw_kv`。这一步失败（取不到、哈希不符、`nsci` 不是小写 64 位十六进制、指针指向的 SHA 不在 `assets.direct_file` 里）同样等于清单不可用，继续试下一个源——否则会出现一份“已验证但没有映射”的清单。
+
+成功后，它**先清理再写入**：新清单不再列出的种子哈希会从 SQLite 缓存中删除（其 `.torrent` 文件也会被移除），不再被引用的直接文件记账也一并清掉（磁盘上的载荷本身保留），然后把新的 `raw_kv` 合并进映射（重复条目会覆盖哈希，但保留已知的 `rel_path`/`orig_url`）。注册了多个 Provider 时，清理以**所有** Provider 引用的并集为准——只被 A 列出的种子不会因为 B 不列它而被删（见第 9 节）。每次启动调用一次是安全的；如果查找未命中，SDK 也会按需刷新。
 
 ## 3. 获取第一个文件：`version_manifest_v2.json`
 
@@ -55,7 +58,11 @@ std::string path = client->getFile(
     "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json");
 ```
 
-对于原始文件条目，SDK 从清单中解码内联负载，依据清单哈希验证其 SHA-256，写入文件，并返回路径。此步骤**不**经过 BitTorrent 引擎，也不会在 `.nodestone/` 下留下以哈希为键的历史副本。
+对于直接文件条目，SDK 按 `assets.direct_file` 里该 SHA-256 的 `delivery` 交付：`integrated` 是 Base64 内联载荷，`url` 是一组直链——直链允许带查询串，签名链接正是这么用的，代价是它们不可能成为 `url:` NSFID。无论走哪条路，写完文件后都用整份文件的 SHA-256 复核磁盘上的结果，不符就删掉文件并抛 `Error(IntegrityFailure)`，然后返回路径；磁盘上已有一份哈希正确的副本时直接复用，不联网。
+
+`url` 交付遇到 401/403/404/410 会先刷新一次 `latest.json` 再重试一轮（签名链接通常就过期在这几个状态上），**只重试一次**。第二次仍失败则抛 `Error(DownloadFailed)`，message 里带每个候选 URL 的失败原因。
+
+此步骤**不**经过 BitTorrent 引擎，也不会在 `.nodestone/` 下留下以哈希为键的历史副本。
 
 ## 4. 解析版本并批量下载
 
@@ -88,6 +95,10 @@ SDK 依赖 BitTorrent 引擎原生的 Range 调度、Merkle 校验和对等节�
 
 从 `file tree` 计算 NSFID 仍然只使用 `info["ns-schemes"]` 来重建官方 URL；镜像仅影响下载路径。
 
+这里有两个互不相干的转义器，不要把它们的输出当成同一个东西。NSFID 一侧按 NCP-URL 规范化（v0.11 起的字面集合是 `A-Za-z0-9 - _ . ~ ! * ( )`，其余字节按**大写** `%HH` 编码），它只负责路径与文件名的规范化，不改变投递方式；fork 一侧在构建 Web 种子请求时用的是 libtorrent 自己的 `escape_path()`。同一份 URL 在两侧的字面结果因此不保证逐字节相同。
+
+带 Query String 或 Fragment 的 URL 不能作为 NSFID 标识：NCP-URL 只覆盖 scheme、host 与 path。这类文件要发布成种子，或发布成 `assets.direct_file` 里的直接文件——两条路都允许，按运营需要任选其一。
+
 > **原版客户端。** 未打补丁的 BitTorrent 客户端会忽略 `info["ns-mirrors"]`。如果源运营方部署了一个无状态 307 网关，将 `/<info.name>/<host>/<subpath>` 重定向到源站（例如 `https://webseed.nodestone.asxz.one/`），则种子的顶层会携带一个指向它的 `url-list`；没有该端点就没有 `url-list`。
 
 ## 6. 缓存未命中时会发生什么
@@ -95,12 +106,35 @@ SDK 依赖 BitTorrent 引擎原生的 Range 调度、Merkle 校验和对等节�
 如果启动器跳过了前置的版本清单请求（例如它仅对尚未拥有的文件运行 SDK），则子文件映射不会被展开，查找会未命中。SDK 在 `resolve()` 内按顺序处理三个规定步骤：
 
 1. **重新展开未展开的种子**——扫描 `.nodestone/torrents/` 中 `torrents_state.is_expanded = 0` 的种子，展开其 `file tree`，并再次查找。
-2. **刷新 `latest.json`**——如果仍然未命中，且缓存为空或上次获取早于 `manifest_ttl_seconds`（默认 60 秒），则再次获取清单（清理过时哈希并更新 `raw_kv`）并再次查找。
+2. **刷新 `latest.json`**——如果仍然未命中，且缓存为空或上次获取早于 `manifest_ttl_seconds`（默认 60 秒），则再次获取清单，连同它 `nsci` 指向的索引文档一起（清理过时哈希并更新 `raw_kv`），再查找一次。
 3. **显式失败**——抛出携带 `orig_url`、`nsfid` 和 `local_revision` 的 `Error(NotFound)`，以便启动器决定中止或回退到普通 HTTPS。
+
+直接文件不走这三步：清单里查到某个 `sha256:` 之后，SDK 先看磁盘上有没有该哈希的已知副本，有且哈希对就直接返回路径，没有才按 `delivery` 去取（见第 3 节）。对直接文件来说，“缓存命中”的意思是“文件在、哈希对”，与 `manifest_ttl_seconds` 无关。
 
 > **不要静默回退。** 未命中意味着前置条件被跳过或本地状态不一致。吞掉错误并回退到直接 HTTPS 请求会将“协议接线错误”伪装成“网络缓慢”，日后极难调试。
 
-## 7. 与协议参考 API 的映射
+## 7. 上传带宽与每日上传上限
+
+做种的启动器需要同时管住“多快传”和“一天最多传多少”。两者都由 SDK 执行，启动器只需在设置变化时下发一次：
+
+```cpp
+UploadLimits limits;
+limits.rate_limit   = 512 * 1024;   // 字节/秒；0 = 不限速
+limits.daily_limit  = 5ull << 30;   // 字节/UTC 日；0 = 每日不限
+client->setUploadLimits(limits);
+
+std::int64_t used      = client->uploadedToday();       // 今日已上传字节数
+std::int64_t remaining = client->remainingDailyUpload(); // -1 = 没有每日上限
+```
+
+- 也可以在创建时通过 `ClientOptions::upload_limits` 直接给出，省掉一次额外调用；之后随时可用 `setUploadLimits()` 调整，**正在做种时也安全**。
+- `rate_limit` 直接作用于 libtorrent 会话，覆盖该客户端加载的所有种子。
+- `daily_limit` 由 SDK 自行计量（libtorrent 没有这个能力）：按 **UTC 日期** 归零，跨重启保留（计数写在 `<cache>/.nodestone/session/upload-usage.txt`，`session_state_path` 非空时写到那个目录下），每个种子按 `total_upload` 的增量累加，因此重复添加/移除种子也不会重复计数。
+- 当日额度用尽后，会话**不会断开连接**：种子仍在会话里、Tracker 与 Peer 仍在线、重新校验照常进行，但上传被压到几乎为零（`upload_rate_limit = 1` B/s）。启动器调大 `daily_limit` 或跨过 UTC 零点后自动恢复。
+- 计量挂在推进下载的路径上：`downloadFiles()` / `fetchFiles()` 每次上报进度都会顺带采样一次，另在 `shutdown()` / 引擎停止时补采一次，启动器无需自己开定时器。`uploadedToday()` 只读取上一次采样值，不做采样——只做种、不跑下载循环的守护进程，这个数字要到进程收尾时才更新。
+- 界面上的“今日已用 3.2 GiB / 5 GiB”直接用 `uploadedToday()` 与 `remainingDailyUpload()` 即可，不要自己再统计一遍——两套计数器一定会漂移。
+
+## 8. 与协议参考 API 的映射
 
 Compass 仓库中的客户端参考实现以 `nsGetTorrent`、`nsGetFile` 和 `nsGetFilesBatch` 来表述协议。本 SDK 恰好实现这三个操作；仅名称不同：
 
@@ -118,7 +152,37 @@ Compass 仓库中的客户端参考实现以 `nsGetTorrent`、`nsGetFile` 和 `n
 
 `DeliveryResult` 一一对应：`DeliveryResult::Torrent(torrent_meta)` 对应 `DeliveryResult::makeTorrent(...)`（`kind() == Kind::Torrent`），`DeliveryResult::DirectFile(local_path)` 对应 `DeliveryResult::makeDirectFile(...)`（`kind() == Kind::DirectFile`）。
 
-## 8. 自检清单
+v0.11 之后 `raw_kv` 位于清单之外的独立文档里（`nsci` 指针所指），因此 `nsGetFile(aNSFID)` 在本 SDK 里的实际步骤是：先经 `raw_kv` 把 NSFID 映射到哈希，再看这个哈希落在 `assets.torrents` 还是 `assets.direct_file`——前者给 `Kind::Torrent`，后者给 `Kind::DirectFile`。同一个条目在跨修订版本时于两个容器之间搬家，启动器不需要改代码，只有拿到的 `DeliveryResult` 种类会跟着变。
+
+## 9. 一个客户端，多个 Provider
+
+一个启动器常常要同时服务几个互不相关的命名空间（官方 `minecraft`、自建整合包源、第三方镜像）。不要为每个 Provider 各开一个 `Client`：每个实例都会启动自己的 libtorrent 会话、自己的数据库连接和自己的 DHT 状态。一个客户端可以承载任意多个 Provider：
+
+```cpp
+Provider official = Provider::minecraft();
+Provider selfhosted;
+selfhosted.namespace_id  = "my-pack";
+selfhosted.urls          = { "https://pack.example.com" };
+selfhosted.minisign_keys = { "<my-pack key>" };
+
+auto client = Client::create(std::vector<Provider>{official, selfhosted},
+                             "/path/to/cache", "/path/to/game");
+
+client->addProvider(another);              // 也可以运行时追加
+for (Provider const& p : client->providers()) { /* 按解析顺序 */ }
+long long minecraft_rev = client->providerRevision("minecraft");  // 无缓存时 -1
+```
+
+规则：
+
+- **顺序即优先级。** `providers()` 返回的顺序就是 URL 解析的顺序：某个 `url:` NSFID 在哪个命名空间的 `raw_kv` 里先命中，就用那个命名空间。两个命名空间发布同一个 URL 时以靠前的为准。
+- **信任根互不串用。** 每个 Provider 有自己的 `minisign_keys`，清单的命名空间又必须与 `namespace_id` 一致，因此一个源无法冒充另一个命名空间的清单。
+- **刷新互不连累。** `refreshManifest()` 逐个刷新，返回所有命名空间的最高修订号；某个源不可达只影响它自己，其余命名空间继续工作；只有当**所有** Provider 都没有可用清单时才抛错。`providerRevision()` 给出单个命名空间的本地版本，适合在设置页里逐个显示。唯一的例外是回滚：某个源给出更低的修订号、而这一轮没有任何命名空间刷新成功时，即使旧清单仍可用，`refreshManifest()` 也抛 `Error(RevisionRollback)`——回滚是拒绝，不是故障，静默沿用旧缓存会让一个倒退的镜像永远藏起来。
+- **`addProvider()` 之后**该命名空间的磁盘缓存立即可用，网络刷新要等到下一次 `refreshManifest()`。
+- 命名空间必须唯一，重复注册同一命名空间会抛 `Error(InvalidArgument)`。
+- 清理（`prune()` 与刷新后的自动清理）以**所有** Provider 的并集为准：只被 A 引用的种子不会因为 B 的清单不列它而被删。
+
+## 10. 自检清单
 
 - [ ] 至少一个源可达，且其签名和命名空间检查通过
 - [ ] 获取 `latest.json` 后，不在 `assets.torrents` 中的种子哈希被清理
@@ -129,5 +193,7 @@ Compass 仓库中的客户端参考实现以 `nsGetTorrent`、`nsGetFile` 和 `n
 - [ ] 使用批量调用，按 `torrenthash` 分组
 - [ ] 引擎的 Web 种子路径构建器读取 `info["ns-schemes"]` 和 `info["ns-mirrors"]` 并跳过 `info["name"]` 层级
 - [ ] 未命中路径有日志和错误码，且不静默回退
+- [ ] 做种前已调用 `setUploadLimits()`（或通过 `ClientOptions::upload_limits` 传入），并把 `uploadedToday()` / `remainingDailyUpload()` 直接显示给用户
+- [ ] 只有一个客户端实例：`Client::create(std::vector<Provider>)` 承载所有命名空间，不要为每个 Provider 各开一个客户端（那样每个实例都会启动一个小型 libtorrent 会话）
 
-第 1–3 项和第 6–9 项由 SDK 强制执行并由端到端测试覆盖；第 4–5 项是启动器的责任（第 4 项是启动器最可能出错的地方，因此在你自己的集成测试中断言它）。
+第 1–3 项和第 6–9 项由 SDK 强制执行并由端到端测试覆盖；第 4–5 项是启动器的责任（第 4 项是启动器最可能出错的地方，因此在你自己的集成测试中断言它）。第 10–11 项的能力由 SDK 提供（额度执行、多 Provider），开关在启动器手里：不调 `setUploadLimits()` 就没有上限，不用 `create(std::vector<Provider>)` 就没有多命名空间。

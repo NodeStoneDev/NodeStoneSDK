@@ -1056,39 +1056,101 @@ extern "C" JNIEXPORT jstring JNICALL Java_io_nodestone_sdk_Nodestone_nativeNsfid
 // io.nodestone.sdk.NodestoneClient — lifecycle
 // ---------------------------------------------------------------------------
 
-extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeCreate(
-    JNIEnv* env, jclass, jstring namespace_id, jobjectArray urls, jobjectArray minisign_keys,
-    jstring cache_dir, jstring download_dir, jint manifest_ttl_seconds,
-    jint connect_timeout_seconds, jint request_timeout_seconds, jlong max_manifest_bytes,
-    jlong max_torrent_bytes, jint max_sources_to_try, jstring session_state_path,
-    jint listen_port_start, jint listen_port_end, jobjectArray extra_trackers, jint enable_dht,
-    jint enable_lsd, jint max_web_seed_connections, jint source_filter, jint fail_fast,
-    jstring user_agent, jstring client_id)
+extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeCreateMulti(
+    JNIEnv* env, jclass, jobjectArray namespace_ids, jobjectArray url_arrays,
+    jobjectArray key_arrays, jbooleanArray allow_legacy, jstring cache_dir, jstring download_dir,
+    jint manifest_ttl_seconds, jint connect_timeout_seconds, jint request_timeout_seconds,
+    jlong max_manifest_bytes, jlong max_torrent_bytes, jint max_sources_to_try,
+    jstring session_state_path, jint listen_port_start, jint listen_port_end,
+    jobjectArray extra_trackers, jint enable_dht, jint enable_lsd,
+    jint max_web_seed_connections, jint source_filter, jint fail_fast,
+    jstring user_agent, jstring client_id, jlong upload_rate_limit, jlong upload_daily_limit)
 {
     if (!ensure_cache(env)) return 0;
 
-    std::string const name = to_utf8(env, namespace_id);
     std::string const cache = to_utf8(env, cache_dir);
     std::string const download = to_utf8(env, download_dir);
     if (env->ExceptionCheck()) return 0;
 
-    std::vector<std::string> url_list = to_string_vector(env, urls);
-    std::vector<std::string> key_list = to_string_vector(env, minisign_keys);
+    std::size_t const count =
+        namespace_ids == nullptr ? 0 : static_cast<std::size_t>(env->GetArrayLength(namespace_ids));
+
+    std::vector<std::string> names;
+    std::vector<std::vector<std::string>> url_values;
+    std::vector<std::vector<std::string>> key_values;
+    std::vector<jboolean> legacy;
+    names.reserve(count);
+    url_values.reserve(count);
+    key_values.reserve(count);
+    legacy.reserve(count);
+
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        auto const index = static_cast<jsize>(i);
+
+        auto name = static_cast<jstring>(env->GetObjectArrayElement(namespace_ids, index));
+        if (env->ExceptionCheck()) return 0;
+        names.push_back(name == nullptr ? std::string() : to_utf8(env, name));
+        if (name != nullptr) env->DeleteLocalRef(name);
+        if (env->ExceptionCheck()) return 0;
+
+        // The arrays are index-aligned with the namespace ids; the Java factories
+        // build all four in one loop, so a mismatch here means a programming
+        // error on that side and is reported rather than guessed at.
+        url_values.push_back({});
+        key_values.push_back({});
+        if (url_arrays != nullptr && index < env->GetArrayLength(url_arrays))
+        {
+            auto urls = static_cast<jobjectArray>(env->GetObjectArrayElement(url_arrays, index));
+            if (env->ExceptionCheck()) return 0;
+            url_values.back() = to_string_vector(env, urls);
+            if (urls != nullptr) env->DeleteLocalRef(urls);
+            if (env->ExceptionCheck()) return 0;
+        }
+        if (key_arrays != nullptr && index < env->GetArrayLength(key_arrays))
+        {
+            auto keys = static_cast<jobjectArray>(env->GetObjectArrayElement(key_arrays, index));
+            if (env->ExceptionCheck()) return 0;
+            key_values.back() = to_string_vector(env, keys);
+            if (keys != nullptr) env->DeleteLocalRef(keys);
+            if (env->ExceptionCheck()) return 0;
+        }
+
+        jboolean flag = JNI_FALSE;
+        if (allow_legacy != nullptr && index < env->GetArrayLength(allow_legacy))
+            env->GetBooleanArrayRegion(allow_legacy, index, 1, &flag);
+        if (env->ExceptionCheck()) return 0;
+        legacy.push_back(flag);
+    }
+
     std::vector<std::string> tracker_list = to_string_vector(env, extra_trackers);
     if (env->ExceptionCheck()) return 0;
 
-    // The C provider borrows these; they outlive the create() call below.
-    CStrArray url_pointers(url_list);
-    CStrArray key_pointers(key_list);
+    // The C provider borrows these pointers; both vectors are fully built before
+    // any address is taken, and neither is touched afterwards.
+    std::vector<CStrArray> url_pointers;
+    std::vector<CStrArray> key_pointers;
+    url_pointers.reserve(count);
+    key_pointers.reserve(count);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        url_pointers.emplace_back(url_values[i]);
+        key_pointers.emplace_back(key_values[i]);
+    }
     CStrArray tracker_pointers(tracker_list);
 
-    NodestoneProvider provider;
-    std::memset(&provider, 0, sizeof(provider));
-    provider.namespace_id = name.c_str();
-    provider.urls = url_pointers.data();
-    provider.url_count = url_list.size();
-    provider.minisign_keys = key_pointers.data();
-    provider.key_count = key_list.size();
+    std::vector<NodestoneProvider> providers(count);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        NodestoneProvider& provider = providers[i];
+        std::memset(&provider, 0, sizeof(provider));
+        provider.namespace_id = names[i].c_str();
+        provider.urls = url_pointers[i].data();
+        provider.url_count = url_values[i].size();
+        provider.minisign_keys = key_pointers[i].data();
+        provider.key_count = key_values[i].size();
+        provider.allow_legacy_signatures = legacy[i] != JNI_FALSE ? 1 : 0;
+    }
 
     // Start from the documented defaults so that a zero field really means
     // "default" rather than "zero", then overlay what Java supplied.
@@ -1109,6 +1171,8 @@ extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeC
     options.max_web_seed_connections = max_web_seed_connections;
     options.source_filter = source_filter;
     options.fail_fast = fail_fast;
+    options.upload_limits.rate_limit = static_cast<std::int64_t>(upload_rate_limit);
+    options.upload_limits.daily_limit = static_cast<std::int64_t>(upload_daily_limit);
 
     std::string state_path;
     if (to_utf8_optional(env, session_state_path, state_path))
@@ -1121,15 +1185,17 @@ extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeC
     if (env->ExceptionCheck()) return 0;
 
     NodestoneError error = fresh_error();
-    NodestoneClient* client = nodestone_client_create(&provider, cache.c_str(), download.c_str(),
-                                                      &options, &error);
+    NodestoneClient* client = nodestone_client_create_multi(
+        providers.empty() ? nullptr : providers.data(), count, cache.c_str(), download.c_str(),
+        &options, &error);
     if (client == nullptr)
     {
         if (error.code != NS_OK)
             throw_from_error(env, error);
         else
             throw_nodestone(env, NS_ERROR_INTERNAL,
-                            "nodestone_client_create returned null without an error", {}, {}, -1);
+                            "nodestone_client_create_multi returned null without an error", {}, {},
+                            -1);
         return 0;
     }
 
@@ -1177,6 +1243,112 @@ extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeL
     JNIEnv*, jclass, jlong handle)
 {
     return static_cast<jlong>(nodestone_client_local_revision(to_client(handle)));
+}
+
+// ---------------------------------------------------------------------------
+// io.nodestone.sdk.NodestoneClient — providers
+// ---------------------------------------------------------------------------
+
+extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeAddProvider(
+    JNIEnv* env, jclass, jlong handle, jstring namespace_id, jobjectArray urls,
+    jobjectArray minisign_keys, jboolean allow_legacy)
+{
+    std::string const name = to_utf8(env, namespace_id);
+    if (env->ExceptionCheck()) return;
+
+    std::vector<std::string> url_list = to_string_vector(env, urls);
+    std::vector<std::string> key_list = to_string_vector(env, minisign_keys);
+    if (env->ExceptionCheck()) return;
+
+    // The C provider borrows these; they outlive the call below.
+    CStrArray url_pointers(url_list);
+    CStrArray key_pointers(key_list);
+
+    NodestoneProvider provider;
+    std::memset(&provider, 0, sizeof(provider));
+    provider.namespace_id = name.c_str();
+    provider.urls = url_pointers.data();
+    provider.url_count = url_list.size();
+    provider.minisign_keys = key_pointers.data();
+    provider.key_count = key_list.size();
+    provider.allow_legacy_signatures = allow_legacy != JNI_FALSE ? 1 : 0;
+
+    NodestoneError error = fresh_error();
+    int const status = nodestone_client_add_provider(to_client(handle), &provider, &error);
+    if (status != NS_OK) throw_status(env, status, error);
+}
+
+/**
+ * Reads every provider out of the client, one flattened record per provider.
+ *
+ * <p>The layout of a record is {namespaceId, legacyFlag, urlCount, urls...,
+ * keys...}; the explicit counts are what make the flat form readable again, and
+ * decodeProviders() on the Java side is its only reader.
+ */
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeProviderRecords(JNIEnv* env, jclass, jlong handle)
+{
+    if (!ensure_cache(env)) return nullptr;
+
+    std::size_t const count = nodestone_client_provider_count(to_client(handle));
+    jobjectArray records = env->NewObjectArray(static_cast<jsize>(count), g_cache.string_class,
+                                               nullptr);
+    if (records == nullptr) return nullptr;
+
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        NodestoneProviderInfo info;
+        std::memset(&info, 0, sizeof(info));
+
+        NodestoneError error = fresh_error();
+        int const status = nodestone_client_provider_at(to_client(handle), i, &info, &error);
+        if (status != NS_OK)
+        {
+            nodestone_provider_info_free(&info);
+            throw_status(env, status, error);
+            return nullptr;
+        }
+
+        auto const total = static_cast<jsize>(3 + info.url_count + info.key_count);
+        jobjectArray record = env->NewObjectArray(total, g_cache.string_class, nullptr);
+        if (record != nullptr)
+        {
+            auto put = [env, record](jsize position, std::string const& text) {
+                jstring element = make_jstring(env, text);
+                if (element == nullptr) return;
+                env->SetObjectArrayElement(record, position, element);
+                env->DeleteLocalRef(element);
+            };
+
+            put(0, info.namespace_id == nullptr ? std::string() : std::string(info.namespace_id));
+            put(1, info.allow_legacy_signatures != 0 ? "1" : "0");
+            put(2, std::to_string(info.url_count));
+            jsize position = 3;
+            for (std::size_t k = 0; k < info.url_count; ++k, ++position)
+                put(position, info.urls[k] == nullptr ? std::string() : std::string(info.urls[k]));
+            for (std::size_t k = 0; k < info.key_count; ++k, ++position)
+                put(position,
+                    info.minisign_keys[k] == nullptr ? std::string()
+                                                     : std::string(info.minisign_keys[k]));
+        }
+
+        nodestone_provider_info_free(&info);
+        if (record == nullptr) return nullptr;
+        env->SetObjectArrayElement(records, static_cast<jsize>(i), record);
+        env->DeleteLocalRef(record);
+        if (env->ExceptionCheck()) return nullptr;
+    }
+
+    return records;
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeProviderRevision(
+    JNIEnv* env, jclass, jlong handle, jstring namespace_id)
+{
+    if (namespace_id == nullptr) return -1;
+    std::string const name = to_utf8(env, namespace_id);
+    if (env->ExceptionCheck()) return -1;
+    return static_cast<jlong>(nodestone_client_provider_revision(to_client(handle), name.c_str()));
 }
 
 // ---------------------------------------------------------------------------
@@ -1494,6 +1666,54 @@ extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeSt
     NodestoneError error = fresh_error();
     int const status = nodestone_client_stop_seed(to_client(handle), hash.c_str(), &error);
     if (status != NS_OK) throw_status(env, status, error);
+
+}
+
+extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeSetUploadLimits(
+    JNIEnv* env, jclass, jlong handle, jlong rate_limit, jlong daily_limit)
+{
+    NodestoneUploadLimits limits;
+    std::memset(&limits, 0, sizeof(limits));
+    limits.rate_limit = rate_limit;
+    limits.daily_limit = daily_limit;
+
+    NodestoneError error = fresh_error();
+    int const status =
+        nodestone_client_set_upload_limits(to_client(handle), &limits, &error);
+    if (status != NS_OK) throw_status(env, status, error);
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeUploadLimits(JNIEnv* env, jclass, jlong handle)
+{
+    NodestoneUploadLimits limits;
+    std::memset(&limits, 0, sizeof(limits));
+    NodestoneError error = fresh_error();
+    int const status = nodestone_client_upload_limits(to_client(handle), &limits, &error);
+    if (status != NS_OK)
+    {
+        throw_status(env, status, error);
+        return nullptr;
+    }
+
+
+    jlong const values[2] = {static_cast<jlong>(limits.rate_limit),
+                             static_cast<jlong>(limits.daily_limit)};
+    jlongArray result = env->NewLongArray(2);
+    if (result != nullptr) env->SetLongArrayRegion(result, 0, 2, values);
+    return result;
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeUploadedToday(
+    JNIEnv*, jclass, jlong handle)
+{
+    return static_cast<jlong>(nodestone_client_uploaded_today(to_client(handle)));
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeRemainingDailyUpload(JNIEnv*, jclass, jlong handle)
+{
+    return static_cast<jlong>(nodestone_client_remaining_daily_upload(to_client(handle)));
 }
 
 // ---------------------------------------------------------------------------

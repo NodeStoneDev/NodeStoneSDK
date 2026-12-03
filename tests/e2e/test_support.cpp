@@ -351,6 +351,85 @@ std::string http_date()
     return "Sat, 01 Jan 2000 00:00:00 GMT";
 }
 
+/** Splits a request target into its path and its query, either may be empty. */
+void split_target(std::string const& target, std::string& path, std::string& query)
+{
+    std::size_t const at = target.find('?');
+    path = target.substr(0, at == std::string::npos ? target.size() : at);
+    query = at == std::string::npos ? std::string() : target.substr(at + 1);
+}
+
+/**
+ * Percent-decodes one query value, byte for byte.
+ *
+ * `+` is left alone: it only means a space in form encoding, and libtorrent
+ * percent-encodes every byte outside the unreserved set, so a raw `+` in an
+ * `info_hash` is a literal 0x2B (which can, and in a 20-byte hash regularly
+ * does, occur).
+ */
+std::string percent_decode(std::string const& text)
+{
+    auto hex = [](char h) -> int {
+        if (h >= '0' && h <= '9') return h - '0';
+        if (h >= 'a' && h <= 'f') return h - 'a' + 10;
+        if (h >= 'A' && h <= 'F') return h - 'A' + 10;
+        return -1;
+    };
+
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i)
+    {
+        if (text[i] == '%' && i + 2 < text.size())
+        {
+            int const hi = hex(text[i + 1]);
+            int const lo = hex(text[i + 2]);
+            if (hi >= 0 && lo >= 0)
+            {
+                out += static_cast<char>((hi << 4) | lo);
+                i += 2;
+                continue;
+            }
+        }
+        out += text[i];
+    }
+    return out;
+}
+
+/** Looks one parameter up in an already-split query string. */
+bool query_value(std::string const& query, std::string const& name, std::string& value)
+{
+    std::size_t at = 0;
+    while (at < query.size())
+    {
+        std::size_t const amp = query.find('&', at);
+        std::string const pair =
+            query.substr(at, amp == std::string::npos ? std::string::npos : amp - at);
+        std::size_t const eq = pair.find('=');
+        if (eq != std::string::npos && pair.compare(0, eq, name) == 0)
+        {
+            value = percent_decode(pair.substr(eq + 1));
+            return true;
+        }
+        if (amp == std::string::npos) break;
+        at = amp + 1;
+    }
+    return false;
+}
+
+std::string lowercase_hex(std::string const& raw)
+{
+    static char const digits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(raw.size() * 2);
+    for (unsigned char const c : raw)
+    {
+        out += digits[(c >> 4) & 0x0F];
+        out += digits[c & 0x0F];
+    }
+    return out;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1038,6 +1117,324 @@ void HttpProxy::handle_connection(std::uintptr_t socket_handle)
 }
 
 // ---------------------------------------------------------------------------
+// TrackerServer
+// ---------------------------------------------------------------------------
+
+TrackerServer::TrackerServer() = default;
+
+TrackerServer::~TrackerServer()
+{
+    try
+    {
+        stop();
+    }
+    catch (...)
+    {
+    }
+}
+
+void TrackerServer::start()
+{
+#ifdef _WIN32
+    ensure_winsock();
+#endif
+
+    NS_SOCK listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == NS_INVALID) throw_system_error("socket() failed");
+
+    int yes = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR,
+               reinterpret_cast<char const*>(&yes), sizeof(yes));
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    // Loopback only: the client under test is the only peer that ever talks to
+    // this tracker, and binding the wildcard would make the test reachable from
+    // the network.
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0; // ephemeral
+
+    if (::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
+    {
+        NS_CLOSE(listener);
+        throw_system_error("bind() failed");
+    }
+    if (::listen(listener, 16) != 0)
+    {
+        NS_CLOSE(listener);
+        throw_system_error("listen() failed");
+    }
+
+    sockaddr_in bound{};
+#ifdef _WIN32
+    int length = sizeof(bound);
+#else
+    socklen_t length = sizeof(bound);
+#endif
+    if (getsockname(listener, reinterpret_cast<sockaddr*>(&bound), &length) != 0)
+    {
+        NS_CLOSE(listener);
+        throw_system_error("getsockname() failed");
+    }
+
+    m_port = ntohs(bound.sin_port);
+    m_listener = static_cast<std::uintptr_t>(listener);
+    m_stopping = false;
+
+    m_thread = std::thread([this] { accept_loop(); });
+}
+
+void TrackerServer::stop()
+{
+    if (m_listener == static_cast<std::uintptr_t>(-1))
+    {
+        if (m_thread.joinable()) m_thread.join();
+        return;
+    }
+
+    m_stopping = true;
+    if (m_thread.joinable()) m_thread.join();
+
+    NS_SOCK listener = static_cast<NS_SOCK>(m_listener);
+    m_listener = static_cast<std::uintptr_t>(-1);
+    NS_CLOSE(listener);
+}
+
+std::string TrackerServer::announce_url() const
+{
+    return "http://127.0.0.1:" + std::to_string(m_port) + "/announce";
+}
+
+void TrackerServer::accept_loop()
+{
+    for (;;)
+    {
+        if (m_stopping) return;
+        NS_SOCK listener = static_cast<NS_SOCK>(m_listener);
+        if (listener == NS_INVALID) return;
+
+        fd_set read_set;
+        FD_ZERO(&read_set);
+        FD_SET(listener, &read_set);
+        timeval timeout{};
+        timeout.tv_sec = 0;
+        timeout.tv_usec = 100 * 1000;
+        int const ready =
+            ::select(static_cast<int>(listener) + 1, &read_set, nullptr, nullptr, &timeout);
+        if (ready <= 0) continue;
+
+        sockaddr_in peer{};
+#ifdef _WIN32
+        int length = sizeof(peer);
+#else
+        socklen_t length = sizeof(peer);
+#endif
+        NS_SOCK client = ::accept(listener, reinterpret_cast<sockaddr*>(&peer), &length);
+        if (client == NS_INVALID)
+        {
+            if (m_stopping) return;
+            continue;
+        }
+
+        try
+        {
+            handle_connection(static_cast<std::uintptr_t>(client));
+        }
+        catch (...)
+        {
+            // As in HttpServer: an exception crossing the thread boundary would
+            // terminate the whole test process.
+            NS_CLOSE(client);
+        }
+    }
+}
+
+void TrackerServer::handle_connection(std::uintptr_t socket_handle)
+{
+    NS_SOCK client = static_cast<NS_SOCK>(socket_handle);
+
+    std::string request;
+    char buffer[8192];
+    while (request.find("\r\n\r\n") == std::string::npos)
+    {
+        int const got = ::recv(client, buffer, sizeof(buffer), 0);
+        if (got <= 0) break;
+        request.append(buffer, static_cast<std::size_t>(got));
+        if (request.size() > 65536) break;
+    }
+
+    auto respond = [&](std::string const& head, std::string const& body) {
+        std::string payload = head + body;
+        std::size_t sent = 0;
+        while (sent < payload.size())
+        {
+            int const wrote = ::send(client, payload.data() + sent,
+                                     static_cast<int>(payload.size() - sent), 0);
+            if (wrote <= 0) break;
+            sent += static_cast<std::size_t>(wrote);
+        }
+    };
+
+    auto respond_bencoded = [&](std::string const& body) {
+        respond("HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/plain\r\n"
+                "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                "Date: " + http_date() + "\r\n"
+                "Connection: close\r\n\r\n",
+                body);
+    };
+
+    // "d14:failure reason<len>:<text>e" with the length derived, never guessed:
+    // a wrong length prefix makes the whole response unparseable and the client
+    // reports a tracker error instead of the real problem.
+    auto failure_body = [](std::string const& reason) {
+        return "d14:failure reason" + std::to_string(reason.size()) + ":" + reason + "e";
+    };
+
+    if (request.compare(0, 3, "GET") != 0)
+    {
+        respond("HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n"
+                "Connection: close\r\n\r\n", {});
+        NS_CLOSE(client);
+        return;
+    }
+
+    std::size_t const first_space = request.find(' ');
+    std::size_t const second_space = request.find(' ', first_space + 1);
+    std::string const target =
+        request.substr(first_space + 1, second_space - first_space - 1);
+
+    std::string path;
+    std::string query;
+    split_target(target, path, query);
+
+    if (path != "/announce")
+    {
+        respond("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", {});
+        NS_CLOSE(client);
+        return;
+    }
+
+    Announce incoming;
+    std::string port_text;
+    if (!query_value(query, "info_hash", incoming.info_hash)
+        || !query_value(query, "peer_id", incoming.peer_id)
+        || !query_value(query, "port", port_text))
+    {
+        // A missing mandatory parameter is a failure response, bencoded, which
+        // is what a client expects from a tracker.
+        respond_bencoded(failure_body("missing info_hash, peer_id or port"));
+        NS_CLOSE(client);
+        return;
+    }
+
+    try
+    {
+        incoming.port = std::stoi(port_text);
+    }
+    catch (...)
+    {
+        incoming.port = 0;
+    }
+
+    // A 20-byte info-hash is mandatory: anything else would be a v1 tracker
+    // that this test cannot serve, and answering with a peer list built from a
+    // truncated key would silently "work" while proving nothing.
+    if (incoming.info_hash.size() != 20)
+    {
+        respond_bencoded(failure_body("info_hash must be 20 bytes"));
+        NS_CLOSE(client);
+        return;
+    }
+
+    std::string peers;
+    {
+        std::lock_guard<std::mutex> guard(m_mutex);
+
+        if (incoming.port > 0) m_announces.push_back(incoming);
+
+        // Keep the table bounded: a long-running test could otherwise grow it
+        // without limit through re-announces.
+        if (m_announces.size() > 512)
+            m_announces.erase(m_announces.begin(), m_announces.begin() + 256);
+
+        // Every peer that announced this torrent, except the caller.
+        // Self-connections are dropped by libtorrent anyway, but excluding the
+        // requester keeps the response honest about what it is telling the
+        // client.
+        std::vector<std::string> seen;
+        for (Announce const& other : m_announces)
+        {
+            if (other.info_hash != incoming.info_hash) continue;
+            if (other.port <= 0) continue;
+            if (other.port == incoming.port && other.peer_id == incoming.peer_id) continue;
+
+            std::string const key = other.peer_id + "#" + std::to_string(other.port);
+            if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+            seen.push_back(key);
+
+            // Compact peer: 4 bytes of IPv4 address, then the port big-endian.
+            // Every peer in this test lives on 127.0.0.1.
+            peers += '\x7F';
+            peers += '\x00';
+            peers += '\x00';
+            peers += '\x01';
+            peers += static_cast<char>((other.port >> 8) & 0xFF);
+            peers += static_cast<char>(other.port & 0xFF);
+        }
+    }
+
+    // d 8:interval i5e 5:peers <len>:<compact> e — a 5 second interval keeps a
+    // two-peer swarm converging quickly without any polling in the test.
+    std::string body = "d8:intervali5e5:peers";
+    body += std::to_string(peers.size());
+    body += ':';
+    body += peers;
+    body += 'e';
+
+    respond_bencoded(body);
+    NS_CLOSE(client);
+}
+
+void TrackerServer::record(Announce const& announce)
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    m_announces.push_back(announce);
+}
+
+std::vector<TrackerServer::Announce> TrackerServer::announces() const
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    return m_announces;
+}
+
+int TrackerServer::announce_count(std::string const& info_hash_hex) const
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    int count = 0;
+    for (Announce const& announce : m_announces)
+    {
+        if (lowercase_hex(announce.info_hash) == info_hash_hex) ++count;
+    }
+    return count;
+}
+
+std::vector<int> TrackerServer::announcing_ports(std::string const& info_hash_hex) const
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    std::vector<int> ports;
+    for (Announce const& announce : m_announces)
+    {
+        if (lowercase_hex(announce.info_hash) != info_hash_hex) continue;
+        if (announce.port <= 0) continue;
+        if (std::find(ports.begin(), ports.end(), announce.port) != ports.end()) continue;
+        ports.push_back(announce.port);
+    }
+    std::sort(ports.begin(), ports.end());
+    return ports;
+}
+
+// ---------------------------------------------------------------------------
 // Keys and signatures
 // ---------------------------------------------------------------------------
 
@@ -1116,8 +1513,11 @@ std::string url_encode_path_segment(std::string const& segment)
     std::string out;
     for (unsigned char c : segment)
     {
+        // The NCP-URL unreserved set of v0.11: A-Z a-z 0-9 - _ . ~ ! * ( ).
+        // Everything else is percent-encoded with uppercase hex digits.
         bool const unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
-            || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~';
+            || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'
+            || c == '!' || c == '*' || c == '(' || c == ')';
         if (unreserved)
         {
             out += static_cast<char>(c);
@@ -1130,6 +1530,42 @@ std::string url_encode_path_segment(std::string const& segment)
         }
     }
     return out;
+}
+
+int free_loopback_port()
+{
+#ifdef _WIN32
+    ensure_winsock();
+#endif
+
+    NS_SOCK probe = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (probe == NS_INVALID) throw_system_error("socket() failed");
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0; // ephemeral
+
+    if (::bind(probe, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
+    {
+        NS_CLOSE(probe);
+        throw_system_error("bind() failed");
+    }
+
+    sockaddr_in bound{};
+#ifdef _WIN32
+    int length = sizeof(bound);
+#else
+    socklen_t length = sizeof(bound);
+#endif
+    if (getsockname(probe, reinterpret_cast<sockaddr*>(&bound), &length) != 0)
+    {
+        NS_CLOSE(probe);
+        throw_system_error("getsockname() failed");
+    }
+
+    NS_CLOSE(probe);
+    return ntohs(bound.sin_port);
 }
 
 void write_file(std::string const& path, std::string const& bytes)

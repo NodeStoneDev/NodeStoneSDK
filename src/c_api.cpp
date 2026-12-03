@@ -192,6 +192,9 @@ extern "C" NS_C_API void nodestone_options_init(NodestoneOptions* options)
     options->client_id = nullptr;
     options->stall_timeout_seconds = defaults.stall_timeout_seconds;
     options->max_parallel_torrents = defaults.max_parallel_torrents;
+    options->upload_rate_limit = static_cast<int>(defaults.upload_limits.rate_limit);
+    options->upload_limits.rate_limit = defaults.upload_limits.rate_limit;
+    options->upload_limits.daily_limit = defaults.upload_limits.daily_limit;
 }
 
 namespace {
@@ -236,6 +239,17 @@ ClientOptions to_client_options(NodestoneOptions const* in)
     else if (in->stall_timeout_seconds < 0) out.stall_timeout_seconds = 0;
     if (in->max_parallel_torrents > 0) out.max_parallel_torrents = in->max_parallel_torrents;
     else if (in->max_parallel_torrents < 0) out.max_parallel_torrents = 0;
+    /*
+     * The structured budget wins; the historical scalar keeps working as an
+     * alias so that a caller built against the older header is not silently
+     * left unlimited.
+     */
+    if (in->upload_limits.rate_limit > 0)
+        out.upload_limits.rate_limit = in->upload_limits.rate_limit;
+    else if (in->upload_rate_limit > 0)
+        out.upload_limits.rate_limit = in->upload_rate_limit;
+    if (in->upload_limits.daily_limit > 0)
+        out.upload_limits.daily_limit = in->upload_limits.daily_limit;
 
     for (std::size_t i = 0; i < in->extra_tracker_count; ++i)
     {
@@ -266,6 +280,7 @@ Provider to_provider(NodestoneProvider const* in)
         if (in->minisign_keys[i] == nullptr) continue;
         out.minisign_keys.push_back(in->minisign_keys[i]);
     }
+    out.allow_legacy_signatures = in->allow_legacy_signatures != 0;
     return out;
 }
 
@@ -429,6 +444,13 @@ ProgressCallback make_progress_callback(ClientHandle& handle, CancellationToken 
         converted.bytes_total = progress.bytes_total;
         converted.current_nsfid = progress.current_nsfid.c_str();
         converted.rate = progress.rate;
+        converted.upload_rate = progress.upload_rate;
+        converted.download_rate = progress.download_rate;
+        converted.num_peers = progress.num_peers;
+        converted.num_seeds = progress.num_seeds;
+        converted.torrent_count = progress.torrents;
+        converted.total_upload = progress.total_upload;
+        converted.total_download = progress.total_download;
         if (handle.progress_callback(&converted, handle.progress_user) != 0) cancel.cancel();
     };
 }
@@ -445,18 +467,41 @@ extern "C" NS_C_API NodestoneClient* nodestone_client_create(const NodestoneProv
                                                              const NodestoneOptions* options,
                                                              NodestoneError* out_error)
 {
+    /* Kept as its own entry point so that the historical error message for a
+     * missing provider survives; the work is the multi-provider path. */
+    if (provider == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "provider must not be null");
+        return nullptr;
+    }
+    return nodestone_client_create_multi(provider, 1, cache_dir, download_dir, options,
+                                         out_error);
+}
+
+extern "C" NS_C_API NodestoneClient* nodestone_client_create_multi(
+    const NodestoneProvider* providers, size_t provider_count, const char* cache_dir,
+    const char* download_dir, const NodestoneOptions* options, NodestoneError* out_error)
+{
     clear_error(out_error);
     try
     {
+        if (providers == nullptr)
+            throw Error(ErrorCode::InvalidArgument, "providers must not be null");
+        if (provider_count == 0)
+            throw Error(ErrorCode::InvalidArgument, "at least one provider is required");
         if (cache_dir == nullptr || download_dir == nullptr)
             throw Error(ErrorCode::InvalidArgument,
                         "cache_dir and download_dir must not be null");
 
-        Provider const cpp_provider = to_provider(provider);
+        std::vector<Provider> cpp_providers;
+        cpp_providers.reserve(provider_count);
+        for (std::size_t i = 0; i < provider_count; ++i)
+            cpp_providers.push_back(to_provider(&providers[i]));
+
         ClientOptions const cpp_options = to_client_options(options);
 
         std::unique_ptr<ClientHandle> handle(new ClientHandle());
-        handle->client = Client::create(cpp_provider, cache_dir, download_dir, cpp_options);
+        handle->client = Client::create(cpp_providers, cache_dir, download_dir, cpp_options);
         return reinterpret_cast<NodestoneClient*>(handle.release());
     }
     catch (Error const& error)
@@ -502,6 +547,112 @@ extern "C" NS_C_API long long nodestone_client_local_revision(NodestoneClient* c
 {
     if (client == nullptr) return -1;
     return reinterpret_cast<ClientHandle*>(client)->client->localRevision();
+}
+
+extern "C" NS_C_API int nodestone_client_add_provider(NodestoneClient* client,
+                                                       const NodestoneProvider* provider,
+                                                       NodestoneError* out_error)
+{
+    if (client == nullptr || provider == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and provider are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        handle->client->addProvider(to_provider(provider));
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API size_t nodestone_client_provider_count(NodestoneClient* client)
+{
+    if (client == nullptr) return 0;
+    try
+    {
+        return reinterpret_cast<ClientHandle*>(client)->client->providers().size();
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+extern "C" NS_C_API void nodestone_provider_info_free(NodestoneProviderInfo* info)
+{
+    if (info == nullptr) return;
+    delete[] const_cast<char*>(info->namespace_id);
+    if (info->urls != nullptr)
+    {
+        for (std::size_t i = 0; i < info->url_count; ++i)
+            delete[] const_cast<char*>(info->urls[i]);
+        delete[] const_cast<char**>(info->urls);
+    }
+    if (info->minisign_keys != nullptr)
+    {
+        for (std::size_t i = 0; i < info->key_count; ++i)
+            delete[] const_cast<char*>(info->minisign_keys[i]);
+        delete[] const_cast<char**>(info->minisign_keys);
+    }
+    std::memset(info, 0, sizeof(*info));
+}
+
+extern "C" NS_C_API int nodestone_client_provider_at(NodestoneClient* client, size_t index,
+                                                      NodestoneProviderInfo* out_info,
+                                                      NodestoneError* out_error)
+{
+    if (client == nullptr || out_info == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and out_info are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    std::memset(out_info, 0, sizeof(*out_info));
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        std::vector<Provider> const all = handle->client->providers();
+        if (index >= all.size())
+        {
+            set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "provider index out of range");
+            return NS_ERROR_INVALID_ARGUMENT;
+        }
+        Provider const& provider = all[index];
+        out_info->namespace_id = duplicate(provider.namespace_id);
+        out_info->allow_legacy_signatures = provider.allow_legacy_signatures ? 1 : 0;
+
+        if (!provider.urls.empty())
+        {
+            auto** urls = new (std::nothrow) const char*[provider.urls.size()];
+            if (urls == nullptr) throw std::bad_alloc();
+            for (std::size_t i = 0; i < provider.urls.size(); ++i)
+                urls[i] = duplicate(provider.urls[i]);
+            out_info->urls = urls;
+            out_info->url_count = provider.urls.size();
+        }
+        if (!provider.minisign_keys.empty())
+        {
+            auto** keys = new (std::nothrow) const char*[provider.minisign_keys.size()];
+            if (keys == nullptr) throw std::bad_alloc();
+            for (std::size_t i = 0; i < provider.minisign_keys.size(); ++i)
+                keys[i] = duplicate(provider.minisign_keys[i]);
+            out_info->minisign_keys = keys;
+            out_info->key_count = provider.minisign_keys.size();
+        }
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API long long nodestone_client_provider_revision(NodestoneClient* client,
+                                                                  const char* namespace_id)
+{
+    if (client == nullptr || namespace_id == nullptr) return -1;
+    try
+    {
+        return reinterpret_cast<ClientHandle*>(client)->client->providerRevision(namespace_id);
+    }
+    catch (...)
+    {
+        return -1;
+    }
 }
 
 extern "C" NS_C_API int nodestone_client_get_torrent_for_url(NodestoneClient* client,
@@ -808,6 +959,80 @@ extern "C" NS_C_API int nodestone_client_stop_seed(NodestoneClient* client,
         handle->client->stopSeed(torrenthash);
         return NS_OK;
     });
+}
+
+/* ------------------------------------------------------------------------- */
+/* Upload budget                                                              */
+/* ------------------------------------------------------------------------- */
+
+extern "C" NS_C_API int nodestone_client_set_upload_limits(NodestoneClient* client,
+                                                            const NodestoneUploadLimits* limits,
+                                                            NodestoneError* out_error)
+{
+    if (client == nullptr || limits == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and limits are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    if (limits->rate_limit < 0 || limits->daily_limit < 0)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT,
+                  "upload limits must not be negative (0 means unlimited)");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        UploadLimits cpp_limits;
+        cpp_limits.rate_limit = limits->rate_limit;
+        cpp_limits.daily_limit = limits->daily_limit;
+        handle->client->setUploadLimits(cpp_limits);
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API int nodestone_client_upload_limits(NodestoneClient* client,
+                                                        NodestoneUploadLimits* out_limits,
+                                                        NodestoneError* out_error)
+{
+    if (client == nullptr || out_limits == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and out_limits are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    std::memset(out_limits, 0, sizeof(*out_limits));
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        UploadLimits const current = handle->client->uploadLimits();
+        out_limits->rate_limit = current.rate_limit;
+        out_limits->daily_limit = current.daily_limit;
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API long long nodestone_client_uploaded_today(NodestoneClient* client)
+{
+    if (client == nullptr) return 0;
+    try
+    {
+        return reinterpret_cast<ClientHandle*>(client)->client->uploadedToday();
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+extern "C" NS_C_API long long nodestone_client_remaining_daily_upload(NodestoneClient* client)
+{
+    if (client == nullptr) return -1;
+    try
+    {
+        return reinterpret_cast<ClientHandle*>(client)->client->remainingDailyUpload();
+    }
+    catch (...)
+    {
+        return -1;
+    }
 }
 
 /* ------------------------------------------------------------------------- */

@@ -208,9 +208,9 @@ URI 并带上代理凭据。所以 `web_connection_base` 保存了自己的一�
 ### `src/session_impl.cpp`
 
 这一处与 NCP 协议无关，是**运行时环境的修正**，作用和它的边界都需要说清：它保证
-「部署方指定了 CA bundle」时 libtorrent 真的会用它；它**不**保证在没指定 bundle
+fork 在部署方自己设了 CA bundle 环境变量时真的会用它；它**不**保证在没指定 bundle
 时 TLS 一定可用——后者取决于系统信任库，而那条路上还有一个 fork 未修的缺陷
-（见「已知限制 / 3」）。
+（见「已知限制 / 3」）。SDK 自身已经不再搜索或附带 bundle，只用操作系统信任库。
 
 libtorrent 在 `session_impl::start_session()` 里做两件事来决定 HTTPS Web 种子信任哪些根证书：
 
@@ -221,7 +221,9 @@ libtorrent 在 `session_impl::start_session()` 里做两件事来决定 HTTPS We
 `start_session()` 里、系统证书库导入之后，读环境变量 `NODESTONE_CA_BUNDLE`、
 `CURL_CA_BUNDLE`、`SSL_CERT_FILE`（按顺序取第一个能加载成功的），对命中的路径
 调用 `m_ssl_ctx.load_verify_file()`。`load_verify_file()` 追加到既有 store，
-失败时只设 `error_code` 并继续试下一个，不动 store。
+失败时只设 `error_code` 并继续试下一个，不动 store。注意 SDK 侧已经不再搜索、
+附带或发布 CA bundle 路径，所以这几个变量只有部署方自己设置时才会命中；SDK
+自己的两段 TLS 都只用操作系统信任库。
 
 注意这一段是**追加**，而紧跟其前的系统证书库导入是**替换**——两者对既有
 store 的处理方式相反，这正是「已知限制 / 3」要讲的问题。
@@ -238,6 +240,7 @@ store 的处理方式相反，这正是「已知限制 / 3」要讲的问题。
 > 构建（原先是一份 `cmake/fork-pending/` 补丁，合入后已删除——留着的版本只会
 > 变成第二份真相）。现在改为往 context 已有的 store 里导入，只有确实没有
 > store 时才自建。完整症状、实测数字与处置说明见下面「已知限制 / 3」。
+
 
 ## 为什么不复用现有的重定向机制？
 
@@ -538,10 +541,9 @@ fork `405eed1a8` 的 `src/session_impl.cpp:584-615` 就是上游原样的这三�
 `X509_STORE_add_cert()` 按主题去重，所以导入张数不等于可用锚点数。
 
 **为什么这一条比前两条更要紧。** 前两条要特定部署形态才触发，这一条在
-**每一台 Windows 机器上都会发生**——只是后果被 SDK 的 CA bundle 兜住了
-（见 `docs/building.md` 第 6 节：`Client::create()` 找不到 bundle 且有 https
-源时抛 `CaBundleMissing`）。一旦随包 `ca-bundle.crt` 被去掉、或部署改成
-依赖系统信任库而不是显式 bundle，这条就从"被掩盖"变成"直接暴露"。
+**每一台 Windows 机器上都会发生**，而且现在没有兜底：SDK 已经不再搜索或附带
+任何 CA bundle，两段都只从操作系统信任库取锚点（见 `docs/building.md` 第 6 节）。
+所以正常账户上下限是 121 → 56，受限账户下直接归零、每次握手都失败。
 
 **处置：已修在 fork 里，随 pin 进入构建。** fork 的 `7e53019e7`
 （"fix(ssl): import the Windows ROOT store into the context's store instead of

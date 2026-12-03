@@ -116,7 +116,45 @@ typedef struct NodestoneProvider {
     /* Base64 minisign public keys ("RW..."). At least one. */
     const char** minisign_keys;
     size_t key_count;
+    /*
+     * 1 = also accept the legacy (pre-v0.11) "Ed" minisign signature, which
+     * signs the manifest bytes directly instead of their BLAKE2b-512 prehash.
+     * 0 = reject it (default; what the protocol requires). Leave this 0 unless
+     * an operator is running an old publisher.
+     *
+     * ABI: appended after all of the original fields, so every field above
+     * keeps its offset and size; on x64 the struct only grows, 40 -> 48 bytes.
+     * The SDK *reads* this struct rather than filling it in, so appending is
+     * transparent in one direction only: a caller built against this header
+     * still works against an older SDK, which simply never looks at the new
+     * field. A consumer prebuilt against the older 40-byte layout must be
+     * rebuilt against this header before it is handed to this SDK; otherwise
+     * the four bytes this field occupies lie past the end of its struct. Every
+     * binding in this repository is compiled from these headers, so only an
+     * out-of-tree prebuilt consumer is exposed to that.
+     */
+    int allow_legacy_signatures;
 } NodestoneProvider;
+
+/**
+ * The upload budget: how much the client may upload while it seeds.
+ *
+ * Both limits cover peer uploads for every seeded torrent and are enforced by
+ * the BitTorrent session; web-seed traffic is download-only and unaffected.
+ * `daily_limit` is counted in UTC days and persisted in the cache directory,
+ * so restarting the process does not hand out a fresh allowance. Zero means
+ * "no limit" for either field, which is the default.
+ *
+ * Mirrors `nodestone::UploadLimits`; the two 64-bit fields have the same size
+ * and order, so a binding may declare it as `long long rate_limit; long long
+ * daily_limit;` (16 bytes, 8-byte aligned) and pass it by pointer.
+ */
+typedef struct NodestoneUploadLimits {
+    /* Aggregate upload payload cap in bytes per second. 0 = unlimited. */
+    long long rate_limit;
+    /* Maximum payload bytes uploaded per UTC day. 0 = unlimited. */
+    long long daily_limit;
+} NodestoneUploadLimits;
 
 /**
  * Tuning. Always initialise with `nodestone_options_init()` and then override
@@ -175,6 +213,30 @@ typedef struct NodestoneOptions {
      * 0 = default (8); a negative value means no limit.
      */
     int max_parallel_torrents;
+    /*
+     * Deprecated alias for `upload_limits.rate_limit`, kept so that caller
+     * source built against the older header keeps compiling unchanged.
+     * `upload_limits` wins when both are set; prefer it. Aggregate upload
+     * cap in bytes/s; 0 = unlimited (default).
+     */
+    int upload_rate_limit;
+    /*
+     * The upload budget applied at construction time. Launchers normally
+     * leave this at zero here and call
+     * `nodestone_client_set_upload_limits()` once the user's settings are
+     * known.
+     *
+     * ABI: appended after `upload_rate_limit`, so every field above keeps its
+     * offset and size and the struct only grows. The caveat is one-way: a
+     * caller built against this header works against an older SDK, but a
+     * consumer prebuilt against an older, smaller layout must be rebuilt before
+     * it is passed here, because the SDK reads past what that build reserved.
+     * `upload_rate_limit` above keeps the old callers' *source* and field
+     * offsets intact; it cannot make an old binary safe. Measured struct sizes
+     * are in docs/c-api.md.
+     */
+    NodestoneUploadLimits upload_limits;
+
 } NodestoneOptions;
 
 /** Fills `options` with the documented defaults. */
@@ -289,6 +351,14 @@ typedef struct NodestoneProgress {
     /* Owned by the callback invocation; copy it if you need to keep it. */
     const char* current_nsfid;
     double rate;
+    /* Aggregate swarm state across every torrent in the session. */
+    double upload_rate;
+    double download_rate;
+    int num_peers;
+    int num_seeds;
+    int torrent_count;
+    long long total_upload;
+    long long total_download;
 } NodestoneProgress;
 
 /**
@@ -329,6 +399,32 @@ NS_C_API NodestoneClient* nodestone_client_create(const NodestoneProvider* provi
                                                   const NodestoneOptions* options,
                                                   NodestoneError* out_error);
 
+/**
+ * Creates a client that serves several providers at once.
+ *
+ * Providers are consulted in the order given: a URL published by an earlier
+ * provider is resolved against it, and only when no provider knows it does the
+ * lookup fail. Every provider keeps its own namespace, source list and trust
+ * root, so one client can serve the official Minecraft manifest alongside a
+ * self-hosted one without either being able to impersonate the other.
+ *
+ * All pointers are borrowed for the duration of this call only.
+ *
+ * @param providers      array of `provider_count` provider descriptors.
+ * @param provider_count at least one; the namespaces must be distinct.
+ * @param cache_dir      where `.nodestone/` is created (borrowed, UTF-8).
+ * @param download_dir   where resolved files are written (borrowed, UTF-8).
+ * @param options        tuning, or NULL for defaults (borrowed).
+ * @param out_error      receives failure detail, or NULL.
+ * @return a handle, or NULL when `out_error->code` explains why.
+ */
+NS_C_API NodestoneClient* nodestone_client_create_multi(const NodestoneProvider* providers,
+                                                       size_t provider_count,
+                                                       const char* cache_dir,
+                                                       const char* download_dir,
+                                                       const NodestoneOptions* options,
+                                                       NodestoneError* out_error);
+
 /** Stops the BitTorrent session and releases the handle. NULL is a no-op. */
 NS_C_API void nodestone_client_destroy(NodestoneClient* client);
 
@@ -338,6 +434,57 @@ NS_C_API int nodestone_client_refresh_manifest(NodestoneClient* client, long lon
 
 /** The revision currently cached, or -1. Does not report errors. */
 NS_C_API long long nodestone_client_local_revision(NodestoneClient* client);
+
+/**
+ * Registers one more provider on a live client.
+ *
+ * Its manifest is not fetched until the next
+ * `nodestone_client_refresh_manifest()`, but its cached state (if any) is
+ * usable immediately. Fails with `NS_ERROR_INVALID_ARGUMENT` when a provider
+ * with the same namespace is already registered.
+ */
+NS_C_API int nodestone_client_add_provider(NodestoneClient* client,
+                                           const NodestoneProvider* provider,
+                                           NodestoneError* out_error);
+
+/** How many providers the client serves, in resolution order. */
+NS_C_API size_t nodestone_client_provider_count(NodestoneClient* client);
+
+/**
+ * One provider the client serves.
+ *
+ * Every string and both arrays are copied out and owned by the caller;
+ * release them with `nodestone_provider_info_free()`.
+ */
+typedef struct NodestoneProviderInfo {
+    /* e.g. "minecraft". Owned by the result. */
+    const char* namespace_id;
+    /* Ordered manifest base URLs. Owned by the result. */
+    const char** urls;
+    size_t url_count;
+    /* Base64 minisign public keys. Owned by the result. */
+    const char** minisign_keys;
+    size_t key_count;
+    /* 1 when legacy signatures are accepted for this provider. */
+    int allow_legacy_signatures;
+} NodestoneProviderInfo;
+
+/** Releases everything a `nodestone_client_provider_at()` call copied out. */
+NS_C_API void nodestone_provider_info_free(NodestoneProviderInfo* info);
+
+/**
+ * Copies one provider the client serves, in resolution order.
+ *
+ * Fails with `NS_ERROR_INVALID_ARGUMENT` when `index` is out of range, which
+ * also zeroes `*out_info`.
+ */
+NS_C_API int nodestone_client_provider_at(NodestoneClient* client, size_t index,
+                                          NodestoneProviderInfo* out_info,
+                                          NodestoneError* out_error);
+
+/** The revision cached for one namespace, or -1 when nothing is cached. */
+NS_C_API long long nodestone_client_provider_revision(NodestoneClient* client,
+                                                      const char* namespace_id);
 
 /** Resolves an origin URL to a torrent or an inline file. */
 NS_C_API int nodestone_client_get_torrent_for_url(NodestoneClient* client, const char* orig_url,
@@ -460,6 +607,39 @@ NS_C_API int nodestone_client_stop_seed(NodestoneClient* client, const char* tor
                                         NodestoneError* out_error);
 
 /* ------------------------------------------------------------------------- */
+/* Upload budget                                                              */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Applies an upload budget to a running client.
+ *
+ * `rate_limit` takes effect immediately. `daily_limit` is checked against the
+ * persisted counter for the current UTC day, so lowering it mid-day can stop
+ * uploading at once and raising it resumes without a restart. Seeded torrents
+ * are not removed either way; they simply stop uploading.
+ *
+ * Both fields are "0 = unlimited"; negative values are rejected with
+ * `NS_ERROR_INVALID_ARGUMENT`.
+ */
+NS_C_API int nodestone_client_set_upload_limits(NodestoneClient* client,
+                                                const NodestoneUploadLimits* limits,
+                                                NodestoneError* out_error);
+
+/** Copies the upload limits currently in force into `out_limits`. */
+NS_C_API int nodestone_client_upload_limits(NodestoneClient* client,
+                                            NodestoneUploadLimits* out_limits,
+                                            NodestoneError* out_error);
+
+/** Payload bytes uploaded during the current UTC day, across all torrents. */
+NS_C_API long long nodestone_client_uploaded_today(NodestoneClient* client);
+
+/**
+ * Payload bytes still allowed today, or -1 when no daily limit is set.
+ * Returns 0 once the budget is spent.
+ */
+NS_C_API long long nodestone_client_remaining_daily_upload(NodestoneClient* client);
+
+/* ------------------------------------------------------------------------- */
 /* Manifest listing                                                           */
 /* ------------------------------------------------------------------------- */
 
@@ -521,7 +701,7 @@ NS_C_API int nodestone_client_diagnostics(NodestoneClient* client, char** out_te
  *  "1.2.3"). It is set by the CMake project VERSION. Static storage. */
 NS_C_API const char* nodestone_sdk_version(void);
 
-/** The NCP revision this SDK implements, e.g. "v0.10". Static storage. */
+/** The NCP revision this SDK implements, e.g. "v0.11". Static storage. */
 NS_C_API const char* nodestone_ncp_version(void);
 
 /** The libtorrent version this SDK was built against. Static storage. */

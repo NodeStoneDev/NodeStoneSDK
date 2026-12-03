@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -97,16 +98,47 @@ std::int64_t now_seconds();
 // ---------------------------------------------------------------------------
 
 /**
- * RFC 3986 §6.2.2 syntax- and scheme-based normalization, as required for
- * computing NSFIDs. Specifically: lowercase the scheme and host, drop a
- * default port, uppercase percent-encoding triplets, decode percent-encoded
- * unreserved characters, remove dot segments, and turn an empty path into "/".
+ * NCP-URL normalization, as required for computing NSFIDs (NCP v0.11 §3.4).
  *
- * The result is what must be fed into `url:<Base64(...)>`.
+ * This is deliberately *not* RFC 3986 §6.2.2 generic normalization. The
+ * identifier layer has its own rules, and the differences are load-bearing:
+ *
+ *   - only absolute http/https URLs qualify; userinfo, a Query String, a
+ *     Fragment, a non-default port or an IPv6 literal make a URL unusable as
+ *     an identifier, because `url:` NSFIDs must compare byte for byte;
+ *   - the host is lowercased, IDNA-mapped to its A-label form, stripped of a
+ *     trailing dot, and loses a `:80`/`:443` default port; an empty path
+ *     becomes `/`;
+ *   - every path segment is percent-decoded to raw UTF-8, and a segment that
+ *     decodes to `.` or `..`, contains NUL or a control character, or contains
+ *     `%2F`/`%5C` makes the URL invalid;
+ *   - each segment is then re-encoded keeping exactly
+ *     `A-Za-z0-9 - _ . ~ ! * ( )` literal and turning every other byte into an
+ *     UPPERCASE `%HH` triplet. Uppercase matters: `%2b` and `%2B` are
+ *     different strings, and the Base64 of the normalized URL is the NSFID.
+ *
+ * The function is idempotent. Throws Error(InvalidArgument) for input that
+ * cannot be an identifier.
  */
 std::string normalize_url(std::string const& url);
 
-/** Percent-encodes a single path element using RFC 3986's unreserved set. */
+/** Percent-decodes one path segment. Returns false on malformed input. */
+bool decode_path_segment(std::string_view segment, std::string& out);
+
+/**
+ * Whether a decoded segment is safe as a filesystem path element.
+ *
+ * NCP-URL treats this as a separate concern from identifier validity: `a:b` is
+ * a perfectly good identifier segment that cannot be written to disk on
+ * Windows, so the file tree keeps it decoded and callers sanitize on write.
+ */
+bool is_portable_segment(std::string_view decoded);
+
+/**
+ * Percent-encodes a single path element the way NCP-URL §3.4 requires:
+ * the unreserved set plus the sub-delimiters `! * ( )` stay literal and every
+ * other byte becomes an uppercase `%HH` triplet.
+ */
 std::string encode_path_segment(std::string_view segment);
 
 /** Splits a URL into scheme://host[:port] and the path+query. */
@@ -156,6 +188,26 @@ bool decode_minisign_public_key(std::string_view base64_key, std::string& key_id
  */
 bool verify_minisign(std::string_view message, MinisignSignature const& signature,
                      std::string const& public_key);
+
+/**
+ * NCP v0.11 signature verification.
+ *
+ * Stricter than `verify_minisign()` in the three ways the protocol requires:
+ *
+ *   - the algorithm must be `ED`, i.e. the signature covers the BLAKE2b-512
+ *     prehash of `latest.json`. A legacy `Ed` signature is rejected unless
+ *     `allow_legacy` is set, because signing the file bytes directly is what
+ *     lets an attacker republish a forged manifest under a valid signature;
+ *   - the trusted comment must exist and its own signature must verify — a
+ *     signature file without them cannot bind the namespace;
+ *   - `required_namespace`, when non-empty, must appear in the trusted comment.
+ *
+ * On failure `detail` (when given) receives a one-line reason suitable for a
+ * log or an Error message.
+ */
+bool verify_minisign_v011(std::string_view message, MinisignSignature const& signature,
+                          std::string const& public_key, bool allow_legacy,
+                          std::string_view required_namespace, std::string* detail);
 
 // ---------------------------------------------------------------------------
 // http
@@ -218,38 +270,6 @@ private:
     std::unique_ptr<Impl> m_impl;
 };
 
-/**
- * Path of an optional CA certificate bundle, as UTF-8, or an empty string when
- * none was found.
- *
- * This is no longer required for TLS to work: verification starts at the
- * operating system's trust store. The bundle is an additive override for
- * deployments that pin their own roots, and it is what libtorrent is told to
- * use on Windows, where the path compiled into the MSYS2 binaries is resolved
- * against the current drive and is therefore almost always wrong.
- */
-std::string const& ca_bundle_path();
-
-/**
- * Whether a client with these manifest sources can be constructed.
- *
- * Always true. A missing bundle used to make https sources a hard error, on the
- * theory that the failure that follows would read like a network outage; now
- * that the system trust store supplies anchors, there is nothing to refuse.
- */
-bool ca_bundle_ok(std::vector<std::string> const& source_urls);
-
-/** Same, with the "a bundle was found" fact passed in so tests can drive it. */
-bool ca_bundle_ok(std::vector<std::string> const& source_urls, bool bundle_found);
-
-/**
- * Kept for source compatibility, and deliberately does nothing.
- *
- * It used to throw `ErrorCode::CaBundleMissing` when an https source had no
- * bundle. The enum value stays because the C ABI, the Java and .NET bindings
- * and older callers all bind the number 42; it is simply never produced now.
- * `bundle` is the resolved path, empty when none was found.
- */
 /**
  * An http proxy read from the environment, as `http://[user:pass@]host[:port]`.
  *
@@ -323,40 +343,6 @@ bool engine_proxy_settings(std::string& host, int& port, std::string& user,
 std::string engine_no_proxy();
 
 /**
- * Kept for source compatibility, and deliberately does nothing.
- *
- * It used to throw `ErrorCode::CaBundleMissing` when an https source had no
- * bundle. The enum value stays because the C ABI, the Java and .NET bindings
- * and older callers all bind the number 42; it is simply never produced now.
- * `bundle` is the resolved path, empty when none was found.
- */
-void require_ca_bundle(std::vector<std::string> const& source_urls,
-                       std::string const& bundle);
-
-/** Same, resolving the bundle first. Called by Client::create(). */
-void require_ca_bundle(std::vector<std::string> const& source_urls);
-
-/** The file names a bundle is published under, relative to a search root. */
-std::vector<std::string> const& ca_bundle_file_names();
-
-/**
- * Probes `directories` for a bundle published under one of the known names and
- * returns the first hit, or an empty string. Exposed so the search order can be
- * tested without touching the process environment or the real installation.
- */
-std::string ca_bundle_in_directories(std::vector<std::string> const& directories);
-
-/**
- * How many trust anchors TLS verification would start from.
- *
- * Verification begins at the operating system's trust store (see http.cpp), so
- * this is normally well above zero even with no CA bundle on disk. Exposed for
- * tests: a zero here means every https:// source is doomed to fail with a
- * certificate error, which is a deployment fault worth naming precisely.
- */
-int trust_anchor_count();
-
-/**
  * A minimal blocking HTTP client. Redirects are followed, the response is size
  * capped, and a non-2xx status is reported through `status` rather than an
  * exception so callers can distinguish "404 on one mirror" from "offline".
@@ -407,15 +393,20 @@ private:
 // manifest
 // ---------------------------------------------------------------------------
 
-/** One `assets.torrents[hash].delivery` variant. */
+/** One `assets.*[hash].delivery` variant. */
 struct Delivery {
     enum class Kind { Integrated, Url, Magnetic };
     Kind kind = Kind::Integrated;
-    /** "torrent" or "raw_file"; only meaningful for Kind::Integrated. */
+    /**
+     * "torrent" or "raw_file", derived from the container the delivery was
+     * found in — never read from the JSON. NCP v0.11 removed the `type` field
+     * from `delivery.integrated` precisely so a manifest cannot claim a payload
+     * is something other than what the container says it is.
+     */
     std::string integrated_type;
     /** Decoded `integrated.payload`. */
     std::string payload;
-    /** Candidate .torrent URLs. */
+    /** Candidate URLs from `delivery.url`. */
     std::vector<std::string> urls;
     /** The full magnet link. */
     std::string magnet;
@@ -426,18 +417,46 @@ struct TorrentEntry {
     Delivery delivery;
 };
 
+/** One entry of the v0.11 `assets.direct_file` container. */
+struct DirectFileEntry {
+    /** 64 lowercase hex characters: whole-file SHA-256. */
+    std::string sha256;
+    /** Payload size when the manifest publishes one, else -1. */
+    std::int64_t size = -1;
+    Delivery delivery;
+};
+
 /** The parsed and verified content of a `latest.json`. */
 struct Manifest {
+    /** `filetype`: "nscl/v0.11", or "nscl" for a pre-v0.11 document. */
     std::string filetype;
     std::string namespace_id;
     long long revision = 0;
     std::string generated_by;
     std::string generate_date;
 
-    /** NSFID -> torrenthash, as published. */
+    /** True when the document is NCP v0.11: `nsci` present, split containers. */
+    bool v011 = false;
+
+    /**
+     * v0.11 only: `"sha256:<64 hex>"`, the whole-file digest of the entry-index
+     * document that carries the NSFID mapping. Empty for a v0.10 manifest,
+     * which publishes the mapping inline in `raw_kv`.
+     */
+    std::string nsci;
+
+    /**
+     * The raw NSFID -> target-hash mapping. For a v0.10 manifest this comes
+     * from the document itself; for v0.11 it is empty until the referenced
+     * entry-index document has been fetched and verified (see
+     * `parse_nsci_document()`).
+     */
     std::map<std::string, std::string> raw_kv;
-    /** torrenthash -> entry. */
+
+    /** torrenthash -> entry, from `assets.torrents`. */
     std::map<std::string, TorrentEntry> torrents;
+    /** v0.11: sha256 -> entry, from `assets.direct_file`. */
+    std::map<std::string, DirectFileEntry> direct_files;
 
     /** The source URL this manifest came from, for diagnostics. */
     std::string source_url;
@@ -445,6 +464,25 @@ struct Manifest {
 
 /** Parses `latest.json`. Throws Error(ManifestRejected) on malformed input. */
 Manifest parse_manifest(std::string const& json);
+
+/**
+ * The entry-index document a v0.11 manifest points at with `nsci`.
+ *
+ * Its bytes are verified against the digest the manifest published, so an
+ * attacker who can serve the document but not sign the manifest cannot inject
+ * entries.
+ */
+struct NsciDocument {
+    /** 64 lowercase hex characters: the digest the bytes were verified under. */
+    std::string sha256;
+    /** `revision` when the document carries one, else -1. */
+    long long revision = -1;
+    /** NSFID -> target hash (torrent v2 info-hash or whole-file SHA-256). */
+    std::map<std::string, std::string> raw_kv;
+};
+
+/** Parses an entry-index document. Throws Error(ManifestRejected). */
+NsciDocument parse_nsci_document(std::string const& json);
 
 // ---------------------------------------------------------------------------
 // store (SQLite)
@@ -511,6 +549,38 @@ public:
      * and the torrent is flagged as expanded in the same transaction.
      */
     void record_expansion(std::string const& torrenthash, std::vector<NsciRow> const& rows);
+
+    // -- v0.11 entry-index documents --------------------------------------
+
+    /**
+     * Replaces the entire `nsci_cache` with `kv` (NSFID -> target hash).
+     *
+     * v0.11 makes the published mapping authoritative: an entry that is no
+     * longer in it must stop resolving, so this is a replace rather than an
+     * upsert. Expansion bookkeeping (`rel_path`/`orig_url` for torrents already
+     * on disk) is preserved for targets that survive, and dropped for the rest.
+     */
+    void replace_nsci(std::map<std::string, std::string> const& kv);
+
+    /** Cached entry-index document bytes for `sha256`, or "" when absent. */
+    std::string nsci_document(std::string const& sha256);
+    /** Stores the verified bytes of an entry-index document. */
+    void cache_nsci_document(std::string const& sha256, std::string_view bytes);
+
+    // -- direct files ------------------------------------------------------
+
+    /** Bookkeeping for one `assets.direct_file` payload kept on disk. */
+    struct DirectFileState {
+        std::string sha256;      // 64 lowercase hex characters
+        std::int64_t size = 0;
+        std::string local_path;
+        std::int64_t last_used_at = 0;
+    };
+
+    std::optional<DirectFileState> direct_file_state(std::string const& sha256);
+    void set_direct_file_state(DirectFileState const& state);
+    /** Drops bookkeeping for every direct file outside `keep`. Returns removed hashes. */
+    std::vector<std::string> prune_direct_files(std::set<std::string> const& keep);
 
 private:
     struct Impl;
@@ -785,7 +855,35 @@ public:
      */
     TorrentSeedState seed_service(std::string const& torrenthash, int run_for_ms);
 
+    // -- upload budget -----------------------------------------------------
+
+    /**
+     * Sets the upload budget and applies the rate limit to the running session
+     * immediately. Launchers call this from a settings dialog, so it must be
+     * safe to call at any time, including while seeding.
+     */
+    void set_upload_limits(UploadLimits const& limits);
+
+    UploadLimits upload_limits() const;
+
+    /**
+     * Rolls the UTC day over when it changed, folds the session's upload delta
+     * into the day's counter, persists it, and throttles the session once the
+     * daily budget is spent.
+     *
+     * Cheap enough to call on every progress/service tick; that is exactly what
+     * a launcher's seeding loop and this SDK's download loop do. Returns the
+     * payload bytes uploaded today.
+     */
+    std::int64_t service_upload_budget();
+
+    /** Payload bytes uploaded today, without re-sampling the session. */
+    std::int64_t uploaded_today() const;
+
 private:
+    /** Fills aggregate swarm counters (peers, rates, totals) into `out`. */
+    void fill_swarm_stats(Progress& out);
+
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };

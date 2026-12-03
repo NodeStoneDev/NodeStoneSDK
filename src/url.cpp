@@ -3,42 +3,43 @@
  * Copyright (c) Nodestone contributors
  * SPDX-License-Identifier: Apache-2.0
  *
- * The NSFID of a file is `url:` + Base64(the RFC 3986 §6.2.2 normalized URL).
- * Both sides of the protocol — the publisher expanding the torrent's file tree
- * and the client looking up an asset index — must arrive at byte-identical
- * strings, so this normalization has to be implemented exactly:
+ * The NSFID of a file is `url:` + Base64(the NCP-URL normal form of its origin
+ * URL), NCP v0.11 §3.4. Both sides of the protocol — the publisher expanding
+ * the torrent's file tree and the client looking up an asset index — must
+ * arrive at byte-identical strings, so this normalization is implemented
+ * literally rather than as RFC 3986 §6.2.2 generic normalization:
  *
- *   - scheme and host are lowercased;
- *   - a default port (":80" for http, ":443" for https) is removed;
- *   - percent-encoding triplets are uppercased, and triplets that encode an
- *     unreserved character are decoded;
- *   - dot segments are removed;
+ *   - only absolute `http` / `https` URLs are identifiers. A Query String, a
+ *     Fragment, userinfo, an IPv6 literal host and a non-default port all make
+ *     the URL unusable as an identifier, because the file tree cannot address
+ *     them and two spellings would otherwise collapse into one id;
+ *   - scheme and host are lowercased, one trailing host dot is dropped, and a
+ *     default port (`:80` for http, `:443` for https) is removed;
+ *   - every path segment is percent-decoded to raw bytes and re-encoded with
+ *     exactly `A-Za-z0-9 - _ . ~ ! * ( )` left literal; every other byte
+ *     becomes an UPPERCASE `%HH` triplet. Uppercase matters: `%2b` and `%2B`
+ *     are different strings and the Base64 of this string is the NSFID;
+ *   - a segment that decodes to `.`, `..`, a path separator or a control
+ *     character is rejected instead of being "repaired": silently rewriting it
+ *     would let two different byte strings claim the same identifier;
  *   - an empty path becomes "/".
  *
- * Query and fragment ordering is left alone: a manifest never publishes two
- * URLs that differ only that way, and reordering would require parsing the
- * query, which risks changing semantics.
+ * The result is idempotent, which is what lets an NSFID be recomputed from
+ * either the original URL or an already-normalized one.
  */
 
 #include "internal.h"
 
-#include <algorithm>
-#include <cctype>
 #include <cstdlib>
 #include <string>
-#include <vector>
+#include <string_view>
 
 namespace nodestone {
 namespace detail {
 
 namespace {
 
-bool is_unreserved(unsigned char c)
-{
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
-        || c == '-' || c == '.' || c == '_' || c == '~';
-}
-
+/** Value of one hex digit, or -1 when `c` is not one. */
 int hex_value(char c)
 {
     if (c >= '0' && c <= '9') return c - '0';
@@ -48,99 +49,368 @@ int hex_value(char c)
 }
 
 /**
- * Normalizes the percent-encoding of one URL component: uppercases the hex
- * digits and decodes triplets that stand for an unreserved character.
+ * The bytes NCP-URL §3.4 keeps literal inside a path segment.
  *
- * `decode_all` is used for the path, where the protocol relies on decoding
- * everything the publisher decoded (the file tree stores raw UTF-8).
+ * This is RFC 3986's unreserved set plus the sub-delimiters `! * ( )`: the
+ * reference implementation percent-encodes with that wider safe set, so a file
+ * named `a!b` has one identifier, not two. It deliberately differs from
+ * RFC 3986's unreserved set, and it is not libtorrent's `escape_path()` either
+ * — that one leaves other characters alone and emits lowercase hex, which
+ * would produce a different NSFID.
  */
-std::string normalize_percent_encoding(std::string const& in)
+bool is_literal_segment_byte(unsigned char c)
 {
-    std::string out;
-    out.reserve(in.size());
-    for (std::size_t i = 0; i < in.size(); ++i) {
-        if (in[i] != '%' || i + 2 >= in.size()) {
-            out.push_back(in[i]);
-            continue;
-        }
-        int const hi = hex_value(in[i + 1]);
-        int const lo = hex_value(in[i + 2]);
-        if (hi < 0 || lo < 0) {
-            out.push_back(in[i]);
-            continue;
-        }
-        auto const byte = static_cast<unsigned char>((hi << 4) | lo);
-        if (is_unreserved(byte)) {
-            out.push_back(static_cast<char>(byte));
-        } else {
-            out.push_back('%');
-            out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(in[i + 1]))));
-            out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(in[i + 2]))));
-        }
-        i += 2;
-    }
-    return out;
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        || c == '-' || c == '_' || c == '.' || c == '~'
+        || c == '!' || c == '*' || c == '(' || c == ')';
 }
 
-/** Removes "." and ".." segments as described in RFC 3986 §5.2.4. */
-std::string remove_dot_segments(std::string const& path)
+/** C0 controls and DEL. */
+bool is_control_byte(unsigned char c)
 {
-    // The input always begins with '/', so the split yields an empty first
-    // element which we drop; depth is tracked so that ".." cannot escape the
-    // root.
-    std::vector<std::string> segments;
-    std::size_t i = 0;
-    bool ends_with_slash = !path.empty() && path.back() == '/';
+    return c < 0x20 || c == 0x7f;
+}
 
-    while (i <= path.size()) {
-        std::size_t next = path.find('/', i);
-        if (next == std::string::npos) next = path.size();
+/** ASCII-only lowercase; `std::tolower` would depend on the C locale. */
+unsigned char ascii_tolower(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c - 'A' + 'a') : c;
+}
 
-        std::string const segment = path.substr(i, next - i);
-        i = next + 1;
-
-        if (segment == ".") {
-            // a trailing "." stands for the directory itself
-            if (next == path.size()) ends_with_slash = true;
-        } else if (segment == "..") {
-            if (!segments.empty()) segments.pop_back();
-            if (next == path.size()) ends_with_slash = true;
-        } else if (!segment.empty()) {
-            segments.push_back(segment);
-        }
-
-        if (next == path.size()) break;
+/** Case-insensitive comparison of two short ASCII strings. */
+bool equals_ascii_ci(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+    {
+        if (ascii_tolower(static_cast<unsigned char>(a[i]))
+            != ascii_tolower(static_cast<unsigned char>(b[i])))
+            return false;
     }
+    return true;
+}
+
+/**
+ * Decodes and re-encodes one path, rejecting anything that would not survive
+ * the round trip. `raw_path` is either empty or begins with '/'.
+ *
+ * `url` is only used to make error messages point at the input.
+ */
+std::string normalize_path(std::string const& raw_path, std::string const& url)
+{
+    if (raw_path.empty()) return "/";
 
     std::string out;
-    for (std::size_t k = 0; k < segments.size(); ++k) {
+    out.reserve(raw_path.size());
+
+    // raw_path.front() is '/', so the first segment starts at index 1 and every
+    // later one at a slash + 1. Empty interior segments are preserved: "//"
+    // stays "//" only when the publisher wrote it.
+    std::size_t i = 1;
+    for (;;)
+    {
+        std::size_t const next = raw_path.find('/', i);
+        std::size_t const end = (next == std::string::npos) ? raw_path.size() : next;
+        std::string_view const segment(raw_path.data() + i, end - i);
+
+        std::string decoded;
+        if (!decode_path_segment(segment, decoded))
+            throw Error(ErrorCode::InvalidArgument,
+                        "path segment is not valid percent-encoding or contains a NUL: \""
+                            + std::string(segment) + "\" in " + url);
+
+        if (decoded == "." || decoded == "..")
+            throw Error(ErrorCode::InvalidArgument,
+                        "path segment decodes to a dot segment (\".\" or \"..\"): \""
+                            + std::string(segment) + "\" in " + url);
+
+        for (unsigned char const c : decoded)
+        {
+            if (is_control_byte(c))
+                throw Error(ErrorCode::InvalidArgument,
+                            "path segment decodes to a control character: \""
+                                + std::string(segment) + "\" in " + url);
+            if (c == '/' || c == '\\')
+                throw Error(ErrorCode::InvalidArgument,
+                            "path segment decodes to a path separator (%2F or %5C): \""
+                                + std::string(segment) + "\" in " + url);
+        }
+
         out.push_back('/');
-        out += segments[k];
+        out += encode_path_segment(decoded);
+
+        if (next == std::string::npos) break;
+        i = next + 1;
     }
-    if (out.empty()) return "/";
-    if (ends_with_slash && out.back() != '/') out.push_back('/');
     return out;
 }
 
 } // namespace
 
+/**
+ * Percent-encodes one path segment for the NCP-URL identifier layer.
+ *
+ * Exactly `A-Z a-z 0-9 - _ . ~ ! * ( )` stay literal; every other byte becomes
+ * an UPPERCASE `%HH` triplet, including non-ASCII UTF-8 bytes. The uppercase
+ * is not cosmetic: the Base64 of the normalized URL is the NSFID, so `%2b` and
+ * `%2B` would be two different identifiers. Do not swap this for libtorrent's
+ * `escape_path()`; it emits lowercase hex and leaves a different literal set.
+ */
 std::string encode_path_segment(std::string_view segment)
 {
-    static char const* const hex = "0123456789ABCDEF";
+    static char const hex[] = "0123456789ABCDEF";
     std::string out;
     out.reserve(segment.size());
-    for (unsigned char const c : segment) {
-        if (is_unreserved(c)) {
+    for (unsigned char const c : segment)
+    {
+        if (is_literal_segment_byte(c))
+        {
             out.push_back(static_cast<char>(c));
-        } else {
-            out.push_back('%');
-            out.push_back(hex[c >> 4]);
-            out.push_back(hex[c & 0x0f]);
+            continue;
         }
+        out.push_back('%');
+        out.push_back(hex[c >> 4]);
+        out.push_back(hex[c & 0x0f]);
     }
     return out;
 }
 
+/**
+ * Percent-decodes one path segment to raw bytes.
+ *
+ * Returns false on a `%` that is not followed by two hex digits and on an
+ * embedded NUL (either a raw 0x00 byte or `%00`), which cannot be a file name
+ * and would truncate the identifier. Dot segments and separators are left for
+ * the caller to judge, because `decode_path_segment()` is also used on path
+ * elements that are not identifiers. On failure `out` is cleared.
+ */
+bool decode_path_segment(std::string_view segment, std::string& out)
+{
+    std::string decoded;
+    decoded.reserve(segment.size());
+
+    for (std::size_t i = 0; i < segment.size(); ++i)
+    {
+        auto const c = static_cast<unsigned char>(segment[i]);
+        if (c == 0x00)
+        {
+            out.clear();
+            return false;
+        }
+        if (c != '%')
+        {
+            decoded.push_back(static_cast<char>(c));
+            continue;
+        }
+        if (i + 2 >= segment.size())
+        {
+            out.clear();
+            return false;
+        }
+        int const hi = hex_value(segment[i + 1]);
+        int const lo = hex_value(segment[i + 2]);
+        if (hi < 0 || lo < 0)
+        {
+            out.clear();
+            return false;
+        }
+        auto const byte = static_cast<unsigned char>((hi << 4) | lo);
+        if (byte == 0x00)
+        {
+            out.clear();
+            return false;
+        }
+        decoded.push_back(static_cast<char>(byte));
+        i += 2;
+    }
+
+    out = std::move(decoded);
+    return true;
+}
+
+/**
+ * Whether a decoded segment is safe as a single filesystem path element on
+ * both Windows and POSIX.
+ *
+ * NCP-URL keeps this separate from identifier validity: `a:b` is a perfectly
+ * good identifier segment that cannot be written to disk on Windows, so the
+ * file tree stores it decoded and the writer sanitizes separately. Besides the
+ * characters Windows forbids, a trailing space or dot is rejected because
+ * Windows silently strips it (two identifiers would land on one file), and so
+ * are the reserved device names — with or without an extension, since
+ * "con.txt" is just as unusable as "con".
+ *
+ * An empty segment is not portable: no filesystem can create a zero-length
+ * name, so the caller has to decide what an empty path element means.
+ */
+bool is_portable_segment(std::string_view decoded)
+{
+    if (decoded.empty()) return false;
+
+    for (unsigned char const c : decoded)
+    {
+        if (is_control_byte(c)) return false;
+        switch (c)
+        {
+        case '\\':
+        case '/':
+        case ':':
+        case '*':
+        case '?':
+        case '"':
+        case '<':
+        case '>':
+        case '|':
+            return false;
+        default:
+            break;
+        }
+    }
+
+    if (decoded.back() == ' ' || decoded.back() == '.') return false;
+
+    // Windows matches a device name against the part before the first dot,
+    // after ignoring trailing spaces there: "CON .txt" is still CON.
+    std::size_t base_end = decoded.find('.');
+    if (base_end == std::string_view::npos) base_end = decoded.size();
+    while (base_end > 0 && decoded[base_end - 1] == ' ') --base_end;
+    std::string_view const base = decoded.substr(0, base_end);
+
+    if (equals_ascii_ci(base, "con") || equals_ascii_ci(base, "prn")
+        || equals_ascii_ci(base, "aux") || equals_ascii_ci(base, "nul"))
+        return false;
+    if (base.size() == 4 && base[3] >= '1' && base[3] <= '9'
+        && (equals_ascii_ci(base.substr(0, 3), "com")
+            || equals_ascii_ci(base.substr(0, 3), "lpt")))
+        return false;
+
+    return true;
+}
+
+/**
+ * Normalizes a URL to its NCP-URL §3.4 identifier form.
+ *
+ * Throws Error(ErrorCode::InvalidArgument) with a one-line diagnostic when the
+ * input cannot be an identifier at all: a non-http(s) scheme, a relative URL,
+ * a Query String, a Fragment, userinfo, an IPv6 literal, a port that is not the
+ * scheme default, a host that is empty / non-ASCII / has more than one trailing
+ * dot, or a path segment that is malformed or decodes to a dot segment,
+ * separator, NUL or control character.
+ *
+ * Hosts are not IDNA-mapped to their A-label form: the SDK has no punycode
+ * implementation to depend on, so a raw non-ASCII host is rejected instead of
+ * being guessed at. A publisher has to write the A-label (`xn--...`) itself,
+ * which is what an identifier needs anyway.
+ *
+ * The function is idempotent: normalize_url(normalize_url(u)) ==
+ * normalize_url(u) for every accepted `u`.
+ */
+std::string normalize_url(std::string const& url)
+{
+    auto const scheme_end = url.find("://");
+    if (scheme_end == std::string::npos)
+        throw Error(ErrorCode::InvalidArgument,
+                    "not an absolute http(s) URL, so it has no identifier form: " + url);
+
+    std::string const scheme = ascii_lower(url.substr(0, scheme_end));
+    int const default_port = (scheme == "http") ? 80 : (scheme == "https" ? 443 : -1);
+    if (default_port < 0)
+        throw Error(ErrorCode::InvalidArgument,
+                    "only http and https URLs are identifiers, not scheme \""
+                        + scheme + "\": " + url);
+
+    // A Query String or Fragment would have to be re-serialized to compare
+    // equal, and the publisher has no rule for doing so; they are rejected.
+    if (url.find('?') != std::string::npos)
+        throw Error(ErrorCode::InvalidArgument,
+                    "a Query String is not part of an identifier URL: " + url);
+    if (url.find('#') != std::string::npos)
+        throw Error(ErrorCode::InvalidArgument,
+                    "a Fragment is not part of an identifier URL: " + url);
+
+    std::size_t const authority_begin = scheme_end + 3;
+    std::size_t const path_begin = url.find('/', authority_begin);
+    std::string const authority = url.substr(
+        authority_begin,
+        (path_begin == std::string::npos) ? std::string::npos : path_begin - authority_begin);
+
+    if (authority.find('@') != std::string::npos)
+        throw Error(ErrorCode::InvalidArgument,
+                    "userinfo (user@host) is not part of an identifier URL: " + url);
+    if (!authority.empty() && authority.front() == '[')
+        throw Error(ErrorCode::InvalidArgument,
+                    "an IPv6 literal host is not an identifier: " + url);
+
+    // Split off the port. Everything after the last ':' must be decimal digits;
+    // only the scheme's default port may appear, and it is dropped.
+    std::string host = authority;
+    auto const colon = authority.rfind(':');
+    if (colon != std::string::npos)
+    {
+        host = authority.substr(0, colon);
+        std::string_view const port_text(authority.data() + colon + 1,
+                                         authority.size() - colon - 1);
+        if (port_text.empty())
+            throw Error(ErrorCode::InvalidArgument, "URL has an empty port: " + url);
+
+        long value = 0;
+        for (char const c : port_text)
+        {
+            if (c < '0' || c > '9')
+                throw Error(ErrorCode::InvalidArgument,
+                            "URL has a malformed port, which cannot be part of an identifier: " + url);
+            value = value * 10 + (c - '0');
+            if (value > 65535)
+                throw Error(ErrorCode::InvalidArgument,
+                            "URL port is out of range: " + url);
+        }
+        auto const port = static_cast<int>(value);
+        if (port != default_port)
+            throw Error(ErrorCode::InvalidArgument,
+                        "port " + std::to_string(port) + " is not the " + scheme
+                            + " default, so the URL is not an identifier: " + url);
+    }
+
+    host = ascii_lower(host);
+    if (!host.empty() && host.back() == '.') host.pop_back();
+    if (host.empty())
+        throw Error(ErrorCode::InvalidArgument, "URL host is empty: " + url);
+    if (host.back() == '.')
+        throw Error(ErrorCode::InvalidArgument,
+                    "URL host has more than one trailing dot: " + url);
+    for (unsigned char const c : host)
+    {
+        if (c >= 0x80)
+            throw Error(ErrorCode::InvalidArgument,
+                        "URL host contains a non-ASCII byte; only A-label (punycode) "
+                        "hosts are identifiers: " + url);
+        if (c <= 0x20 || c == 0x7f)
+            throw Error(ErrorCode::InvalidArgument,
+                        "URL host contains a control character or space: " + url);
+        // A ':' here means the authority had more than one colon, and brackets
+        // that do not start the host mean a malformed IPv6 literal. Either way
+        // the host would not survive being parsed again.
+        if (c == ':' || c == '[' || c == ']')
+            throw Error(ErrorCode::InvalidArgument, "URL host is malformed: " + url);
+    }
+
+    std::string out;
+    out.reserve(url.size());
+    out += scheme;
+    out += "://";
+    out += host;
+    out += normalize_path(
+        (path_begin == std::string::npos) ? std::string() : url.substr(path_begin), url);
+    return out;
+}
+
+/**
+ * Splits a URL into `scheme://host[:port]` and the path+query.
+ *
+ * Lenient on purpose: this is the HTTP layer's parser, not the identifier
+ * layer, so userinfo and IPv6 literals are accepted here (normalize_url() is
+ * what refuses them). Returns false when there is no `://` or no host.
+ */
 bool split_url(std::string const& url, UrlParts& out)
 {
     auto const scheme_end = url.find("://");
@@ -181,45 +451,13 @@ bool split_url(std::string const& url, UrlParts& out)
     return !out.host.empty();
 }
 
-std::string normalize_url(std::string const& url)
-{
-    UrlParts parts;
-    if (!split_url(url, parts)) {
-        // not an absolute URL; nothing meaningful can be normalized, so the
-        // caller's input is passed through unchanged. The lookup will simply
-        // miss, which is the correct outcome.
-        return url;
-    }
-
-    // separate path / query / fragment so only the path is re-normalized
-    std::string path_and_rest = parts.path;
-    std::string suffix;
-    auto const cut = path_and_rest.find_first_of("?#");
-    std::string path = path_and_rest.substr(0, cut);
-    if (cut != std::string::npos) suffix = path_and_rest.substr(cut);
-
-    path = normalize_percent_encoding(path);
-    path = remove_dot_segments(path);
-    suffix = normalize_percent_encoding(suffix);
-
-    bool const default_port = (parts.scheme == "http" && parts.port == 80)
-        || (parts.scheme == "https" && parts.port == 443);
-
-    std::string out;
-    out += parts.scheme;
-    out += "://";
-    // an IPv6 literal has to be re-bracketed
-    if (parts.host.find(':') != std::string::npos) out += "[" + parts.host + "]";
-    else out += parts.host;
-    if (parts.port > 0 && !default_port) {
-        out += ":";
-        out += std::to_string(parts.port);
-    }
-    out += path;
-    out += suffix;
-    return out;
-}
-
+/**
+ * The directory portion of a URL's path, without a trailing slash.
+ *
+ * A URL with no path, or whose only slash is the one after the scheme, is its
+ * own directory: "https://example.com" stays as it is, and "https://a.com/b"
+ * gives "https://a.com".
+ */
 std::string url_directory(std::string const& url)
 {
     auto const pos = url.find_first_of("?#");

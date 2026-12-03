@@ -1,13 +1,17 @@
 # Nodestone 客户端 SDK
 
-**Nodestone 指南针协议（NCP）v0.10.0** 的客户端实现，面向 Minecraft：Java 版启动器。
+**Nodestone 指南针协议（NCP）v0.11** 的客户端实现，面向 Minecraft：Java 版启动器。
 
 该 SDK 将整个下载路径隐藏在少数几个调用之后：你交给它 Mojang 的**原始** URL，它会根据一个已签名的清单来决定每个文件位于哪个 BitTorrent v2 种子中，仅通过该种子的 HTTP Web 种子（源站加上打包者声明的任意镜像）获取你所请求的分片，并依据种子的 Merkle 树对每一个字节进行校验。
 
 它是一个具有稳定 C ABI 的 C++17 库，并附带 Java（JNI）和 .NET（P/Invoke）绑定。除了下载，它也能把磁盘上已有的载荷校验后作为 **BT v2 种子**对外做种（经 DHT / PEX），为客户端做成“下载即做种”的分发节点。
 
+0.3.0 起还有三件事：上传带宽与每日上传额度由 SDK 自己执行（`UploadLimits`，字节/秒加上每 UTC 日的字节数，额度用尽后把速率压到 1 B/s 而不暂停做种）；一个客户端可以承载多个 Provider，也就是多个命名空间，各自独立刷新清单；TLS 信任锚只取自操作系统的信任库，发行包里不再有 CA 证书，也没有 `NODESTONE_CA_BUNDLE` 可以配。
+
 ```
 launcher ──► Nodestone SDK ──► signed latest.json  (manifest)
+                    │
+                    ├──► nsci document  (NSFID → hash, in assets.direct_file)
                     │
                     ├──► .torrent  (BitTorrent v2, BEP-52)
                     │
@@ -236,14 +240,14 @@ libtorrent 必须用同一套特性开关编成**静态归档**，否则类布�
 
 ## 测试
 
-* `nodestone_unit_tests` —— 61 个白盒用例，覆盖 URL 规范化、base64、
-  SHA-256、minisign 解析、清单校验、SQLite 缓存、`Content-Encoding` 解码和
-  引擎侧代理设置。
-* `nodestone_e2e_tests` —— 23 个用例，在回环地址上搭建**真实的 HTTP 源、
-  镜像和转发代理**，构建已签名的 v2 种子，并端到端驱动公共 API：清单校验、
-  篡改拒绝、回滚拒绝、通过 Web 种子进行镜像路由下载、显式 `target_path`
-  放置、进度与取消、原始文件交付、完整性失败、gzip 响应体、经代理与
-  `no_proxy` 绕行的下载，以及缓存清理。
+* `nodestone_unit_tests` —— 白盒用例，覆盖 URL 规范化（NCP-URL）、base64、
+  SHA-256、minisign 解析（含 v0.11 的 `ED` 与键号约束）、清单校验、SQLite 缓存、
+  `Content-Encoding` 解码和引擎侧代理设置。
+* `nodestone_e2e_tests` —— 端到端用例，在回环地址上搭建**真实的 HTTP 源、
+  镜像、转发代理和一个 Tracker**，构建已签名的 v2 种子，并驱动公共 API：
+  清单校验、篡改拒绝、回滚拒绝、通过 Web 种子进行镜像路由下载、显式
+  `target_path` 放置、进度与取消、原始文件交付、完整性失败、gzip 响应体、
+  经代理与 `no_proxy` 绕行的下载、两个客户端之间的做种传输，以及缓存清理。
 
 端到端套件断言：文件树主机是选择服务器的依据，且种子名称永远不会出现在
 Web 种子请求路径中——即 fork 的扩展确实在发挥作用。

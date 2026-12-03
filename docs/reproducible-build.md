@@ -157,13 +157,6 @@ fork 上还没合并、但发布必须带的补丁放在这里：
     "static_sqlite": "pinned-amalgamation",
     "trimmed_libtorrent": "yes"
   },
-  "ca_bundle": {
-    "path": "bin/ca-bundle.crt",
-    "bytes": 224851,
-    "sha256": "...",
-    "required": false,
-    "note": "optional: the SDK verifies against the platform trust store; this file is only used when a caller points at it"
-  },
   "sbom": {
     "path": "sbom.cdx.json",
     "format": "CycloneDX",
@@ -201,7 +194,6 @@ fork 上还没合并、但发布必须带的补丁放在这里：
   `files[]` 只有一个哈希，说不出差别在哪。这块是工作流传进来的显式声明
   （`--linkage`），不是从二进制反推的——反推不出来，`strip -s` 之后静态库的
   痕迹只剩代码本身。
-- **`ca_bundle.required` 恒为 `false`。** SDK 现在默认用平台信任库，CA 文件只是给调用方一个可以指过去的兜底。文件不存在时记 `null` 并打印 warning，不失败。
 - **`sdk_tree_dirty`**：从脏工作区编出来的东西对应不上任何 commit。tag 触发时不可能脏；`workflow_dispatch` 时可能，所以必须显式记下来而不是假装干净。
 
 ### 2.2 SBOM

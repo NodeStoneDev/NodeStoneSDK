@@ -26,12 +26,19 @@ namespace Nodestone
         /// <param name="namespaceId">Manifest namespace, e.g. <c>minecraft</c>. Mandatory.</param>
         /// <param name="urls">Ordered manifest base URLs; any one may fail over. At least one.</param>
         /// <param name="minisignKeys">Base64 minisign public keys (<c>RW...</c>). At least one.</param>
+        /// <param name="allowLegacySignatures">
+        /// When true, this provider's manifest may also be signed with the legacy
+        /// (pre-NCP-v0.11) "Ed" minisign variant. Leave it false: the protocol
+        /// requires that variant to be rejected, because it can be produced
+        /// without re-hashing a tampered manifest.
+        /// </param>
         /// <exception cref="ArgumentNullException">A required argument is null.</exception>
         /// <exception cref="ArgumentException">A required list is empty.</exception>
         public Provider(
             string namespaceId,
             IEnumerable<string> urls,
-            IEnumerable<string> minisignKeys)
+            IEnumerable<string> minisignKeys,
+            bool allowLegacySignatures = false)
         {
             if (namespaceId == null) throw new ArgumentNullException(nameof(namespaceId));
             if (urls == null) throw new ArgumentNullException(nameof(urls));
@@ -48,6 +55,7 @@ namespace Nodestone
             NamespaceId = namespaceId;
             Urls = urlList.AsReadOnly();
             MinisignKeys = keyList.AsReadOnly();
+            AllowLegacySignatures = allowLegacySignatures;
         }
 
         /// <summary>
@@ -58,7 +66,7 @@ namespace Nodestone
 
         /// <summary>
         /// Ordered list of manifest base URLs. The SDK requests
-        /// <c>&lt;base&gt;/v010/&lt;namespace&gt;/latest.json</c> from each in turn
+        /// <c>&lt;base&gt;/v011/&lt;namespace&gt;/latest.json</c> from each in turn
         /// until one verifies.
         /// </summary>
         public IReadOnlyList<string> Urls { get; }
@@ -69,6 +77,15 @@ namespace Nodestone
         /// the new key.
         /// </summary>
         public IReadOnlyList<string> MinisignKeys { get; }
+
+        /// <summary>
+        /// Whether the legacy (pre-NCP-v0.11) "Ed" minisign signature may sign
+        /// this provider's manifest. False by default, which is what the protocol
+        /// requires; the switch exists only so an operator running an old
+        /// publisher can opt back in. Mirrors
+        /// <c>Provider::allow_legacy_signatures</c>.
+        /// </summary>
+        public bool AllowLegacySignatures { get; }
 
         /// <summary>
         /// The provider used for the official Minecraft namespace — the managed

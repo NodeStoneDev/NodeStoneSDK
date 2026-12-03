@@ -838,7 +838,7 @@ def build_bom(args):
     metadata_props = []
     for key in ("sdk_commit", "libtorrent_commit", "libtorrent_version",
                 "libtorrent_version_revision", "target", "abi", "ncp_version",
-                "ca_bundle_sha256", "workflow_ref", "runner_image"):
+                "workflow_ref", "runner_image"):
         val = getattr(args, key, None)
         if val:
             metadata_props.append({"name": "nodestone:" + key, "value": str(val)})
@@ -926,7 +926,6 @@ def main(argv=None):
     ap.add_argument("--target")
     ap.add_argument("--abi")
     ap.add_argument("--ncp-version", dest="ncp_version")
-    ap.add_argument("--ca-bundle-sha256", dest="ca_bundle_sha256")
     ap.add_argument("--workflow-ref", dest="workflow_ref")
     ap.add_argument("--runner-image", dest="runner_image")
     ap.add_argument("--linked-static", dest="linked_static", action="append",

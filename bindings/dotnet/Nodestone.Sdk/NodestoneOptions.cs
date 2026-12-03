@@ -96,6 +96,22 @@ namespace Nodestone
         public SourceFilterMode? SourceFilter { get; set; }
 
         /// <summary>
+        /// Deprecated alias for <see cref="UploadLimits"/>, kept so existing
+        /// callers keep working. Aggregate upload cap in bytes per second;
+        /// null or 0 = unlimited. When both are set, <see cref="UploadLimits"/>
+        /// wins.
+        /// </summary>
+        public int? UploadRateLimit { get; set; }
+
+        /// <summary>
+        /// The upload budget applied when the client starts. Null = the SDK
+        /// default (unlimited). A launcher normally leaves this null and calls
+        /// <see cref="NodestoneClient.SetUploadLimits"/> once the user's settings
+        /// are known.
+        /// </summary>
+        public UploadLimits? UploadLimits { get; set; }
+
+        /// <summary>
         /// When true, a failed file download fails the whole download call. When
         /// false, per-file failures are collected in the <see cref="BatchResult"/>
         /// instead. Null = SDK default (enabled).
@@ -200,6 +216,13 @@ namespace Nodestone
                         native.MaxWebSeedConnections = options.MaxWebSeedConnections.Value;
                     if (options.SourceFilter.HasValue)
                         native.SourceFilter = (int)options.SourceFilter.Value;
+                    if (options.UploadRateLimit.HasValue)
+                        native.UploadRateLimit = options.UploadRateLimit.Value;
+                    if (options.UploadLimits.HasValue)
+                    {
+                        native.UploadLimits.RateLimit = options.UploadLimits.Value.RateLimit;
+                        native.UploadLimits.DailyLimit = options.UploadLimits.Value.DailyLimit;
+                    }
                     if (options.FailFast.HasValue)
                         native.FailFast = options.FailFast.Value ? 1 : -1;
 

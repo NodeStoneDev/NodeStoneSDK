@@ -7,8 +7,8 @@
  * ones where a plausible-looking implementation can still be wrong in a way
  * that only shows up against a real source:
  *
- *   * RFC 3986 §6.2.2 normalization (it feeds the NSFID, so any difference
- *     produces hashes that never match the published `nsci.raw_kv`),
+ *   * NCP-URL normalization (it feeds the NSFID, so any difference produces
+ *     hashes that never match the published `nsci.raw_kv`),
  *   * minisign verification including the trusted comment,
  *   * manifest strictness, and
  *   * the cache store's transactional behaviour.
@@ -19,12 +19,15 @@
 #include "../src/internal.h"
 #include "nodestone/c_api.h"
 
+#include <openssl/evp.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 // The tests encode their own fixtures, so they need the same library the decoder
@@ -35,60 +38,73 @@ using namespace nodestone;
 using namespace nodestone::detail;
 
 // ---------------------------------------------------------------------------
-// URL normalization
+// URL normalization (NCP v0.11 §3.4)
 // ---------------------------------------------------------------------------
+//
+// The normalized string is Base64-encoded into the NSFID, so every byte here is
+// part of a file's identity on the wire: a case difference does not produce a
+// "similar" hash, it produces a lookup that misses.
 
 NSTEST_CASE(url, lowercases_scheme_and_host)
 {
     NSTEST_CHECK_EQ(normalize_url("HTTPS://Libraries.Minecraft.NET/foo/Bar.jar"),
                     std::string("https://libraries.minecraft.net/foo/Bar.jar"));
+    // A trailing root dot names the same host, so it is not part of the id.
+    NSTEST_CHECK_EQ(normalize_url("https://libraries.minecraft.net./foo"),
+                    std::string("https://libraries.minecraft.net/foo"));
 }
 
-NSTEST_CASE(url, drops_default_ports_but_keeps_others)
+NSTEST_CASE(url, drops_only_a_default_port)
 {
     NSTEST_CHECK_EQ(normalize_url("https://example.com:443/a"),
                     std::string("https://example.com/a"));
     NSTEST_CHECK_EQ(normalize_url("http://example.com:80/a"),
                     std::string("http://example.com/a"));
-    // A non-default port is part of the identity: the file tree's first level
-    // is `<host>[:<port>]`, so dropping it would break the lookup.
-    NSTEST_CHECK_EQ(normalize_url("http://example.com:8080/a"),
-                    std::string("http://example.com:8080/a"));
-    // The default port for the *other* scheme is not default here.
-    NSTEST_CHECK_EQ(normalize_url("https://example.com:80/a"),
-                    std::string("https://example.com:80/a"));
+    // The default port of the *other* scheme is not a default here, and the
+    // file tree cannot address a port at all: keeping one would publish an
+    // identifier no client could ever expand.
+    NSTEST_CHECK_THROWS(normalize_url("https://example.com:80/a"),
+                        Error, "port 80 is not the https default");
+    NSTEST_CHECK_THROWS(normalize_url("http://example.com:8080/a"),
+                        Error, "port 8080 is not the http default");
 }
 
-NSTEST_CASE(url, decodes_percent_encoded_unreserved_characters)
+NSTEST_CASE(url, percent_decoding_is_canonical)
 {
-    // §6.2.2.2: percent-encoded unreserved characters must be decoded, so
-    // %41 and A are the same URL and therefore the same NSFID.
+    // Decoding every segment and re-encoding it is what makes "%41" and "A"
+    // the same identifier, and it is why uppercase hex is mandatory below.
     NSTEST_CHECK_EQ(normalize_url("https://example.com/%41%62%63"),
                     std::string("https://example.com/Abc"));
     NSTEST_CHECK_EQ(normalize_url("https://example.com/%7Euser"),
                     std::string("https://example.com/~user"));
-}
-
-NSTEST_CASE(url, keeps_reserved_characters_encoded_and_uppercases_them)
-{
-    // A space must stay encoded, and the hex digits are canonically uppercase.
     NSTEST_CHECK_EQ(normalize_url("https://example.com/a%20b"),
                     std::string("https://example.com/a%20b"));
-    NSTEST_CHECK_EQ(normalize_url("https://example.com/a%2fb"),
-                    std::string("https://example.com/a%2Fb"));
+    // "café": the raw UTF-8 bytes are percent-encoded with UPPERCASE hex, so a
+    // lower-case spelling of the same URL collapses onto the same NSFID.
+    NSTEST_CHECK_EQ(normalize_url("https://example.com/caf%c3%a9"),
+                    std::string("https://example.com/caf%C3%A9"));
+    NSTEST_CHECK_EQ(normalize_url("https://example.com/caf\xC3\xA9"),
+                    std::string("https://example.com/caf%C3%A9"));
 }
 
-NSTEST_CASE(url, removes_dot_segments)
+NSTEST_CASE(url, keeps_the_identifier_literals_literal)
 {
-    NSTEST_CHECK_EQ(normalize_url("https://example.com/a/./b"),
-                    std::string("https://example.com/a/b"));
-    NSTEST_CHECK_EQ(normalize_url("https://example.com/a/../b"),
-                    std::string("https://example.com/b"));
-    NSTEST_CHECK_EQ(normalize_url("https://example.com/a/b/../../c"),
-                    std::string("https://example.com/c"));
-    // A trailing slash is significant and must survive.
-    NSTEST_CHECK_EQ(normalize_url("https://example.com/a/b/.."),
-                    std::string("https://example.com/a/"));
+    // NCP v0.11 keeps `! * ( )` literal on top of RFC 3986's unreserved set.
+    // That is neither RFC 3986 §6.2.2 nor libtorrent's escape_path(), which is
+    // why the SDK does not reuse either one for NSFIDs.
+    NSTEST_CHECK_EQ(normalize_url("https://example.com/a!b*c(d)"),
+                    std::string("https://example.com/a!b*c(d)"));
+    NSTEST_CHECK_EQ(normalize_url("https://example.com/a%21b%2Ac%28d%29"),
+                    std::string("https://example.com/a!b*c(d)"));
+    // The rest of the sub-delimiter range stays encoded, with upper-case hex.
+    NSTEST_CHECK_EQ(normalize_url("https://example.com/a+b"),
+                    std::string("https://example.com/a%2Bb"));
+    // A literal '%' has to arrive as %25; a bare one is malformed, not literal.
+    NSTEST_CHECK_EQ(normalize_url("https://example.com/a%25b"),
+                    std::string("https://example.com/a%25b"));
+    // And the output is a fixed point: re-normalizing changes nothing.
+    NSTEST_CHECK_EQ(normalize_url("https://example.com/a!b*c(d)"),
+                    normalize_url(normalize_url("https://example.com/a!b*c(d)")));
 }
 
 NSTEST_CASE(url, empty_path_becomes_slash)
@@ -97,10 +113,172 @@ NSTEST_CASE(url, empty_path_becomes_slash)
     NSTEST_CHECK_EQ(normalize_url("https://example.com/"), std::string("https://example.com/"));
 }
 
-NSTEST_CASE(url, preserves_query_and_fragment_normalization)
+NSTEST_CASE(url, normalizes_a_realistic_table)
 {
-    NSTEST_CHECK_EQ(normalize_url("https://example.com/a?x=%41#frag"),
-                    std::string("https://example.com/a?x=A#frag"));
+    // Each row is (input, normalized form). The normalized form is what goes
+    // into `url:<Base64(...)>`, so these are effectively golden NSFID payloads.
+    struct Row {
+        std::string input;
+        std::string expected;
+    };
+    std::vector<Row> const table = {
+        {"HTTPS://Libraries.Minecraft.NET/foo/Bar.jar",
+         "https://libraries.minecraft.net/foo/Bar.jar"},
+        {"https://example.com", "https://example.com/"},
+        {"https://example.com/", "https://example.com/"},
+        {"https://example.com:443/a", "https://example.com/a"},
+        {"http://example.com:80/a", "http://example.com/a"},
+        {"https://example.com./a", "https://example.com/a"},
+        {"https://example.com/%41%62%63", "https://example.com/Abc"},
+        {"https://example.com/%7Euser", "https://example.com/~user"},
+        {"https://example.com/caf%c3%a9", "https://example.com/caf%C3%A9"},
+        {"https://example.com/a!b*c(d)", "https://example.com/a!b*c(d)"},
+        {"https://example.com/a%21b%2Ac%28d%29", "https://example.com/a!b*c(d)"},
+        {"https://example.com/a+b", "https://example.com/a%2Bb"},
+        {"https://example.com/a%20b", "https://example.com/a%20b"},
+        {"https://example.com/a//b", "https://example.com/a//b"},
+        {"https://example.com/a/", "https://example.com/a/"},
+    };
+    for (Row const& row : table) {
+        std::string const actual = normalize_url(row.input);
+        if (actual != row.expected)
+            NSTEST_FAIL("normalize_url(\"" + row.input + "\") == \"" + actual
+                        + "\", expected \"" + row.expected + "\"");
+    }
+}
+
+NSTEST_CASE(url, normalization_is_idempotent)
+{
+    // The NSFID can be recomputed from either the original or an already
+    // normalized URL; if those disagreed, a client and a publisher would
+    // derive different identifiers for the same file.
+    std::vector<std::string> const accepted = {
+        "https://example.com",
+        "https://example.com/",
+        "HTTPS://Libraries.Minecraft.NET/com/mojang/logging/1.1.1/logging-1.1.1.jar",
+        "https://example.com:443/a",
+        "http://example.com:80/a",
+        "https://example.com./a",
+        "https://example.com/%41%62%63",
+        "https://example.com/%7Euser",
+        "https://example.com/caf%c3%a9",
+        "https://example.com/caf\xC3\xA9",
+        "https://example.com/a!b*c(d)",
+        "https://example.com/a%21b%2Ac%28d%29",
+        "https://example.com/a+b",
+        "https://example.com/a%20b",
+        "https://example.com/a//b",
+        "https://example.com/a/",
+    };
+    for (std::string const& input : accepted) {
+        std::string const once = normalize_url(input);
+        std::string const twice = normalize_url(once);
+        if (twice != once)
+            NSTEST_FAIL("not idempotent: \"" + input + "\" -> \"" + once
+                        + "\" -> \"" + twice + "\"");
+    }
+}
+
+NSTEST_CASE(url, rejects_what_cannot_be_an_identifier)
+{
+    // Everything here has two spellings, or names something the file tree
+    // cannot address, so accepting it would create identifiers that never match.
+    NSTEST_CHECK_THROWS(normalize_url("https://example.com/a?x=1"),
+                        Error, "Query String");
+    NSTEST_CHECK_THROWS(normalize_url("https://example.com/a#frag"),
+                        Error, "Fragment");
+    NSTEST_CHECK_THROWS(normalize_url("https://user@example.com/a"),
+                        Error, "userinfo");
+    NSTEST_CHECK_THROWS(normalize_url("https://[::1]/a"),
+                        Error, "IPv6");
+    NSTEST_CHECK_THROWS(normalize_url("ftp://example.com/a"),
+                        Error, "only http and https");
+    NSTEST_CHECK_THROWS(normalize_url("com/mojang/x.jar"),
+                        Error, "not an absolute");
+    NSTEST_CHECK_THROWS(normalize_url("https://example.com/a%2Fb"),
+                        Error, "path separator");
+    NSTEST_CHECK_THROWS(normalize_url("https://example.com/a%5Cb"),
+                        Error, "path separator");
+    NSTEST_CHECK_THROWS(normalize_url("https://example.com/a/./b"),
+                        Error, "dot segment");
+    NSTEST_CHECK_THROWS(normalize_url("https://example.com/a/../b"),
+                        Error, "dot segment");
+    NSTEST_CHECK_THROWS(normalize_url("https://example.com/%2E%2E/b"),
+                        Error, "dot segment");
+    NSTEST_CHECK_THROWS(normalize_url("https://example.com/%ZZ"),
+                        Error, "percent-encoding");
+    NSTEST_CHECK_THROWS(normalize_url("https://example.com/a%2"),
+                        Error, "percent-encoding");
+    NSTEST_CHECK_THROWS(normalize_url("https://example.com/%00"),
+                        Error, "percent-encoding");
+    NSTEST_CHECK_THROWS(normalize_url("https://ex\xC3\xA4mple.com/a"),
+                        Error, "A-label");
+    NSTEST_CHECK_THROWS(normalize_url("https://example.com../a"),
+                        Error, "trailing dot");
+}
+
+NSTEST_CASE(url, decode_and_encode_round_trip_awkward_segments)
+{
+    // The two halves of the identifier layer have to agree exactly, including
+    // on bytes that are awkward in a URL, a shell and a file name at once.
+    std::vector<std::string> const raw = {
+        "logging-1.1.1.jar",
+        "-_.~",
+        "a b",
+        "a+b",
+        "a%b",
+        "a!b*c(d)",
+        "a/b",
+        "a\\b",
+        "a:b",
+        "a?b",
+        "a#b",
+        "a\"b",
+        "a<b>c|d",
+        "caf\xC3\xA9",
+        "\xE4\xB8\xAD",
+    };
+    for (std::string const& segment : raw) {
+        std::string const encoded = encode_path_segment(segment);
+        std::string decoded;
+        NSTEST_CHECK(decode_path_segment(encoded, decoded));
+        NSTEST_CHECK_EQ(decoded, segment);
+        // Re-encoding the decoded bytes must return the same identifier form.
+        NSTEST_CHECK_EQ(encode_path_segment(decoded), encoded);
+    }
+
+    std::string out = "stale";
+    // A raw NUL cannot survive into an identifier, and neither can a truncated
+    // or non-hex triplet.
+    NSTEST_CHECK(!decode_path_segment(std::string("a\0b", 3), out));
+    NSTEST_CHECK(out.empty());
+    NSTEST_CHECK(!decode_path_segment("a%00b", out));
+    NSTEST_CHECK(out.empty());
+    NSTEST_CHECK(!decode_path_segment("a%2", out));
+    NSTEST_CHECK(!decode_path_segment("a%ZZ", out));
+}
+
+NSTEST_CASE(url, is_portable_segment_flags_what_windows_cannot_store)
+{
+    // Identifier validity and filesystem safety are different questions: `a:b`
+    // is a fine identifier that Windows cannot write, which is exactly why the
+    // file tree stores decoded names and the writer sanitizes separately.
+    NSTEST_CHECK(is_portable_segment("assets"));
+    NSTEST_CHECK(is_portable_segment("logging-1.1.1.jar"));
+    NSTEST_CHECK(is_portable_segment("caf\xC3\xA9"));
+
+    NSTEST_CHECK(!is_portable_segment("con"));
+    NSTEST_CHECK(!is_portable_segment("CON.txt"));
+    NSTEST_CHECK(!is_portable_segment("Lpt9.log"));
+    NSTEST_CHECK(!is_portable_segment("a:b"));
+    NSTEST_CHECK(!is_portable_segment("a\\b"));
+    NSTEST_CHECK(!is_portable_segment("a*b"));
+    NSTEST_CHECK(!is_portable_segment("a?b"));
+    NSTEST_CHECK(!is_portable_segment("a\"b"));
+    NSTEST_CHECK(!is_portable_segment("trailing."));
+    NSTEST_CHECK(!is_portable_segment("trailing "));
+    // An empty element cannot be created on any filesystem.
+    NSTEST_CHECK(!is_portable_segment(""));
 }
 
 NSTEST_CASE(url, split_url_extracts_components)
@@ -131,29 +309,25 @@ NSTEST_CASE(url, split_url_handles_ipv6_and_userinfo)
 
     UrlParts six;
     NSTEST_CHECK(split_url("https://[::1]:8080/a", six));
-    // `UrlParts::host` is the bare textual host; `normalize_url()` is what
-    // re-adds the IPv6 brackets when it rebuilds the URL.
+    // `UrlParts::host` is the bare textual host. The HTTP layer still has to
+    // fetch from an IPv6 literal; `normalize_url()` is what refuses to give it
+    // an identifier.
     NSTEST_CHECK_EQ(six.host, std::string("::1"));
     NSTEST_CHECK_EQ(six.port, 8080);
 }
 
-NSTEST_CASE(url, encode_path_segment_uses_the_protocol_unreserved_set)
+NSTEST_CASE(url, url_directory_strips_the_last_element)
 {
-    // The protocol's reference implementation uses quote(seg, safe="-._~"), so
-    // only A-Z a-z 0-9 - . _ ~ may pass through. Note that libtorrent's own
-    // escape_path additionally leaves ! * ( ) alone and does not touch %, which
-    // is why the SDK does not reuse it for NSFIDs.
-    NSTEST_CHECK_EQ(encode_path_segment("logging-1.1.1.jar"),
-                    std::string("logging-1.1.1.jar"));
-    NSTEST_CHECK_EQ(encode_path_segment("a b"), std::string("a%20b"));
-    NSTEST_CHECK_EQ(encode_path_segment("a+b"), std::string("a%2Bb"));
-    NSTEST_CHECK_EQ(encode_path_segment("a!b"), std::string("a%21b"));
-    NSTEST_CHECK_EQ(encode_path_segment("a(b)"), std::string("a%28b%29"));
-    NSTEST_CHECK_EQ(encode_path_segment("a%b"), std::string("a%25b"));
-    NSTEST_CHECK_EQ(encode_path_segment("a/b"), std::string("a%2Fb"));
-    // Non-ASCII must be UTF-8 percent-encoded, not passed through.
-    NSTEST_CHECK_EQ(encode_path_segment("\xE4\xB8\xAD"),
-                    std::string("%E4%B8%AD"));
+    // http.cpp resolves a relative redirect against this, so the two cases that
+    // matter are "there is a path" and "there is not".
+    NSTEST_CHECK_EQ(url_directory("https://example.com/a/b.jar"),
+                    std::string("https://example.com/a"));
+    NSTEST_CHECK_EQ(url_directory("https://example.com/a/b/"),
+                    std::string("https://example.com/a/b"));
+    NSTEST_CHECK_EQ(url_directory("https://example.com"),
+                    std::string("https://example.com"));
+    NSTEST_CHECK_EQ(url_directory("https://example.com/x?q=1"),
+                    std::string("https://example.com"));
 }
 
 // ---------------------------------------------------------------------------
@@ -253,32 +427,296 @@ NSTEST_CASE(minisign, rejects_a_public_key_of_the_wrong_length)
 }
 
 // ---------------------------------------------------------------------------
+// minisign, NCP v0.11 rules
+// ---------------------------------------------------------------------------
+//
+// `verify_minisign_v011()` is stricter than `verify_minisign()`: it pins the
+// algorithm, requires the trusted comment *and* the signature over it, and
+// checks the namespace. The interesting failures — a comment spliced onto a
+// genuine signature — are only reachable with a real key pair, so these cases
+// sign with a fixed seed rather than with a literal fixture blob.
+
+namespace {
+
+/** Ed25519 key material for the v0.11 signature cases. */
+struct SigningKey {
+    std::string secret;          /**< 32 raw bytes, the seed. */
+    std::string public_key;      /**< 32 raw bytes. */
+    std::string public_key_b64;  /**< `Ed || key id || key`, as `minisign.pub` carries it. */
+};
+
+/**
+ * Derives the test key pair from a fixed seed.
+ *
+ * `seed` only distinguishes the cases that need two keys; any 32 bytes are a
+ * valid Ed25519 secret, so no key generation (and no randomness) is needed.
+ */
+SigningKey make_signing_key(int seed = 1)
+{
+    SigningKey key;
+    key.secret.assign(32, '\0');
+    for (std::size_t i = 0; i < key.secret.size(); ++i)
+        key.secret[i] = static_cast<char>((seed + static_cast<int>(i)) & 0xff);
+
+    EVP_PKEY* pkey = EVP_PKEY_new_raw_private_key(
+        EVP_PKEY_ED25519, nullptr,
+        reinterpret_cast<unsigned char const*>(key.secret.data()), key.secret.size());
+    if (pkey == nullptr) NSTEST_FAIL("cannot load the Ed25519 test key");
+
+    key.public_key.assign(32, '\0');
+    std::size_t public_size = key.public_key.size();
+    bool const ok = EVP_PKEY_get_raw_public_key(
+                        pkey, reinterpret_cast<unsigned char*>(&key.public_key[0]), &public_size)
+                        == 1
+                    && public_size == key.public_key.size();
+    EVP_PKEY_free(pkey);
+    if (!ok) NSTEST_FAIL("cannot derive the Ed25519 test public key");
+
+    // The key id is only a lookup hint, so any 8 bytes do; the decoder checks
+    // the shape, not the value.
+    key.public_key_b64 =
+        base64_encode(std::string("Ed", 2) + std::string(8, 'k') + key.public_key);
+    return key;
+}
+
+/** Ed25519 over `message`. Returns the 64 raw signature bytes. */
+std::string ed25519_sign(std::string_view message, std::string const& secret)
+{
+    std::string signature(64, '\0');
+    std::size_t signature_size = signature.size();
+
+    EVP_PKEY* key = EVP_PKEY_new_raw_private_key(
+        EVP_PKEY_ED25519, nullptr,
+        reinterpret_cast<unsigned char const*>(secret.data()), secret.size());
+    EVP_MD_CTX* ctx = key != nullptr ? EVP_MD_CTX_new() : nullptr;
+    bool const ok = ctx != nullptr
+                    && EVP_DigestSignInit(ctx, nullptr, nullptr, nullptr, key) == 1
+                    && EVP_DigestSign(ctx, reinterpret_cast<unsigned char*>(&signature[0]),
+                                      &signature_size,
+                                      reinterpret_cast<unsigned char const*>(message.data()),
+                                      message.size())
+                           == 1
+                    && signature_size == signature.size();
+    EVP_MD_CTX_free(ctx);
+    EVP_PKEY_free(key);
+    if (!ok) NSTEST_FAIL("Ed25519 signing failed");
+    return signature;
+}
+
+/** BLAKE2b-512 of `bytes`, which is what an `ED` signature covers. */
+std::string blake2b_digest(std::string_view bytes)
+{
+    std::string digest(64, '\0');
+    unsigned int digest_size = 0;
+
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    bool const ok = ctx != nullptr
+                    && EVP_DigestInit_ex(ctx, EVP_blake2b512(), nullptr) == 1
+                    && EVP_DigestUpdate(ctx, bytes.data(), bytes.size()) == 1
+                    && EVP_DigestFinal_ex(ctx, reinterpret_cast<unsigned char*>(&digest[0]),
+                                          &digest_size)
+                           == 1
+                    && digest_size == digest.size();
+    EVP_MD_CTX_free(ctx);
+    if (!ok) NSTEST_FAIL("BLAKE2b-512 failed");
+    return digest;
+}
+
+/**
+ * Builds a `MinisignSignature` over `message` the way minisign itself does.
+ *
+ * `legacy` selects the `Ed` algorithm (the signature covers the message bytes
+ * instead of their prehash), which is the form v0.11 refuses by default.
+ */
+MinisignSignature sign_message(std::string const& message, SigningKey const& key,
+                               std::string const& trusted_comment, bool legacy = false,
+                               bool with_global = true)
+{
+    MinisignSignature signature;
+    signature.algorithm = legacy ? "Ed" : "ED";
+    signature.key_id = std::string(8, 'k');
+    signature.trusted_comment = trusted_comment;
+    signature.signature =
+        ed25519_sign(legacy ? message : blake2b_digest(message), key.secret);
+    if (with_global)
+        signature.global_signature =
+            ed25519_sign(signature.signature + signature.trusted_comment, key.secret);
+    return signature;
+}
+
+} // namespace
+
+NSTEST_CASE(minisign_v011, accepts_an_ed_signature_that_names_the_namespace)
+{
+    SigningKey const key = make_signing_key();
+    std::string const message = R"({"filetype":"nscl/v0.11","namespace":"minecraft"})";
+    MinisignSignature const signature =
+        sign_message(message, key, "namespace minecraft, revision 7");
+
+    // The fixture public key has to survive the real decoder, otherwise the
+    // cases below would only prove that signing and verifying agree with each
+    // other inside this file.
+    std::string key_id;
+    std::string decoded;
+    NSTEST_CHECK(decode_minisign_public_key(key.public_key_b64, key_id, decoded));
+    NSTEST_CHECK_EQ(decoded, key.public_key);
+
+    std::string detail;
+    NSTEST_CHECK(verify_minisign_v011(message, signature, key.public_key, false, "minecraft",
+                                      &detail));
+    NSTEST_CHECK(detail.empty());
+
+    // The namespace is pinned only when the caller asks for one.
+    NSTEST_CHECK(verify_minisign_v011(message, signature, key.public_key, false, "", &detail));
+}
+
+NSTEST_CASE(minisign_v011, rejects_a_legacy_ed_signature)
+{
+    SigningKey const key = make_signing_key();
+    std::string const message = "{}";
+    MinisignSignature const legacy = sign_message(message, key, "namespace minecraft", true);
+
+    std::string detail;
+    NSTEST_CHECK(
+        !verify_minisign_v011(message, legacy, key.public_key, false, "minecraft", &detail));
+    NSTEST_CHECK(detail.find("Ed") != std::string::npos);
+
+    // The same signature is accepted once the caller opts into legacy mode,
+    // which is what keeps a pre-v0.11 source working.
+    detail.clear();
+    NSTEST_CHECK(
+        verify_minisign_v011(message, legacy, key.public_key, true, "minecraft", &detail));
+    NSTEST_CHECK(detail.empty());
+}
+
+NSTEST_CASE(minisign_v011, rejects_a_signature_without_a_trusted_comment)
+{
+    SigningKey const key = make_signing_key();
+    std::string const message = "{}";
+    MinisignSignature const signature = sign_message(message, key, "", false, false);
+    NSTEST_CHECK(signature.trusted_comment.empty());
+
+    std::string detail;
+    NSTEST_CHECK(
+        !verify_minisign_v011(message, signature, key.public_key, false, "", &detail));
+    NSTEST_CHECK(detail.find("trusted comment") != std::string::npos);
+}
+
+NSTEST_CASE(minisign_v011, rejects_a_global_signature_that_does_not_cover_the_comment)
+{
+    SigningKey const key = make_signing_key();
+    std::string const message = "{}";
+
+    // A genuine signature and a genuine comment signature, but over a different
+    // comment: exactly the shape of a namespace spliced onto a valid file.
+    MinisignSignature spliced = sign_message(message, key, "namespace minecraft");
+    spliced.trusted_comment = "namespace not-minecraft";
+
+    std::string detail;
+    NSTEST_CHECK(
+        !verify_minisign_v011(message, spliced, key.public_key, false, "", &detail));
+    NSTEST_CHECK(detail.find("global signature") != std::string::npos);
+
+    // A missing global signature is refused for the same reason: without it the
+    // comment is not covered by anything.
+    MinisignSignature const uncovered =
+        sign_message(message, key, "namespace minecraft", false, false);
+    detail.clear();
+    NSTEST_CHECK(
+        !verify_minisign_v011(message, uncovered, key.public_key, false, "", &detail));
+    NSTEST_CHECK(detail.find("global signature") != std::string::npos);
+}
+
+NSTEST_CASE(minisign_v011, rejects_a_comment_that_names_another_namespace)
+{
+    SigningKey const key = make_signing_key();
+    std::string const message = "{}";
+    MinisignSignature const signature =
+        sign_message(message, key, "namespace other-project, revision 2");
+
+    std::string detail;
+    NSTEST_CHECK(
+        !verify_minisign_v011(message, signature, key.public_key, false, "minecraft", &detail));
+    NSTEST_CHECK(detail.find("minecraft") != std::string::npos);
+
+    // Unpinned, the same signature is fine, so the failure above is the
+    // namespace check and not a broken fixture.
+    detail.clear();
+    NSTEST_CHECK(verify_minisign_v011(message, signature, key.public_key, false, "", &detail));
+    NSTEST_CHECK(detail.empty());
+}
+
+NSTEST_CASE(minisign_v011, rejects_a_signature_from_another_key)
+{
+    SigningKey const key = make_signing_key(1);
+    SigningKey const other = make_signing_key(77);
+    std::string const message = "{}";
+    MinisignSignature const signature = sign_message(message, key, "namespace minecraft");
+
+    std::string detail;
+    NSTEST_CHECK(
+        !verify_minisign_v011(message, signature, other.public_key, false, "", &detail));
+    NSTEST_CHECK(detail.find("does not verify") != std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
 // manifest
 // ---------------------------------------------------------------------------
 
 namespace {
 
-/** A structurally valid manifest, which each test then perturbs. */
-std::string sample_manifest(std::string const& overrides = {})
+/** The torrent the fixtures publish. */
+std::string fixture_torrent_hash() { return std::string(64, 'a'); }
+
+/** The whole-file digest of the entry-index document the fixtures point at. */
+std::string fixture_index_hash() { return std::string(64, 'b'); }
+
+/** An `integrated` delivery with an inline payload and no `type` member. */
+std::string integrated_torrent_delivery()
 {
-    std::string const hash(64, 'a');
-    std::string text = R"({
-  "filetype": "nscl/v0.10",
+    // NCP v0.11 dropped `delivery.integrated.type`: the container says what the
+    // payload is, so the manifest cannot claim anything else.
+    return R"({ "integrated": { "payload": "AAAA" } })";
+}
+
+/**
+ * The v0.11 envelope around two container bodies.
+ *
+ * `nsci` is passed without its `sha256:` prefix, so a test can hand in a
+ * malformed digest without also having to spell the prefix.
+ */
+std::string v011_manifest(std::string const& nsci, std::string const& torrents,
+                          std::string const& direct_file)
+{
+    return R"({
+  "filetype": "nscl/v0.11",
   "namespace": "minecraft",
   "revision": 7,
   "generatedBy": "nodestone-test",
   "generateDate": "2026-01-01T00:00:00Z",
-  "nsci": { "raw_kv": { "url:AAAA": ")" + hash + R"(" } },
+  "nsci": "sha256:)" + nsci + R"(",
   "assets": {
-    "torrents": {
-      ")" + hash + R"(": {
-        "delivery": { "integrated": { "type": "torrent", "payload": "AAAA" } }
-      }
-    }
+    "torrents": )" + torrents + R"(,
+    "direct_file": )" + direct_file + R"(
   }
 })";
-    if (overrides.empty()) return text;
-    return overrides;
+}
+
+/** A structurally valid v0.11 manifest, which each test then perturbs. */
+std::string sample_manifest()
+{
+    std::string const torrent = fixture_torrent_hash();
+    std::string const index = fixture_index_hash();
+
+    std::string const torrents = R"({
+      ")" + torrent + R"(": { "delivery": )" + integrated_torrent_delivery() + R"( }
+    })";
+    // The entry-index document is published like any other raw file, which is
+    // how a client can fetch it: `nsci` names it by digest.
+    std::string const direct = R"({
+      ")" + index + R"(": { "size": 3, "delivery": { "integrated": { "payload": "AAAA" } } }
+    })";
+    return v011_manifest(index, torrents, direct);
 }
 
 } // namespace
@@ -286,26 +724,67 @@ std::string sample_manifest(std::string const& overrides = {})
 NSTEST_CASE(manifest, parses_a_well_formed_document)
 {
     Manifest const manifest = parse_manifest(sample_manifest());
-    NSTEST_CHECK_EQ(manifest.filetype, std::string("nscl/v0.10"));
+    NSTEST_CHECK_EQ(manifest.filetype, std::string("nscl/v0.11"));
+    NSTEST_CHECK(manifest.v011);
     NSTEST_CHECK_EQ(manifest.namespace_id, std::string("minecraft"));
     NSTEST_CHECK_EQ(manifest.revision, 7LL);
-    NSTEST_CHECK_EQ(manifest.raw_kv.size(), std::size_t(1));
+    // The mapping lives in the entry-index document, so parsing the manifest
+    // must not invent one.
+    NSTEST_CHECK(manifest.raw_kv.empty());
+    NSTEST_CHECK_EQ(manifest.nsci, "sha256:" + fixture_index_hash());
+
     NSTEST_CHECK_EQ(manifest.torrents.size(), std::size_t(1));
-    NSTEST_CHECK_EQ(manifest.torrents.begin()->second.delivery.kind,
-                    Delivery::Kind::Integrated);
-    NSTEST_CHECK_EQ(manifest.torrents.begin()->second.delivery.integrated_type,
-                    std::string("torrent"));
+    Delivery const& torrent = manifest.torrents.begin()->second.delivery;
+    NSTEST_CHECK_EQ(torrent.kind, Delivery::Kind::Integrated);
+    NSTEST_CHECK_EQ(torrent.integrated_type, std::string("torrent"));
+    NSTEST_CHECK_EQ(torrent.payload.size(), std::size_t(3));
+
+    NSTEST_CHECK_EQ(manifest.direct_files.size(), std::size_t(1));
+    DirectFileEntry const& direct = manifest.direct_files.begin()->second;
+    NSTEST_CHECK_EQ(direct.sha256, fixture_index_hash());
+    NSTEST_CHECK_EQ(direct.size, 3LL);
+    // The same JSON payload means a .torrent in one container and a raw file in
+    // the other; the container is the only thing that says which.
+    NSTEST_CHECK_EQ(direct.delivery.integrated_type, std::string("raw_file"));
 }
 
-NSTEST_CASE(manifest, rejects_a_wrong_filetype_only_at_the_call_site)
+NSTEST_CASE(manifest, rejects_an_unknown_filetype_tag)
 {
-    // The parser records whatever it finds; the fetch path compares it against
-    // the expected constant. This test pins that split so a future refactor
-    // does not move the check into the parser and lose the diagnostic.
+    // A v0.10 tag is not "close enough": the two revisions are structurally
+    // different documents, and the diagnostic has to say what is accepted.
     std::string text = sample_manifest();
-    std::string const from = "\"nscl/v0.10\"";
-    text.replace(text.find(from), from.size(), "\"nscl/v0.9\"");
-    NSTEST_CHECK_EQ(parse_manifest(text).filetype, std::string("nscl/v0.9"));
+    std::string const from = "\"nscl/v0.11\"";
+    text.replace(text.find(from), from.size(), "\"nscl/v0.10\"");
+    NSTEST_CHECK_THROWS(parse_manifest(text), Error,
+                        "expected 'nscl/v0.11' or the legacy 'nscl'");
+
+    std::string older = sample_manifest();
+    older.replace(older.find(from), from.size(), "\"nscl/v0.9\"");
+    NSTEST_CHECK_THROWS(parse_manifest(older), Error,
+                        "expected 'nscl/v0.11' or the legacy 'nscl'");
+}
+
+NSTEST_CASE(manifest, parses_a_legacy_document_with_inline_raw_kv)
+{
+    // Pre-v0.11 sources still exist, so the legacy shape keeps parsing: `nscl`
+    // plus the mapping inline in `nsci.raw_kv`.
+    std::string const hash = fixture_torrent_hash();
+    std::string const text = R"({
+  "filetype": "nscl",
+  "namespace": "minecraft",
+  "revision": 4,
+  "generatedBy": "nodestone-test",
+  "generateDate": "2026-01-01T00:00:00Z",
+  "nsci": { "raw_kv": { "url:AAAA": ")" + hash + R"(" } },
+  "assets": { "torrents": { ")" + hash + R"(": {
+      "delivery": { "url": ["https://example.com/a.torrent"] } } } }
+})";
+    Manifest const manifest = parse_manifest(text);
+    NSTEST_CHECK(!manifest.v011);
+    NSTEST_CHECK_EQ(manifest.filetype, std::string("nscl"));
+    NSTEST_CHECK(manifest.nsci.empty());
+    NSTEST_CHECK_EQ(manifest.raw_kv.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(manifest.torrents.size(), std::size_t(1));
 }
 
 NSTEST_CASE(manifest, rejects_invalid_json)
@@ -340,9 +819,11 @@ NSTEST_CASE(manifest, rejects_an_uppercase_hash)
 
 NSTEST_CASE(manifest, rejects_a_dangling_raw_kv_entry)
 {
+    // A legacy document publishes the mapping inline, so every entry has to
+    // resolve to a payload the same document publishes.
     std::string const orphan(64, 'b');
-    std::string text = R"({
-  "filetype": "nscl/v0.10", "namespace": "minecraft", "revision": 1,
+    std::string const text = R"({
+  "filetype": "nscl", "namespace": "minecraft", "revision": 1,
   "generatedBy": "x", "generateDate": "2026-01-01T00:00:00Z",
   "nsci": { "raw_kv": { "url:AAAA": ")" + orphan + R"(" } },
   "assets": { "torrents": {} }
@@ -353,52 +834,134 @@ NSTEST_CASE(manifest, rejects_a_dangling_raw_kv_entry)
 NSTEST_CASE(manifest, rejects_a_delivery_with_no_variant)
 {
     std::string const hash(64, 'c');
-    std::string text = R"({
-  "filetype": "nscl/v0.10", "namespace": "minecraft", "revision": 1,
-  "generatedBy": "x", "generateDate": "2026-01-01T00:00:00Z",
-  "nsci": { "raw_kv": {} },
-  "assets": { "torrents": { ")" + hash + R"(": { "delivery": {} } } }
-})";
-    NSTEST_CHECK_THROWS(parse_manifest(text), Error, "none of integrated");
+    std::string const torrents = R"({ ")" + hash + R"(": { "delivery": {} } })";
+    NSTEST_CHECK_THROWS(parse_manifest(v011_manifest(fixture_index_hash(), torrents, "{}")),
+                        Error, "none of integrated");
 }
 
-NSTEST_CASE(manifest, rejects_an_unknown_integrated_type)
+NSTEST_CASE(manifest, rejects_an_integrated_delivery_combined_with_a_url)
 {
-    std::string text = sample_manifest();
-    std::string const from = "\"type\": \"torrent\"";
-    text.replace(text.find(from), from.size(), "\"type\": \"carrier-pigeon\"");
-    NSTEST_CHECK_THROWS(parse_manifest(text), Error, "carrier-pigeon");
+    // A payload is either embedded or referenced, never both: the two forms
+    // disagree about where the bytes come from.
+    std::string const hash(64, 'c');
+    std::string const torrents = R"({ ")" + hash + R"(": { "delivery": {
+      "integrated": { "payload": "AAAA" },
+      "url": ["https://example.com/a.torrent"] } } })";
+    NSTEST_CHECK_THROWS(parse_manifest(v011_manifest(fixture_index_hash(), torrents, "{}")),
+                        Error, "combines 'integrated' with 'url'");
+}
+
+NSTEST_CASE(manifest, rejects_an_integrated_payload_that_is_not_base64)
+{
+    std::string const hash(64, 'c');
+    std::string const torrents = R"({ ")" + hash
+        + R"(": { "delivery": { "integrated": { "payload": "not base64!" } } } })";
+    NSTEST_CHECK_THROWS(parse_manifest(v011_manifest(fixture_index_hash(), torrents, "{}")),
+                        Error, "not valid base64");
+}
+
+NSTEST_CASE(manifest, rejects_an_integrated_type_that_disagrees_with_its_container)
+{
+    // v0.11 removed the `type` member, but a half-migrated publisher may still
+    // send one. It is tolerated only while it agrees with the container.
+    std::string const hash(64, 'c');
+    std::string const direct = R"({ ")" + hash + R"(": { "delivery": { "integrated": {
+      "type": "torrent", "payload": "AAAA" } } } })";
+    NSTEST_CHECK_THROWS(parse_manifest(v011_manifest(fixture_index_hash(), "{}", direct)),
+                        Error, "assets.direct_file publishes 'raw_file' payloads");
+
+    // The agreeing spelling is still accepted, so this is a cross-check and not
+    // a ban on the field.
+    std::string const agreeing = R"({ ")" + hash + R"(": { "delivery": { "integrated": {
+      "type": "raw_file", "payload": "AAAA" } } } })";
+    Manifest const manifest =
+        parse_manifest(v011_manifest(fixture_index_hash(), "{}", agreeing));
+    NSTEST_CHECK_EQ(manifest.direct_files.begin()->second.delivery.integrated_type,
+                    std::string("raw_file"));
 }
 
 NSTEST_CASE(manifest, rejects_a_non_magnet_magnetic_delivery)
 {
     std::string const hash(64, 'd');
-    std::string text = R"({
-  "filetype": "nscl/v0.10", "namespace": "minecraft", "revision": 1,
+    std::string const torrents =
+        R"({ ")" + hash + R"(": { "delivery": { "magnetic": "http://x" } } })";
+    NSTEST_CHECK_THROWS(parse_manifest(v011_manifest(fixture_index_hash(), torrents, "{}")),
+                        Error, "magnet");
+}
+
+NSTEST_CASE(manifest, rejects_a_magnetic_delivery_in_direct_file)
+{
+    // A raw file has no swarm; the split containers are what make this
+    // checkable at all, which is why v0.11 introduced them.
+    std::string const hash(64, 'd');
+    std::string const direct = R"({ ")" + hash + R"(": { "delivery": {
+      "magnetic": "magnet:?xt=urn:btmh:1220aa" } } })";
+    NSTEST_CHECK_THROWS(parse_manifest(v011_manifest(fixture_index_hash(), "{}", direct)),
+                        Error, "not allowed in assets.direct_file");
+}
+
+NSTEST_CASE(manifest, rejects_a_missing_direct_file_container)
+{
+    // A missing container usually means a pre-v0.11 body under a v0.11
+    // filetype, which would silently drop every direct file.
+    std::string const text = R"({
+  "filetype": "nscl/v0.11", "namespace": "minecraft", "revision": 1,
   "generatedBy": "x", "generateDate": "2026-01-01T00:00:00Z",
-  "nsci": { "raw_kv": {} },
-  "assets": { "torrents": { ")" + hash + R"(": { "delivery": { "magnetic": "http://x" } } } }
+  "nsci": "sha256:)" + fixture_index_hash() + R"(",
+  "assets": { "torrents": {} }
 })";
-    NSTEST_CHECK_THROWS(parse_manifest(text), Error, "magnet");
+    NSTEST_CHECK_THROWS(parse_manifest(text), Error, "assets.direct_file");
+}
+
+NSTEST_CASE(manifest, rejects_a_hash_published_in_both_containers)
+{
+    // One hash must mean one thing, otherwise "torrent or raw file?" has no
+    // answer, so the manifest is refused rather than resolved by precedence.
+    std::string const hash(64, 'f');
+    std::string const torrents =
+        R"({ ")" + hash + R"(": { "delivery": )" + integrated_torrent_delivery() + R"( } })";
+    std::string const direct = R"({ ")" + hash
+        + R"(": { "delivery": { "integrated": { "payload": "AAAA" } } } })";
+    NSTEST_CHECK_THROWS(parse_manifest(v011_manifest(fixture_index_hash(), torrents, direct)),
+                        Error, "published in both");
+}
+
+NSTEST_CASE(manifest, rejects_an_nsci_without_the_algorithm_prefix)
+{
+    std::string text = v011_manifest(fixture_index_hash(), "{}", "{}");
+    std::string const from = "sha256:";
+    text.replace(text.find(from), from.size(), "");
+    NSTEST_CHECK_THROWS(parse_manifest(text), Error, "expected the prefix 'sha256:'");
+}
+
+NSTEST_CASE(manifest, rejects_an_nsci_digest_that_is_not_lowercase_hex)
+{
+    std::string const uppercase(64, 'B');
+    NSTEST_CHECK_THROWS(parse_manifest(v011_manifest(uppercase, "{}", "{}")),
+                        Error, "64 lowercase hex characters");
+
+    // Wrong length is rejected for the same reason: only a bare 32 byte digest
+    // names an entry the client can fetch and verify.
+    std::string const truncated(10, 'b');
+    NSTEST_CHECK_THROWS(parse_manifest(v011_manifest(truncated, "{}", "{}")),
+                        Error, "64 lowercase hex characters");
 }
 
 NSTEST_CASE(manifest, prefers_url_over_magnetic_when_both_are_published)
 {
     // A magnet link cannot carry `piece layers`, so a v2 torrent fetched from a
-    // swarm cannot verify files larger than one 16 KiB block. `url` must win.
+    // swarm cannot verify files larger than one 16 KiB block. `url` must win,
+    // but the magnet stays populated for a caller that prefers the swarm.
     std::string const hash(64, 'e');
-    std::string text = R"({
-  "filetype": "nscl/v0.10", "namespace": "minecraft", "revision": 1,
-  "generatedBy": "x", "generateDate": "2026-01-01T00:00:00Z",
-  "nsci": { "raw_kv": {} },
-  "assets": { "torrents": { ")" + hash + R"(": { "delivery": {
+    std::string const torrents = R"({ ")" + hash + R"(": { "delivery": {
       "url": ["https://example.com/a.torrent"],
-      "magnetic": "magnet:?xt=urn:btmh:1220" } } } }
-})";
-    Manifest const manifest = parse_manifest(text);
+      "magnetic": "magnet:?xt=urn:btmh:1220aa" } } })";
+    Manifest const manifest =
+        parse_manifest(v011_manifest(fixture_index_hash(), torrents, "{}"));
     Delivery const& delivery = manifest.torrents.begin()->second.delivery;
     NSTEST_CHECK_EQ(delivery.kind, Delivery::Kind::Url);
     NSTEST_CHECK_EQ(delivery.urls.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(delivery.magnet, std::string("magnet:?xt=urn:btmh:1220aa"));
 }
 
 NSTEST_CASE(manifest, accepts_extra_unknown_fields)
@@ -412,7 +975,66 @@ NSTEST_CASE(manifest, accepts_extra_unknown_fields)
 }
 
 // ---------------------------------------------------------------------------
+// entry-index documents (the document a v0.11 `nsci` names)
+// ---------------------------------------------------------------------------
+
+NSTEST_CASE(nsci, parses_an_entry_index_document)
+{
+    std::string const target(64, 'a');
+    std::string const text = R"({ "raw_kv": { "url:AAAA": ")" + target + R"(" } })";
+    NsciDocument const document = parse_nsci_document(text);
+    NSTEST_CHECK_EQ(document.raw_kv.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(document.raw_kv.begin()->second, target);
+    // The digest is filled in by the caller once it has hashed the bytes, so
+    // the parser must never claim one.
+    NSTEST_CHECK(document.sha256.empty());
+    NSTEST_CHECK_EQ(document.revision, -1LL);
+}
+
+NSTEST_CASE(nsci, accepts_the_optional_filetype_and_revision_members)
+{
+    std::string const target(64, 'a');
+    std::string const text = R"({
+  "filetype": "nscl/v0.11",
+  "revision": 9,
+  "raw_kv": { "sha256:)" + target + R"(": ")" + target + R"(" }
+})";
+    NsciDocument const document = parse_nsci_document(text);
+    NSTEST_CHECK_EQ(document.revision, 9LL);
+    NSTEST_CHECK_EQ(document.raw_kv.size(), std::size_t(1));
+
+    // A `filetype` that is not a string is a publisher bug, not a value to
+    // coerce.
+    std::string bad_type = text;
+    std::string const from = "\"filetype\": \"nscl/v0.11\"";
+    bad_type.replace(bad_type.find(from), from.size(), "\"filetype\": 11");
+    NSTEST_CHECK_THROWS(parse_nsci_document(bad_type), Error, "'filetype' is not a string");
+}
+
+NSTEST_CASE(nsci, rejects_a_mapping_that_is_not_64_lowercase_hex)
+{
+    std::string const uppercase(64, 'A');
+    std::string const text = R"({ "raw_kv": { "url:AAAA": ")" + uppercase + R"(" } })";
+    NSTEST_CHECK_THROWS(parse_nsci_document(text), Error, "lowercase hex");
+
+    // A short value would silently become an identifier nobody can resolve.
+    NSTEST_CHECK_THROWS(parse_nsci_document(R"({ "raw_kv": { "url:AAAA": "abc" } })"),
+                        Error, "lowercase hex");
+}
+
+NSTEST_CASE(nsci, rejects_a_document_without_a_mapping)
+{
+    NSTEST_CHECK_THROWS(parse_nsci_document("{}"), Error,
+                        "missing the object field 'raw_kv'");
+    NSTEST_CHECK_THROWS(parse_nsci_document(R"({ "raw_kv": [] })"), Error,
+                        "raw_kv is not an object");
+}
+
+// ---------------------------------------------------------------------------
 // store
+//
+// These fixtures only fill in the fields the code under test reads; the parser
+// cases above are what prove a whole document is accepted.
 // ---------------------------------------------------------------------------
 
 NSTEST_CASE(store, creates_its_schema_and_round_trips_meta)
@@ -442,7 +1064,7 @@ NSTEST_CASE(store, applies_a_manifest_and_prunes_dead_hashes)
     // Seed the cache with a torrent that the next manifest will not mention.
     {
         Manifest first;
-        first.filetype = "nscl/v0.10";
+        first.filetype = NODESTONE_NCP_FILETYPE;
         first.namespace_id = "minecraft";
         first.revision = 1;
         TorrentEntry entry;
@@ -457,7 +1079,7 @@ NSTEST_CASE(store, applies_a_manifest_and_prunes_dead_hashes)
     // A newer manifest replaces it. The stale hash must be reported so the
     // caller can delete the .torrent file.
     Manifest second;
-    second.filetype = "nscl/v0.10";
+    second.filetype = NODESTONE_NCP_FILETYPE;
     second.namespace_id = "minecraft";
     second.revision = 2;
     TorrentEntry entry;
@@ -483,7 +1105,7 @@ NSTEST_CASE(store, record_expansion_writes_rows_and_flips_the_flag)
     std::string const hash(64, 'a');
     {
         Manifest manifest;
-        manifest.filetype = "nscl/v0.10";
+        manifest.filetype = NODESTONE_NCP_FILETYPE;
         manifest.namespace_id = "minecraft";
         manifest.revision = 1;
         TorrentEntry entry;
@@ -522,7 +1144,7 @@ NSTEST_CASE(store, re_applying_the_same_manifest_keeps_expansion_state)
     std::string const hash(64, 'b');
     auto make = [&](long long revision) {
         Manifest manifest;
-        manifest.filetype = "nscl/v0.10";
+        manifest.filetype = NODESTONE_NCP_FILETYPE;
         manifest.namespace_id = "minecraft";
         manifest.revision = revision;
         TorrentEntry entry;
@@ -559,7 +1181,7 @@ NSTEST_CASE(store, torrent_hashes_covers_both_tables)
     std::string const expanded_hash(64, 'd');
 
     Manifest manifest;
-    manifest.filetype = "nscl/v0.10";
+    manifest.filetype = NODESTONE_NCP_FILETYPE;
     manifest.namespace_id = "minecraft";
     manifest.revision = 1;
     for (std::string const& hash : {manifest_hash, expanded_hash})
@@ -605,130 +1227,13 @@ NSTEST_CASE(util, trimming_handles_the_whitespace_a_json_parser_leaves)
 }
 
 // ---------------------------------------------------------------------------
-// CA bundle resolution
+// error codes
 // ---------------------------------------------------------------------------
+//
+// The C ABI has to spell every enum value the same way as the C++ enum, because
+// the Java, .NET and Rust bindings mirror that numbering.
 
-// The bundle search is a list of probes against the filesystem, so it is
-// testable without environment variables or a real installation: build a
-// directory tree, then assert the search finds the file the way the release
-// layout puts it. Without these the search order can only be checked by
-// shipping a broken package and waiting for a bug report.
-
-/**
- * The exact form ca_bundle_in_directories() reports a hit in.
- *
- * Not to_posix_path(): that helper also strips the leading separator, because
- * its job is producing the relative, URL-shaped paths an NSFID is built from.
- * A bundle path is absolute and keeps its root, so "/tmp/x" must stay "/tmp/x".
- */
-std::string as_reported(std::string const& path)
-{
-    return std::filesystem::path(path).generic_u8string();
-}
-
-NSTEST_CASE(ca_bundle, finds_a_bundle_published_next_to_the_library)
-{
-    nstest::TempDir temp("ca-bundle-beside");
-    write_file_atomic(join_path(temp.path(), "ca-bundle.crt"), "-----BEGIN CERTIFICATE-----\n");
-    NSTEST_CHECK_EQ(ca_bundle_in_directories({temp.path()}),
-                    as_reported(join_path(temp.path(), "ca-bundle.crt")));
-}
-
-NSTEST_CASE(ca_bundle, accepts_every_published_file_name)
-{
-    for (std::string const& name : ca_bundle_file_names()) {
-        nstest::TempDir temp("ca-bundle-name");
-        std::string const target = join_path(temp.path(), name);
-        make_directories(parent_path(target));
-        write_file_atomic(target, "-----BEGIN CERTIFICATE-----\n");
-        std::string const found = ca_bundle_in_directories({temp.path()});
-        NSTEST_CHECK_EQ(found, as_reported(target));
-        NSTEST_CHECK(!found.empty());
-    }
-}
-
-NSTEST_CASE(ca_bundle, reports_nothing_when_no_directory_holds_one)
-{
-    nstest::TempDir temp("ca-bundle-empty");
-    NSTEST_CHECK_EQ(ca_bundle_in_directories({temp.path()}), std::string());
-    NSTEST_CHECK_EQ(ca_bundle_in_directories({}), std::string());
-    // A missing directory must not be treated as a hit either.
-    NSTEST_CHECK_EQ(ca_bundle_in_directories({join_path(temp.path(), "absent")}), std::string());
-}
-
-NSTEST_CASE(ca_bundle, searches_directories_in_the_given_order)
-{
-    nstest::TempDir first("ca-bundle-order-a");
-    nstest::TempDir second("ca-bundle-order-b");
-    write_file_atomic(join_path(first.path(), "ca-bundle.crt"), "a\n");
-    write_file_atomic(join_path(second.path(), "ca-bundle.crt"), "b\n");
-    // The search stops at the first hit, so the caller controls precedence.
-    NSTEST_CHECK_EQ(ca_bundle_in_directories({first.path(), second.path()}),
-                    as_reported(join_path(first.path(), "ca-bundle.crt")));
-    NSTEST_CHECK_EQ(ca_bundle_in_directories({second.path(), first.path()}),
-                    as_reported(join_path(second.path(), "ca-bundle.crt")));
-    // A directory that exists but holds nothing is skipped, not fatal.
-    nstest::TempDir empty("ca-bundle-order-empty");
-    NSTEST_CHECK_EQ(ca_bundle_in_directories({empty.path(), second.path()}),
-                    as_reported(join_path(second.path(), "ca-bundle.crt")));
-}
-
-NSTEST_CASE(ca_bundle, tls_is_available_without_a_bundle)
-{
-    std::vector<std::string> const http_only{"http://127.0.0.1:8080"};
-    std::vector<std::string> const mixed{"http://lan.local", "https://cdn.example.com"};
-    std::vector<std::string> const https_only{"https://cdn.example.com"};
-    std::vector<std::string> const scheme_in_upper_case{"HTTPS://cdn.example.com"};
-
-    // Verification starts from the operating system's trust store, which every
-    // supported platform provides, so the absence of a bundle no longer gates
-    // TLS. A build without system anchors would answer differently here; that
-    // is the question these two parameters exist to ask.
-    NSTEST_CHECK(ca_bundle_ok(http_only, false));
-    NSTEST_CHECK(ca_bundle_ok(mixed, false));
-    NSTEST_CHECK(ca_bundle_ok(https_only, false));
-    NSTEST_CHECK(ca_bundle_ok(scheme_in_upper_case, false));
-
-    // A bundle that was found changes nothing: it is additive.
-    NSTEST_CHECK(ca_bundle_ok(http_only, true));
-    NSTEST_CHECK(ca_bundle_ok(https_only, true));
-}
-
-NSTEST_CASE(ca_bundle, a_missing_bundle_does_not_refuse_to_create_a_client)
-{
-    std::vector<std::string> const https_only{"https://cdn.example.com/a.latest.json"};
-
-    // This used to throw ErrorCode::CaBundleMissing. It no longer does: the
-    // system trust store is loaded unconditionally, so a missing bundle is not
-    // evidence that a handshake will fail, and raising a packaging error over
-    // a working machine was the wrong trade.
-    require_ca_bundle(https_only, std::string());
-    require_ca_bundle(https_only);
-    require_ca_bundle({"http://127.0.0.1:8080"}, std::string());
-    require_ca_bundle(https_only, std::string("C:/somewhere/ca-bundle.crt"));
-
-    // The error code itself stays: the C ABI, Java, .NET and Rust bindings all
-    // spell it as 42, and removing or renumbering it would silently break every
-    // one of them. It is simply no longer produced by this path.
-    NSTEST_CHECK_EQ(static_cast<int>(ErrorCode::CaBundleMissing), 42);
-    NSTEST_CHECK_EQ(std::string(error_code_name(ErrorCode::CaBundleMissing)),
-                    std::string("CaBundleMissing"));
-}
-
-NSTEST_CASE(ca_bundle, the_system_trust_store_supplies_anchors_without_a_bundle)
-{
-    // The whole point of the system-store change: on any machine that can read
-    // its own root store, TLS works with no ca-bundle.crt anywhere. A zero here
-    // would mean every https:// source fails to verify, so it is worth failing
-    // this build rather than shipping binaries that cannot reach a CDN.
-    //
-    // Other platforms get their anchors from set_default_verify_paths(), which
-    // is the first step of the same function, so the count is checked rather
-    // than the mechanism.
-    NSTEST_CHECK(trust_anchor_count() > 0);
-}
-
-NSTEST_CASE(ca_bundle, the_c_abi_and_cpp_error_codes_stay_in_step)
+NSTEST_CASE(error_codes, the_c_abi_and_cpp_error_codes_stay_in_step)
 {
     // The C ABI mirrors enum ErrorCode, and every binding mirrors the C ABI.
     // Nothing in the build checks that, so a code added on one side only would

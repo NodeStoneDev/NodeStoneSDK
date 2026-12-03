@@ -340,16 +340,8 @@ jobs:
               raise SystemExit("unresolved non-system DLLs: " + ", ".join(sorted(missing)))
           PY
 
-          # The CA file is a convenience, not a runtime requirement: the SDK
-          # verifies against the platform trust store. Ship it when the prefix
-          # has one and carry on when it does not -- failing here would make a
-          # trust-store change look like a broken build.
-          if [[ -f "$PREFIX/etc/ssl/certs/ca-bundle.crt" ]]; then
-            cp "$PREFIX/etc/ssl/certs/ca-bundle.crt" "$DEST/bin/ca-bundle.crt"
-            echo "shipped bin/ca-bundle.crt (optional convenience)"
-          else
-            echo "no ca-bundle.crt in $PREFIX; the bundle relies on the system trust store"
-          fi
+          # TLS verification starts at the operating system trust store, so the
+          # bundle ships no CA file and nothing here has to find one.
 
           # Kept for consumers that read it instead of native.json; the value is
           # the one CMake configured, never the tag and never a default.
@@ -429,7 +421,7 @@ jobs:
             --libtorrent-version-revision "${LIBTORRENT_VERSION_REVISION:-}" \
             --target x86_64-pc-windows-gnu \
             --abi gnu-ucrt64 \
-            --ncp-version v0.10 \
+            --ncp-version v0.11 \
             --linked-static "libtorrent@$LIBTORRENT_VERSION" \
             --linked-static "OpenSSL@$(pkg-config --modversion libcrypto 2>/dev/null || echo unknown)" \
             --linked-static "SQLite@${SQLITE_VERSION:-unknown}" \
@@ -510,7 +502,7 @@ jobs:
             --name nodestone-native-windows-x64 \
             --target x86_64-pc-windows-gnu \
             --abi gnu-ucrt64 \
-            --ncp-version v0.10 \
+            --ncp-version v0.11 \
             --cmake-version "$SDK_VERSION" \
             "${EXPECT_ARGS[@]}" \
             --sdk-commit "$SDK_COMMIT" \
@@ -521,7 +513,6 @@ jobs:
             --deps-json "$RUNNER_TEMP/build-deps.json" \
             --sbom "$DEST/sbom.cdx.json" \
             --notices "$DEST/THIRD-PARTY-NOTICES.txt" \
-            --ca-bundle "$DEST/bin/ca-bundle.crt" \
             --toolchain cc="$PREFIX/bin/gcc.exe" \
             --toolchain cxx="$PREFIX/bin/g++.exe" \
             --builder ci="GitHub Actions" \
@@ -965,15 +956,8 @@ jobs:
             exit 1
           fi
 
-          # Optional for the same reason as on Windows: the SDK defaults to the
-          # platform trust store, so a bundled CA file is a fallback a caller can
-          # point at, not a requirement.
-          if [[ -f /etc/ssl/certs/ca-certificates.crt ]]; then
-            cp /etc/ssl/certs/ca-certificates.crt "$DEST/lib/ca-bundle.crt"
-            echo "shipped lib/ca-bundle.crt (optional convenience)"
-          else
-            echo "no /etc/ssl/certs/ca-certificates.crt; the bundle relies on the system trust store"
-          fi
+          # As on Windows: TLS verification uses the operating system trust
+          # store, so no CA file is shipped or looked for here.
 
           printf '%s\n' "$SDK_VERSION" > "$DEST/VERSION"
 
@@ -1044,7 +1028,7 @@ jobs:
             --libtorrent-version-revision "${LIBTORRENT_VERSION_REVISION:-}" \
             --target x86_64-unknown-linux-gnu \
             --abi gnu \
-            --ncp-version v0.10 \
+            --ncp-version v0.11 \
             --linked-static "libtorrent@$LIBTORRENT_VERSION" \
             --linked-static "OpenSSL@$(pkg-config --modversion libcrypto)" \
             --linked-static "SQLite@${SQLITE_VERSION:-unknown}" \
@@ -1104,7 +1088,7 @@ jobs:
             --name nodestone-native-linux-x64 \
             --target x86_64-unknown-linux-gnu \
             --abi gnu \
-            --ncp-version v0.10 \
+            --ncp-version v0.11 \
             --cmake-version "$SDK_VERSION" \
             "${EXPECT_ARGS[@]}" \
             --sdk-commit "$SDK_COMMIT" \
@@ -1115,7 +1099,6 @@ jobs:
             --deps-json "$RUNNER_TEMP/build-deps.json" \
             --sbom "$DEST/sbom.cdx.json" \
             --notices "$DEST/THIRD-PARTY-NOTICES.txt" \
-            --ca-bundle "$DEST/lib/ca-bundle.crt" \
             --builder ci="GitHub Actions" \
             --builder runner_os="$RUNNER_OS" \
             --builder runner_arch="$RUNNER_ARCH" \

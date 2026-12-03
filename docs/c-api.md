@@ -34,6 +34,14 @@
 
 `nodestone_error_code_name(code)` 为上述任一代码返回一个静态字符串。
 
+## TLS 信任库
+
+信任锚只来自操作系统：Windows 上是 ROOT 证书存储，其他平台是 OpenSSL 编译期烧进去的默认路径（发行版 `/etc/ssl/certs` 那一套）。SDK 不随包附带 `ca-bundle.crt`，不读 `NODESTONE_CA_BUNDLE` / `CURL_CA_BUNDLE` / `SSL_CERT_FILE`，也不在 DLL 所在目录或任何平台默认路径里搜索 CA 文件——没有需要配置的 bundle。
+
+校验失败（证书过期、主机名不符、自签名）表现为 `NS_ERROR_SOURCE_UNREACHABLE`，`message` 里带 OpenSSL 的 `certificate verify failed` 原文。
+
+`NS_ERROR_CA_BUNDLE_MISSING`（42）只为 ABI 兼容保留：Java 的 `ErrorCode.CA_BUNDLE_MISSING`、.NET 的 `ErrorCode.CaBundleMissing` 都绑着这个数字，删掉会让它们对不上号。当前版本没有任何代码路径返回它。这两处绑定的注释还写着「找不到 CA 证书包」，那是 0.2.x 的语义，已经作废。
+
 ## 生命周期
 
 ```c
@@ -66,6 +74,8 @@ nodestone_client_destroy(client);   // 同时调用 shutdown()；NULL 是空操�
 * `stall_timeout_seconds`（默认 30）——**按载荷字节进展**计算，任何一字节的进展都会重置窗口。超过该窗口没有新字节就以 `NS_ERROR_DOWNLOAD_FAILED` 结束该种子：没有对等体时报 `no progress and no connected peers for <N>s`，有对等体（或挂着一条永不发送数据的 web 种子 TCP 连接）时报 `no progress for <N>s despite <peer> connected peer(s)`。填 `0` 关闭这项检查，此时一个真的卡死的种子只能靠调用方自己设的取消标志收场。
 * `max_parallel_torrents`（默认 8）——一次 `download_files()` 里同时在传的种子数上限。填 `0`（或负数）表示不设限，此时一个包含几百份版本的大批次会一次性把它们全部放进会话，网络负载也随之上不封顶。
 
+`NodestoneProvider` 末尾的 `allow_legacy_signatures` 省略即 `0`：只接受 v0.11 的 `ED` 签名，旧的 `Ed` 形式被拒绝。只有源还在发旧签名时才置 `1`，并且那是过渡手段，不是常态。
+
 ## 清单
 
 ```c
@@ -74,6 +84,10 @@ if (nodestone_client_refresh_manifest(client, &revision, &error) != NS_OK) { /* 
 ```
 
 `nodestone_client_local_revision(client)` 返回缓存的修订版本或 `-1`，且从不报告错误。
+
+多个 Provider 时，`nodestone_client_refresh_manifest()` 逐个独立刷新，返回其中最高的修订号，只有所有 Provider 都没有可用清单才失败——规则见「多 Provider」。
+
+v0.11 把入口索引（`NSFID → 哈希`）移出了清单本身：`latest.json` 只携带 `"nsci": "sha256:<64 位小写十六进制>"`，指向一份 `{"raw_kv": {...}}` 文档，该文档以真身发布在 `assets.direct_file` 里。SDK 在验完清单签名与结构检查之后按需取回它、核对整份文件的 SHA-256、再缓存其中的 `raw_kv`；任何一步失败都会把该源判为不可用。因此 `refresh_manifest()` 成功返回时映射已经可用，启动器不需要额外一步。
 
 ### 列出清单中的全部种子
 
@@ -89,7 +103,7 @@ if (nodestone_client_list_torrents(client, &listing, &error) == NS_OK) {
 }
 ```
 
-`nodestone_client_list_torrents()` 返回当前清单发布的每一个种子，数据来自已经过 minisign/命名空间校验的清单（尚未加载时会先拉取并校验），因此不会暴露未经验证的数据。`delivery_kind` 为 `integrated`（清单内联的 .torrent）、`url`（从 `torrent_url` 拉取）、`magnetic`（仅发布 magnet）或 `raw_file`（内联单个原始文件，不是种子）。`name` 取自 magnet 链接的 `dn`（显示名），没有则为空。`total_size` 为 `-1`：只有真正解析并展开某个种子后才知道大小，本接口刻意不触发展开。结果按 torrenthash 排序，用 `nodestone_torrent_listing_free()` 释放。
+`nodestone_client_list_torrents()` 返回当前清单发布的每一个种子，数据来自已经过 minisign/命名空间校验的清单（尚未加载时会先拉取并校验），因此不会暴露未经验证的数据。`delivery_kind` 为 `integrated`（清单内联的 .torrent）、`url`（从 `torrent_url` 拉取）、`magnetic`（仅发布 magnet）或 `raw_file`（内联单个原始文件，不是种子）。`name` 取自 magnet 链接的 `dn`（显示名），没有则为空。`total_size` 为 `-1`：只有真正解析并展开某个种子后才知道大小，本接口刻意不触发展开。结果按 torrenthash 排序，用 `nodestone_torrent_listing_free()` 释放。v0.11 里发布在 `assets.direct_file` 的独立文件不出现在这个列表中——它们按整份文件的 SHA-256 索引，没有 InfoHash；要它们的落盘路径用 `nodestone_client_get_file()`。
 
 ## 解析
 
@@ -182,6 +196,64 @@ nodestone_string_free(hash);
 
 `bindings/test-fixtures/seeding/` 里有一个离线测试夹具（2 文件、65 字节的 BT v2 种子 + 已落盘的 payload），Java 与 .NET 的 `*SeedingSmokeTest` 都用它验证整条链路：传参时必须给**规范路径**（不能带 `..` 段），否则 libtorrent 无法解析该路径，种子的 payload 不会被重新哈希，`state` 会一直停在 `downloading` 且 `progress == 0`。
 
+## 上传带宽与每日上限
+
+两个独立的闸门：`rate_limit` 是字节/秒的瞬时带宽，`daily_limit` 是每个 UTC 日累计上传的字节数，各自 `0` 表示不限。两者都作用在该客户端加载的所有种子上；Web 种子流量只下载，不计入。
+
+```c
+NodestoneUploadLimits limits = {
+    .rate_limit  = 512 * 1024,     /* 字节/秒；0 = 不限速 */
+    .daily_limit = 5LL << 30,      /* 字节/UTC 日；0 = 每日不限 */
+};
+if (nodestone_client_set_upload_limits(client, &limits, &error) != NS_OK) { /* ... */ }
+
+NodestoneUploadLimits current;
+if (nodestone_client_upload_limits(client, &current, &error) == NS_OK) {
+    printf("速率 %lld B/s，日上限 %lld B\n", current.rate_limit, current.daily_limit);
+}
+
+long long used      = nodestone_client_uploaded_today(client);          /* 今日已上传字节 */
+long long remaining = nodestone_client_remaining_daily_upload(client);  /* -1 = 无日上限，0 = 已用尽 */
+```
+
+- 负数被拒绝（`NS_ERROR_INVALID_ARGUMENT`），`0` 才是“不限”；正在做种时调用也安全，改动立即作用于会话。创建时也可以直接用 `NodestoneOptions::upload_limits` 给出。`NodestoneOptions::upload_rate_limit` 是它的废弃别名，仅在 `upload_limits.rate_limit` 为 `0` 时生效，新代码不要再写它。
+- 计量由 SDK 自己做（libtorrent 没有日额度这个概念）：按 **UTC 日期**归零，跨重启保留，计数落在 `<cache_dir>/.nodestone/session/upload-usage.txt`（`NodestoneOptions::session_state_path` 非空时落在那个目录下），非强制写入最多每 5 秒一次。每个种子按 `total_upload` 的增量累加，第一次见到某个种子时只记基线，因此重复加入/移除种子不会重复计数。
+- 额度用尽后**不暂停、不断连**：种子仍在会话里，Tracker 与 Peer 仍在线，重新校验照常，但会话的上传速率被压到 `1` B/s，几乎不出数据；调大 `daily_limit` 或跨过 UTC 零点后恢复。
+- 采样挂在推进下载的路径上，不是独立定时器：`nodestone_client_download_files()` / `nodestone_client_fetch_files()` 每次上报进度都会顺带采样，另在 `nodestone_client_shutdown()` / `nodestone_client_destroy()` 时补采一次。`nodestone_client_uploaded_today()` 只返回上一次采样的值，自身不采样——只做种、不跑下载循环的守护进程，这个数字要到进程收尾时才更新。
+
+## 多 Provider
+
+一个客户端可以承载多个命名空间（官方源、自建整合包源、第三方镜像）。不要为每个命名空间各建一个客户端：每个实例都会启动自己的 libtorrent 会话、SQLite 连接和 DHT 状态。
+
+```c
+NodestoneProvider providers[2] = { official, selfhosted };   /* 初始化见「生命周期」一节；顺序即解析优先级 */
+NodestoneClient* client = nodestone_client_create_multi(
+    providers, 2, cache_dir, download_dir, &options, &error);
+/* ... */
+nodestone_client_add_provider(client, &another, &error);     /* 运行时追加 */
+
+size_t count = nodestone_client_provider_count(client);
+for (size_t i = 0; i < count; ++i) {
+    NodestoneProviderInfo info;
+    if (nodestone_client_provider_at(client, i, &info, &error) == NS_OK) {
+        printf("%s（%zu 个源，%zu 个密钥，legacy 签名 %s）\n", info.namespace_id,
+               info.url_count, info.key_count,
+               info.allow_legacy_signatures ? "允许" : "拒绝");
+        nodestone_provider_info_free(&info);   /* 连嵌套数组一起释放 */
+    }
+}
+
+long long rev = nodestone_client_provider_revision(client, "minecraft");  /* 无缓存为 -1 */
+```
+
+- `providers[]` 的顺序就是解析优先级：某个 `url:` NSFID 在哪个命名空间的 `raw_kv` 里先命中就用那个。列表为空或命名空间重复时 `nodestone_client_create_multi()` 返回 `NULL`，原因写进 `NodestoneError`。
+- `nodestone_client_refresh_manifest()` 逐个 Provider 独立刷新，返回所有已刷新命名空间里的最高修订号；某个源不可达只影响它自己，其余命名空间继续工作，被放弃的原因通过 `nodestone_client_set_log_callback()` 的 `provider '<ns>' kept its cached manifest: ...` 一行可见。只有在所有 Provider 都没有可用清单时才返回错误；回滚是另一种情况，见下一条。
+- 防回滚也按命名空间各自计算。**例外**：某个源给出更低修订号、而这一次刷新没有任何命名空间成功时，即使旧清单仍可用，也返回 `NS_ERROR_REVISION_ROLLBACK`——回滚是拒绝，不是故障，静默沿用旧缓存会让一个倒退的镜像永远隐藏。
+- 信任根互不串用：每个 Provider 有自己的 `minisign_keys`，清单里的命名空间又必须等于 `namespace_id`，因此一个源无法冒充另一个命名空间的清单。
+- `nodestone_client_add_provider()` 之后该命名空间的磁盘缓存立即可用，网络刷新要等下一次 `nodestone_client_refresh_manifest()`。
+- 清理（`nodestone_client_prune()` 与刷新后的自动清理）以所有 Provider 的并集为准：只被 A 引用的种子不会因为 B 不列它而被删。
+- `nodestone_client_create()` 仍然保留，等价于只有一个 Provider 的 `nodestone_client_create_multi()`。
+
 ## 维护
 
 | 调用 | 效果 |
@@ -197,10 +269,24 @@ nodestone_string_free(hash);
 | 调用 | 返回 |
 | --- | --- |
 | `nodestone_sdk_version()` | 构建时的 SDK 版本，形如 `"1.2.3"`（静态；由 CMake `project(... VERSION ...)` 决定） |
-| `nodestone_ncp_version()` | `"v0.10"`（静态） |
+| `nodestone_ncp_version()` | `"v0.11"`（静态） |
 | `nodestone_libtorrent_version()` | 例如 `"2.1.3.0"`（静态） |
 | `nodestone_nsfid_for_url(url, &out, &err)` | `url:<Base64(normalize_url(url))>`（拥有） |
 | `nodestone_string_free(s)` | 释放 SDK 返回的字符串 |
+
+## 结构体尺寸与 ABI
+
+0.3.0 给 C ABI 加了两个结构体成员和一个新结构体，成员都是**追加**在结构体末尾：
+
+| 结构体 | 尺寸（x64） | 追加的成员 |
+| --- | --- | --- |
+| `NodestoneProvider` | 40 → 48 | `int allow_legacy_signatures`（0 = 只接受 v0.11 的 `ED` 签名，1 = 也接受旧的 `Ed`） |
+| `NodestoneOptions` | 120 → 136 | `NodestoneUploadLimits upload_limits` |
+| `NodestoneUploadLimits` | 16（新增） | `long long rate_limit` / `long long daily_limit` |
+
+追加成员让**新编译的**代码保持原有字段偏移不变：在 x64 上 `NodestoneOptions` 的 `client_id` 仍在 104、`upload_rate_limit` 仍在 112，`upload_limits` 从 120 开始；116–120 那 4 个字节是对齐填充，两版都在，旧结构到 120 就结束了。但这不等于跨版本二进制兼容：**用旧头文件编译好的启动器二进制必须重新编译。** 它交给 DLL 的是那块更短的老结构体，新库读到 `upload_limits` 时会越过调用方分配的内存边界；SDK 不做结构体尺寸探测，也没有办法判断调用方给的是哪一版。
+
+所以升级 SDK 时，启动器只要编译过 C ABI 就重编一遍；只换 DLL、不重编调用方是不安全的。
 
 ## 内存所有权一览
 
@@ -211,4 +297,5 @@ nodestone_string_free(hash);
 | `NodestoneDeliveryResult` | `nodestone_delivery_result_free` |
 | `NodestoneTorrentMeta`（独立） | `nodestone_torrent_meta_free` |
 | `NodestoneBatchResult` | `nodestone_batch_result_free` |
+| `NodestoneProviderInfo` | `nodestone_provider_info_free`（连内部的字符串数组一起） |
 | 版本字符串 | 永不——静态存储 |
