@@ -903,6 +903,88 @@ NSTEST_CASE(proxy, the_diagnostics_line_never_prints_a_password)
 }
 
 // ---------------------------------------------------------------------------
+// Engine (web seed) proxy
+// ---------------------------------------------------------------------------
+
+NSTEST_CASE(proxy, the_engine_prefers_https_proxy_and_reports_no_proxy)
+{
+    // The engine gets one proxy for both schemes, unlike the HTTP client, so
+    // the precedence has to be pinned: https_proxy wins because an https://
+    // source is what a proxy is usually deployed for, and the http chain is
+    // the fallback. no_proxy is handed over verbatim rather than being applied
+    // here, because libtorrent applies it per web seed.
+    struct EnvScope {
+        std::vector<std::pair<std::string, std::string>> saved;
+        std::vector<std::string> absent;
+
+        EnvScope()
+        {
+            for (char const* name : {"http_proxy", "HTTP_PROXY", "https_proxy",
+                                     "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy",
+                                     "NO_PROXY"}) {
+                if (char const* value = std::getenv(name)) saved.emplace_back(name, value);
+                else absent.emplace_back(name);
+                set(name, "");
+            }
+        }
+
+        static void set(char const* name, char const* value)
+        {
+#ifdef _WIN32
+            _putenv_s(name, value);
+#else
+            if (value[0] == '\0') unsetenv(name);
+            else setenv(name, value, 1);
+#endif
+        }
+
+        ~EnvScope()
+        {
+            for (auto const& entry : saved) set(entry.first.c_str(), entry.second.c_str());
+            for (auto const& name : absent) set(name.c_str(), "");
+        }
+    };
+
+    EnvScope scope;
+
+    std::string host;
+    int port = 0;
+    std::string user;
+    std::string password;
+    std::string detail;
+
+    // Nothing configured: no proxy, and no complaint.
+    NSTEST_CHECK(!engine_proxy_settings(host, port, user, password, detail));
+    NSTEST_CHECK(detail.empty());
+    NSTEST_CHECK_EQ(engine_no_proxy(), std::string(""));
+
+    // http_proxy alone is enough.
+    EnvScope::set("http_proxy", "http://proxy.example.com:3128");
+    NSTEST_CHECK(engine_proxy_settings(host, port, user, password, detail));
+    NSTEST_CHECK_EQ(host, std::string("proxy.example.com"));
+    NSTEST_CHECK_EQ(port, 3128);
+    NSTEST_CHECK(user.empty());
+
+    // https_proxy takes precedence over it, and its credentials come along.
+    EnvScope::set("https_proxy", "http://alice:s3cr3t@secure-proxy.example.com:8080");
+    NSTEST_CHECK(engine_proxy_settings(host, port, user, password, detail));
+    NSTEST_CHECK_EQ(host, std::string("secure-proxy.example.com"));
+    NSTEST_CHECK_EQ(port, 8080);
+    NSTEST_CHECK_EQ(user, std::string("alice"));
+    NSTEST_CHECK_EQ(password, std::string("s3cr3t"));
+
+    // no_proxy is passed through untouched: the engine decides per web seed.
+    EnvScope::set("no_proxy", "intranet.example, .corp.example:8080");
+    NSTEST_CHECK_EQ(engine_no_proxy(), std::string("intranet.example, .corp.example:8080"));
+
+    // A socks5:// value cannot be represented in libtorrent's http-only proxy
+    // setting used here, so it is reported rather than silently dropped.
+    EnvScope::set("https_proxy", "socks5://127.0.0.1:1080");
+    NSTEST_CHECK(!engine_proxy_settings(host, port, user, password, detail));
+    NSTEST_CHECK(detail.find("https_proxy") != std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
 // Content-Encoding decoding
 // ---------------------------------------------------------------------------
 

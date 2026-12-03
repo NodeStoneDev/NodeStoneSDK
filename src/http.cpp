@@ -614,6 +614,41 @@ std::string connect_authority(UrlParts const& parts, int port)
 
 } // namespace
 
+bool engine_proxy_settings(std::string& host, int& port, std::string& user,
+                           std::string& password, std::string& detail)
+{
+    // One proxy for the engine, so the scheme split of the HTTP client cannot
+    // be reproduced: prefer https_proxy, because an https:// source is the one
+    // a proxy is most often deployed for, and fall back through the rest of the
+    // chain the HTTP client uses for http sources.
+    EnvValue const configured =
+        first_env({"https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"});
+    if (configured.empty()) {
+        detail.clear();
+        return false;
+    }
+
+    ProxyEndpoint endpoint;
+    if (!parse_proxy_endpoint(configured.value, configured.name, endpoint, detail)) {
+        // Left for the caller to report: the alternative is an engine that
+        // quietly connects directly, which is exactly what an operator who
+        // configured a proxy is trying to prevent.
+        return false;
+    }
+
+    host = endpoint.host;
+    port = endpoint.port;
+    user = endpoint.user;
+    password = endpoint.password;
+    return true;
+}
+
+std::string engine_no_proxy()
+{
+    EnvValue const value = first_env({"no_proxy", "NO_PROXY"});
+    return value.value;
+}
+
 std::string proxy_status_summary()
 {
     // There is no request in flight when diagnostics are asked for, so the

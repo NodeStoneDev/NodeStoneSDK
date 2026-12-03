@@ -1325,6 +1325,21 @@ std::string Client::diagnostics() const
         out += "none (using the system trust store)";
     out += "\n  proxy:         ";
     out += proxy_status_summary();
+    // The engine (web seeds) reads the same variables but keeps its own
+    // setting, so a report that showed only the HTTP client's proxy would
+    // claim the download is proxied while the bytes come from a direct
+    // connection — or the other way round.
+    out += "\n  web seed proxy: ";
+    if (d.engine) {
+        out += d.engine->proxy_summary();
+        if (std::string const& problem = d.engine->proxy_problem(); !problem.empty()) {
+            out += " (configured proxy unused: ";
+            out += problem;
+            out += ")";
+        }
+    } else {
+        out += "none (engine not running)";
+    }
     // Both of these change where bytes come from, so a bug report that omits
     // them cannot be reasoned about: "the download is slow" and "the download
     // never started" have different causes depending on the filter.

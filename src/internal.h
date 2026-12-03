@@ -295,6 +295,34 @@ bool proxy_bypasses(std::string const& no_proxy_list, std::string const& host, i
 std::string proxy_status_summary();
 
 /**
+ * The proxy the *engine* (libtorrent, and therefore every HTTP web seed) should
+ * use, read from the same variables the HTTP client reads.
+ *
+ * Returns false when no proxy is configured, which leaves the engine's proxy
+ * settings untouched. `https_proxy` wins over `http_proxy` because libtorrent
+ * has one proxy for both schemes and TLS sources are the ones a deployment
+ * cares about; a setup that points them at different servers cannot be
+ * represented here, and the HTTP client remains the only place that can.
+ *
+ * Only `http://` proxies are understood, for the same reason as the HTTP
+ * client: a `socks5://` value is reported through `detail` and leaves the
+ * engine direct, instead of silently sending traffic around a proxy an operator
+ * configured on purpose. `detail` is also where a malformed value is explained.
+ */
+bool engine_proxy_settings(std::string& host, int& port, std::string& user,
+                           std::string& password, std::string& detail);
+
+/**
+ * The `no_proxy` list, as given in the environment, for the engine's per-web-
+ * seed filter.
+ *
+ * libtorrent's proxy is a session-wide setting, while a Nodestone torrent has
+ * one source per host, so the engine applies this list per web seed (see
+ * settings_pack::ns_no_proxy in the libtorrent fork).
+ */
+std::string engine_no_proxy();
+
+/**
  * Kept for source compatibility, and deliberately does nothing.
  *
  * It used to throw `ErrorCode::CaBundleMissing` when an https source had no
@@ -612,6 +640,19 @@ public:
 
     /** The libtorrent version this SDK was built against. */
     static std::string libtorrent_version();
+
+    /**
+     * The proxy the engine's web-seed traffic goes through, as
+     * `host:port[(authenticated)]`, or "none" when the engine runs direct.
+     *
+     * Only meaningful once `start()` has run. When a proxy is configured in the
+     * environment but cannot be used, this is "none" and `proxy_problem()`
+     * says why — the engine never silently pretends it is proxied.
+     */
+    std::string proxy_summary() const;
+
+    /** Why the engine is not using the configured proxy, empty when fine. */
+    std::string proxy_problem() const;
 
     /** Removes a torrent from the session. Unknown hashes are ignored. */
     void remove(std::string const& torrenthash);

@@ -21,7 +21,7 @@
 ```sh
 NS_LIBTORRENT_REPOSITORY=https://github.com/NodeStoneDev/libtorrent-ns
 NS_LIBTORRENT_BRANCH=NS
-NS_LIBTORRENT_COMMIT=cfdf9e5b6d463f39bd171e00d8523ae60addc1cf
+NS_LIBTORRENT_COMMIT=5bf5eafb48f48999ba0d77d38bd58acbd129982d
 NS_LIBTORRENT_TRY_SIGNAL_COMMIT=105cce59972f925a33aa6b1c3109e4cd3caf583d
 ```
 
@@ -61,17 +61,22 @@ fork 上还没合并、但发布必须带的补丁放在这里：
 
 | 文件 | 作用 |
 | --- | --- |
-| `libtorrent-cert-store.patch` | 修 `src/session_impl.cpp` 里 `SSL_CTX_set_cert_store()` 无条件替换证书库的缺陷 |
+| `libtorrent-have-files.patch` | 修 `src/torrent.cpp` 里 `add_ns_web_seeds()` 的 `have_files` 掩码算错的问题 |
 
-后者的背景：fork 的 `NS` tip 里，这段代码把 `set_default_verify_paths()` 刚装好的 store 整个换成 `CertOpenSystemStoreA(0, "ROOT")` 的结果。在服务账户/受限账户下这个调用会返回 NULL，store 变空，于是**所有 TLS 校验失败**——不是"证书不对"，是"根本没有可信根"。
+`libtorrent-cert-store.patch` 曾在这里，2026-12-03 随 fork 的 `7e53019e7`
+合入而删除（`cmake/libtorrent-ns.lock` 的 pin 同时移过去）。它的背景仍值得记：
+当时 fork 的 `NS` tip 里，这段代码把 `set_default_verify_paths()` 刚装好的 store
+整个换成 `CertOpenSystemStoreA(0, "ROOT")` 的结果。在服务账户/受限账户下这个
+调用会返回 NULL，store 变空，于是**所有 TLS 校验失败**——不是"证书不对"，是
+"根本没有可信根"。现在这段代码改为往已有 store 里导入。
 
 补丁的每个文件都会记进 `native.json`：
 
 ```json
 "fork_pending_patches": [
-  { "bytes": 1863,
-    "name": "libtorrent-cert-store.patch",
-    "sha256": "73779e94fc62db97164d586e1766a34d5ab0031b03d7fa3142d9e5ed76826c7f" }
+  { "bytes": 9585,
+    "name": "libtorrent-have-files.patch",
+    "sha256": "19fca0a12a2b072182aa207b3d3e574e5df21bb1ba71288ce3054fa898ffdba5" }
 ]
 ```
 
@@ -107,8 +112,8 @@ fork 上还没合并、但发布必须带的补丁放在这里：
   "libtorrent": {
     "repository": "https://github.com/NodeStoneDev/libtorrent-ns",
     "branch": "NS",
-    "commit": "cfdf9e5b6d463f39bd171e00d8523ae60addc1cf",
-    "branch_tip_at_build": "cfdf9e5b6d463f39bd171e00d8523ae60addc1cf",
+    "commit": "5bf5eafb48f48999ba0d77d38bd58acbd129982d",
+    "branch_tip_at_build": "5bf5eafb48f48999ba0d77d38bd58acbd129982d",
     "branch_ahead_by": 0,
     "version": "2.1.3.0",
     "version_num": 20103,
@@ -116,9 +121,9 @@ fork 上还没合并、但发布必须带的补丁放在这里：
     "version_source": "include/libtorrent/version.hpp at the pinned commit",
     "try_signal_commit": "105cce59972f925a33aa6b1c3109e4cd3caf583d",
     "fork_pending_patches": [
-      { "name": "libtorrent-cert-store.patch",
-        "sha256": "73779e94fc62db97164d586e1766a34d5ab0031b03d7fa3142d9e5ed76826c7f",
-        "bytes": 1863 }
+      { "name": "libtorrent-have-files.patch",
+        "sha256": "19fca0a12a2b072182aa207b3d3e574e5df21bb1ba71288ce3054fa898ffdba5",
+        "bytes": 9585 }
     ],
     "built_artifacts": [
       { "tag": "libtorrent", "name": "libtorrent-rasterbar.dll",

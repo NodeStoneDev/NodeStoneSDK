@@ -42,7 +42,28 @@ NS_LIBTORRENT_BRANCH=NS
 #
 # This commit also folds in what cmake/fork-pending/libtorrent-abi2-test.patch
 # used to carry, which is why that patch is gone.
-NS_LIBTORRENT_COMMIT=405eed1a8447d57cd33630d7688c6d44f3ba2b41
+#
+# 7e53019e7 — "fix(ssl): import the Windows ROOT store into the context's store
+# instead of replacing it". This is what cmake/fork-pending/
+# libtorrent-cert-store.patch used to carry, and that patch is gone with it.
+# start_session() ran set_default_verify_paths() and then installed a private
+# store over the top with SSL_CTX_set_cert_store(), which replaces rather than
+# merges: 121 anchors became 56 on a normal Windows account, and zero when
+# CertOpenSystemStoreA() itself fails (restricted or non-interactive account,
+# GetLastError() == 5) -- every HTTPS web seed then fails the handshake on
+# exactly the machines least able to diagnose it. The commit imports into the
+# store the context already has and only builds its own when there is none.
+#
+# 5bf5eafb4 — "feat(web_seed): exempt hosts listed in ns_no_proxy from the
+# session proxy". Proxies are session-wide in libtorrent and there is no
+# per-torrent override, but a Nodestone torrent names one HTTP source per host
+# (its origin plus every ns-mirrors prefix) and a session may hold torrents from
+# several origins at once. The new string setting ns_no_proxy uses curl's syntax
+# and is applied where each web seed is classified, so an exempted host is
+# reached directly -- without the absolute-URI request line or the proxy
+# credentials a proxied seed would carry. src/torrent_engine.cpp sets it from
+# the environment, so a launcher's no_proxy now covers web-seed traffic too.
+NS_LIBTORRENT_COMMIT=5bf5eafb48f48999ba0d77d38bd58acbd129982d
 
 # Only deps/try_signal is initialised (webtorrent is off, and OpenSSL is used
 # instead of GnuTLS). The gitlink recorded by the pinned commit above governs

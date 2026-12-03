@@ -166,6 +166,16 @@ struct TorrentEngine::Impl {
      */
     std::set<std::string> saw_fresh_total;
 
+    /**
+     * Why the engine is not using the proxy the environment names, empty when
+     * it is using it or when none is configured. Reported by `diagnostics()`
+     * so a download that went direct for the wrong reason is visible.
+     */
+    std::string proxy_detail;
+
+    /** The proxy the engine was started with, for `diagnostics()`. */
+    std::string proxy_summary;
+
     lt::torrent_handle const* find(std::string const& torrenthash) const
     {
         auto const i = torrents.find(torrenthash);
@@ -238,6 +248,48 @@ void TorrentEngine::start(ClientOptions const& options, std::string const& state
                  options.max_web_seed_connections > 0
                      ? options.max_web_seed_connections
                      : 32);
+
+    // A Nodestone download is nothing but HTTP web seed traffic, so the engine
+    // is the one that actually needs the proxy an operator configured — the
+    // HTTP client's own proxy support (see http.cpp) only covers manifest and
+    // .torrent fetches. libtorrent has a single proxy for the whole session,
+    // which is why the per-host part of no_proxy cannot be applied here and is
+    // instead handed to the engine's web-seed filter below.
+    {
+        std::string proxy_host;
+        int proxy_port = 0;
+        std::string proxy_user;
+        std::string proxy_password;
+        std::string detail;
+        m_impl->proxy_detail.clear();
+        m_impl->proxy_summary.clear();
+        if (engine_proxy_settings(proxy_host, proxy_port, proxy_user, proxy_password, detail)) {
+            pack.set_int(lt::settings_pack::proxy_type, proxy_user.empty() && proxy_password.empty()
+                                                            ? lt::settings_pack::http
+                                                            : lt::settings_pack::http_pw);
+            pack.set_str(lt::settings_pack::proxy_hostname, proxy_host);
+            pack.set_int(lt::settings_pack::proxy_port, proxy_port);
+            pack.set_str(lt::settings_pack::proxy_username, proxy_user);
+            pack.set_str(lt::settings_pack::proxy_password, proxy_password);
+            // libtorrent resolves through the proxy by default, which is what
+            // the HTTP client does too: the origin names stay out of the local
+            // resolver.
+            pack.set_bool(lt::settings_pack::proxy_hostnames, true);
+            pack.set_bool(lt::settings_pack::proxy_peer_connections, true);
+            pack.set_bool(lt::settings_pack::proxy_tracker_connections, true);
+            // The password never appears in a diagnostic report; only the
+            // server, the port and whether a credential is in use.
+            m_impl->proxy_summary = proxy_host + ":" + std::to_string(proxy_port);
+            if (!proxy_user.empty()) m_impl->proxy_summary += " (authenticated)";
+        } else if (!detail.empty()) {
+            // A proxy was configured but cannot be used. Failing the whole
+            // client would be worse than downloading: the HTTP client still
+            // honours the setting, and reporting it through diagnostics is how
+            // the operator finds out the engine went direct.
+            m_impl->proxy_detail = detail;
+        }
+        pack.set_str(lt::settings_pack::ns_no_proxy, engine_no_proxy());
+    }
 
     lt::session_params params(std::move(pack));
     // Pick up where a previous run left off (DHT nodes, and the listen port).
@@ -597,6 +649,16 @@ std::string TorrentEngine::fetch_torrent_from_magnet(std::string const& magnet,
 std::string TorrentEngine::libtorrent_version()
 {
     return lt::version();
+}
+
+std::string TorrentEngine::proxy_summary() const
+{
+    return m_impl->proxy_summary.empty() ? "none" : m_impl->proxy_summary;
+}
+
+std::string TorrentEngine::proxy_problem() const
+{
+    return m_impl->proxy_detail;
 }
 
 void TorrentEngine::wait_for(std::string const& torrenthash,

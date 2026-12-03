@@ -194,7 +194,7 @@ CMake 自动找到了头文件和库，没有任何 `LIBRARY`/`INCLUDE_DIR` 参�
 ctest --test-dir /c/build/nodestone-sdk --output-on-failure
 ```
 
-预期：60 个单元测试用例和 21 个端到端测试用例，全部通过。（下面的稳定性
+预期：61 个单元测试用例和 23 个端到端测试用例，全部通过。（下面的稳定性
 观察是在端到端套件还只有 17 个用例时做的，用例数量变了，但结论没变。）
 
 ### 关于端到端套件曾经的随机退出（已修复）
@@ -385,28 +385,29 @@ CA bundle 的搜索顺序保持不变（仍然只是"如果存在就追加"）�
 ### B 段：libtorrent 的 HTTPS Web 种子
 
 这条链路走 fork 自己 `lt::session` 的 `m_ssl_ctx`，与 `HttpClient` 完全
-无关。**已知缺口**：修复已经写好，但 fork 的 NS 分支还没有它。见
-`cmake/fork-pending/libtorrent-cert-store.patch`（由 `scripts/fetch-libtorrent.sh`
-在取完 pin 的提交后 apply，条目与 sha256 记进 `native.json`；fork 合入后删除；
-详见 `docs/libtorrent-patch.md` 的「已知限制」）。
-fork NS 分支 `405eed1a8` 的 `src/session_impl.cpp` 仍是未修版
-（`X509_STORE_new()` + 无条件 `SSL_CTX_set_cert_store`）。因此在
-**ROOT 库可读的常规 Windows 机器**上，B 段能用 59 张系统根证书正常握手；
-在受限账户（`CertOpenSystemStoreA` 返回 NULL）下，默认路径装载的锚点会被
-空 store 替换掉，B 段退化为无法验证。彻底解决需要把那份修复合入 fork NS 分支。
+无关。
+
+信任锚的装载方式**曾经**是个缺口，现在已修在 fork 里：pin 的提交之前，
+`start_session()` 先 `set_default_verify_paths()` 再用
+`SSL_CTX_set_cert_store()` 装一个私有 store——那是替换而非合并语义，常规
+Windows 账户下 121 个锚点塌成 56 个，`CertOpenSystemStoreA` 本身失败时（受限
+或非交互账户，`GetLastError() == 5`）直接归零。现在改为往 context 已有的 store
+里导入，只有确实没有 store 时才自建。修复随 `cmake/libtorrent-ns.lock` 的 pin
+一起进来（`7e53019e7`），不再是一份 `cmake/fork-pending/` 补丁。
 
 `Client::create()` 仍会把找到的 bundle 路径发布到 `NODESTONE_CA_BUNDLE`
 （fork 读这个变量），所以有 bundle 时两段都会用它。发行包**可以**仍然带上
-`ca-bundle.crt`（185 KB，`/c/msys64/ucrt64/etc/ssl/certs/ca-bundle.crt`）：
-A 段不缺它也能工作，但它仍是 B 段在受限账户下唯一的兜底。若选择不带，
+`ca-bundle.crt`（185 KB，`/c/msys64/ucrt64/etc/ssl/certs/ca-bundle.crt`）：A
+段不缺它也能工作，但在受限账户下它仍是 B 段最省事的兜底。若选择不带，
 `native-release.yml` 与 `nodestone-sys/build.rs` 都必须继续按"可选"处理。
 
 ## 7. HTTP 代理
 
-`HttpClient`（清单、`.torrent`、raw_file、镜像探测）会按 curl 的约定读取代理
-环境变量。这是 libcurl 版本的既有行为，换到 Boost.Beast 之后需要显式实现，
-所以这里把它写清楚：**只影响 `HttpClient` 那条链路**，libtorrent 的 BT/Web
-种子流量不走这些变量（见本节末尾）。
+SDK 有两条完全独立的网络链路，两条都读同一套代理环境变量：`HttpClient`
+（清单、`.torrent`、raw_file、镜像探测）和 libtorrent 的 web 种子。前者按 curl
+的约定实现得比较完整（CONNECT、逐跳处理、重定向预算），后者只能利用
+libtorrent 的 `settings_pack::proxy_*`——它是 **session 级**的，没有 per-torrent
+覆盖，也没有 `no_proxy`，所以豁免是在 fork 里按每条 web 种子单独判定的。
 
 ### 变量与优先级
 
@@ -414,6 +415,11 @@ A 段不缺它也能工作，但它仍是 B 段在受限账户下唯一的兜底
 | --- | --- | --- |
 | `http://` | `http_proxy` → `HTTP_PROXY` → `all_proxy` → `ALL_PROXY` | 小写优先 |
 | `https://` | `https_proxy` → `HTTPS_PROXY` → `all_proxy` → `ALL_PROXY` | 小写优先 |
+
+`HttpClient` 严格按目标 scheme 选；引擎只有一份设置，所以按
+`https_proxy` → `HTTPS_PROXY` → `http_proxy` → `HTTP_PROXY` → `all_proxy` →
+`ALL_PROXY` 的顺序取第一个，`https_proxy` 优先是因为它覆盖面更广（TLS 源）。
+两条链路的 `no_proxy` 语义完全一致。
 
 * **小写优先**：两个大小写形式都存在时用小的那个，这是 curl 的选择，也让
   "全局设了 `HTTP_PROXY`、只想给这一个进程换掉"成为可能。
@@ -449,6 +455,26 @@ sidecar 都这么用），自动豁免会让那类部署静默失效。要在本
 shell 里导出的代理会让整套用例全部报"连不上代理"，看起来像是代理功能坏了，
 实际只是环境被污染。清变量的是测试，不是客户端——客户端保持与 curl 一致。
 
+### 引擎侧的 `no_proxy`：一条种子一个判定
+
+libtorrent 的代理是 session 级设置，但一个 Nodestone torrent 按协议就带着
+**每个 host 一个 HTTP 源**：它的 origin，加上 `ns-mirrors` 里的每个前缀；同一个
+session 里还可能有来自不同 origin 的 torrent。所以"这个 host 走不走代理"只能在
+建每条 web 种子连接时判，不能交给引擎。
+
+fork 为此加了 `settings_pack::ns_no_proxy`（字符串，语法与本节的 `no_proxy`
+相同），在 `torrent_engine.cpp` 里由同一批环境变量填入。命中的种子会：
+TCP 直连目标、请求行用 origin-form、并且**不**带 `Proxy-Authorization`——
+最后一条是关键，否则代理凭据会被送给源站。
+
+对等体（peer）与 tracker 连接不受影响：`ns_no_proxy` 说的是 torrent 自己指定的
+HTTP 源，不是 swarm 连通性。
+
+一个引擎侧的副作用值得知道：一旦配了代理，libtorrent 会按
+`proxy_peer_connections` 改开一个代理用的 UDP 监听 socket，BT 的入站形态随之
+变化。对以 web 种子为主的 Nodestone 下载影响可接受，但如果同一进程既做种又
+要求 BT 入站可连，就把 `no_proxy` 写全、或干脆别在设了代理的 session 上做种。
+
 ### 两种代理方式
 
 * **`http://` 目标**：请求行用绝对 URI 形式
@@ -467,15 +493,22 @@ shell 里导出的代理会让整套用例全部报"连不上代理"，看起来
 
 ### 诊断
 
-`Client::diagnostics()` 会多一行：
+`Client::diagnostics()` 会多两行：
 
 ```
   proxy:         http://proxy.corp:3128 (from https_proxy)
+  web seed proxy: proxy.corp:3128
 ```
 
-没配代理时是 `proxy: none`。密码永远打成 `***`，用户名保留——用户名不是
-秘密，而且能告诉支持人员是哪个账号被代理拒了。值是坏的 scheme 时，这一行
-直接写出原因，与请求失败的信息一致。
+`proxy:` 是 `HttpClient` 认的值（from 后面是命中的变量名）。`web seed proxy:`
+是引擎实际生效的代理，只写 `host:port`，有用户名时追加
+`(authenticated)`，**从不含密码**；没配代理时是 `none`。引擎拿到的一个坏值
+不会被藏起来——那一行会写成 `none (configured proxy unused: <原因>)`，因为
+客户端仍能下载（走直连），静默降级才是真正的问题。
+
+密码永远打成 `***`，用户名保留——用户名不是秘密，而且能告诉支持人员是哪个
+账号被代理拒了。值是坏的 scheme 时，这一行直接写出原因，与请求失败的信息
+一致。
 
 ### 既有契约在代理路径上同样成立
 
@@ -488,14 +521,13 @@ shell 里导出的代理会让整套用例全部报"连不上代理"，看起来
 ### 没做的事
 
 * **SOCKS4/5**：要新写一套握手，且没有任何证据表明有部署在用；配了
-  `socks5://` 会明确报错，不会静默直连。
+  `socks5://` 会明确报错，不会静默直连。引擎侧同理——`socks5://` 只会在诊断里
+  报错并直连，不会去猜。要加不难，但 libtorrent 的 SOCKS 路径与 HTTP 代理在
+  socket 形态上不同，值得单独一次改动。
 * **PAC / WPAD 自动配置**：要嵌一个 JS 引擎，代价远超收益。
 * **WinINET / 系统"Internet 选项"里的代理**：那是 IE/Edge 的设置，读它需要
   WinHTTP API，且会让 SDK 的行为随用户桌面配置漂移，对服务端部署不友好。
   要代理就设环境变量，这是可复现的。
-* **libtorrent 的 BT/Web 种子流量**：那条链路有自己的 `lt::session`，不经过
-  `HttpClient`，本节的环境变量对它无效。需要时用 libtorrent 自己的
-  `settings_pack::proxy_*`。
 
 ## 8. HTTP 压缩（`Accept-Encoding`）
 

@@ -1248,6 +1248,131 @@ NSTEST_CASE(e2e, refuses_a_compressed_body_that_ended_early)
 }
 
 // ---------------------------------------------------------------------------
+// Proxy
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/**
+ * Exports proxy settings for the duration of a case.
+ *
+ * The engine reads them once, when the session starts, so the variables must be
+ * in place before the Sandbox (and therefore the client) is created. They are
+ * restored afterwards because every other case in the file assumes a direct
+ * connection.
+ */
+struct ProxyEnvironment {
+    explicit ProxyEnvironment(std::string http_proxy_value, std::string no_proxy_value = {})
+    {
+        set("http_proxy", http_proxy_value);
+        set("HTTP_PROXY", http_proxy_value);
+        set("no_proxy", no_proxy_value);
+        set("NO_PROXY", no_proxy_value);
+    }
+    ~ProxyEnvironment()
+    {
+        for (char const* name : {"http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY"})
+            set(name, {});
+    }
+    ProxyEnvironment(ProxyEnvironment const&) = delete;
+    ProxyEnvironment& operator=(ProxyEnvironment const&) = delete;
+
+private:
+    static void set(char const* name, std::string const& value)
+    {
+#ifdef _WIN32
+        _putenv_s(name, value.c_str());
+#else
+        if (value.empty()) unsetenv(name);
+        else setenv(name, value.c_str(), 1);
+#endif
+    }
+};
+
+} // namespace
+
+NSTEST_CASE(e2e, fetches_web_seeds_through_the_configured_proxy)
+{
+    World& w = world();
+
+    // The proxy stands in front of the origin, so a request arriving there with
+    // an absolute URL is proof that the engine relayed web-seed traffic instead
+    // of connecting to the origin itself.
+    nodestone_test::HttpProxy proxy;
+    proxy.start();
+
+    std::string const manifest = make_manifest(
+        1,
+        {{w.small_torrent.torrenthash,
+          nlohmann::json{{"url", {"http://127.0.0.1:" + std::to_string(w.origin.port()) +
+                                      "/torrents/small.torrent"}}}}},
+        {{"url:" + nodestone_test::base64_encode("https://127.0.0.1/assets/objects/1/1a/1abc"),
+          w.small_torrent.torrenthash}});
+
+    ProxyEnvironment const environment(proxy.base());
+    Sandbox sandbox("proxy", w.publish("proxy", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    // The manifest fetch itself is HttpClient's path, already covered; what this
+    // case is about starts after it.
+    proxy.clear_log();
+
+    BatchResult const result =
+        sandbox.client->fetchFiles({"https://127.0.0.1/assets/objects/1/1a/1abc"});
+    NSTEST_CHECK(result.failures.empty());
+    NSTEST_CHECK_EQ(nodestone_test::read_file(result.files.begin()->second.local_path),
+                    std::string("small asset\n"));
+
+    // Absolute-form request for the web seed, i.e. the payload was pulled
+    // through the proxy rather than directly.
+    NSTEST_CHECK(proxy.saw_url_containing("/assets/objects/1/1a/1abc"));
+
+    // And the diagnostics agree with what actually happened.
+    std::string const diagnostics = sandbox.client->diagnostics();
+    NSTEST_CHECK(diagnostics.find("web seed proxy:") != std::string::npos);
+    NSTEST_CHECK(diagnostics.find(proxy.base()) != std::string::npos);
+}
+
+NSTEST_CASE(e2e, honours_no_proxy_for_web_seeds)
+{
+    World& w = world();
+
+    nodestone_test::HttpProxy proxy;
+    proxy.start();
+
+    std::string const manifest = make_manifest(
+        1,
+        {{w.small_torrent.torrenthash,
+          nlohmann::json{{"url", {"http://127.0.0.1:" + std::to_string(w.origin.port()) +
+                                      "/torrents/small.torrent"}}}}},
+        {{"url:" + nodestone_test::base64_encode("https://127.0.0.1/assets/objects/1/1a/1abc"),
+          w.small_torrent.torrenthash}});
+
+    // A proxy is configured, but every web seed lives on 127.0.0.1, which this
+    // no_proxy exempts. The engine has one proxy setting for the whole session,
+    // so the exemption has to be applied per web seed -- that is the behaviour
+    // under test.
+    ProxyEnvironment const environment(proxy.base(), "127.0.0.1");
+    Sandbox sandbox("no-proxy", w.publish("no-proxy", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    proxy.clear_log();
+    w.origin.clear_log();
+
+    BatchResult const result =
+        sandbox.client->fetchFiles({"https://127.0.0.1/assets/objects/1/1a/1abc"});
+    NSTEST_CHECK(result.failures.empty());
+    NSTEST_CHECK_EQ(nodestone_test::read_file(result.files.begin()->second.local_path),
+                    std::string("small asset\n"));
+
+    // Nothing at all should have reached the proxy for the payload.
+    NSTEST_CHECK_EQ(proxy.count_containing("/assets/objects/1/1a/1abc"), 0);
+    // ... and the payload really was fetched, so "no proxy" did not mean "no
+    // download": the origin served the object directly.
+    NSTEST_CHECK(w.origin.saw_path("/assets/objects/1/1a/1abc"));
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 int main(int argc, char** argv)

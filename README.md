@@ -48,13 +48,16 @@ Web 种子 URL 必须是 `<scheme><host>/<escaped-subpath>` 或
 
 这些扩展由 **libtorrent 的 fork**
 [`NodeStoneDev/libtorrent-ns`](https://github.com/NodeStoneDev/libtorrent-ns)
-（`NS` 分支）提供，相对上游 `ed67c9f96` 改动 8 个源码文件、插入 399 行、删除
-9 行：五个文件是 Web 种子路径拼接（+360/−7），两个是 `ns_source_filter` 选项
-本身（+12/−1），一个是 Windows 上的 TLS 证书定位修正（+27/−1）；另有 fork
-自己的 CI 与 770 行回归测试，不进入 SDK 构建。它刻意保持增量式：
-解析器记录两个额外的键，种子为每个（主机，scheme/镜像）注入一个临时 Web 种子
-并附带每文件路径映射，Web 对等连接使用该映射而非默认路径。原版种子的行为
-不发生任何改变。
+（`NS` 分支）提供，相对上游 `ed67c9f96` 改动 12 个源码文件、插入 663 行、删除
+34 行：五个文件是 Web 种子路径拼接，四个实现 `ns_source_filter` 与
+`ns_no_proxy` 两个选项（匹配器在 `aux_/parse_url.hpp` + `src/parse_url.cpp`），
+两个把代理判定接到 Web 种子连接上（`aux_/web_connection_base.hpp` +
+`src/web_connection_base.cpp`），一个是 Windows 上的 TLS 证书库语义修正
+（`src/session_impl.cpp`，+43/−4），外加 `CMakeLists.txt`/`Jamfile` 的 Asio
+线程后端修正；另有 fork 自己的 CI 与 925 行回归测试，不进入 SDK 构建。它刻意
+保持增量式：解析器记录两个额外的键，种子为每个（主机，scheme/镜像）注入一个
+临时 Web 种子并附带每文件路径映射，Web 对等连接使用该映射而非默认路径。原版
+种子的行为不发生任何改变。
 
 SDK 仓库里**不再保存补丁文件的副本**——它曾与 fork 双向漂移（缺少
 `ns_source_filter`，因此拿它打出来的树编译不过 SDK；反过来又多了一段 fork 里
@@ -233,12 +236,14 @@ libtorrent 必须用同一套特性开关编成**静态归档**，否则类布�
 
 ## 测试
 
-* `nodestone_unit_tests` —— 60 个白盒用例，覆盖 URL 规范化、base64、
-  SHA-256、minisign 解析、清单校验、SQLite 缓存和 `Content-Encoding` 解码。
-* `nodestone_e2e_tests` —— 21 个用例，在回环地址上搭建**真实的 HTTP 源和
-  镜像**，构建已签名的 v2 种子，并端到端驱动公共 API：清单校验、篡改拒绝、
-  回滚拒绝、通过 Web 种子进行镜像路由下载、显式 `target_path` 放置、
-  进度与取消、原始文件交付、完整性失败、gzip 响应体以及缓存清理。
+* `nodestone_unit_tests` —— 61 个白盒用例，覆盖 URL 规范化、base64、
+  SHA-256、minisign 解析、清单校验、SQLite 缓存、`Content-Encoding` 解码和
+  引擎侧代理设置。
+* `nodestone_e2e_tests` —— 23 个用例，在回环地址上搭建**真实的 HTTP 源、
+  镜像和转发代理**，构建已签名的 v2 种子，并端到端驱动公共 API：清单校验、
+  篡改拒绝、回滚拒绝、通过 Web 种子进行镜像路由下载、显式 `target_path`
+  放置、进度与取消、原始文件交付、完整性失败、gzip 响应体、经代理与
+  `no_proxy` 绕行的下载，以及缓存清理。
 
 端到端套件断言：文件树主机是选择服务器的依据，且种子名称永远不会出现在
 Web 种子请求路径中——即 fork 的扩展确实在发挥作用。

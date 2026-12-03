@@ -4,15 +4,22 @@
 
 ## 这是什么东西
 
-两份补丁，全部针对锁文件 pin 的提交
+一份补丁，针对锁文件 pin 的提交
 `405eed1a8447d57cd33630d7688c6d44f3ba2b41` 生成，只用 LF：
 
 | 文件 | 修的什么 | 症状 |
 | --- | --- | --- |
-| `libtorrent-cert-store.patch` | `src/session_impl.cpp`：Windows 上把 `set_default_verify_paths()` 刚装进上下文的信任锚整个替换掉，改成 `SSL_CTX_get_cert_store()` 就地追加 | 常规账户 121 → 56 个锚点（能连，看不出来）；受限账户 `CertOpenSystemStoreA()` 返回 NULL 时归零，每个 https 种子握手失败 |
 | `libtorrent-have-files.patch` | `src/torrent.cpp`：`add_ns_web_seeds()` 的 `attach` 把 `have_files` 掩码算错，两个方向都错——既把「已存在且服务全部文件」的种子降级成「只有这一个文件」，又把注入器自己新建的种子只标上第一个文件 | 种子顶层 `url-list` 的 URL 与注入器的计算结果相同时，其余文件回退到 BT 对等体；新建种子则**只有第一个文件**能被下载，其余全部回退，无 alert、无日志，客户端表现为「no progress and no connected peers」 |
 
-第三份 `libtorrent-abi2-test.patch`（`test/test_nodestone.cpp` 的
+### 已合入并删除的
+
+`libtorrent-cert-store.patch`（`src/session_impl.cpp` 用 `SSL_CTX_set_cert_store()`
+把 `set_default_verify_paths()` 刚填好的信任锚整个替换掉）**已于 2026-12-03
+删除**：fork 的 `7e53019e7` 合入了同一处修正，`cmake/libtorrent-ns.lock` 的 pin
+随之移过去。留在这里的版本已是第二份真相，而修复本身不会从仓库消失——它在
+lock 文件里被指名。
+
+`libtorrent-abi2-test.patch`（`test/test_nodestone.cpp` 的
 `p.ti = ti;` 在 `TORRENT_ABI_VERSION < 4` 下类型不匹配）**已于 2026-12-01
 删除**：fork 在 `405eed1a8` 里把同一处改掉了，补丁的存在理由随之消失。它只对旧
 pin 的 `cfdf9e5b6` 有意义。
@@ -20,19 +27,13 @@ pin 的 `cfdf9e5b6` 有意义。
 `libtorrent-have-files.patch` 在移到 `405eed1a8` 时重新生成过：它原先基于
 `cfdf9e5b6` 的 `test_nodestone.cpp`，而 `405eed1a8` 改了同一文件的 `ns_add()`，
 旧补丁的上下文行对不上（裸 `git apply` 报 `patch does not apply`）。重生成后
-的版本直接以新 pin 为基线，`scripts/fetch-libtorrent.sh` 按字典序裸 apply 两份
-补丁即可，不需要 `-C1` 这类降低匹配严格度的手段。
-
-`cert-store` 那份对应 SDK 仓库的 `b7bd766`（"fix(tls): fail loudly when no CA
-bundle exists, and stop libtorrent blanking its store"）。那段修正在 `b7bd766`
-里是随 `cmake/patches/libtorrent-nodestone-webseed.patch` 一起带的；那个补丁副本
-已经删除（理由见 `docs/libtorrent-patch.md` 的「唯一真相：fork」），所以把这个
-hunk 单独留下来，避免修复从这个仓库消失。
+的版本直接以新 pin 为基线，`scripts/fetch-libtorrent.sh` 裸 apply 一份补丁即可，
+不需要 `-C1` 这类降低匹配严格度的手段。
 
 ## 三件必须知道的事
 
-1. **fork 的 `NS` 分支没有它们。** `cmake/libtorrent-ns.lock` 里 pin 的提交
-   `405eed1a8` **不包含**这两处修复，所以锁文件不能替代它们。
+1. **fork 的 `NS` 分支没有它。** `cmake/libtorrent-ns.lock` 里 pin 的提交
+   `405eed1a8` **不包含**这处修复，所以锁文件不能替代它。
 2. **apply 由 `scripts/fetch-libtorrent.sh` 统一负责，不在 `CMakeLists.txt` 里。**
    构建输入只有一个所有者。脚本按 `LC_ALL=C` 排序依次 `git apply`，任一失败
    即 die（"pin 和补丁对不上"），所以不存在静默跳过。每个补丁的文件名与
@@ -60,6 +61,7 @@ done
 `test_nodestone`：用例**逐个单跑全部通过**。包含三个与 `have_files`
 掩码有关的回归用例（`ns_web_seeds_existing_url_seed_not_downgraded`、
 `ns_web_seeds_cover_every_file`、`ns_web_seeds_preexisting_keeps_all_files`）。
+（当时是两份：cert-store 那份此后已合入 fork 并删除，见上。）
 
 ### 整套跑曾是随机 SEGFAULT——现在已不是（2026-12-01）
 

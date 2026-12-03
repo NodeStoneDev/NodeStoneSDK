@@ -31,8 +31,10 @@
 #  define NS_CLOSE closesocket
 #else
 #  include <arpa/inet.h>
+#  include <netdb.h>
 #  include <netinet/in.h>
 #  include <sys/socket.h>
+#  include <sys/time.h>
 #  include <unistd.h>
 #  define NS_SOCK int
 #  define NS_INVALID (-1)
@@ -667,6 +669,372 @@ std::string HttpServer::last_accept_encoding() const
 {
     std::lock_guard<std::mutex> guard(m_mutex);
     return m_last_accept_encoding;
+}
+
+// ---------------------------------------------------------------------------
+// A forwarding HTTP proxy
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/** Opens a TCP connection to `host:port`, or throws. */
+NS_SOCK connect_to(std::string const& host, std::string const& port)
+{
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    addrinfo* found = nullptr;
+    if (::getaddrinfo(host.c_str(), port.c_str(), &hints, &found) != 0 || found == nullptr)
+        throw std::runtime_error("proxy cannot resolve " + host + ":" + port);
+
+    NS_SOCK socket_handle = NS_INVALID;
+    for (addrinfo* candidate = found; candidate != nullptr; candidate = candidate->ai_next)
+    {
+        socket_handle = ::socket(candidate->ai_family, candidate->ai_socktype, candidate->ai_protocol);
+        if (socket_handle == NS_INVALID) continue;
+        if (::connect(socket_handle, candidate->ai_addr,
+                      static_cast<int>(candidate->ai_addrlen))
+            == 0)            break;
+        NS_CLOSE(socket_handle);
+        socket_handle = NS_INVALID;
+    }
+    ::freeaddrinfo(found);
+    if (socket_handle == NS_INVALID)
+        throw std::runtime_error("proxy cannot connect to " + host + ":" + port);
+
+    // A wedged origin must fail the case rather than hang the run.
+#ifdef _WIN32
+    DWORD const timeout_ms = 10000;
+    setsockopt(socket_handle, SOL_SOCKET, SO_RCVTIMEO,
+               reinterpret_cast<char const*>(&timeout_ms), sizeof(timeout_ms));
+    setsockopt(socket_handle, SOL_SOCKET, SO_SNDTIMEO,
+               reinterpret_cast<char const*>(&timeout_ms), sizeof(timeout_ms));
+#else
+    timeval timeout{};
+    timeout.tv_sec = 10;
+    setsockopt(socket_handle, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(socket_handle, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+#endif
+    return socket_handle;
+}
+
+/** Sends every byte of `payload`, or throws. */
+void send_all(NS_SOCK socket_handle, std::string const& payload)
+{
+    std::size_t sent = 0;
+    while (sent < payload.size())
+    {
+        int const wrote = ::send(socket_handle, payload.data() + sent,
+                                 static_cast<int>(payload.size() - sent), 0);
+        if (wrote <= 0) throw std::runtime_error("proxy: send failed");
+        sent += static_cast<std::size_t>(wrote);
+    }
+}
+
+/** Reads until the peer closes. */
+std::string read_to_close(NS_SOCK socket_handle)
+{
+    std::string bytes;
+    char buffer[16384];
+    for (;;)
+    {
+        int const got = ::recv(socket_handle, buffer, sizeof(buffer), 0);
+        if (got <= 0) break;
+        bytes.append(buffer, static_cast<std::size_t>(got));
+    }
+    return bytes;
+}
+
+/** Splits `http://host:port/path` into its parts. */
+bool split_absolute_target(std::string const& target, std::string& host, std::string& port,
+                           std::string& path)
+{
+    std::string const lowered = ascii_lower(target);
+    if (lowered.compare(0, 7, "http://") != 0) return false;
+
+    std::string const rest = target.substr(7);
+    std::size_t const slash = rest.find_first_of("/?");
+    std::string const authority = rest.substr(0, slash);
+    path = slash == std::string::npos ? "/" : rest.substr(slash);
+    if (path.front() == '?') path.insert(0, "/");
+
+    if (authority.empty()) return false;
+    std::size_t const colon = authority.rfind(':');
+    if (colon == std::string::npos)
+    {
+        host = authority;
+        port = "80";
+    }
+    else
+    {
+        host = authority.substr(0, colon);
+        port = authority.substr(colon + 1);
+    }
+    return !host.empty() && !port.empty();
+}
+
+} // namespace
+
+HttpProxy::HttpProxy() = default;
+
+HttpProxy::~HttpProxy() { stop(); }
+
+void HttpProxy::start()
+{
+#ifdef _WIN32
+    ensure_winsock();
+#endif
+
+    NS_SOCK listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == NS_INVALID) throw_system_error("socket() failed");
+
+    int yes = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR,
+               reinterpret_cast<char const*>(&yes), sizeof(yes));
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    if (::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
+    {
+        NS_CLOSE(listener);
+        throw_system_error("proxy bind() failed");
+    }
+    if (::listen(listener, 16) != 0)
+    {
+        NS_CLOSE(listener);
+        throw_system_error("proxy listen() failed");
+    }
+
+    sockaddr_in bound{};
+#ifdef _WIN32
+    int length = sizeof(bound);
+#else
+    socklen_t length = sizeof(bound);
+#endif
+    if (getsockname(listener, reinterpret_cast<sockaddr*>(&bound), &length) != 0)
+    {
+        NS_CLOSE(listener);
+        throw_system_error("proxy getsockname() failed");
+    }
+
+    m_port = ntohs(bound.sin_port);
+    m_listener = static_cast<std::uintptr_t>(listener);
+    m_stopping = false;
+    m_thread = std::thread([this] { accept_loop(); });
+}
+
+void HttpProxy::stop()
+{
+    if (m_listener == static_cast<std::uintptr_t>(-1))
+    {
+        if (m_thread.joinable()) m_thread.join();
+        return;
+    }
+    m_stopping = true;
+    if (m_thread.joinable()) m_thread.join();
+    NS_SOCK listener = static_cast<NS_SOCK>(m_listener);
+    m_listener = static_cast<std::uintptr_t>(-1);
+    NS_CLOSE(listener);
+}
+
+std::string HttpProxy::base() const
+{
+    return "http://127.0.0.1:" + std::to_string(m_port);
+}
+
+void HttpProxy::set_auth(std::string user, std::string password)
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    m_user = std::move(user);
+    m_password = std::move(password);
+}
+
+std::vector<std::string> HttpProxy::request_log() const
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    return m_log;
+}
+
+void HttpProxy::clear_log()
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    m_log.clear();
+    m_authorized = 0;
+}
+
+bool HttpProxy::saw_url_containing(std::string const& fragment) const
+{
+    return count_containing(fragment) > 0;
+}
+
+int HttpProxy::count_containing(std::string const& fragment) const
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    int count = 0;
+    for (std::string const& url : m_log)
+        if (url.find(fragment) != std::string::npos) ++count;
+    return count;
+}
+
+int HttpProxy::authorized_requests() const
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    return m_authorized;
+}
+
+void HttpProxy::accept_loop()
+{
+    for (;;)
+    {
+        if (m_stopping) return;
+        NS_SOCK listener = static_cast<NS_SOCK>(m_listener);
+        if (listener == NS_INVALID) return;
+
+        fd_set read_set;
+        FD_ZERO(&read_set);
+        FD_SET(listener, &read_set);
+        timeval timeout{};
+        timeout.tv_sec = 0;
+        timeout.tv_usec = 100 * 1000;
+        int const ready = ::select(static_cast<int>(listener) + 1, &read_set, nullptr, nullptr, &timeout);
+        if (ready <= 0) continue;
+
+        NS_SOCK client = ::accept(listener, nullptr, nullptr);
+        if (client == NS_INVALID)
+        {
+            if (m_stopping) return;
+            continue;
+        }
+        try
+        {
+            handle_connection(static_cast<std::uintptr_t>(client));
+        }
+        catch (...)
+        {
+            NS_CLOSE(client);
+        }
+    }
+}
+
+void HttpProxy::handle_connection(std::uintptr_t socket_handle)
+{
+    NS_SOCK client = static_cast<NS_SOCK>(socket_handle);
+
+    std::string request;
+    char buffer[8192];
+    while (request.find("\r\n\r\n") == std::string::npos)
+    {
+        int const got = ::recv(client, buffer, sizeof(buffer), 0);
+        if (got <= 0) break;
+        request.append(buffer, static_cast<std::size_t>(got));
+        if (request.size() > 65536) break;
+    }
+
+    auto respond = [&](std::string const& head, std::string const& body) {
+        try
+        {
+            send_all(client, head + body);
+        }
+        catch (...)
+        {
+        }
+        NS_CLOSE(client);
+    };
+
+    // Only GET over absolute form is relayed; CONNECT would mean the client
+    // expected a tunnel, which this fixture deliberately does not provide.
+    std::size_t const first_space = request.find(' ');
+    if (request.compare(0, 3, "GET") != 0 || first_space == std::string::npos)
+    {
+        respond("HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n"
+                "Connection: close\r\n\r\n", {});
+        return;
+    }
+    std::size_t const second_space = request.find(' ', first_space + 1);
+    if (second_space == std::string::npos)
+    {
+        respond("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", {});
+        return;
+    }
+    std::string const target =
+        request.substr(first_space + 1, second_space - first_space - 1);
+
+    {
+        std::lock_guard<std::mutex> guard(m_mutex);
+        m_log.push_back(target);
+    }
+
+    // Authentication, when the case asked for it.
+    {
+        std::lock_guard<std::mutex> guard(m_mutex);
+        if (!m_user.empty())
+        {
+            std::string const expected = "Basic " + base64_encode(m_user + ":" + m_password);
+            std::string const offered = header_value(request, "Proxy-Authorization");
+            if (trim(offered) != expected)
+            {
+                respond("HTTP/1.1 407 Proxy Authentication Required\r\n"
+                        "Proxy-Authenticate: Basic realm=\"nodestone-e2e\"\r\n"
+                        "Content-Length: 0\r\nConnection: close\r\n\r\n", {});
+                return;
+            }
+            ++m_authorized;
+        }
+    }
+
+    std::string host;
+    std::string port;
+    std::string path;
+    if (!split_absolute_target(target, host, port, path))
+    {
+        respond("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", {});
+        return;
+    }
+
+    // Rebuild the request in origin form, dropping the headers that belong to
+    // the proxy hop and must not reach the origin.
+    std::string upstream = "GET " + path + " HTTP/1.1\r\n";
+    std::vector<std::string> const hop_by_hop{
+        "proxy-authorization", "proxy-connection", "connection"};
+    std::size_t at = request.find("\r\n") + 2;
+    while (at < request.size())
+    {
+        std::size_t const end = request.find("\r\n", at);
+        if (end == std::string::npos || end == at) break;
+        std::string const line = request.substr(at, end - at);
+        at = end + 2;
+
+        std::size_t const colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string const name = ascii_lower(trim(line.substr(0, colon)));
+
+        bool skip = false;
+        for (std::string const& hop : hop_by_hop)
+            if (name == hop) skip = true;
+        if (skip) continue;
+        upstream += line + "\r\n";
+    }
+    upstream += "Connection: close\r\n\r\n";
+
+    std::string response;
+    try
+    {
+        NS_SOCK origin = connect_to(host, port);
+        send_all(origin, upstream);
+        response = read_to_close(origin);
+        NS_CLOSE(origin);
+    }
+    catch (...)
+    {
+        respond("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", {});
+        return;
+    }
+
+    respond("", response);
 }
 
 // ---------------------------------------------------------------------------

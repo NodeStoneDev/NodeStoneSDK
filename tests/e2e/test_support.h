@@ -106,6 +106,64 @@ private:
     std::string m_last_accept_encoding;
 };
 
+/**
+ * A forwarding HTTP proxy, so the engine's proxy path is exercised for real.
+ *
+ * It only speaks what an HTTP proxy must for plain (non-TLS) traffic: it
+ * accepts absolute-form requests, `GET http://host:port/path HTTP/1.1`, and
+ * relays them to the named origin. That is exactly the shape libtorrent uses
+ * for a web seed behind `settings_pack::proxy_type = http`, so a request that
+ * arrives here proves the engine actually went through the proxy rather than
+ * connecting directly.
+ *
+ * CONNECT is refused on purpose: the fixture's web seeds are plain HTTP, and
+ * refusing makes an accidental TLS path visible instead of silently working.
+ */
+class HttpProxy {
+public:
+    HttpProxy();
+    ~HttpProxy();
+    HttpProxy(HttpProxy const&) = delete;
+    HttpProxy& operator=(HttpProxy const&) = delete;
+
+    /** Binds an ephemeral port and starts serving. Throws on failure. */
+    void start();
+    void stop();
+
+    int port() const { return m_port; }
+    /** `http://127.0.0.1:<port>`, the value to export as `http_proxy`. */
+    std::string base() const;
+
+    /**
+     * Requires `Proxy-Authorization: Basic base64(user:password)` on every
+     * request, answering 407 otherwise. Empty user disables the check.
+     */
+    void set_auth(std::string user, std::string password);
+
+    /** Absolute URLs (`http://host:port/path`) seen so far, in arrival order. */
+    std::vector<std::string> request_log() const;
+    void clear_log();
+    bool saw_url_containing(std::string const& fragment) const;
+    int count_containing(std::string const& fragment) const;
+    /** How many requests carried a well-formed Proxy-Authorization header. */
+    int authorized_requests() const;
+
+private:
+    void accept_loop();
+    void handle_connection(std::uintptr_t socket_handle);
+    std::string relay(std::string const& request);
+
+    int m_port = 0;
+    std::uintptr_t m_listener = static_cast<std::uintptr_t>(-1);
+    std::atomic<bool> m_stopping{false};
+    std::thread m_thread;
+    std::vector<std::string> m_log;
+    mutable std::mutex m_mutex;
+    std::string m_user;
+    std::string m_password;
+    int m_authorized = 0;
+};
+
 // ---------------------------------------------------------------------------
 // Ed25519 + minisign
 // ---------------------------------------------------------------------------
