@@ -4,8 +4,9 @@
 
 ## 这是什么东西
 
-一份补丁，针对锁文件 pin 的提交
-`405eed1a8447d57cd33630d7688c6d44f3ba2b41` 生成，只用 LF：
+一份补丁，基线是 `405eed1a8447d57cd33630d7688c6d44f3ba2b41` 生成，只用 LF；
+它向后兼容锁文件当前的 pin（`5bf5eafb4`）——移动 pin 时用
+`git apply --check` 验过仍然干净，不需要重新生成：
 
 | 文件 | 修的什么 | 症状 |
 | --- | --- | --- |
@@ -33,7 +34,7 @@ pin 的 `cfdf9e5b6` 有意义。
 ## 三件必须知道的事
 
 1. **fork 的 `NS` 分支没有它。** `cmake/libtorrent-ns.lock` 里 pin 的提交
-   `405eed1a8` **不包含**这处修复，所以锁文件不能替代它。
+   `5bf5eafb4` **不包含**这处修复，所以锁文件不能替代它。
 2. **apply 由 `scripts/fetch-libtorrent.sh` 统一负责，不在 `CMakeLists.txt` 里。**
    构建输入只有一个所有者。脚本按 `LC_ALL=C` 排序依次 `git apply`，任一失败
    即 die（"pin 和补丁对不上"），所以不存在静默跳过。每个补丁的文件名与
@@ -56,12 +57,17 @@ done
 
 ## 验证状态
 
-两份补丁一起 apply 到 pin 的提交、以 `-Ddeprecated-functions=ON`
+补丁 apply 到 pin 的提交、以 `-Ddeprecated-functions=ON`
 （`TORRENT_ABI_VERSION=2`，即 SDK 实际使用的 ABI）完整重新编译
 `test_nodestone`：用例**逐个单跑全部通过**。包含三个与 `have_files`
 掩码有关的回归用例（`ns_web_seeds_existing_url_seed_not_downgraded`、
 `ns_web_seeds_cover_every_file`、`ns_web_seeds_preexisting_keeps_all_files`）。
 （当时是两份：cert-store 那份此后已合入 fork 并删除，见上。）
+
+`ns_no_proxy`（pin `5bf5eafb4`）不在这个目录里——它已经是 fork 的一部分。
+覆盖它的 11 个 `TORRENT_TEST(ns_no_proxy_*)` / `ns_apply_no_proxy_*` 用例在
+fork 的 `test/test_nodestone.cpp` 里；端到端验证在 SDK 的
+`nodestone_e2e_tests`（两个走真实转发代理的用例）。
 
 ### 整套跑曾是随机 SEGFAULT——现在已不是（2026-12-01）
 
