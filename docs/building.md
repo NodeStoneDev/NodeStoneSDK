@@ -592,6 +592,45 @@ zlib 是**硬依赖**：`find_package(ZLIB REQUIRED)`，缺了配置阶段直接
 `zlib1.dll` 的，机器上没有那个 DLL 时 `BIO_f_zlib()` 返回 NULL 而链接照样
 成功——正是上面那条检查要防的形态。
 
+## 9. 停滞检测、取消与并发
+
+这三件事都落在"一次 `downloadFiles()` 怎么推进"上，放在一起说明。
+
+### 停滞窗口 `stall_timeout_seconds`
+
+判据是**载荷字节有没有进展**，与连了几个对等体无关：`total_wanted_done` 涨了
+就重置窗口，否则窗口走完即失败。这样才盖得住旧判据漏掉的形态——对等体连着、
+或者一条 web 种子的 TCP 连接明明活着，却一个字节都不来；从传输层看连接从没
+空闲过，任何 socket 级超时都不会触发。所以错误信息分成两条：`no connected
+peers` 与 `despite N connected peer(s)`，调用方一眼能看出该查网络还是该查源。
+默认 30 秒；填 0 关闭这项检查。
+
+### 取消真的能打断 HTTP
+
+`HttpClient::get` / `download_to_file` 不再用裸 `ioc.run()` 跑到完成，而是每
+50 ms 让出一次并检查 token（`drive()`）。因此卡住的 DNS 解析、卡住的 TLS
+握手、正在拉取的 `latest.json` / `.minisig` / `.torrent` 都会在下一个 50 ms
+切片被打断，报 `NS_ERROR_CANCELLED`，而不是先把 `total_timeout` 走满。这里
+**没有**引入后台 io 线程：仍然是阻塞、驱动到完成，只是驱动改成了带截止的循环。
+
+### 并发下载：一个轮询器，多个种子
+
+`downloadFiles()` 先把整批的种子都 `add()` 进去（或对已在会话里的
+`prioritize()`），然后**一次** `wait_for_all()` 把最多 `max_parallel_torrents`
+个种子放在同一个线程上轮询；一个完成就补下一个。
+
+不能靠"多开几个线程各调 `wait_for()`"来并行：会话只有一条告警队列，每个线程
+`pop_alerts()` 都会抢走别人的告警，于是等待 `cache_flushed_alert` 的那段会空转
+满 60 秒预算。并发上限也不能只写在轮询器里——libtorrent 的 `active_limit`（40）
+和 `connections_limit`（200）是会话级的，`max_web_seed_connections` 是**每种子**
+的，所以把一整批种子提前全加进会话，就等于让它们全部同时传输。这也是为什么
+`add()`/`prioritize()` 被搬进了 `wait_for_all()`，由它按上限逐个放行。
+
+`Progress` 是整批聚合的：`bytes_done`/`files_done` 是已完成组的累计加上在飞
+组的实时值，`bytes_total`/`files_total` 是调用方已知的批次总量。
+`current_nsfid` 取第一个仍在等待的种子的 NSFID——结构体本身没动（它镜像在 C
+ABI 里），一个回调也带不了多个种子名。
+
 ## 故障排除
 
 | 症状 | 原因 | 修复 |

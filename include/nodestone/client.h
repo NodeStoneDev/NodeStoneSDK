@@ -95,6 +95,19 @@ struct NS_API ClientOptions {
     int connect_timeout_seconds = 10;
     int request_timeout_seconds = 60;
 
+    /**
+     * How long a torrent may go without payload progress before it is
+     * abandoned, in seconds. 0 disables the check.
+     *
+     * This is a payload-byte-progress window, not a "no peers" window: any byte
+     * of progress resets it, and connected peers that transfer nothing still
+     * count as a stall. A web seed holding a live TCP connection open while it
+     * serves no bytes is exactly the case this catches — `request_timeout_seconds`
+     * never fires for it, because the connection is never idle at the socket
+     * level, and `num_peers` stays non-zero.
+     */
+    int stall_timeout_seconds = 30;
+
     /** Largest `latest.json` the SDK will accept, in bytes. */
     std::int64_t max_manifest_bytes = 32 * 1024 * 1024;
 
@@ -136,6 +149,17 @@ struct NS_API ClientOptions {
      * default (32).
      */
     int max_web_seed_connections = 32;
+
+    /**
+     * Maximum number of torrents downloaded at the same time within one
+     * `downloadFiles()` call. 0 or less means no limit.
+     *
+     * Each torrent in flight contributes up to `max_web_seed_connections` HTTP
+     * streams, so this is the knob that bounds aggregate network load: 8
+     * torrents is 256 potential connections by default, which a launcher with a
+     * handful of large version files will saturate before the server does.
+     */
+    int max_parallel_torrents = 8;
 
     /**
      * Which HTTP sources a torrent may use as web seeds when a launcher wants
@@ -283,6 +307,18 @@ using LogCallback = std::function<void(int level, std::string const& message)>;
  * but its batch calls are serialised, so a launcher should use one Client and
  * one worker thread.
  *
+ * A batch call is parallel *across torrents*, not across calls: `downloadFiles()`
+ * keeps up to `options.max_parallel_torrents` torrents downloading at once and
+ * polls all of them from the calling thread, which is why wall time scales with
+ * the slowest torrent rather than with their sum. There is still exactly one
+ * libtorrent session and one poller, so the "one Client, one worker thread"
+ * rule stands — two threads calling `downloadFiles()` take turns on the client
+ * mutex rather than sharing the session.
+ *
+ * Cancellation reaches the network layer, not just the loop between torrents:
+ * a cancelled `downloadFiles()` also aborts an in-flight manifest fetch,
+ * `.torrent` fetch and web-seed transfer within about 50 ms.
+ *
  * Lifetime: `create()` starts a libtorrent session that runs a background
  * thread until the Client is destroyed. Call `shutdown()` before process exit
  * to flush session state deterministically.
@@ -320,8 +356,9 @@ public:
      * thrown.
      *
      * @return the revision that is now in effect.
+     * @throws Error(Cancelled) when `cancel` trips.
      */
-    long long refreshManifest();
+    long long refreshManifest(CancellationToken const& cancel = CancellationToken{});
 
     /** The revision currently cached locally, or -1 when nothing is cached. */
     long long localRevision() const;
@@ -337,7 +374,8 @@ public:
      * @param orig_url  an official URL, e.g.
      *                  "https://piston-meta.mojang.com/v1/packages/....json"
      */
-    DeliveryResult getTorrentForUrl(std::string const& orig_url);
+    DeliveryResult getTorrentForUrl(std::string const& orig_url,
+                                    CancellationToken const& cancel = CancellationToken{});
 
     /**
      * Resolves a torrent hash from the current manifest.
@@ -346,7 +384,8 @@ public:
      * the file is written there.
      */
     DeliveryResult getTorrent(std::string const& torrenthash,
-                              std::string const& target_path = {});
+                              std::string const& target_path = {},
+                              CancellationToken const& cancel = CancellationToken{});
 
     /**
      * Looks up which local file a Mojang-original URL maps to.
@@ -360,7 +399,8 @@ public:
      *         carries `orig_url`, `nsfid` and `local_revision`; the protocol
      *         explicitly forbids falling back to plain HTTP here.
      */
-    std::string getFile(std::string const& orig_url, std::string const& target_path = {});
+    std::string getFile(std::string const& orig_url, std::string const& target_path = {},
+                        CancellationToken const& cancel = CancellationToken{});
 
     /**
      * Batch form of `getFile()`. Resolves every URL, then returns the mapping.
@@ -368,7 +408,8 @@ public:
      * URLs that are not in the manifest are reported in the returned map's
      * `failures`; the call itself only throws for SDK-level problems.
      */
-    BatchResult getFiles(std::vector<std::string> const& orig_urls);
+    BatchResult getFiles(std::vector<std::string> const& orig_urls,
+                         CancellationToken const& cancel = CancellationToken{});
 
     // -- download ---------------------------------------------------------
 
@@ -383,7 +424,13 @@ public:
      * Both the `.json` prerequisites and the asset payloads can be passed in
      * one call; the SDK orders them internally.
      *
-     * @throws Error(Cancelled) when `cancel` trips.
+     * Torrents download in parallel, up to `options.max_parallel_torrents` at
+     * once, with all of them polled from this thread — so progress reports
+     * advance for the whole batch instead of one torrent at a time. A torrent
+     * that finishes makes room for the next one in the same call.
+     *
+     * @throws Error(Cancelled) when `cancel` trips, including from inside an
+     *         in-flight HTTP fetch.
      * @throws Error(DownloadFailed) when `options.fail_fast` is set and any
      *         file fails.
      */
@@ -499,7 +546,8 @@ private:
      */
     DeliveryResult getTorrentFrom(std::string const& torrenthash,
                                  std::string const& target_path,
-                                 std::string const& orig_url);
+                                 std::string const& orig_url,
+                                 CancellationToken const& cancel);
 };
 
 } // namespace nodestone

@@ -76,7 +76,7 @@ for (auto const& [nsfid, file] : mapped.files) {
 BatchResult downloaded = client->fetchFiles(missing);
 ```
 
-**始终使用批量调用。** 一个版本有数百到数万个 `libraries`/`assets` 文件，逐文件调用会使查找和调度成本成倍增加。`fetchFiles()` 一次性解析并下载，并按种子对文件分组，使每个种子的优先级只设置一次——仅选择你所请求的文件，其余均为 `dont_download`。
+**始终使用批量调用。** 一个版本有数百到数万个 `libraries`/`assets` 文件，逐文件调用会使查找和调度成本成倍增加。`fetchFiles()` 一次性解析并下载，并按种子对文件分组，使每个种子的优先级只设置一次——仅选择你所请求的文件，其余均为 `dont_download`。不同种子之间是并行下载的（默认最多 8 个，见 `ClientOptions::max_parallel_torrents`），所以整批的墙钟时间取决于最慢的那个种子，而不是所有种子之和；进度回调也是按整批聚合上报的。
 
 ## 5. 下载如何被加速
 

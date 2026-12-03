@@ -190,6 +190,8 @@ extern "C" NS_C_API void nodestone_options_init(NodestoneOptions* options)
     options->fail_fast = defaults.fail_fast ? 1 : 0;
     options->user_agent = nullptr; /* derive from SDK version */
     options->client_id = nullptr;
+    options->stall_timeout_seconds = defaults.stall_timeout_seconds;
+    options->max_parallel_torrents = defaults.max_parallel_torrents;
 }
 
 namespace {
@@ -226,6 +228,14 @@ ClientOptions to_client_options(NodestoneOptions const* in)
     if (in->fail_fast >= 0) out.fail_fast = in->fail_fast != 0;
     if (in->user_agent != nullptr) out.user_agent = in->user_agent;
     if (in->client_id != nullptr) out.client_id = in->client_id;
+    // Both knobs need a value the C side can express that the "0 = default"
+    // convention would otherwise swallow: a disabled stall check and "no
+    // parallelism limit". Passing a negative number means exactly that, and the
+    // C++ side already speaks 0 for "off" and <= 0 for "unlimited".
+    if (in->stall_timeout_seconds > 0) out.stall_timeout_seconds = in->stall_timeout_seconds;
+    else if (in->stall_timeout_seconds < 0) out.stall_timeout_seconds = 0;
+    if (in->max_parallel_torrents > 0) out.max_parallel_torrents = in->max_parallel_torrents;
+    else if (in->max_parallel_torrents < 0) out.max_parallel_torrents = 0;
 
     for (std::size_t i = 0; i < in->extra_tracker_count; ++i)
     {

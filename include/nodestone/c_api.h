@@ -163,6 +163,18 @@ typedef struct NodestoneOptions {
     const char* user_agent;
     /* NULL = default. */
     const char* client_id;
+    /*
+     * Payload-byte-progress window for torrents, in seconds. 0 = default (30);
+     * a negative value disables the check, which the C++ side spells as 0.
+     * Any byte of progress resets the window; connected peers that transfer
+     * nothing still count as a stall, which is how a hung web seed is caught.
+     */
+    int stall_timeout_seconds;
+    /*
+     * Max torrents downloaded at once within one batch call.
+     * 0 = default (8); a negative value means no limit.
+     */
+    int max_parallel_torrents;
 } NodestoneOptions;
 
 /** Fills `options` with the documented defaults. */

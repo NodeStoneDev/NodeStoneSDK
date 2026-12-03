@@ -1598,9 +1598,42 @@ private:
     beast::flat_buffer m_buffer{8 * 1024};
 };
 
+/**
+ * Drives `ioc` until its handlers are spent, checking `cancel` in between.
+ *
+ * Returns false when the token tripped, in which case the caller reports
+ * `hop.cancelled` and lets the public entry points raise Error(Cancelled).
+ *
+ * This replaces the bare `ioc.run()` the hop used to call. A single run() blocks
+ * for as long as the operation can, and a hung DNS lookup or a TLS handshake
+ * against a black-holed peer keeps the context busy for the whole
+ * request-timeout budget — no amount of checking the token between hops could
+ * interrupt that, because control never came back to the caller. Slicing the
+ * drive into 50 ms turns the token into something observable *during* a hop
+ * while keeping the blocking, drive-to-completion model: there is still no
+ * background io thread, and the only cost is a timer wakeup per slice.
+ *
+ * `run_for` returns the number of handlers executed, so an idle context exits
+ * the loop through `stopped()` exactly as a plain `run()` would have.
+ */
+bool drive(net::io_context& ioc, CancellationToken const& cancel)
+{
+    while (!ioc.stopped()) {
+        if (cancel.cancelled()) {
+            // stop() makes the pending run_for return promptly; the handlers
+            // left in the queue are dropped, which is what abandoning the
+            // transfer means. The socket still dies with the context.
+            ioc.stop();
+            return false;
+        }
+        ioc.run_for(std::chrono::milliseconds(50));
+    }
+    return !cancel.cancelled();
+}
+
 void open_tunnel(net::io_context& ioc, Settings const& settings, Deadlines deadlines,
                  ProxyEndpoint const& proxy, AbsoluteUrl const& absolute,
-                 beast::tcp_stream& socket, HopResult& hop)
+                 beast::tcp_stream& socket, HopResult& hop, CancellationToken const& cancel)
 {
     std::string const proxy_label = "the proxy at " + proxy.host + ":" +
         std::to_string(proxy.port);
@@ -1609,7 +1642,14 @@ void open_tunnel(net::io_context& ioc, Settings const& settings, Deadlines deadl
                                            connect_authority(absolute.parts, absolute.port),
                                            proxy_authorization_header(proxy), hop);
     tunnel->start();
-    ioc.run();
+    // The CONNECT is one request/response round trip, and it is exactly where a
+    // proxy that accepts the TCP connection but never answers would hang.
+    if (!drive(ioc, cancel)) {
+        hop.cancelled = true;
+        hop.failed = true;
+        hop.detail = "request cancelled";
+        return;
+    }
     ioc.restart();
 }
 
@@ -1640,8 +1680,18 @@ bool parse_absolute_url(std::string const& url, AbsoluteUrl& out, std::string& d
  * not either.
  */
 void run_hop(Settings const& settings, Deadlines deadlines, std::string const& url,
-             std::int64_t body_limit, BodySink const& sink, HopResult& hop)
+             std::int64_t body_limit, BodySink const& sink, HopResult& hop,
+             CancellationToken const& cancel)
 {
+    // A token that has already tripped must not cost a DNS lookup, a TCP
+    // handshake or a request; the caller asked to stop before anything started.
+    if (cancel.cancelled()) {
+        hop.cancelled = true;
+        hop.failed = true;
+        hop.detail = "request cancelled";
+        return;
+    }
+
     AbsoluteUrl absolute;
     if (!parse_absolute_url(url, absolute, hop.detail)) {
         hop.failed = true;
@@ -1681,7 +1731,12 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
     auto connector = std::make_shared<Connector>(ioc, socket, deadlines, peer_host,
                                                  std::to_string(peer_port), peer_label);
     connector->start();
-    ioc.run();
+    if (!drive(ioc, cancel)) {
+        hop.cancelled = true;
+        hop.failed = true;
+        hop.detail = "request cancelled";
+        return;
+    }
     if (connector->failed()) {
         hop.failed = true;
         hop.detail = connector->detail();
@@ -1696,7 +1751,7 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
         // The tunnel must exist before the handshake: TLS is end-to-end, and the
         // SNI plus the certificate checks below are for the origin host, never
         // for the proxy that happens to carry the bytes.
-        open_tunnel(ioc, settings, deadlines, proxy.endpoint, absolute, socket, hop);
+        open_tunnel(ioc, settings, deadlines, proxy.endpoint, absolute, socket, hop, cancel);
         if (hop.failed) return;
     }
 
@@ -1721,7 +1776,13 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
             std::make_shared<Exchange<TlsStream>>(stream, settings, deadlines, body_limit, hop);
         exchange->start(absolute.target, absolute.host_header, absolute.effective_url,
                         std::string(), sink);
-        ioc.run();
+        // The handshake and the body share this drive: both are places where a
+        // peer can hold the socket open and send nothing.
+        if (!drive(ioc, cancel)) {
+            hop.cancelled = true;
+            hop.failed = true;
+            hop.detail = "request cancelled";
+        }
     } else {
         // A proxy is spoken to in absolute-URI form ("GET http://host/path"),
         // which is what lets one connection front many origins.
@@ -1732,7 +1793,11 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
             std::make_shared<Exchange<beast::tcp_stream>>(socket, settings, deadlines, body_limit,
                                                           hop);
         exchange->start(target, absolute.host_header, absolute.effective_url, authorization, sink);
-        ioc.run();
+        if (!drive(ioc, cancel)) {
+            hop.cancelled = true;
+            hop.failed = true;
+            hop.detail = "request cancelled";
+        }
     }
 }
 
@@ -1778,7 +1843,7 @@ struct HttpClient::Impl {
 
     /** Performs one hop with the client's settings, TLS context included. */
     void perform(std::string const& url, Deadlines const& deadlines, std::int64_t body_limit,
-                 BodySink const& sink, HopResult& hop)
+                 BodySink const& sink, HopResult& hop, CancellationToken const& cancel)
     {
         Settings local = settings;
         // run_hop dispatches on the scheme; the context is built here so a CA
@@ -1793,7 +1858,7 @@ struct HttpClient::Impl {
                 return;
             }
         }
-        run_hop(local, deadlines, url, body_limit, sink, hop);
+        run_hop(local, deadlines, url, body_limit, sink, hop, cancel);
     }
 };
 
@@ -1810,7 +1875,7 @@ void HttpClient::configure(std::string user_agent, int connect_timeout_seconds,
     m_impl->settings.max_body_bytes = max_body_bytes;
 }
 
-HttpResponse HttpClient::get(std::string const& url)
+HttpResponse HttpClient::get(std::string const& url, CancellationToken const& cancel)
 {
     std::string current = url;
     // One budget for the whole call: curl's CURLOPT_TIMEOUT also spanned the
@@ -1826,9 +1891,10 @@ HttpResponse HttpClient::get(std::string const& url)
         };
 
         HopResult hop;
-        m_impl->perform(current, deadlines, m_impl->settings.max_body_bytes, sink, hop);
+        m_impl->perform(current, deadlines, m_impl->settings.max_body_bytes, sink, hop, cancel);
 
-        // `get` never cancels, so a sink that returns false cannot happen here.
+        // Either the sink refused the bytes or the token tripped mid-hop; both
+        // mean "the caller asked to stop", and the partial body is discarded.
         if (hop.cancelled) throw Error(ErrorCode::Cancelled, "download cancelled: " + url);
         if (hop.failed)
             throw Error(ErrorCode::SourceUnreachable, "GET " + url + " failed: " + hop.detail);
@@ -1852,7 +1918,8 @@ HttpResponse HttpClient::get(std::string const& url)
 
 bool HttpClient::download_to_file(
     std::string const& url, std::string const& target_path,
-    std::function<bool(std::int64_t, std::int64_t)> const& on_progress)
+    std::function<bool(std::int64_t, std::int64_t)> const& on_progress,
+    CancellationToken const& cancel)
 {
     auto const directory = parent_path(target_path);
     if (!directory.empty()) make_directories(directory);
@@ -1906,7 +1973,7 @@ bool HttpClient::download_to_file(
         }
 
         hop = HopResult{};
-        m_impl->perform(current, deadlines, -1, sink, hop);
+        m_impl->perform(current, deadlines, -1, sink, hop, cancel);
 
         if (hop.failed || hop.cancelled) break;
         if (!hop.redirect) break;
@@ -1924,10 +1991,14 @@ bool HttpClient::download_to_file(
     if (hop.failed || hop.cancelled) {
         std::error_code ec;
         std::filesystem::remove(partial, ec);
-        if (state.cancelled)
-            throw Error(ErrorCode::Cancelled, "download cancelled: " + url);
+        // Three ways to stop early, and they must not be confused: a failing
+        // fwrite is a storage problem, `on_progress` returning false and a
+        // tripped token are both cancellations. The `.part` file is already
+        // gone, so a later retry starts clean instead of resuming a half file.
         if (state.write_failed)
             throw Error(ErrorCode::StorageFailure, "cannot write to: " + partial);
+        if (state.cancelled || hop.cancelled)
+            throw Error(ErrorCode::Cancelled, "download cancelled: " + url);
         throw Error(ErrorCode::SourceUnreachable, "GET " + url + " failed: " + hop.detail);
     }
 

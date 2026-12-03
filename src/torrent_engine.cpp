@@ -176,6 +176,14 @@ struct TorrentEngine::Impl {
     /** The proxy the engine was started with, for `diagnostics()`. */
     std::string proxy_summary;
 
+    /**
+     * How long a torrent may produce no payload bytes before the wait gives up.
+     * 0 disables the check. Read from `ClientOptions::stall_timeout_seconds` in
+     * `start()` and kept here so `wait_for_all()` does not have to hold onto a
+     * ClientOptions.
+     */
+    int stall_timeout_seconds = 30;
+
     lt::torrent_handle const* find(std::string const& torrenthash) const
     {
         auto const i = torrents.find(torrenthash);
@@ -208,6 +216,7 @@ void TorrentEngine::start(ClientOptions const& options, std::string const& state
     m_impl->state_dir = state_dir;
     m_impl->listen_port = options.listen_port_start;
     m_impl->extra_trackers = options.extra_trackers;
+    m_impl->stall_timeout_seconds = options.stall_timeout_seconds;
 
     // A Nodestone client downloads via HTTP web seeds, and libtorrent disables
     // *all* networking when listen_interfaces is empty — including outgoing
@@ -668,225 +677,450 @@ void TorrentEngine::wait_for(std::string const& torrenthash,
                              std::string const& current_nsfid,
                              std::int64_t expected_total)
 {
-    lt::torrent_handle const* found = m_impl->find(torrenthash);
-    if (found == nullptr)
-        throw Error(ErrorCode::TorrentUnavailable, "torrent is not in the session");
-    lt::torrent_handle handle = *found;
+    // A single group through the batch path: the completion rules, the stall
+    // check and the cache flush live in wait_for_all() only, so there is
+    // exactly one implementation of "this torrent is finished" in the tree.
+    WaitGroup group;
+    group.torrenthash = torrenthash;
+    group.wanted = wanted;
+    group.expected_total = expected_total;
+    group.nsfid = current_nsfid;
+    // The torrent is added by the caller here, and `already_added` says so: a
+    // second add() would be rejected by the session as a duplicate.
+    group.already_added = true;
 
-    // Complete means "every file this call asked for is on disk". `total_wanted`
-    // cannot be used: it also counts files a previous `downloadFiles()` call left
-    // at a download priority, so a torrent reused across batches would never
-    // look finished.
+    std::vector<WaitOutcome> const outcomes =
+        wait_for_all({group}, 1, 0, 0, 0, expected_total, on_progress, cancel);
 
+    WaitOutcome const& outcome = outcomes.front();
+    if (outcome.code == ErrorCode::Ok) return;
+    throw Error(outcome.code, outcome.message);
+}
+
+std::vector<WaitOutcome> TorrentEngine::wait_for_all(
+    std::vector<WaitGroup> const& groups, int max_active, int files_done_base, int files_total,
+    std::int64_t bytes_done_base, std::int64_t bytes_total, ProgressCallback const& on_progress,
+    CancellationToken const& cancel)
+{
     using clock = std::chrono::steady_clock;
-    auto const started = clock::now();
-    auto last_change = started;
-    std::int64_t last_bytes = -1;
+
+    std::vector<WaitOutcome> outcomes(groups.size());
+    if (groups.empty()) return outcomes;
+
+    // Torrents are added here, not by the caller, so the session never holds
+    // more torrents than `max_active`. That limit cannot be enforced by the
+    // poller alone: libtorrent's `active_limit` and `connections_limit` are
+    // session-wide, and `max_web_seed_connections` is per torrent, so adding
+    // every group up front would transfer every group at once whatever this
+    // loop looked at.
+    struct Slot {
+        std::size_t index = 0;              // position in `groups`
+        lt::torrent_handle handle;
+        std::int64_t done = 0;
+        std::int64_t last_bytes = -1;
+        clock::time_point last_change;
+        // Set once the torrent reports complete: the payload may still be in
+        // libtorrent's disk cache, so the slot lingers until the flush alert.
+        bool flushing = false;
+        clock::time_point flush_deadline;
+    };
+
+    std::vector<Slot> active;
+    std::size_t next = 0;
+    int const limit = max_active > 0 ? max_active : int(groups.size());
+
+    std::int64_t completed_bytes = bytes_done_base;
+    int completed_files = files_done_base;
+
+    // The batch's own byte span, for Progress. A caller that only cares about
+    // one torrent (wait_for) passes 0 and gets that torrent's size instead.
+    std::int64_t batch_total = bytes_total;
+    if (batch_total <= 0)
+    {
+        for (WaitGroup const& group : groups) batch_total += group.expected_total;
+    }
+
+    auto fail = [&outcomes](std::size_t index, ErrorCode code, std::string message) {
+        outcomes[index].code = code;
+        outcomes[index].message = std::move(message);
+    };
+    auto const pending = [&outcomes](std::size_t index) {
+        return outcomes[index].code == ErrorCode::Ok && outcomes[index].message.empty();
+    };
 
     for (;;)
     {
         if (cancel.cancelled())
-            throw Error(ErrorCode::Cancelled, "download cancelled");
-
-        lt::torrent_status const st =
-            handle.status(lt::torrent_handle::query_name | lt::torrent_handle::query_accurate_download_counters);
-
-        if (st.errc)
         {
-            // A storage error means the file cannot be written; a peer error is
-            // usually transient and shows up as a plain stall instead.
-            throw Error(ErrorCode::DownloadFailed,
-                        "torrent " + torrenthash + ": " + st.errc.message());
-        }
-        if (!st.has_metadata)
-        {
-            // We always hand libtorrent a full .torrent, so this only happens
-            // if the metadata is somehow unusable.
-            throw Error(ErrorCode::TorrentInvalid,
-                        "torrent " + torrenthash + " has no usable metadata");
-        }
-
-        std::int64_t const total = st.total_wanted > 0 ? st.total_wanted : expected_total;
-        std::int64_t const done = st.total_wanted_done;
-
-        Progress progress;
-        progress.bytes_done = done;
-        progress.bytes_total = total;
-        progress.rate = double(st.download_payload_rate);
-        progress.current_nsfid = current_nsfid;
-        if (on_progress) on_progress(progress);
-
-        // Done when every requested file is complete on disk. Byte counters are
-        // not enough: a torrent shared between batches still has other files
-        // marked, and `total_wanted_done` can lag a piece behind.
-        //
-        // Use the default (byte-granularity) `file_progress`, NOT the
-        // `piece_granularity` variant. piece_granularity rounds each file's
-        // progress down to whole pieces that ended inside the file, so a small
-        // file that shares its pieces with a neighbour — the last file of a
-        // batch, any file smaller than a piece — reports 0 forever even once
-        // the bytes are on disk. Byte granularity maps have-pieces back to
-        // bytes, cannot regress (it only counts hashed pieces), and is exact
-        // per file.
-        //
-        // The per-file check alone still misses one case: a file whose last
-        // piece is shared with the implicit v2 padding at the end of the
-        // torrent never sees that piece marked `have`, so its progress caps one
-        // piece short forever. The torrent-wide byte counters cover that — but
-        // only once `prioritize()` has propagated the new wanted set. Right
-        // after a reprioritise, `total_wanted`/`total_wanted_done` still
-        // describe the PREVIOUS batch (e.g. `done=30 total=30` while the new
-        // files sit at 0). So the byte fallback is gated on having observed
-        // `total_wanted` grow to the size this call actually asked for.
-        auto const ti_now = handle.torrent_file();
-        bool complete = false;
-        if (!wanted.empty())
-        {
-            std::vector<std::int64_t> file_progress;
-            handle.file_progress(file_progress);
-            if (ti_now && !file_progress.empty())
+            // Reported per group rather than thrown: the caller has per-file
+            // bookkeeping to do for every group, including the ones that never
+            // started, and it is the caller that decides whether a cancelled
+            // batch throws.
+            for (Slot const& slot : active)
             {
-                complete = true;
-                for (WantedFile const& file : wanted)
+                if (pending(slot.index)) fail(slot.index, ErrorCode::Cancelled, "download cancelled");
+            }
+            for (std::size_t i = next; i < groups.size(); ++i)
+            {
+                if (pending(i)) fail(i, ErrorCode::Cancelled, "download cancelled");
+            }
+            break;
+        }
+
+        // -- fill the free slots -------------------------------------------
+        while (next < groups.size() && int(active.size()) < limit)
+        {
+            std::size_t const index = next++;
+            WaitGroup const& group = groups[index];
+            try
+            {
+                if (!group.already_added)
                 {
-                    int const index = file.file_index;
-                    if (index < 0) continue;
-                    lt::file_index_t const i(index);
-                    std::size_t const slot = std::size_t(index);
-                    if (slot >= file_progress.size() ||
-                        file_progress[slot] < ti_now->layout().file_size(i))
-                    {
-                        complete = false;
-                        break;
-                    }
+                    add(group.torrenthash, group.torrent_file, group.save_path, group.wanted);
+                    outcomes[index].added = true;
+                }
+                else
+                {
+                    prioritize(group.torrenthash, group.wanted);
                 }
             }
-            if (!complete && ti_now && expected_total > 0)
+            catch (Error const& error)
             {
-                // Catch up to this batch's wanted bytes before trusting totals.
-                std::int64_t const pl = ti_now->piece_length();
-                if (st.total_wanted >= expected_total &&
-                    st.total_wanted < expected_total + pl)
-                {
-                    m_impl->saw_fresh_total.insert(torrenthash);
-                }
-                if (m_impl->saw_fresh_total.count(torrenthash) != 0 &&
-                    (st.state == lt::torrent_status::finished ||
-                     st.state == lt::torrent_status::seeding ||
-                     done >= expected_total))
+                // A torrent that cannot be added is a failed group that costs
+                // no slot: the next group takes the one it would have used.
+                fail(index, error.code(), error.what());
+                continue;
+            }
+
+            lt::torrent_handle const* found = m_impl->find(group.torrenthash);
+            if (found == nullptr)
+            {
+                fail(index, ErrorCode::TorrentUnavailable, "torrent is not in the session");
+                continue;
+            }
+
+            Slot slot;
+            slot.index = index;
+            slot.handle = *found;
+            slot.last_change = clock::now();
+            active.push_back(std::move(slot));
+        }
+
+        if (active.empty() && next >= groups.size()) break;
+
+        // -- one status pass over everything in flight ----------------------
+        std::vector<std::size_t> finished;
+        std::int64_t active_bytes = 0;
+        double active_rate = 0.0;
+
+        for (std::size_t s = 0; s < active.size(); ++s)
+        {
+            Slot& slot = active[s];
+            WaitGroup const& group = groups[slot.index];
+            std::string const& hash = group.torrenthash;
+
+            if (slot.flushing) continue;
+
+            lt::torrent_status const st = slot.handle.status(
+                lt::torrent_handle::query_name |
+                lt::torrent_handle::query_accurate_download_counters);
+
+            if (st.errc)
+            {
+                // A storage error means the file cannot be written; a peer
+                // error is usually transient and shows up as a plain stall.
+                fail(slot.index, ErrorCode::DownloadFailed,
+                     "torrent " + hash + ": " + st.errc.message());
+                finished.push_back(s);
+                continue;
+            }
+            if (!st.has_metadata)
+            {
+                // We always hand libtorrent a full .torrent, so this only
+                // happens if the metadata is somehow unusable.
+                fail(slot.index, ErrorCode::TorrentInvalid,
+                     "torrent " + hash + " has no usable metadata");
+                finished.push_back(s);
+                continue;
+            }
+
+            std::int64_t const total =
+                st.total_wanted > 0 ? st.total_wanted : group.expected_total;
+            std::int64_t const done = st.total_wanted_done;
+            slot.done = done;
+            active_bytes += done;
+            active_rate += double(st.download_payload_rate);
+
+            // Done when every requested file is complete on disk. Byte counters
+            // are not enough: a torrent shared between batches still has other
+            // files marked, and `total_wanted_done` can lag a piece behind.
+            //
+            // Use the default (byte-granularity) `file_progress`, NOT the
+            // `piece_granularity` variant. piece_granularity rounds each file's
+            // progress down to whole pieces that ended inside the file, so a
+            // small file that shares its pieces with a neighbour — the last
+            // file of a batch, any file smaller than a piece — reports 0
+            // forever even once the bytes are on disk. Byte granularity maps
+            // have-pieces back to bytes, cannot regress (it only counts hashed
+            // pieces), and is exact per file.
+            //
+            // The per-file check alone still misses one case: a file whose last
+            // piece is shared with the implicit v2 padding at the end of the
+            // torrent never sees that piece marked `have`, so its progress caps
+            // one piece short forever. The torrent-wide byte counters cover
+            // that — but only once `prioritize()` has propagated the new wanted
+            // set. Right after a reprioritise, `total_wanted`/`total_wanted_done`
+            // still describe the PREVIOUS batch (e.g. `done=30 total=30` while
+            // the new files sit at 0). So the byte fallback is gated on having
+            // observed `total_wanted` grow to the size this call asked for.
+            auto const ti_now = slot.handle.torrent_file();
+            bool complete = false;
+            std::vector<WantedFile> const& wanted = group.wanted;
+            if (!wanted.empty())
+            {
+                std::vector<std::int64_t> file_progress;
+                slot.handle.file_progress(file_progress);
+                if (ti_now && !file_progress.empty())
                 {
                     complete = true;
-                }
-                // Last resort, ground truth on disk. The final file of a v2
-                // torrent can share the torrent's last piece with implicit
-                // padding that libtorrent never hashes: every byte is written
-                // correctly, yet the per-file progress stops one piece short
-                // and the state never leaves `downloading`. When at most one
-                // piece is outstanding by libtorrent's own count, confirm the
-                // wanted files are actually on disk at their full size — the
-                // exact property the caller checks next.
-                if (!complete && (expected_total - done) <= pl)
-                {
-                    bool all_on_disk = true;
                     for (WantedFile const& file : wanted)
                     {
                         int const index = file.file_index;
                         if (index < 0) continue;
                         lt::file_index_t const i(index);
-                        std::int64_t const want = ti_now->layout().file_size(i);
-                        std::string const path =
-                            file.target_path.empty()
-                                ? join_path(st.save_path, ti_now->layout().file_path(i))
-                                : file.target_path;
-                        if (!path_exists(path) || file_size(path) < want)
+                        std::size_t const slot_index = std::size_t(index);
+                        if (slot_index >= file_progress.size() ||
+                            file_progress[slot_index] < ti_now->layout().file_size(i))
                         {
-                            all_on_disk = false;
+                            complete = false;
                             break;
                         }
                     }
-                    if (all_on_disk) complete = true;
                 }
-            }
-        }
-        else
-        {
-            complete = st.state == lt::torrent_status::seeding ||
-                       st.state == lt::torrent_status::finished ||
-                       (total > 0 && done >= total);
-        }
-        if (complete)
-        {
-            // The piece counters above are in-memory: libtorrent can report a
-            // file as complete while its bytes are still sitting in the disk
-            // cache. The caller verifies the files right after this returns, so
-            // hand the data to the operating system first. Without this the
-            // download is "done" but the file does not exist yet.
-            handle.flush_cache();
-            auto const flush_deadline = clock::now() + std::chrono::seconds(60);
-            bool flushed = false;
-            while (!flushed && clock::now() < flush_deadline)
-            {
-                std::vector<lt::alert*> alerts;
-                m_impl->session->pop_alerts(&alerts);
-                for (lt::alert* alert : alerts)
+                if (!complete && ti_now && group.expected_total > 0)
                 {
-                    if (auto const* done_alert =
-                            lt::alert_cast<lt::cache_flushed_alert>(alert))
+                    // Catch up to this batch's wanted bytes before trusting
+                    // the totals.
+                    std::int64_t const pl = ti_now->piece_length();
+                    if (st.total_wanted >= group.expected_total &&
+                        st.total_wanted < group.expected_total + pl)
                     {
-                        if (done_alert->handle.info_hashes() == handle.info_hashes())
-                            flushed = true;
+                        m_impl->saw_fresh_total.insert(hash);
                     }
-                    else if (auto const* error =
-                                 lt::alert_cast<lt::torrent_error_alert>(alert))
+                    if (m_impl->saw_fresh_total.count(hash) != 0 &&
+                        (st.state == lt::torrent_status::finished ||
+                         st.state == lt::torrent_status::seeding ||
+                         done >= group.expected_total))
                     {
-                        if (error->error)
+                        complete = true;
+                    }
+                    // Last resort, ground truth on disk. The final file of a v2
+                    // torrent can share the torrent's last piece with implicit
+                    // padding that libtorrent never hashes: every byte is
+                    // written correctly, yet the per-file progress stops one
+                    // piece short and the state never leaves `downloading`. When
+                    // at most one piece is outstanding by libtorrent's own
+                    // count, confirm the wanted files are actually on disk at
+                    // their full size — the exact property the caller checks
+                    // next.
+                    if (!complete && (group.expected_total - done) <= pl)
+                    {
+                        bool all_on_disk = true;
+                        for (WantedFile const& file : wanted)
                         {
-                            throw Error(ErrorCode::DownloadFailed,
-                                        "torrent " + torrenthash + ": " +
-                                            error->error.message());
+                            int const index = file.file_index;
+                            if (index < 0) continue;
+                            lt::file_index_t const i(index);
+                            std::int64_t const want = ti_now->layout().file_size(i);
+                            std::string const path =
+                                file.target_path.empty()
+                                    ? join_path(st.save_path, ti_now->layout().file_path(i))
+                                    : file.target_path;
+                            if (!path_exists(path) || file_size(path) < want)
+                            {
+                                all_on_disk = false;
+                                break;
+                            }
                         }
+                        if (all_on_disk) complete = true;
                     }
                 }
-                if (!flushed)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
-            return;
+            else
+            {
+                complete = st.state == lt::torrent_status::seeding ||
+                           st.state == lt::torrent_status::finished ||
+                           (total > 0 && done >= total);
+            }
+
+            if (complete)
+            {
+                // The piece counters above are in-memory: libtorrent can report
+                // a file as complete while its bytes are still sitting in the
+                // disk cache. The caller verifies the files right after this
+                // returns, so hand the data to the operating system first —
+                // without this the download is "done" but the file does not
+                // exist yet.
+                slot.handle.flush_cache();
+                slot.flushing = true;
+                slot.flush_deadline = clock::now() + std::chrono::seconds(60);
+                continue;
+            }
+
+            // Stall detection: no payload bytes for the configured window. This
+            // is independent of the peer count on purpose. A hung web seed holds
+            // a live TCP connection and never sends a byte, so `num_peers` is
+            // non-zero and the old "no peers and no rate" test never fired;
+            // meanwhile no socket-level timeout applies, because the connection
+            // is never idle from the transport's point of view.
+            if (done != slot.last_bytes)
+            {
+                slot.last_bytes = done;
+                slot.last_change = clock::now();
+            }
+            else if (m_impl->stall_timeout_seconds > 0 &&
+                     clock::now() - slot.last_change >
+                         std::chrono::seconds(m_impl->stall_timeout_seconds))
+            {
+                std::string const window = std::to_string(m_impl->stall_timeout_seconds);
+                if (st.num_peers == 0)
+                {
+                    fail(slot.index, ErrorCode::DownloadFailed,
+                         "torrent " + hash + ": no progress and no connected peers for " +
+                             window + "s");
+                }
+                else
+                {
+                    fail(slot.index, ErrorCode::DownloadFailed,
+                         "torrent " + hash + ": no progress for " + window +
+                             "s despite " + std::to_string(st.num_peers) +
+                             " connected peer(s)");
+                }
+                finished.push_back(s);
+            }
         }
 
-        // Detect a download that is making no progress at all — no bytes and no
-        // connected peers — and give up rather than block the caller forever.
-        if (done != last_bytes)
-        {
-            last_bytes = done;
-            last_change = clock::now();
-        }
-        else if (st.num_peers == 0 && st.download_payload_rate == 0 &&
-                 clock::now() - last_change > std::chrono::seconds(180))
-        {
-            throw Error(ErrorCode::DownloadFailed,
-                        "torrent " + torrenthash +
-                            ": no progress and no connected peers for 180s");
-        }
-
-        // Drain alerts so the queue cannot grow without bound during a long
-        // download. The interesting ones (storage errors) also surface through
-        // `torrent_status::errc`, which the check above already reads.
+        // -- drain alerts ---------------------------------------------------
+        // One queue for the whole session, so an error has to be attributed to
+        // the group that owns the handle rather than to whichever group happens
+        // to be polled. This is also why the batch is polled from one thread:
+        // two threads calling pop_alerts() would steal each other's alerts and
+        // the cache-flush wait below would sit out its full budget.
         std::vector<lt::alert*> alerts;
         m_impl->session->pop_alerts(&alerts);
         for (lt::alert* alert : alerts)
         {
+            if (auto const* flushed = lt::alert_cast<lt::cache_flushed_alert>(alert))
+            {
+                for (Slot& slot : active)
+                {
+                    if (!slot.flushing) continue;
+                    if (slot.handle.info_hashes() != flushed->handle.info_hashes()) continue;
+                    finished.push_back(std::size_t(&slot - active.data()));
+                }
+                continue;
+            }
             if (auto const* error = lt::alert_cast<lt::torrent_error_alert>(alert))
             {
-                if (error->error)
+                if (!error->error) continue;
+                for (std::size_t s = 0; s < active.size(); ++s)
                 {
-                    throw Error(ErrorCode::DownloadFailed,
-                                "torrent " + torrenthash + ": " + error->error.message());
+                    Slot const& slot = active[s];
+                    if (slot.handle.info_hashes() != error->handle.info_hashes()) continue;
+                    WaitGroup const& group = groups[slot.index];
+                    fail(slot.index, ErrorCode::DownloadFailed,
+                         "torrent " + group.torrenthash + ": " + error->error.message());
+                    finished.push_back(s);
                 }
             }
         }
+
+        // -- aggregate progress ---------------------------------------------
+        // One Progress describes the whole batch: `current_nsfid` names the
+        // first still-pending group, since a single callback cannot carry
+        // several torrents at once.
+        if (on_progress)
+        {
+            std::string current;
+            for (Slot const& slot : active)
+            {
+                if (slot.flushing) continue;
+                current = groups[slot.index].nsfid;
+                break;
+            }
+            if (current.empty() && next < groups.size()) current = groups[next].nsfid;
+
+            Progress progress;
+            progress.files_done = completed_files;
+            progress.files_total = files_total;
+            progress.bytes_done = completed_bytes + active_bytes;
+            progress.bytes_total = batch_total;
+            progress.current_nsfid = current;
+            progress.rate = active_rate;
+            on_progress(progress);
+        }
+
+        // -- retire finished slots ------------------------------------------
+        if (!finished.empty())
+        {
+            std::sort(finished.begin(), finished.end());
+            finished.erase(std::unique(finished.begin(), finished.end()), finished.end());
+            for (auto i = finished.rbegin(); i != finished.rend(); ++i)
+            {
+                Slot const& slot = active[*i];
+                if (outcomes[slot.index].code == ErrorCode::Ok)
+                {
+                    // Flushed and verified: its bytes move from "live" to
+                    // "already delivered", so they stop being double counted.
+                    completed_bytes += slot.done;
+                    completed_files += int(groups[slot.index].wanted.size());
+                }
+                active.erase(active.begin() + std::ptrdiff_t(*i));
+            }
+        }
+
+        bool const flushing = std::any_of(active.begin(), active.end(),
+                                          [](Slot const& slot) { return slot.flushing; });
+        if (flushing)
+        {
+            // A flush is a disk round trip, not a network wait: poll it at the
+            // cadence the single-torrent path always used, so the flush is
+            // noticed as soon as the alert arrives.
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+            // Silence from the disk after 60 s is a failure, not a slow disk;
+            // report it rather than wait forever.
+            clock::time_point const now = clock::now();
+            std::vector<bool> expired(active.size(), false);
+            bool any_expired = false;
+            for (std::size_t s = 0; s < active.size(); ++s)
+            {
+                if (!active[s].flushing || now < active[s].flush_deadline) continue;
+                WaitGroup const& group = groups[active[s].index];
+                fail(active[s].index, ErrorCode::DownloadFailed,
+                     "torrent " + group.torrenthash +
+                         ": the disk cache was not flushed within 60s");
+                expired[s] = true;
+                any_expired = true;
+            }
+            if (any_expired)
+            {
+                std::vector<Slot> kept;
+                kept.reserve(active.size());
+                for (std::size_t s = 0; s < active.size(); ++s)
+                {
+                    if (!expired[s]) kept.push_back(std::move(active[s]));
+                }
+                active.swap(kept);
+            }
+            continue;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
+
+    return outcomes;
 }
+
 
 void TorrentEngine::remove(std::string const& torrenthash)
 {

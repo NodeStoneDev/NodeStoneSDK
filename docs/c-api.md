@@ -8,7 +8,7 @@
 * 失败详情写入一个可选的 `NodestoneError`（传 `NULL` 可忽略它）。它携带一个代码、一个人类可读的 `message`，并且——对于 `NOT_FOUND`——还携带 `orig_url`、`nsfid` 和 `local_revision`。
 * 库返回的字符串**归调用方所有**，必须用 `nodestone_string_free()` 释放，除非注释另有说明（版本字符串是静态的，不得释放）。
 * 输入仅在调用期间借用。
-* 客户端句柄是线程安全的，但批量下载在内部是串行化的。
+* 客户端句柄是线程安全的，但**调用之间**是串行化的：两个线程同时调 `nodestone_client_download_files()` 会排队，而不是并行跑两批。一次调用内部，不同的种子最多 `max_parallel_torrents` 个同时下载，但轮询仍在这一个线程上完成，所以一个 client 仍然只该配一个 worker 线程。
 
 ## 错误码
 
@@ -59,7 +59,12 @@ if (!client) {
 nodestone_client_destroy(client);   // 同时调用 shutdown()；NULL 是空操作
 ```
 
-`nodestone_options_init()` 填充与 C++ `ClientOptions` 相同的默认值（60 秒清单 TTL、10 秒连接 / 60 秒请求超时、32 MiB 清单和种子上限、4 个源、端口 6881–6891、DHT 开启、LSD 关闭、快速失败开启、`NodestoneSDK/<SDK 版本>` 用户代理（`<SDK 版本>` 即 `project(... VERSION ...)` 的值））。只覆盖你关心的字段；整数中 `0` 表示“默认”，字符串中 `NULL` 表示“默认”，`-1` 显式禁用三态布尔值。
+`nodestone_options_init()` 填充与 C++ `ClientOptions` 相同的默认值（60 秒清单 TTL、10 秒连接 / 60 秒请求超时、30 秒停滞窗口、8 个并发种子、32 MiB 清单和种子上限、4 个源、端口 6881–6891、DHT 开启、LSD 关闭、快速失败开启、`NodestoneSDK/<SDK 版本>` 用户代理（`<SDK 版本>` 即 `project(... VERSION ...)` 的值））。只覆盖你关心的字段；整数中 `0` 表示“默认”，字符串中 `NULL` 表示“默认”，`-1` 显式禁用三态布尔值。
+
+两个与批次行为相关的整数字段：
+
+* `stall_timeout_seconds`（默认 30）——**按载荷字节进展**计算，任何一字节的进展都会重置窗口。超过该窗口没有新字节就以 `NS_ERROR_DOWNLOAD_FAILED` 结束该种子：没有对等体时报 `no progress and no connected peers for <N>s`，有对等体（或挂着一条永不发送数据的 web 种子 TCP 连接）时报 `no progress for <N>s despite <peer> connected peer(s)`。填 `0` 关闭这项检查，此时一个真的卡死的种子只能靠调用方自己设的取消标志收场。
+* `max_parallel_torrents`（默认 8）——一次 `download_files()` 里同时在传的种子数上限。填 `0`（或负数）表示不设限，此时一个包含几百份版本的大批次会一次性把它们全部放进会话，网络负载也随之上不封顶。
 
 ## 清单
 
@@ -127,7 +132,7 @@ nodestone_client_download_files(client, requests, 2, NULL, NULL, &cancel_flag, &
 nodestone_batch_result_free(&batch);
 ```
 
-`nsfid_or_url` 接受完整的 NSFID（`url:...` / `sha256:...`）或普通的源 URL。文件在内部按种子分组，仅选择所请求的文件；其余为 `dont_download`。`nodestone_client_fetch_files()` 是同一机制上的一站式“解析 + 下载”包装。
+`nsfid_or_url` 接受完整的 NSFID（`url:...` / `sha256:...`）或普通的源 URL。文件在内部按种子分组，仅选择所请求的文件；其余为 `dont_download`。最多 `max_parallel_torrents` 个种子同时传输，进度按整批聚合上报（`Progress.current_nsfid` 是当前第一个仍在等待的种子）。`nodestone_client_fetch_files()` 是同一机制上的一站式“解析 + 下载”包装。
 
 ### 进度
 
@@ -140,7 +145,7 @@ static int on_progress(const NodestoneProgress* p, void* user) {
 nodestone_client_download_files(client, requests, n, on_progress, NULL, NULL, &batch, &error);
 ```
 
-从进度回调返回非零（或设置 `*cancel_flag`）会以 `NS_ERROR_CANCELLED` 中止下载。
+从进度回调返回非零（或设置 `*cancel_flag`）会以 `NS_ERROR_CANCELLED` 中止下载。取消不再只在一个种子结束处生效：它会在约 50 ms 内传到 HTTP 层，所以卡住的 DNS 查询、卡住的 TLS 握手、正在拉取清单或 `.torrent` 的请求都会被打断，而不用等整个 `request_timeout_seconds` 走完。已经取消的种子会被移出会话，未完成的 `.part` 文件会被删掉。
 
 ## 做种
 

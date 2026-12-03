@@ -138,6 +138,8 @@ namespace Nodestone
             internal int FailFast;
             internal IntPtr UserAgent;          // const char*
             internal IntPtr ClientId;           // const char*
+            internal int StallTimeoutSeconds;
+            internal int MaxParallelTorrents;
         }
 
         /// <summary>Mirror of <c>NodestoneTorrentFile</c>.</summary>

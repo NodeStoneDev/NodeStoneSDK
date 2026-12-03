@@ -118,6 +118,11 @@ struct Client::Impl {
      * Recursive because `refreshManifest()` is called from inside the cache-miss
      * recovery, which already holds the lock, and because a progress callback
      * may legitimately call back into the client.
+     *
+     * The lock serialises *calls*: two threads that both call `downloadFiles()`
+     * take turns. It does not serialise the torrents inside one call — those
+     * run concurrently on the single poller that call owns — so one worker
+     * thread per Client is still the intended shape.
      */
     std::recursive_mutex mutex;
 
@@ -179,12 +184,12 @@ struct Client::Impl {
     }
 
     /** Fetches, verifies and applies `latest.json`; returns its revision. */
-    long long fetch_manifest();
+    long long fetch_manifest(CancellationToken const& cancel);
 
-    NsciRow resolve(std::string const& nsfid);
+    NsciRow resolve(std::string const& nsfid, CancellationToken const& cancel);
 
     Obtained obtain(std::string const& torrenthash, std::string const& target_path,
-                    std::string const& orig_url);
+                    std::string const& orig_url, CancellationToken const& cancel);
 
     void expand_pending_torrents();
     void delete_dropped(std::vector<std::string> const& hashes);
@@ -202,15 +207,15 @@ struct Client::Impl {
 // Manifest
 // ---------------------------------------------------------------------------
 
-long long Client::refreshManifest()
+long long Client::refreshManifest(CancellationToken const& cancel)
 {
     Impl& d = *m_impl;
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
     d.require_running();
-    return d.fetch_manifest();
+    return d.fetch_manifest(cancel);
 }
 
-long long Client::Impl::fetch_manifest()
+long long Client::Impl::fetch_manifest(CancellationToken const& cancel)
 {
     Impl& d = *this;
 
@@ -226,13 +231,17 @@ long long Client::Impl::fetch_manifest()
         if (tried >= d.options.max_sources_to_try) break;
         ++tried;
 
+        // A cancelled batch must not spend its remaining budget walking the
+        // source list, so the token is observed before every fetch.
+        if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
+
         std::string const url = manifest_url(base, d.provider.namespace_id);
         std::string manifest_body;
         std::string signature_body;
 
         try
         {
-            HttpResponse const response = d.http.get(url);
+            HttpResponse const response = d.http.get(url, cancel);
             if (response.status != 200)
             {
                 d.emit(1, "manifest source returned HTTP " +
@@ -243,7 +252,7 @@ long long Client::Impl::fetch_manifest()
             }
             manifest_body = response.body;
 
-            HttpResponse const signature = d.http.get(url + ".minisig");
+            HttpResponse const signature = d.http.get(url + ".minisig", cancel);
             if (signature.status != 200)
             {
                 d.emit(1, "manifest signature returned HTTP " +
@@ -256,6 +265,9 @@ long long Client::Impl::fetch_manifest()
         }
         catch (Error const& error)
         {
+            // Cancellation is the caller's decision, not a source failure: it
+            // must escape rather than be retried against the next mirror.
+            if (error.code() == ErrorCode::Cancelled) throw;
             d.emit(1, "manifest source unreachable: " + url + " (" + error.what() + ")");
             last_message = error.what();
             last_code = ErrorCode::SourceUnreachable;
@@ -425,7 +437,7 @@ void Client::Impl::expand_pending_torrents()
     }
 }
 
-NsciRow Client::Impl::resolve(std::string const& nsfid)
+NsciRow Client::Impl::resolve(std::string const& nsfid, CancellationToken const& cancel)
 {
     // Cheap path: the entry is already indexed.
     if (auto const row = store->lookup(nsfid)) return *row;
@@ -444,10 +456,13 @@ NsciRow Client::Impl::resolve(std::string const& nsfid)
     {
         try
         {
-            fetch_manifest();
+            fetch_manifest(cancel);
         }
         catch (Error const& error)
         {
+            // A cancelled caller wants out, not a NotFound for the entry it
+            // happened to be asking about when the cancel arrived.
+            if (error.code() == ErrorCode::Cancelled) throw;
             // A refresh that fails leaves the cache as it was; the miss is
             // still reported below with the revision we actually have.
             emit(1, std::string("manifest refresh during a cache miss failed: ") +
@@ -485,7 +500,7 @@ void Client::Impl::delete_dropped(std::vector<std::string> const& hashes)
 }
 
 Obtained Client::Impl::obtain(std::string const& torrenthash, std::string const& target_path,
-                              std::string const& orig_url)
+                              std::string const& orig_url, CancellationToken const& cancel)
 {
     Obtained out;
     std::string const path = store->torrent_path(torrenthash);
@@ -594,7 +609,7 @@ Obtained Client::Impl::obtain(std::string const& torrenthash, std::string const&
         {
             try
             {
-                HttpResponse const response = http.get(candidate);
+                HttpResponse const response = http.get(candidate, cancel);
                 if (response.status != 200)
                 {
                     last_error = "HTTP " + std::to_string(response.status) + " from " + candidate;
@@ -609,6 +624,9 @@ Obtained Client::Impl::obtain(std::string const& torrenthash, std::string const&
             }
             catch (Error const& error)
             {
+                // Cancellation ends the batch; a dead candidate only moves on
+                // to the next URL.
+                if (error.code() == ErrorCode::Cancelled) throw;
                 last_error = error.what();
             }
         }
@@ -618,7 +636,7 @@ Obtained Client::Impl::obtain(std::string const& torrenthash, std::string const&
 
     // Kind::Magnetic — the swarm has to supply the metadata first.
     std::string const bytes = engine->fetch_torrent_from_magnet(
-        delivery.magnet, options.request_timeout_seconds, CancellationToken{});
+        delivery.magnet, options.request_timeout_seconds, cancel);
     return write_and_expand(bytes, "magnetic");
 }
 
@@ -626,27 +644,28 @@ Obtained Client::Impl::obtain(std::string const& torrenthash, std::string const&
 // Public resolution API
 // ---------------------------------------------------------------------------
 
-DeliveryResult Client::getTorrentForUrl(std::string const& orig_url)
+DeliveryResult Client::getTorrentForUrl(std::string const& orig_url, CancellationToken const& cancel)
 {
     Impl& d = *m_impl;
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
     d.require_running();
 
     std::string const nsfid = Impl::nsfid_of(orig_url);
-    NsciRow const row = d.resolve(nsfid);
+    NsciRow const row = d.resolve(nsfid, cancel);
     std::string const orig = row.orig_url.empty() ? Impl::orig_url_of(nsfid) : row.orig_url;
-    return getTorrentFrom(row.torrenthash, {}, orig);
+    return getTorrentFrom(row.torrenthash, {}, orig, cancel);
 }
 
-DeliveryResult Client::getTorrent(std::string const& torrenthash,
-                                  std::string const& target_path)
+DeliveryResult Client::getTorrent(std::string const& torrenthash, std::string const& target_path,
+                                  CancellationToken const& cancel)
 {
-    return getTorrentFrom(torrenthash, target_path, {});
+    return getTorrentFrom(torrenthash, target_path, {}, cancel);
 }
 
 DeliveryResult Client::getTorrentFrom(std::string const& torrenthash,
                                       std::string const& target_path,
-                                      std::string const& orig_url)
+                                      std::string const& orig_url,
+                                      CancellationToken const& cancel)
 {
     Impl& d = *m_impl;
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
@@ -659,10 +678,10 @@ DeliveryResult Client::getTorrentFrom(std::string const& torrenthash,
     // after this client last refreshed.
     if (!d.manifest || d.manifest->torrents.find(torrenthash) == d.manifest->torrents.end())
     {
-        if (!d.store->is_expanded(torrenthash)) refreshManifest();
+        if (!d.store->is_expanded(torrenthash)) refreshManifest(cancel);
     }
 
-    Obtained const obtained = d.obtain(torrenthash, target_path, orig_url);
+    Obtained const obtained = d.obtain(torrenthash, target_path, orig_url, cancel);
 
     if (obtained.direct_file)
         return DeliveryResult::makeDirectFile(obtained.local_path);
@@ -682,14 +701,15 @@ DeliveryResult Client::getTorrentFrom(std::string const& torrenthash,
     return DeliveryResult::makeTorrent(std::move(meta));
 }
 
-std::string Client::getFile(std::string const& orig_url, std::string const& target_path)
+std::string Client::getFile(std::string const& orig_url, std::string const& target_path,
+                            CancellationToken const& cancel)
 {
     Impl& d = *m_impl;
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
     d.require_running();
 
     std::string const nsfid = Impl::nsfid_of(orig_url);
-    NsciRow row = d.resolve(nsfid);
+    NsciRow row = d.resolve(nsfid, cancel);
 
     // `nsci_cache.orig_url` is still NULL for an entry that has never been
     // expanded (the manifest only carries the NSFID -> hash mapping), so fall
@@ -701,7 +721,7 @@ std::string Client::getFile(std::string const& orig_url, std::string const& targ
     // `getFile` reports where a file *would* live without fetching its bytes,
     // but the path comes from the torrent's file tree, so the torrent has to be
     // obtained (added + expanded) first. `obtain` never downloads file content.
-    Obtained const obtained = d.obtain(row.torrenthash, target_path, effective_orig_url);
+    Obtained const obtained = d.obtain(row.torrenthash, target_path, effective_orig_url, cancel);
     if (obtained.direct_file) return obtained.local_path;
 
     // Expansion filled in the rel_path; read it back for an accurate location.
@@ -709,7 +729,8 @@ std::string Client::getFile(std::string const& orig_url, std::string const& targ
     return d.default_local_path(row, target_path);
 }
 
-BatchResult Client::getFiles(std::vector<std::string> const& orig_urls)
+BatchResult Client::getFiles(std::vector<std::string> const& orig_urls,
+                             CancellationToken const& cancel)
 {
     Impl& d = *m_impl;
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
@@ -718,17 +739,18 @@ BatchResult Client::getFiles(std::vector<std::string> const& orig_urls)
     BatchResult result;
     for (std::string const& url : orig_urls)
     {
+        if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
         std::string nsfid;
         try
         {
             nsfid = Impl::nsfid_of(url);
-            NsciRow row = d.resolve(nsfid);
+            NsciRow row = d.resolve(nsfid, cancel);
             std::string const orig = row.orig_url.empty() ? Impl::orig_url_of(nsfid)
                                                          : row.orig_url;
             // The rel_path only exists once the torrent has been expanded; do
             // that here (no file bytes are transferred) so the reported paths
             // match what `downloadFiles` will later produce.
-            Obtained const obtained = d.obtain(row.torrenthash, {}, orig);
+            Obtained const obtained = d.obtain(row.torrenthash, {}, orig, cancel);
             FileResult file;
             file.orig_url = orig;
             file.torrenthash = row.torrenthash;
@@ -745,6 +767,7 @@ BatchResult Client::getFiles(std::vector<std::string> const& orig_urls)
         }
         catch (Error const& error)
         {
+            if (error.code() == ErrorCode::Cancelled) throw;
             if (!nsfid.empty())
                 result.failures[nsfid] = error.code();
             else
@@ -784,13 +807,15 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
         try
         {
             nsfid = Impl::nsfid_from_input(request.nsfid);
-            NsciRow row = d.resolve(nsfid);
+            NsciRow row = d.resolve(nsfid, cancel);
             std::string orig = row.orig_url;
             if (orig.empty()) orig = Impl::orig_url_of(nsfid);
             items.push_back(Item{nsfid, orig, std::move(row), request.target_path});
         }
         catch (Error const& error)
         {
+            // Cancellation is not a per-file failure: the whole batch is over.
+            if (error.code() == ErrorCode::Cancelled) throw;
             if (!nsfid.empty()) result.failures[nsfid] = error.code();
             if (d.options.fail_fast) throw;
         }
@@ -816,6 +841,25 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
         on_progress(progress);
     };
 
+    // -- 3. and 4. obtain every torrent and map entries to file indexes ----
+    // Both steps now run for the whole batch before anything is polled. The
+    // poller needs every group up front so it can hold several torrents in
+    // flight: doing this per group inside one loop is what used to make the
+    // download one torrent at a time, so wall time was the sum of all of them
+    // and the progress bar only moved when a torrent finished.
+    struct PlanEntry {
+        std::size_t item = 0;   // index into `items`
+        std::int64_t size = 0;  // payload bytes this file is worth
+    };
+    struct GroupPlan {
+        std::string torrenthash;
+        std::vector<PlanEntry> downloadable;
+    };
+
+    // Parallel to `wait_groups`, so outcome `g` belongs to `plans[g]`.
+    std::vector<WaitGroup> wait_groups;
+    std::vector<GroupPlan> plans;
+
     for (auto const& group : groups)
     {
         std::string const& hash = group.first;
@@ -823,14 +867,14 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
 
         if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
 
-        // -- 3. obtain the torrent -----------------------------------------
         Obtained obtained;
         try
         {
-            obtained = d.obtain(hash, {}, items[indexes.front()].orig_url);
+            obtained = d.obtain(hash, {}, items[indexes.front()].orig_url, cancel);
         }
         catch (Error const& error)
         {
+            if (error.code() == ErrorCode::Cancelled) throw;
             for (std::size_t const index : indexes)
             {
                 result.failures[items[index].nsfid] = error.code();
@@ -871,8 +915,18 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
             by_rel_path[file.rel_path] = &file;
         }
 
-        std::vector<WantedFile> wanted;
-        std::vector<std::size_t> downloadable;
+        WaitGroup wait_group;
+        wait_group.torrenthash = hash;
+        wait_group.torrent_file = d.store->torrent_path(hash);
+        wait_group.save_path = d.download_dir;
+        // A torrent this client already put in the session is only
+        // reprioritised; adding it again would be a duplicate. `wait_for_all`
+        // does both, so the decision is carried in the group.
+        wait_group.already_added = d.added.find(hash) != d.added.end();
+
+        GroupPlan plan;
+        plan.torrenthash = hash;
+
         for (std::size_t const index : indexes)
         {
             Item& item = items[index];
@@ -909,48 +963,95 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
             WantedFile request;
             request.file_index = found->second->file_index;
             request.target_path = destination;
-            wanted.push_back(std::move(request));
-            downloadable.push_back(index);
+            wait_group.wanted.push_back(std::move(request));
+            plan.downloadable.push_back(PlanEntry{index, found->second->size});
             bytes_total += found->second->size;
         }
 
         report({});
-        if (wanted.empty()) continue;
+        if (wait_group.wanted.empty()) continue;
 
-        // -- 5. hand the group to the engine -------------------------------
-        try
+        // The first file of the group labels the whole torrent in Progress,
+        // exactly as the single-group path did.
+        wait_group.nsfid = items[plan.downloadable.front().item].nsfid;
+        // What this group must produce is what the caller counted as missing;
+        // `bytes_total` has grown by exactly that much for this group.
+        for (PlanEntry const& entry : plan.downloadable) wait_group.expected_total += entry.size;
+
+        wait_groups.push_back(std::move(wait_group));
+        plans.push_back(std::move(plan));
+    }
+
+    // -- 5. wait for every torrent from one poller -------------------------
+    // One `wait_for_all` for the whole batch: it keeps up to
+    // `max_parallel_torrents` groups in flight and polls all of them from this
+    // thread. Several threads in `wait_for` would be wrong — each drains the
+    // session's alert queue and would steal the others' alerts, leaving the
+    // cache-flush wait to sit out its full budget.
+    if (!wait_groups.empty())
+    {
+        std::vector<WaitOutcome> const outcomes = d.engine->wait_for_all(
+            wait_groups, d.options.max_parallel_torrents, files_done, files_total, bytes_done,
+            bytes_total, on_progress, cancel);
+
+        // -- 6. book the outcome of each group -----------------------------
+        // Both halves of the session bookkeeping happen here, for every group,
+        // before any `fail_fast` throw below. `d.added` is the only record of
+        // "this client put that torrent in the session" (`wait_for_all` did the
+        // adding), and a batch that aborts on its second group must not leave
+        // the third and later groups in the session with nothing tracking them:
+        // the next call would try to add them again and libtorrent would reject
+        // the duplicates. A torrent that failed is removed for the same reason
+        // the old per-group loop removed it — a stalled or cancelled torrent
+        // should not keep hogging the session, and must not poison later work.
+        for (std::size_t g = 0; g < wait_groups.size(); ++g)
         {
-            if (d.added.find(hash) == d.added.end())
+            std::string const& hash = wait_groups[g].torrenthash;
+            WaitOutcome const& outcome = outcomes[g];
+            bool const in_session = outcome.added || wait_groups[g].already_added;
+
+            if (outcome.code == ErrorCode::Ok)
             {
-                d.engine->add(hash, d.store->torrent_path(hash), d.download_dir, wanted);
-                d.added.insert(hash);
-            }
-            else
-            {
-                d.engine->prioritize(hash, wanted);
+                if (outcome.added) d.added.insert(hash);
+                continue;
             }
 
-            d.engine->wait_for(
-                hash,
-                wanted,
-                [&](Progress const& inner) {
-                    Progress progress;
-                    progress.files_done = files_done;
-                    progress.files_total = files_total;
-                    progress.bytes_done = bytes_done + inner.bytes_done;
-                    progress.bytes_total = bytes_total;
-                    progress.current_nsfid = items[downloadable.front()].nsfid;
-                    progress.rate = inner.rate;
-                    if (on_progress) on_progress(progress);
-                },
-                cancel, items[downloadable.front()].nsfid, bytes_total - bytes_done);
+            d.added.erase(hash);
+            // remove() is idempotent, so calling it for a group that never made
+            // it into the session costs nothing but tells the engine nothing
+            // new; skipping it keeps the "nothing was added" case honest.
+            if (in_session) d.engine->remove(hash);
+        }
+
+        for (std::size_t g = 0; g < wait_groups.size(); ++g)
+        {
+            std::string const& hash = wait_groups[g].torrenthash;
+            WaitOutcome const& outcome = outcomes[g];
+
+            if (outcome.code != ErrorCode::Ok)
+            {
+                for (PlanEntry const& entry : plans[g].downloadable)
+                {
+                    Item const& item = items[entry.item];
+                    if (result.files.find(item.nsfid) != result.files.end()) continue;
+                    result.failures[item.nsfid] = outcome.code;
+                    ++files_done;
+                }
+                if (d.options.fail_fast)
+                    throw Error(outcome.code, outcome.message);
+                continue;
+            }
 
             std::int64_t group_bytes = 0;
-            for (std::size_t const index : downloadable)
+            for (PlanEntry const& entry : plans[g].downloadable)
             {
-                Item& item = items[index];
+                Item& item = items[entry.item];
                 if (!path_exists(item.target_path))
                 {
+                    // The engine only reports completion once the payload is
+                    // being written, so a missing file means the disk lied or
+                    // something else removed it: report it instead of claiming
+                    // success.
                     result.failures[item.nsfid] = ErrorCode::DownloadFailed;
                     ++files_done;
                     if (d.options.fail_fast)
@@ -966,25 +1067,10 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
                 file.torrenthash = hash;
                 result.files[item.nsfid] = std::move(file);
                 ++files_done;
-
-                auto const found = by_rel_path.find(item.row.rel_path);
-                if (found != by_rel_path.end()) group_bytes += found->second->size;
+                group_bytes += entry.size;
             }
             bytes_done += group_bytes;
             report({});
-        }
-        catch (Error const& error)
-        {
-            for (std::size_t const index : downloadable)
-            {
-                if (result.files.find(items[index].nsfid) != result.files.end()) continue;
-                result.failures[items[index].nsfid] = error.code();
-                ++files_done;
-            }
-            // A stalled or refused torrent should not poison later groups.
-            d.engine->remove(hash);
-            d.added.erase(hash);
-            if (d.options.fail_fast) throw;
         }
     }
 
@@ -1183,7 +1269,9 @@ std::vector<TorrentListing> Client::listTorrents()
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
     d.require_running();
 
-    if (!d.manifest) d.fetch_manifest();
+    // Listing is a local read; it has no token, so an un-cancellable one is
+    // fine here and keeps the signature stable for launchers that poll it.
+    if (!d.manifest) d.fetch_manifest(CancellationToken{});
 
     std::vector<TorrentListing> out;
     if (!d.manifest) return out;
@@ -1348,6 +1436,25 @@ std::string Client::diagnostics() const
     out += " connection(s) per torrent";
     out += "\n  source filter: ";
     out += source_filter_name(d.options.source_filter);
+    // Both new limits decide how a slow batch behaves rather than where the
+    // bytes come from, but a report that omits them cannot distinguish "it gave
+    // up after 30 s" from "it never tried": 0 here means the check is off.
+    out += "\n  stall timeout: ";
+    if (d.options.stall_timeout_seconds > 0)
+    {
+        out += std::to_string(d.options.stall_timeout_seconds);
+        out += "s without payload progress";
+    }
+    else
+    {
+        out += "disabled";
+    }
+    out += "\n  parallel:      ";
+    if (d.options.max_parallel_torrents > 0)
+        out += std::to_string(d.options.max_parallel_torrents);
+    else
+        out += "no limit";
+    out += " torrent(s) at a time";
     out += "\n  cache dir:     ";
     out += d.store_root;
     out += "\n  download dir:  ";

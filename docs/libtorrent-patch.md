@@ -389,7 +389,8 @@ Web 种子，其 URL 与注入器要算出来的那个**逐字节相同**（例�
    `web_peer_connection::on_connected()` 会把所有未标记文件对应的 piece 全部
    `clear_bit()`，于是**除了第一个文件，其余全部回退到 BT 对等体**。这正是
    `native-v0.2.0` 首发包里发生的事：客户端报
-   `no progress and no connected peers for 180s`，而镜像本身完好。
+   `no progress and no connected peers for 180s`，而镜像本身完好。（那是当时
+   的字面报错；现在的窗口是 30 秒，见 `ClientOptions::stall_timeout_seconds`。）
 
 所以补丁用一个 `std::set<std::string> ns_owned_seeds` 记录**本函数**创建过的
 seed URL（不是"本次调用"创建的），`ns_owned_seeds.count(base) != 0` 才

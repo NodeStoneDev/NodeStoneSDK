@@ -372,15 +372,31 @@ public:
     void configure(std::string user_agent, int connect_timeout_seconds,
                    int total_timeout_seconds, std::int64_t max_body_bytes);
 
-    /** Performs a GET. Throws Error(SourceUnreachable) on transport failure. */
-    HttpResponse get(std::string const& url);
+    /**
+     * Performs a GET. Throws Error(SourceUnreachable) on transport failure and
+     * Error(Cancelled) when `cancel` trips mid-flight.
+     *
+     * `cancel` is polled from the same thread that runs this call: the hop is
+     * driven in short slices rather than as one `io_context::run()`, so a hung
+     * DNS lookup or a TLS handshake against a black-holed peer returns control
+     * within about 50 ms instead of at the request timeout. There is no
+     * background io thread, so a caller must not block its own thread harder
+     * than that if it expects the cancel to be seen promptly.
+     */
+    HttpResponse get(std::string const& url, CancellationToken const& cancel = CancellationToken{});
 
     /**
      * Downloads `url` into `target_path`, reporting progress. The file is
      * written atomically. Returns false when the server answered non-2xx.
+     *
+     * Throws Error(Cancelled) when `cancel` trips or when `on_progress` returns
+     * false; in both cases the partial `.part` file is removed first, so an
+     * aborted download never leaves a half-written file behind. The token is
+     * observed by the same in-hop polling `get()` uses.
      */
     bool download_to_file(std::string const& url, std::string const& target_path,
-                          std::function<bool(std::int64_t, std::int64_t)> const& on_progress);
+                          std::function<bool(std::int64_t, std::int64_t)> const& on_progress,
+                          CancellationToken const& cancel = CancellationToken{});
 
 private:
     struct Impl;
@@ -550,6 +566,52 @@ struct WantedFile {
 };
 
 /**
+ * One torrent's share of a parallel batch.
+ *
+ * This carries everything `add()` needs, not just the torrent hash: the engine
+ * owns the add/prioritize sequence so that only `max_active` torrents are ever
+ * in the session at once. Adding all of them up front would defeat the limit —
+ * libtorrent would happily run every one of them against its own
+ * `active_limit`/`connections_limit`, and `max_web_seed_connections` is a
+ * per-torrent budget, so the aggregate HTTP load would scale with the batch
+ * size rather than with the concurrency the caller asked for.
+ *
+ * `already_added` decides how a group joins the session: false means `add()`
+ * (the normal batch path), true means `prioritize()`, which is what the
+ * single-group `wait_for()` path and a re-used torrent need — adding a torrent
+ * the session still holds is rejected by libtorrent as a duplicate.
+ */
+struct WaitGroup {
+    std::string torrenthash;
+    /** Path to the .torrent that `add()` must read; unused when already added. */
+    std::string torrent_file;
+    std::string save_path;
+    std::vector<WantedFile> wanted;
+    /** Payload bytes this group must produce, as the caller counted them. */
+    std::int64_t expected_total = 0;
+    /** Label for Progress::current_nsfid while this group drives the batch. */
+    std::string nsfid;
+    /**
+     * True when the caller has already put this torrent into the session, so
+     * `wait_for_all` must only reprioritise it. Re-adding a torrent the session
+     * still holds would be rejected by libtorrent as a duplicate, and the
+     * single-group `wait_for()` path relies on this to stay a pure wait.
+     */
+    bool already_added = false;
+};
+
+/** Result of waiting on one group; code == Ok means its files are on disk. */
+struct WaitOutcome {
+    ErrorCode code = ErrorCode::Ok;
+    std::string message;
+    /**
+     * True when this call added the torrent to the session, so the caller knows
+     * a failed group needs removing rather than merely forgetting about it.
+     */
+    bool added = false;
+};
+
+/**
  * A snapshot of one torrent's seeding activity.
  *
  * `state` is a coarse, stable classification callers can switch on:
@@ -626,6 +688,34 @@ public:
                   ProgressCallback const& on_progress,
                   CancellationToken const& cancel, std::string const& current_nsfid,
                   std::int64_t expected_total);
+
+    /**
+     * Waits for many torrents at once, polling them from this one thread.
+     *
+     * At most `max_active` groups are in flight; a group that finishes makes
+     * room for the next. A group is "in flight" once it has been added (or
+     * prioritized) and is still transferring, so the session never holds more
+     * than `max_active` simultaneous downloads. `max_active <= 0` means no
+     * limit — every group joins the session immediately.
+     *
+     * Progress is aggregated: `files_done_base`/`bytes_done_base` are added to
+     * the live counters, and `bytes_total`/`files_total` are the batch-wide
+     * totals the caller already knows. `Progress::current_nsfid` names the
+     * first still-pending group, since one `Progress` cannot describe several
+     * torrents at once.
+     *
+     * Returns one outcome per group, in the input order — including groups that
+     * never got a slot. Cancellation is reported as a Cancelled outcome for the
+     * groups that were still pending, not as a throw, so the caller can record
+     * per-file failures and keep the bookkeeping for the groups that did
+     * finish. A group whose `add()` throws is reported as a failed outcome and
+     * consumes no slot.
+     */
+    std::vector<WaitOutcome> wait_for_all(std::vector<WaitGroup> const& groups, int max_active,
+                                          int files_done_base, int files_total,
+                                          std::int64_t bytes_done_base, std::int64_t bytes_total,
+                                          ProgressCallback const& on_progress,
+                                          CancellationToken const& cancel);
 
     /**
      * Resolves a magnet link into a complete `.torrent` and returns its bytes.
