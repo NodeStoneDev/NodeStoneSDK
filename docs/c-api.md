@@ -71,7 +71,7 @@ nodestone_client_destroy(client);   // 同时调用 shutdown()；NULL 是空操�
 
 两个与批次行为相关的整数字段：
 
-* `stall_timeout_seconds`（默认 30）——**按载荷字节进展**计算，任何一字节的进展都会重置窗口。超过该窗口没有新字节就以 `NS_ERROR_DOWNLOAD_FAILED` 结束该种子：没有对等体时报 `no progress and no connected peers for <N>s`，有对等体（或挂着一条永不发送数据的 web 种子 TCP 连接）时报 `no progress for <N>s despite <peer> connected peer(s)`。填 `0` 关闭这项检查，此时一个真的卡死的种子只能靠调用方自己设的取消标志收场。
+* `stall_timeout_seconds`（默认 30）——**按载荷字节进展**计算，任何一字节的进展都会重置窗口。超过该窗口没有新字节就以 `NS_ERROR_DOWNLOAD_FAILED` 结束该种子：没有对等体时报 `no progress and no connected peers for <N>s`，有对等体（或挂着一条永不发送数据的 web 种子 TCP 连接）时报 `no progress for <N>s despite <peer> connected peer(s)`。这里的三态与 C++ 侧**符号相反**，小心别照抄：C 侧 `0` 表示"用默认的 30 秒"、**负数**才表示关闭这项检查（C++ 侧才是 `0` 关闭），因为 `0` 已经被"取默认值"这条约定占掉了。关闭后一个真的卡死的种子只能靠调用方自己设的取消标志收场。
 * `max_parallel_torrents`（默认 8）——一次 `download_files()` 里同时在传的种子数上限。填 `0`（或负数）表示不设限，此时一个包含几百份版本的大批次会一次性把它们全部放进会话，网络负载也随之上不封顶。
 
 `NodestoneProvider` 末尾的 `allow_legacy_signatures` 省略即 `0`：只接受 v0.11 的 `ED` 签名，旧的 `Ed` 形式被拒绝。只有源还在发旧签名时才置 `1`，并且那是过渡手段，不是常态。
@@ -281,10 +281,23 @@ long long rev = nodestone_client_provider_revision(client, "minecraft");  /* 无
 | 结构体 | 尺寸（x64） | 追加的成员 |
 | --- | --- | --- |
 | `NodestoneProvider` | 40 → 48 | `int allow_legacy_signatures`（0 = 只接受 v0.11 的 `ED` 签名，1 = 也接受旧的 `Ed`） |
-| `NodestoneOptions` | 120 → 136 | `NodestoneUploadLimits upload_limits` |
+| `NodestoneOptions` | 112 → 144 | `int upload_rate_limit`（兼容用的标量别名）与 `NodestoneUploadLimits upload_limits` |
 | `NodestoneUploadLimits` | 16（新增） | `long long rate_limit` / `long long daily_limit` |
+| `NodestoneProgress` | 40 → 88 | `upload_rate` / `download_rate` / `num_peers` / `num_seeds` / `torrent_count` / `total_upload` / `total_download` |
 
-追加成员让**新编译的**代码保持原有字段偏移不变：在 x64 上 `NodestoneOptions` 的 `client_id` 仍在 104、`upload_rate_limit` 仍在 112，`upload_limits` 从 120 开始；116–120 那 4 个字节是对齐填充，两版都在，旧结构到 120 就结束了。但这不等于跨版本二进制兼容：**用旧头文件编译好的启动器二进制必须重新编译。** 它交给 DLL 的是那块更短的老结构体，新库读到 `upload_limits` 时会越过调用方分配的内存边界；SDK 不做结构体尺寸探测，也没有办法判断调用方给的是哪一版。
+比的是**最近一个发布 tag**——`native-v0.2.1` 与 `native-v0.2.2` 的
+`NodestoneOptions` 都是 112 字节。之间还有一个**从未发过版**的形态：`main` 上
+`10ae5dc` 已经追加了 `stall_timeout_seconds` 与 `max_parallel_torrents`，把它推到
+120 字节，但那个提交既没打 tag 也没进过任何原生包。所以按发布版算，0.2.x →
+0.3.0 的跨度是 **112 → 144**；如果你手上有一份直接跟着 `main` 编出来的中间态
+（只有那两个字段、没有上传配额），它是 120，不在支持矩阵里。
+
+追加成员让**新编译的**代码保持原有字段偏移不变：在 x64 上 `NodestoneOptions` 的
+`client_id` 仍在 104、`stall_timeout_seconds` 在 112、`max_parallel_torrents` 在
+116、`upload_rate_limit` 在 120、`upload_limits` 从 128 开始。但这不等于跨版本
+二进制兼容：**用旧头文件编译好的启动器二进制必须重新编译。** 它交给 DLL 的是
+那块更短的老结构体（112 字节），新库读到 `upload_limits` 时会越过调用方分配的
+内存边界；SDK 不做结构体尺寸探测，也没有办法判断调用方给的是哪一版。
 
 所以升级 SDK 时，启动器只要编译过 C ABI 就重编一遍；只换 DLL、不重编调用方是不安全的。
 

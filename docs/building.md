@@ -58,8 +58,12 @@ NCP 种子的三个假设是错的（种子名称前缀、镜像列表在 info �
 [`libtorrent-patch.md`](libtorrent-patch.md)。
 
 CI 和发布流程同样只 clone 这个 fork（`.github/workflows/ci.yml`、
-`native-release.yml` 都是 `git clone --branch NS`），没有任何一处 `git apply`
-补丁文件，所以本地按下面做就与官方产物同源。
+`native-release.yml` 都是 `git clone --branch NS`），两者都不自己 `git apply`
+任何东西：唯一可能 apply 补丁的地方是 `scripts/fetch-libtorrent.sh`，它按
+`cmake/libtorrent-ns.lock` 取 pin 的提交，再把 `cmake/fork-pending/*.patch`
+按序打上去，失败即 die。**那个目录现在是空的**——三份历史补丁的修复都已合入
+fork（见 [`libtorrent-patch.md`](libtorrent-patch.md)「已知限制」），所以 pin 的
+提交就是完整的构建输入。本地按下面做就与官方产物同源。
 
 要用的提交号记在 `cmake/libtorrent-ns.lock`。**不要**用分支头飘着构建：发布
 流水线从 `NS` 分支头 clone，然后把**实际构建的** HEAD 写进产物元数据
@@ -591,7 +595,9 @@ zlib 是**硬依赖**：`find_package(ZLIB REQUIRED)`，缺了配置阶段直接
 或者一条 web 种子的 TCP 连接明明活着，却一个字节都不来；从传输层看连接从没
 空闲过，任何 socket 级超时都不会触发。所以错误信息分成两条：`no connected
 peers` 与 `despite N connected peer(s)`，调用方一眼能看出该查网络还是该查源。
-默认 30 秒；填 0 关闭这项检查。
+默认 30 秒。C++ 侧填 `0` 关闭这项检查；C ABI 侧填**负数**关闭、填 `0` 是
+"用默认值"，因为 `0` 在那里已经被"取默认值"的约定占掉了（见
+[`c-api.md`](c-api.md)）。
 
 ### 取消真的能打断 HTTP
 
@@ -632,7 +638,7 @@ ABI 里），一个回调也带不了多个种子名。
 | 测试以 `-1073741515` 退出 | 找不到运行时 DLL | 将 `C:/msys64/ucrt64/bin` 添加到 `PATH` |
 | 创建客户端即抛 `CaBundleMissing`（42） | 旧版本（≤ v0.1.4）在缺 bundle 时拒绝启动 | 已不再抛出：TLS 默认用系统信任库，见第 6 节；升级 SDK 即可 |
 | 进程退出阶段偶发 `0xC0000005`，栈里是 `tls_atexit.c` / `run_dtor_list` 或 `boost::asio` 的线程入口 | 不是 `thread_local` 析构缺陷，也不是工具链问题：是 Boost.Asio 线程后端 ODR 不一致破坏堆之后的后果（详见「关于端到端套件曾经的随机退出」） | 换工具链没有用（`mingw64` 和 `ucrt64` 都复现）。用带 `BOOST_ASIO_HAS_PTHREADS=1` 修复的 libtorrent fork 重建，见 `docs/libtorrent-patch.md` |
-| HTTPS Web 种子 `certificate verify failed` / `unable to get local issuer certificate`，但普通 https 请求正常 | libtorrent 那条腿的信任锚被替换掉了（受限账户下归零） | 没有可配置的 bundle：SDK 只从操作系统信任库取锚点，这个缺口只能靠修复本身填上。根因见 `docs/libtorrent-patch.md`「已知限制 / 3」，修复在 `cmake/fork-pending/` |
+| HTTPS Web 种子 `certificate verify failed` / `unable to get local issuer certificate`，但普通 https 请求正常 | libtorrent 那条腿的信任锚被替换掉了（受限账户下归零） | 没有可配置的 bundle：SDK 只从操作系统信任库取锚点，这个缺口只能靠修复本身填上。根因见 `docs/libtorrent-patch.md`「已知限制 / 3」；修复在 fork 的 `7e53019e7`，随 `cmake/libtorrent-ns.lock` 的 pin 进入构建 |
 | `SQLite::SQLite3` 目标缺失 | CMake ≥ 3.31 重命名了它 | CMake 已使用 `SQLite3::SQLite3` |
 | 配置时 `Could NOT find ZLIB` | 没装 zlib 开发包 | 安装 `mingw-w64-ucrt-x86_64-zlib`（Windows）或 `libz-dev`（Debian/Ubuntu）；故意不在可选项里，见第 8 节 |
 | 配置时报 `NODESTONE_SELF_CONTAINED found the zlib import library ...` | 只找到 `libz.dll.a`，没有静态 `libz.a` | 装带静态库的 zlib 包，或传 `-DZLIB_LIBRARY=<path to libz.a>` |

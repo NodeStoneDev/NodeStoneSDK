@@ -37,46 +37,52 @@ CMake 会探测头文件里是否存在这些接口，不存在就直接 `FATAL_
 
 ### fork 相对上游到底改了什么
 
-`git -C <libtorrent-ns> diff --stat ed67c9f96..HEAD`：
+`git -C <libtorrent-ns> diff --stat ed67c9f96..HEAD`（2026-12-04，pin 在
+`f61b2fbf0`）：
 
 ```
- .github/workflows/nodestone.yml                 | 139 +++++
- CMakeLists.txt                                  |  22 +
- Jamfile                                         |  11 +
- include/libtorrent/aux_/parse_url.hpp           |  27 +
- include/libtorrent/aux_/torrent.hpp             |  16 +
- include/libtorrent/aux_/web_connection_base.hpp |  20 +-
- include/libtorrent/settings_pack.hpp            |  34 +
- include/libtorrent/torrent_info.hpp             |  46 ++
- src/parse_url.cpp                               | 122 +++-
- src/session_impl.cpp                            |  47 +-
- src/settings_pack.cpp                           |   6 +-
- src/torrent.cpp                                 | 237 +++++-
- src/torrent_info.cpp                            |  80 ++-
- src/web_connection_base.cpp                     |  31 +-
- src/web_peer_connection.cpp                     |  31 +-
- test/test_nodestone.cpp                         | 925 +++++++++++++++++
- 16 files changed, 1760 insertions(+), 34 deletions(-)
+ .github/workflows/nodestone.yml                 |  139 ++++
+ CMakeLists.txt                                  |   22 +
+ Jamfile                                         |   11 +
+ include/libtorrent/aux_/parse_url.hpp           |   27 +
+ include/libtorrent/aux_/torrent.hpp             |   24 +
+ include/libtorrent/aux_/web_connection_base.hpp |   18 +-
+ include/libtorrent/settings_pack.hpp            |   34 +
+ include/libtorrent/torrent_info.hpp             |   46 +
+ src/parse_url.cpp                               |  120 +-
+ src/session_impl.cpp                            |   30 +-
+ src/settings_pack.cpp                           |    4 +-
+ src/torrent.cpp                                 |  262 +-
+ src/torrent_info.cpp                            |   76 +-
+ src/web_connection_base.cpp                     |   26 +-
+ src/web_peer_connection.cpp                     |   23 +-
+ test/test_nodestone.cpp                         | 1021 +++++++++++++++++
+ 16 files changed, 1883 insertions(+), 34 deletions(-)
 ```
 
-其中 **12 个是 `include/` 和 `src/` 下的源码文件，合计 663 行插入、34 行删除**；
-另外四行是 fork 自己的 CI 工作流和 925 行回归测试，不进入 SDK 的构建。这 12 个
-源码文件按用途分五组：
+其中 **12 个是 `include/` 和 `src/` 下的源码文件，合计 690 行插入、34 行删除**
+（下面「变基触点清单」说的就是这 12 个）；另外四处是 fork 自己的构建接线与
+回归网——`CMakeLists.txt`（+22）、`Jamfile`（+11）、
+`.github/workflows/nodestone.yml`（+139）与 `test/test_nodestone.cpp`（+1021）——
+它们不进入 SDK 编译出来的库。这 12 个源码文件按用途分四组：
 
 * 五个负责 Web 种子路径拼接（`aux_/torrent.hpp`、`torrent_info.hpp`、
-  `src/torrent.cpp`、`src/torrent_info.cpp`、`src/web_peer_connection.cpp`）；
-* 三个实现 `ns_source_filter` 与 `ns_no_proxy` 两个 session 设置
+  `src/torrent.cpp`、`src/torrent_info.cpp`、`src/web_peer_connection.cpp`），
+  其中 `have_files` 掩码那条修复（`f61b2fbf0`）在 `src/torrent.cpp`；
+* 四个实现 `ns_source_filter` 与 `ns_no_proxy` 两个 session 设置
   （`settings_pack.hpp`、`src/settings_pack.cpp`，以及 `ns_no_proxy` 的匹配器
   所在的 `aux_/parse_url.hpp`、`src/parse_url.cpp`）；
 * 两个把代理判定接到 web 种子连接上（`aux_/web_connection_base.hpp`、
   `src/web_connection_base.cpp`）；
-* `src/session_impl.cpp`（+43/−4）是 Windows 上的 TLS 证书库语义修正；
-* `CMakeLists.txt` 与 `Jamfile`（+33）是 Boost.Asio 线程后端的构建修正。
+* `src/session_impl.cpp`（+30/−4）是 Windows 上的 TLS 证书库语义修正。
 
 `CMakeLists.txt` 与 `Jamfile`（+33）不属于 NCP 功能，是 2026-12-01 加的构建
 修正：把 Boost.Asio 的线程后端在命令行钉死，否则 mingw 下同一个库里会同时存在
 两套后端并随机崩溃——详见 `docs/building.md`「关于端到端套件曾经的随机退出」。
 它同样值得并进上游，因为缺陷本身在上游就有。
+
+`src/session_impl.cpp` 的 +30 **不含** CA bundle 环境变量循环：`d5b8ee6` 加的
+那一段在 `ebe7ef592` 删掉了，所以这个文件的净增量比合入前那版少了 25 行左右。
 
 > 上面的数字是**实测值，不是从旧文档抄的**。旧版这份文档写的是"六个文件中
 > 396 行插入、11 行删除"——那是被删掉的那个 patch 文件的统计，不是 fork 的。
@@ -207,26 +213,31 @@ URI 并带上代理凭据。所以 `web_connection_base` 保存了自己的一�
 
 ### `src/session_impl.cpp`
 
-这一处与 NCP 协议无关，是**运行时环境的修正**，作用和它的边界都需要说清：它保证
-fork 在部署方自己设了 CA bundle 环境变量时真的会用它；它**不**保证在没指定 bundle
-时 TLS 一定可用——后者取决于系统信任库，而那条路上还有一个 fork 未修的缺陷
-（见「已知限制 / 3」）。SDK 自身已经不再搜索或附带 bundle，只用操作系统信任库。
+这一处与 NCP 协议无关：一处是**信任锚的合并**，一处是**磁盘线程的 join**。
+
+> **曾经还有第三处：CA bundle 环境变量循环，已于 fork `ebe7ef592` 删除。**
+> `d5b8ee6` 加过一段在系统证书库导入之后按 `NODESTONE_CA_BUNDLE` /
+> `CURL_CA_BUNDLE` / `SSL_CERT_FILE` 顺序 `load_verify_file()` 的代码，理由是
+> 「二进制搬到别的盘之后编译期烧进去的默认路径就错了」。这个理由站不住：下面
+> 会说明 OpenSSL 烧进去的是绝对路径，当年测到的相对路径属于 curl。更直接的
+> 问题是 SDK 0.3.0（`d14e31c`）把喂这个变量的那一段也删了——`ca_bundle_path()`
+> 与 `src/torrent_engine.cpp` 里那次 `_putenv_s()` 都不在了，循环只剩「部署方
+> 自己手工设了变量」这一种命中方式，而它头顶的注释还在说 SDK 会把会话指向自己
+> 附带的 bundle。删掉不损失能力：`SSL_CERT_FILE` 本来就是 OpenSSL 自己的变量，
+> `set_default_verify_paths()` 会认它。
 
 libtorrent 在 `session_impl::start_session()` 里做两件事来决定 HTTPS Web 种子信任哪些根证书：
 
 * `SSL_CTX_set_default_verify_paths()` —— 走 TLS 后端编译期烧进去的路径。这里要纠正一个常见的误记：**相对盘符的坏路径是 curl 的问题，不是 OpenSSL 的。** 本机实测 MSYS2 `ucrt64` 的 OpenSSL 3.6.2 烧进去的是绝对路径（`C:/msys64/ucrt64/etc/ssl/cert.pem` 与 `.../certs`），调用之后上下文里有 **121** 个信任锚；而同一个环境里 curl 的 `CURLINFO_CAINFO` 才是相对的 `/ucrt64/etc/ssl/certs/ca-bundle.crt`。
 * 在 Windows 上再尝试 `CertOpenSystemStoreA(0, "ROOT")` 导入系统证书库。本机实测这个调用**成功**，导入 59 张证书（去重后 56 个锚点）；在受限账户上它会返回 `NULL`（`GetLastError() == 5`）。
 
-`settings_pack` 并没有可以注入 CA 的选项，客户端无从补救。fork 的做法是在
-`start_session()` 里、系统证书库导入之后，读环境变量 `NODESTONE_CA_BUNDLE`、
-`CURL_CA_BUNDLE`、`SSL_CERT_FILE`（按顺序取第一个能加载成功的），对命中的路径
-调用 `m_ssl_ctx.load_verify_file()`。`load_verify_file()` 追加到既有 store，
-失败时只设 `error_code` 并继续试下一个，不动 store。注意 SDK 侧已经不再搜索、
-附带或发布 CA bundle 路径，所以这几个变量只有部署方自己设置时才会命中；SDK
-自己的两段 TLS 都只用操作系统信任库。
+`settings_pack` 并没有可以注入 CA 的选项。上面两步就是 `start_session()` 现在
+全部的信任锚来源：默认路径（OpenSSL 自己的变量如 `SSL_CERT_FILE` 在这一步生效）
+加 Windows ROOT 存储的导入。`ebe7ef592` 之后 fork 里不再有读 CA bundle 环境变量
+的代码，SDK 侧也不再有搜索、附带或发布 bundle 的代码，两边一致。
 
-注意这一段是**追加**，而紧跟其前的系统证书库导入是**替换**——两者对既有
-store 的处理方式相反，这正是「已知限制 / 3」要讲的问题。
+注意系统证书库导入是往 context **已有的** store 里追加，而不是替换——这正是
+「已知限制 / 3」要讲的问题，也是 `7e53019e7` 修的地方。
 
 另外 `abort_stage2()` 里的 `m_disk_thread->abort(false)` 改成了 `abort(true)`：默认的 `false` 意味着磁盘 I/O 线程被 detach 而不是 join，会话析构返回时它们可能还活着，进程内反复创建/销毁会话（例如一次下载多个版本）时偶发在退出阶段崩溃。已核对上游实现：`disk_io_thread_pool::abort(bool wait)`（`src/disk_io_thread_pool.cpp:84`）在 `wait` 为真时 `join()`、否则 `detach()`；`pread_disk_io::abort(bool)`（`src/pread_disk_io.cpp:449`）同理走 `m_tick.join()` / `m_tick.abort()`。
 
@@ -282,17 +293,23 @@ store 的处理方式相反，这正是「已知限制 / 3」要讲的问题。
 
 ## 已知限制
 
-以下四条都是**当前 fork 的真实行为**，不是待办清单上的猜测：前三条是缺陷，
-第四条是验证覆盖的缺口。文档如实记下来，是因为它们都不会报错——出问题时
-用户只会看到"某些文件很慢"、"fork 的测试是绿的"或者"证书验证失败"，而
-这三句话都不足以定位。
+以下四条都是**真实行为**，不是待办清单上的猜测。文档如实记下来，是因为它们
+都不会报错——出问题时用户只会看到"某些文件很慢"、"fork 的测试是绿的"或者
+"证书验证失败"，而这三句话都不足以定位。
 
-前三条的修复都已经写好，放在 `cmake/fork-pending/`（各自独立、带退出条件，
-由 `scripts/fetch-libtorrent.sh` 在取完 pin 的提交后按序 apply），并且一起
-apply 到锁文件 pin 的提交后以
-`-Ddeprecated-functions=ON`（即 SDK 实际使用的 `TORRENT_ABI_VERSION=2`）重编
-`test_nodestone` 验证过：23 个用例**逐个单跑全部通过**。所以下面每一条的
-"现状"描述的是**fork NS 分支**，不是这个仓库手里的东西。
+按当前状态分三类，读的时候别把三者混为一谈：
+
+| # | 状态 | 修复在哪 |
+| --- | --- | --- |
+| 1 `have_files` 降级 | 已修 | fork `f61b2fbf0`，补丁已删（`cmake/fork-pending/` 现在是空的） |
+| 2 fork 测试的 ABI 配置 | 已修 | fork `405eed1a8`（`test_nodestone.cpp` 自带 ABI 分支），补丁已删 |
+| 3 `SSL_CTX_set_cert_store()` 顶掉默认锚点 | 已修 | fork `7e53019e7`，补丁已删 |
+
+三条修复现在都在 fork 里，所以下面描述的都是**fork `NS` 分支头**的行为，构建
+链上没有补丁了。验收依据也一并上移：fork 自己的 CI 用
+`-Ddeprecated-functions=OFF`（ABI 100）跑，SDK 这条腿另以
+`-Ddeprecated-functions=ON`（ABI 2，即出货配置）重编 `test_nodestone` 验证过，
+用例逐个单跑全部通过。
 
 > **验收方式（2026-12-01 更新）。** 早先这里写的是「`test_nodestone` 整套一起
 > 跑会随机 SEGFAULT，这是 fork 自带的缺陷」。那个崩溃的根因已经找到并修掉
@@ -379,7 +396,7 @@ Web 种子，其 URL 与注入器要算出来的那个**逐字节相同**（例�
 网关地址与某个 `ns-mirrors` 前缀写成同一个字符串，本条就会触发——而"同一个
 字符串"恰恰是运营方最容易做出来的形态。
 
-**修复**：`cmake/fork-pending/libtorrent-have-files.patch`（已写好并验证）。
+**修复**：fork 的 `f61b2fbf0`（"fix(web_seed): stop have_files from downgrading a seed that serves every file"），随 `cmake/libtorrent-ns.lock` 的 pin 进入构建。原先的 `cmake/fork-pending/libtorrent-have-files.patch` 已随之删除。
 
 缺陷有两个方向，补丁必须同时覆盖，否则修一个造一个：
 
@@ -422,7 +439,7 @@ seed URL（不是"本次调用"创建的），`ns_owned_seeds.count(base) != 0` 
 留作上游化讨论的**更彻底方向**（本次不做）：给 `web_seed_t` 一个显式的
 `have_all_files` 语义位，或让 `have_files` 用 `std::optional` 表示
 "未指定 = 全部"，把"空位图 = 无文件"和"无位图 = 全部文件"分开。这需要改上游
-代码，适合与上游化一起做；`fork-pending` 那份补丁是与之兼容的过渡形态。
+代码，适合与上游化一起做；`f61b2fbf0` 是与之兼容的过渡形态（按 URL 记录「本函数创建的种子」，不动既有种子的空位图语义）。
 
 ### 2. fork 的回归测试从未在 SDK 实际使用的 ABI 下编译过
 
@@ -497,9 +514,9 @@ NCP 行为的自动化断言，和真正出货的二进制不在同一个 ABI �
 > 旧 pin 的 `cfdf9e5b6`，那个提交里还没有这段分支。`cmake/libtorrent-ns.lock`
 > 移到 `405eed1a8` 之后，这份补丁 apply 失败（`fetch-libtorrent.sh` 会 die），
 > 所以按 `cmake/fork-pending/README.md` 的退出条件（fork 合入即删）移除了它。
-> 现存的补丁只剩 `libtorrent-have-files.patch`，它在移 pin 时按新基线重新生成过。
-> （`libtorrent-cert-store.patch` 也曾在这里，2026-12-03 随 fork 的 `7e53019e7`
-> 合入而删除，见下一条。）
+> `libtorrent-have-files.patch` 在 2026-12-04 随 fork 的 `f61b2fbf0` 合入而删除，
+> 至此 `cmake/fork-pending/` 是空目录（`libtorrent-cert-store.patch` 于 2026-12-03
+> 随 fork 的 `7e53019e7` 合入而删除，见下一条）。
 
 ### 3. `SSL_CTX_set_cert_store()` 会顶掉默认信任锚——**已在 fork 修掉**
 
@@ -553,8 +570,12 @@ replacing it"）就是这一条：`SSL_CTX_get_cert_store()` 就地追加、只�
 `cmake/fork-pending/libtorrent-cert-store.patch` 随之删除。
 
 这就是 `fork-pending/` 的退出条件在真实工作里的样子：修复合入 fork、pin 移动、
-补丁删除，三者是同一个动作。下面关于这类文件的定位说明仍然适用于剩下那一份
-（`libtorrent-have-files.patch`）。
+补丁删除，三者是同一个动作。三份补丁都走完了这条路，**目录现在是空的**——
+`scripts/fetch-libtorrent.sh` 对空目录输出
+`fork_pending_patches: []` 与 `fork_pending_patches_count=0`，
+`scripts/gen-native-json.py` 也要求这个键必须存在（缺键视为错误），所以
+「没有补丁」本身是一件在发布包里看得见的事实。下面关于这类文件的定位说明仍然
+成立，只是暂时没有文件适用。
 
 关于这类文件的定位，有四点是刻意设计出来的：
 
@@ -564,8 +585,8 @@ replacing it"）就是这一条：`SSL_CTX_get_cert_store()` 就地追加、只�
   静默跳过。
 * **它是被记录、被校验的输入，不是暗改。** 每个补丁的文件名与 sha256 都写进
   `<DEST>/.pin.json`，并出现在发布包的 `native.json` 的
-  `fork_pending_patches` 字段里。任何人拿到发布包都能反推出"这个二进制是
-  `405eed1a8` + 哪几份补丁"。
+  `fork_pending_patches` 字段里（现在是空数组）。任何人拿到发布包都能反推出
+  "这个二进制是 `f61b2fbf0`，没有未合入的补丁"。
 * **每份都有独立的退出条件。** 锁文件 pin 的提交带上某个修复之后，删掉对应
   那一个文件即可；`--check` 失败就是"fork 已经动过这段"的信号。
 * 这和「消除三份真相」不冲突：被删掉的那份 `libtorrent-nodestone-webseed.patch`

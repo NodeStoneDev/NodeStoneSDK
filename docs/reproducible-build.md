@@ -21,7 +21,7 @@
 ```sh
 NS_LIBTORRENT_REPOSITORY=https://github.com/NodeStoneDev/libtorrent-ns
 NS_LIBTORRENT_BRANCH=NS
-NS_LIBTORRENT_COMMIT=5bf5eafb48f48999ba0d77d38bd58acbd129982d
+NS_LIBTORRENT_COMMIT=f61b2fbf07685e1f40ae214dba809ca829707c8e
 NS_LIBTORRENT_TRY_SIGNAL_COMMIT=105cce59972f925a33aa6b1c3109e4cd3caf583d
 ```
 
@@ -57,32 +57,35 @@ scripts/fetch-libtorrent.sh <destination-dir>
 
 ### 1.3 `cmake/fork-pending/`
 
-fork 上还没合并、但发布必须带的补丁放在这里：
+fork 上还没合并、但发布必须带的补丁放在这里。**目录现在是空的**：三份历史补丁
+的修复都已合入 fork，逐条按退出条件删除——
 
-| 文件 | 作用 |
-| --- | --- |
-| `libtorrent-have-files.patch` | 修 `src/torrent.cpp` 里 `add_ns_web_seeds()` 的 `have_files` 掩码算错的问题 |
+| 曾经的文件 | 作用 | 合入它的 fork 提交 |
+| --- | --- | --- |
+| `libtorrent-abi2-test.patch` | `test/test_nodestone.cpp` 在 `TORRENT_ABI_VERSION < 4` 下 `p.ti = ti;` 类型不匹配 | `405eed1a8`（2026-12-01） |
+| `libtorrent-cert-store.patch` | `src/session_impl.cpp` 用 `SSL_CTX_set_cert_store()` 顶掉默认信任锚 | `7e53019e7`（2026-12-03） |
+| `libtorrent-have-files.patch` | 修 `src/torrent.cpp` 里 `add_ns_web_seeds()` 的 `have_files` 掩码算错的问题 | `f61b2fbf0`（2026-12-04） |
 
-`libtorrent-cert-store.patch` 曾在这里，2026-12-03 随 fork 的 `7e53019e7`
-合入而删除（`cmake/libtorrent-ns.lock` 的 pin 同时移过去）。它的背景仍值得记：
+`libtorrent-cert-store.patch` 的背景仍值得记：
 当时 fork 的 `NS` tip 里，这段代码把 `set_default_verify_paths()` 刚装好的 store
 整个换成 `CertOpenSystemStoreA(0, "ROOT")` 的结果。在服务账户/受限账户下这个
 调用会返回 NULL，store 变空，于是**所有 TLS 校验失败**——不是"证书不对"，是
 "根本没有可信根"。现在这段代码改为往已有 store 里导入。
 
-补丁的每个文件都会记进 `native.json`：
+补丁的每个文件都会记进 `native.json`（有补丁时它长这样，每个条目是
+`{bytes, name, sha256}`）：
 
 ```json
 "fork_pending_patches": [
   { "bytes": 9585,
-    "name": "libtorrent-have-files.patch",
-    "sha256": "19fca0a12a2b072182aa207b3d3e574e5df21bb1ba71288ce3054fa898ffdba5" }
+    "name": "<patch-name>.patch",
+    "sha256": "…" }
 ]
 ```
 
-**目录为空时写空数组 `[]`，不省略这个键。**"一个补丁都没打"是审阅者需要能查证的事实；键缺失和"老版本没记这个字段"长得一模一样。
+**目录为空时写空数组 `[]`，不省略这个键。**"一个补丁都没打"是审阅者需要能查证的事实；键缺失和"老版本没记这个字段"长得一模一样。0.3.0 的发布包里这个字段就是 `[]`，`fetch-libtorrent.sh` 的对应输出是 `fork_pending_patches_count=0`。
 
-注意这里有个边界：这些补丁是**发布侧**的临时措施。真正修在 fork 里、并且向前滚到锁文件之后，`cmake/fork-pending/` 就该是空目录。补丁长期存在说明 fork 那边还没有跟进修。
+注意这里有个边界：这些补丁是**发布侧**的临时措施。真正修在 fork 里、并且向前滚到锁文件之后，`cmake/fork-pending/` 就该是空目录。补丁长期存在说明 fork 那边还没有跟进修——0.3.0 正好是「补丁清零」的那一刻。
 
 ---
 
@@ -104,27 +107,23 @@ fork 上还没合并、但发布必须带的补丁放在这里：
   "name": "nodestone-native-windows-x64",
   "target": "x86_64-pc-windows-gnu",
   "abi": "gnu-ucrt64",
-  "ncp_version": "v0.10",
-  "sdk_version": "0.2.0",
+  "ncp_version": "v0.11",
+  "sdk_version": "0.3.0",
   "sdk_commit": "7a3412a19...",
   "sdk_tree_dirty": "false",
   "sdk_version_source": "CMakeLists.txt project(NodestoneSDK VERSION ...)",
   "libtorrent": {
     "repository": "https://github.com/NodeStoneDev/libtorrent-ns",
     "branch": "NS",
-    "commit": "5bf5eafb48f48999ba0d77d38bd58acbd129982d",
-    "branch_tip_at_build": "5bf5eafb48f48999ba0d77d38bd58acbd129982d",
+    "commit": "f61b2fbf07685e1f40ae214dba809ca829707c8e",
+    "branch_tip_at_build": "f61b2fbf07685e1f40ae214dba809ca829707c8e",
     "branch_ahead_by": 0,
     "version": "2.1.3.0",
     "version_num": 20103,
     "version_revision": "93946d603",
     "version_source": "include/libtorrent/version.hpp at the pinned commit",
     "try_signal_commit": "105cce59972f925a33aa6b1c3109e4cd3caf583d",
-    "fork_pending_patches": [
-      { "name": "libtorrent-have-files.patch",
-        "sha256": "19fca0a12a2b072182aa207b3d3e574e5df21bb1ba71288ce3054fa898ffdba5",
-        "bytes": 9585 }
-    ],
+    "fork_pending_patches": [],
     "built_artifacts": [
       { "tag": "libtorrent", "name": "libtorrent-rasterbar.dll",
         "bytes": 6342656,
@@ -361,7 +360,7 @@ D:/W/B/src/mingw-w64/mingw-w64-crt/crt/tls_atexit.c
 | `nodestone.dll`（自包含 + `NODESTONE_LTO=ON`，本地） | 22,441,552 | 12,880,384 |
 | `nodestone.dll`（同上，CI runner 构建） | 22,314,197 | 13,089,792 |
 
-导出表完好：`objdump -p` 前后导出条目都是 **139** 条。strip 后的 `nodestone.dll` 仍可 `LoadLibrary` 并调用，`nodestone_ncp_version()` 返回 `v0.10`。
+导出表完好：`objdump -p` 前后导出条目都是 **139** 条。strip 后的 `nodestone.dll` 仍可 `LoadLibrary` 并调用，`nodestone_ncp_version()` 返回编译期常量（测这一条时是 `v0.10`，现在是 `v0.11`）。
 
 **但是 `strip` 默认不确定。** 同一输入 strip 两次（间隔 1 秒），sha256 不同，`cmp -l` 只差 3 个字节，其中一个是 PE 头的 `TimeDateStamp`（`e_lfanew = 0x80`，字段在 `e+8`），从 `0x6b0da9fe` 变成 `0x6b0daa00`。
 

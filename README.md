@@ -39,7 +39,7 @@ launcher ──► Nodestone SDK ──► signed latest.json  (manifest)
 | `bindings/java/` | Java API + JNI 胶水代码，打包为 `nodestone-sdk.jar` |
 | `bindings/dotnet/` | 基于 C ABI 的 `netstandard2.0` 托管库，外加一个 `net8.0` 冒烟控制台程序 |
 | `tests/` | 白盒单元测试，以及一套运行本地清单源和镜像的端到端测试 |
-| `cmake/` | 构建脚本、`libtorrent-ns.lock`（构建用的 fork 提交号）；`fork-pending/` 是待合入 fork 的补丁，由 `scripts/fetch-libtorrent.sh` apply 并记入 `native.json` |
+| `cmake/` | 构建脚本、`libtorrent-ns.lock`（构建用的 fork 提交号）；`fork-pending/` 装待合入 fork 的补丁（现在为空），由 `scripts/fetch-libtorrent.sh` apply 并记入 `native.json` |
 | `docs/` | 构建说明、libtorrent 补丁理由、启动器集成、C API 参考、版本迭代手册 |
 
 ## libtorrent 补丁
@@ -52,13 +52,14 @@ Web 种子 URL 必须是 `<scheme><host>/<escaped-subpath>` 或
 
 这些扩展由 **libtorrent 的 fork**
 [`NodeStoneDev/libtorrent-ns`](https://github.com/NodeStoneDev/libtorrent-ns)
-（`NS` 分支）提供，相对上游 `ed67c9f96` 改动 12 个源码文件、插入 663 行、删除
-34 行：五个文件是 Web 种子路径拼接，四个实现 `ns_source_filter` 与
-`ns_no_proxy` 两个选项（匹配器在 `aux_/parse_url.hpp` + `src/parse_url.cpp`），
-两个把代理判定接到 Web 种子连接上（`aux_/web_connection_base.hpp` +
-`src/web_connection_base.cpp`），一个是 Windows 上的 TLS 证书库语义修正
-（`src/session_impl.cpp`，+43/−4），外加 `CMakeLists.txt`/`Jamfile` 的 Asio
-线程后端修正；另有 fork 自己的 CI 与 925 行回归测试，不进入 SDK 构建。它刻意
+（`NS` 分支）提供，相对上游 `ed67c9f96` 改动 12 个源码文件、插入 690 行、删除
+34 行：五个文件是 Web 种子路径拼接（含 `have_files` 掩码那个静默降级缺陷的
+修复），四个实现 `ns_source_filter` 与 `ns_no_proxy` 两个选项（匹配器在
+`aux_/parse_url.hpp` + `src/parse_url.cpp`），两个把代理判定接到 Web 种子连接上
+（`aux_/web_connection_base.hpp` + `src/web_connection_base.cpp`），一个是
+Windows 上的 TLS 证书库语义修正（`src/session_impl.cpp`，+30/−4），外加
+`CMakeLists.txt`/`Jamfile` 的 Asio 线程后端修正；另有 fork 自己的 CI 与 1021 行
+回归测试，不进入 SDK 构建。它刻意
 保持增量式：解析器记录两个额外的键，种子为每个（主机，scheme/镜像）注入一个
 临时 Web 种子并附带每文件路径映射，Web 对等连接使用该映射而非默认路径。原版
 种子的行为不发生任何改变。
@@ -68,12 +69,13 @@ SDK 仓库里**不再保存补丁文件的副本**——它曾与 fork 双向漂
 没有的 `SSL_CTX_get_cert_store()` 修正），已删除。唯一构建输入就是 fork，使用的
 提交号记在 `cmake/libtorrent-ns.lock`。
 
-`cmake/fork-pending/` 下另有**待合入 fork** 的两份修复（TLS 证书 store 被替换、
-`have_files` 静默降级一个「拥有全部文件」的 Web 种子）。它们是**显式的构建输入**：
-由 `scripts/fetch-libtorrent.sh` 在取完 pin 的提交后按序 apply，失败即 die，
-补丁名与 sha256 记进 `native.json` 的 `fork_pending_patches`。fork 合入后逐条
-删除即可（回归测试在 ABI 2 下编译不过那一条已由 fork 的 `405eed1a8` 修掉，
-补丁已删）。详见
+`cmake/fork-pending/` 装**尚未合入 fork** 的修复，是**显式的构建输入**：由
+`scripts/fetch-libtorrent.sh` 在取完 pin 的提交后按序 apply，失败即 die，补丁名与
+sha256 记进 `native.json` 的 `fork_pending_patches`。**这个目录现在是空的**——
+三份历史补丁都已随修复进入 fork 而删除：回归测试在 ABI 2 下编译不过
+（`405eed1a8`）、TLS 证书 store 被替换（`7e53019e7`）、`have_files` 静默降级
+（`f61b2fbf0`）。CA bundle 环境变量循环那条则是 `ebe7ef592` 直接删代码，因为它
+唯一的数据来源已在 SDK 0.3.0 里消失。详见
 [`cmake/fork-pending/README.md`](cmake/fork-pending/README.md) 与
 [`docs/libtorrent-patch.md`](docs/libtorrent-patch.md) 的「已知限制」。
 

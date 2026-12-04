@@ -70,7 +70,7 @@ PATH="/c/build/lt-ns-assert:/c/msys64/mingw64/bin:$PATH" /c/build/lt-ns-assert/t
 
 三个坑：`ninja` 只在 `ucrt64/bin`（要显式给 `CMAKE_MAKE_PROGRAM`）；不指定 `CMAKE_PREFIX_PATH`/`OPENSSL_ROOT_DIR` 会找不到 OpenSSL；不加 PATH 直接跑 exe 会以 `-1073741515`（STATUS_DLL_NOT_FOUND）退出。
 
-fork 是 libtorrent 的唯一真相，SDK 仓库里**没有** fork 源码的第二份副本（那份 `cmake/patches/libtorrent-nodestone-webseed.patch` 已经删掉了，正是因为它永远同步不完）。`cmake/fork-pending/` 里的**两份**补丁是另一回事：它们是**尚未合入 fork 的修复**，由 `fetch-libtorrent.sh` 统一 apply，失败即 die，文件名与 sha256 记进 `native.json` 的 `fork_pending_patches`。改完 fork 要做三件事：① 把 `cmake/libtorrent-ns.lock` 的提交号更新成刚 push 的那个 ② 对照 `docs/libtorrent-patch.md` 的变基触点清单确认那 8 个文件没有漂移 ③ 如果 push 的内容正好包含某条 fork-pending 修复，把对应补丁从 `cmake/fork-pending/` 删掉（每条都有退出条件，写在 `cmake/fork-pending/README.md`），否则它会因为「已在树里」而 apply 失败——那正是脚本用 die 而不是跳过想让你看到的。
+fork 是 libtorrent 的唯一真相，SDK 仓库里**没有** fork 源码的第二份副本（那份 `cmake/patches/libtorrent-nodestone-webseed.patch` 已经删掉了，正是因为它永远同步不完）。`cmake/fork-pending/` 是另一回事：它装**尚未合入 fork 的修复**，由 `fetch-libtorrent.sh` 统一 apply，失败即 die，文件名与 sha256 记进 `native.json` 的 `fork_pending_patches`。**这个目录现在是空的**（`libtorrent-have-files.patch` 于 2026-12-04 随 fork 的 `f61b2fbf0` 合入而删除），空目录在产物里表现为 `"fork_pending_patches": []` 与 `fork_pending_patches_count=0`，那是「没有补丁」这一事实的可见形态，不是缺字段。改完 fork 要做三件事：① 把 `cmake/libtorrent-ns.lock` 的提交号更新成刚 push 的那个 ② 对照 `docs/libtorrent-patch.md` 的变基触点清单确认那 12 个源码文件没有漂移 ③ 如果 push 的内容正好包含某条 fork-pending 修复，把对应补丁从 `cmake/fork-pending/` 删掉（每条都有退出条件，写在 `cmake/fork-pending/README.md`），否则它会因为「已在树里」而 apply 失败——那正是脚本用 die 而不是跳过想让你看到的。
 
 ### 2.2 SDK 层
 
@@ -103,9 +103,13 @@ tag 触发 `native-release.yml`：两个平台 job 并发编译打包，`gh rele
 任何需要打包或校验的 `ca-bundle.crt`。`NS_ERROR_CA_BUNDLE_MISSING`（42）
 留在枚举里只为 ABI 兼容，没有代码路径会返回它。
 
-> **0.2.1 → 0.3.0 的 C ABI 变大了。** `NodestoneProvider` 从 40 字节涨到 48
-> （末尾追加 `allow_legacy_signatures`），`NodestoneOptions` 从 120 涨到 136
-> （末尾追加 `upload_limits`），另外新增 `NodestoneUploadLimits`（16 字节）。
+> **0.2.x → 0.3.0 的 C ABI 变大了。** `NodestoneProvider` 从 40 字节涨到 48
+> （末尾追加 `allow_legacy_signatures`），`NodestoneOptions` 从 112 涨到 144
+> （末尾追加 `upload_rate_limit` 标量别名与 `upload_limits`），
+> `NodestoneProgress` 从 40 涨到 88（追加 7 个速率/计数成员），另外新增
+> `NodestoneUploadLimits`（16 字节）。112 比的是最近一个发布 tag
+> `native-v0.2.2`；`main` 上那个已含 `stall_timeout_seconds` /
+> `max_parallel_torrents` 却从未发版的中间态是 120，不在支持矩阵里。
 > 追加意味着按新头文件编出来的代码里，旧字段的偏移一个都没动；但库无法从指针
 > 判断调用方传进来的结构体有多大，所以按 0.2.x 头文件编好的启动器必须重新
 > 编译、重新链接，**不能只换 DLL**。客户端仓库就是这样的调用方——切
@@ -272,7 +276,7 @@ unzip -p /tmp/n.zip '*/native.json'
 | 客户端二进制在别的机器上 `GLIBC_2.3x not found` | 目标机 glibc 低于 2.35 | 不要动 Linux job 的 `ubuntu-22.04`，降低底线需要同时重编 SDK 原生包 |
 | fork 的 `test_nodestone` 只在 Windows 上过 | 两个平台都跑同一份测试，差异通常是断言依赖了平台相关的路径/大小写 | 以 CI 为准，本地只跑一个平台不能算过 |
 | `nodestone.yml` 没被触发 | 上游继承的工作流不覆盖 `NS` 分支；确认 push 的是 `NS` 而不是别的分支 | `gh run list --repo NodeStoneDev/libtorrent-ns` 看是否有 `Nodestone` 记录 |
-| 启动器在建客户端时崩溃，或 `upload_limits` 读出垃圾值 | 启动器是用 0.2.x 的头文件编的（`NodestoneProvider` 40 字节、`NodestoneOptions` 120 字节），换上的 0.3.0 DLL 按 48 / 136 字节读 | 用 0.3.0 的头文件重编启动器再链接；只换 `.dll` 不行 |
+| 启动器在建客户端时崩溃，或 `upload_limits` 读出垃圾值 | 启动器是用 0.2.x 的头文件编的（`NodestoneProvider` 40 字节、`NodestoneOptions` 112 字节），换上的 0.3.0 DLL 按 48 / 144 字节读 | 用 0.3.0 的头文件重编启动器再链接；只换 `.dll` 不行 |
 
 ## 6. 约定
 
