@@ -287,9 +287,16 @@ if(NODESTONE_SELF_CONTAINED AND UNIX AND NOT APPLE)
     if(NOT NODESTONE_ZLIB_PIC_PROBED_LIBRARY STREQUAL "${ZLIB_LIBRARY}"
        OR NOT DEFINED NODESTONE_ZLIB_PIC_OK)
         file(MAKE_DIRECTORY "${_zlib_probe_dir}")
-        file(WRITE "${_zlib_probe_dir}/probe.c"
+        # C++, not C, and that is not a preference: this project declares
+        # LANGUAGES CXX only, and a try_compile() sub-project may not enable a
+        # language the parent does not have ("The test project needs language C
+        # which is not enabled"). zlib.h carries its own extern "C" guards, so
+        # the probe compiles and links exactly the same archive either way, and
+        # the archive's position independence is what is being tested -- not the
+        # language of the caller.
+        file(WRITE "${_zlib_probe_dir}/probe.cpp"
             "#include <zlib.h>\n"
-            "int nodestone_zlib_pic_probe(void) {\n"
+            "extern \"C\" int nodestone_zlib_pic_probe(void) {\n"
             "    z_stream s;\n"
             "    s.zalloc = 0; s.zfree = 0; s.opaque = 0;\n"
             "    if (inflateInit(&s) != Z_OK) return 1;\n"
@@ -302,8 +309,8 @@ if(NODESTONE_SELF_CONTAINED AND UNIX AND NOT APPLE)
         # real project can declare a SHARED library.
         file(WRITE "${_zlib_probe_dir}/CMakeLists.txt"
             "cmake_minimum_required(VERSION 3.20)\n"
-            "project(zlib_pic_probe C)\n"
-            "add_library(probe SHARED probe.c)\n"
+            "project(zlib_pic_probe CXX)\n"
+            "add_library(probe SHARED probe.cpp)\n"
             "target_link_libraries(probe PRIVATE \"\${PROBE_ZLIB_LIBRARY}\")\n"
             "target_include_directories(probe PRIVATE \"\${PROBE_ZLIB_INCLUDE_DIR}\")\n")
         unset(_zlib_pic_ok CACHE)
