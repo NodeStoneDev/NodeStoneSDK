@@ -1,0 +1,66 @@
+# Pinned build input: the zlib the release bundle compiles.
+#
+# Why a pinned source tree instead of the distro's libz.a: the release bundle is
+# self-contained (NODESTONE_SELF_CONTAINED=ON), which means zlib is linked into
+# the SDK library -- nodestone.dll on Windows, libnodestone.so on Linux. On ELF a
+# static archive can only be linked into a shared object if every object in it
+# was compiled with -fPIC, and the distro archives are not:
+#
+#     /usr/lib/x86_64-linux-gnu/libz.a(zutil.o): relocation R_X86_64_PC32
+#     against symbol `z_errmsg' can not be used when making a shared object;
+#     recompile with -fPIC
+#
+# That is what failed native-v0.3.0's Linux job. Building from this pin with
+# scripts/fetch-zlib.sh fixes it at the source, and it makes the input
+# reproducible at the same time: the distro archive's exact build switches are
+# not recorded anywhere a reproducer could read them, this file's are.
+#
+# This file is the single source of truth for WHICH zlib a bundle is built from.
+# scripts/fetch-zlib.sh reads it, verifies the tarball checksum, and compiles the
+# sources with the switches below. Change the version here and update the
+# checksum in the same commit; a mismatch fails the build.
+#
+# Format: plain POSIX-shell assignments, so a workflow can do
+#     set -a; . cmake/zlib-ns.lock; set +a
+#
+# To move the pin: pick a release from https://github.com/madler/zlib/releases,
+# update both lines, and confirm the compressed size in every bundle's
+# native.json.
+
+NS_ZLIB_VERSION=1.4
+NS_ZLIB_URL=https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz
+NS_ZLIB_SHA256=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
+NS_ZLIB_DIRNAME=zlib-1.4
+
+# The compile switches, as one shell word list.
+#
+#   -O2 -DNDEBUG            the same optimisation the rest of the bundle uses
+#   -ffunction-sections/-fdata-sections
+#                           lets --gc-sections drop what the SDK never calls;
+#                           zlib is linked into a shared object, so every
+#                           unreferenced section is bytes in the download
+#   -D_LARGEFILE64_SOURCE=1
+#                           what zlib's own configure puts in CFLAGS, and it is
+#                           load-bearing: gzguts.h only reaches <unistd.h>
+#                           through zconf.h's _LARGEFILE64_SOURCE branch. Compile
+#                           without it and gzread/gzwrite/gzlib call read(),
+#                           write() and lseek() with no declaration in scope, so
+#                           the compiler assumes int and truncates the offset on
+#                           every 64-bit build. The SDK never calls the gz* API,
+#                           but the objects are in the archive and a warning-free
+#                           build is the only cheap proof that they are correct.
+#
+# Deliberately NOT set:
+#   -DHAVE_HIDDEN             zlib's default elsewhere, but MinGW's GCC answers
+#                             "visibility attribute not supported in this
+#                             configuration; ignored" for every hidden symbol.
+#                             Visibility is meaningless in a static archive
+#                             anyway, so the flag buys nothing and costs noise.
+#   -DUNALIGNED_OK            it is a per-architecture fast path that trades
+#                             portability for a few percent of inflate; the
+#                             decoder here runs on manifest responses, not on a
+#                             hot path
+#   -DZLIB_CONST              it changes the pointer constness in declarations,
+#                             which would make this header differ from the one a
+#                             consumer compiles against
+NS_ZLIB_CFLAGS="-O2 -DNDEBUG -ffunction-sections -fdata-sections -D_LARGEFILE64_SOURCE=1"

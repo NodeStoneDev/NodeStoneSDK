@@ -229,6 +229,24 @@ jobs:
           # $GITHUB_ENV for the SDK configure step below.
           scripts/fetch-sqlite.sh /c/build/sqlite-ns
 
+      - name: Build pinned zlib
+        run: |
+          set -euo pipefail
+          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
+          # The pinned zlib, not the distribution's. The switch that matters here
+          # is -fPIC, which scripts/fetch-zlib.sh always passes: the release
+          # bundle links zlib *into* the SDK library, and an archive without
+          # position-independent objects cannot go into a shared object.
+          #
+          # The toolchain's libz.a happens to be usable on this job, so building
+          # from the pin is not strictly required here -- but the two platforms
+          # must ship the same zlib, and a version that differs by platform is a
+          # difference nobody would notice until a decompression behaves
+          # differently in one launcher.
+          #
+          # Appends ZLIB_VERSION/ZLIB_LIBRARY/ZLIB_INCLUDE_DIR to $GITHUB_ENV.
+          EXTRA_CFLAGS="$REPRO_FLAGS" scripts/fetch-zlib.sh /c/build/zlib-ns
+
       - name: Build SDK
         run: |
           export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
@@ -250,6 +268,8 @@ jobs:
             -DNODESTONE_LTO=ON \
             -DSQLite3_LIBRARY="$(cygpath -m "$SQLITE_LIBRARY")" \
             -DSQLite3_INCLUDE_DIR="$(cygpath -m "$SQLITE_INCLUDE_DIR")" \
+            -DZLIB_LIBRARY="$(cygpath -m "$ZLIB_LIBRARY")" \
+            -DZLIB_INCLUDE_DIR="$(cygpath -m "$ZLIB_INCLUDE_DIR")" \
             -DNODESTONE_BUILD_TESTS=OFF \
             -DNODESTONE_BUILD_BINDINGS=OFF \
             -DCMAKE_PREFIX_PATH="$PREFIX" \
@@ -407,6 +427,12 @@ jobs:
 
           # What the compiler actually saw, for the reproducer: header versions,
           # pkg-config versions and pacman package versions, cross-checked.
+          #
+          # Only the toolchain prefix is listed. The pinned zlib is deliberately
+          # not: its version enters the SBOM through --linked-static below, from
+          # the pin itself, and adding the pin here would make the cross-check
+          # compare a pinned 1.4 against the toolchain's 1.3.2 package on every
+          # run -- a permanent warning nobody should learn to ignore.
           python scripts/collect-deps.py --prefix "$PREFIX" --bundle-dir "$DEST" --out "$OUT"
 
           python scripts/gen-sbom.py \
@@ -425,7 +451,7 @@ jobs:
             --linked-static "libtorrent@$LIBTORRENT_VERSION" \
             --linked-static "OpenSSL@$(pkg-config --modversion libcrypto 2>/dev/null || echo unknown)" \
             --linked-static "SQLite@${SQLITE_VERSION:-unknown}" \
-            --linked-static "zlib@$(pkg-config --modversion zlib 2>/dev/null || echo unknown)" \
+            --linked-static "zlib@${ZLIB_VERSION:-unknown}" \
             --linked-static "GCC libstdc++@$("$PREFIX/bin/g++.exe" -dumpversion)" \
             --linked-static "GCC libgcc@$("$PREFIX/bin/gcc.exe" -dumpversion)" \
             --linked-static "mingw-w64 winpthreads@$(pacman -Q mingw-w64-ucrt-x86_64-winpthreads 2>/dev/null | awk '{print $2}' || true)" \
@@ -730,6 +756,26 @@ jobs:
           # by both jobs.
           EXTRA_CFLAGS=-fPIC scripts/fetch-sqlite.sh "$RUNNER_TEMP/sqlite-ns"
 
+      - name: Build pinned zlib
+        run: |
+          set -euo pipefail
+          # This step is what native-v0.3.0 was missing, and its absence is why
+          # that release has no Linux asset:
+          #
+          #   /usr/lib/x86_64-linux-gnu/libz.a(zutil.o): relocation R_X86_64_PC32
+          #   against symbol `z_errmsg' can not be used when making a shared
+          #   object; recompile with -fPIC
+          #
+          # Ubuntu's libz.a is a static archive built without -fPIC, so it cannot
+          # be linked into libnodestone.so. No package on the runner provides a
+          # position-independent one, so it is compiled from the pin here.
+          # scripts/fetch-zlib.sh always passes -fPIC for exactly this reason,
+          # and CMakeLists.txt links a probe shared object against whatever
+          # archive it is handed so this failure cannot come back silently.
+          #
+          # Appends ZLIB_VERSION/ZLIB_LIBRARY/ZLIB_INCLUDE_DIR to $GITHUB_ENV.
+          EXTRA_CFLAGS="$REPRO_FLAGS" scripts/fetch-zlib.sh "$RUNNER_TEMP/zlib-ns"
+
       - name: Build SDK
         run: |
           set -euo pipefail
@@ -739,9 +785,9 @@ jobs:
           LT_LIB="$(find "$LT_BUILD" -maxdepth 2 -name 'libtorrent-rasterbar.a' | head -n1)"
           echo "libtorrent static library: $LT_LIB"
           test -f "$LT_LIB"
-          # SELF_CONTAINED folds libtorrent, OpenSSL, SQLite and the C++ runtime
-          # into libnodestone.so. glibc stays dynamic on purpose: a static libc
-          # breaks NSS and dlopen.
+          # SELF_CONTAINED folds libtorrent, OpenSSL, SQLite, zlib and the C++
+          # runtime into libnodestone.so. glibc stays dynamic on purpose: a static
+          # libc breaks NSS and dlopen.
           cmake -S "$PWD" -B "$SDK_BUILD" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_FLAGS="$REPRO_FLAGS" \
@@ -754,6 +800,8 @@ jobs:
             -DNODESTONE_LTO=ON \
             -DSQLite3_LIBRARY="$SQLITE_LIBRARY" \
             -DSQLite3_INCLUDE_DIR="$SQLITE_INCLUDE_DIR" \
+            -DZLIB_LIBRARY="$ZLIB_LIBRARY" \
+            -DZLIB_INCLUDE_DIR="$ZLIB_INCLUDE_DIR" \
             -DNODESTONE_BUILD_TESTS=OFF \
             -DNODESTONE_BUILD_BINDINGS=OFF
           cmake --build "$SDK_BUILD"
@@ -1032,7 +1080,7 @@ jobs:
             --linked-static "libtorrent@$LIBTORRENT_VERSION" \
             --linked-static "OpenSSL@$(pkg-config --modversion libcrypto)" \
             --linked-static "SQLite@${SQLITE_VERSION:-unknown}" \
-            --linked-static "zlib@$(pkg-config --modversion zlib 2>/dev/null || echo unknown)" \
+            --linked-static "zlib@${ZLIB_VERSION:-unknown}" \
             --linked-static "GCC libstdc++@$(g++ -dumpversion)" \
             --linked-static "GCC libgcc@$(gcc -dumpversion)" \
             --workflow-ref "$GITHUB_REPOSITORY/.github/workflows/native-release.yml@$SDK_COMMIT" \

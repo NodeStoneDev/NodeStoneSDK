@@ -211,6 +211,20 @@ if(NODESTONE_SELF_CONTAINED)
     set(ZLIB_USE_STATIC_LIBS TRUE)
 endif()
 
+# A -DZLIB_LIBRARY=... has to be the archive that is actually linked, and
+# FindZLIB does not guarantee that: it consults ZLIB_LIBRARY only when its own
+# ZLIB_LIBRARY_RELEASE/DEBUG cache entries are empty, and those survive from any
+# earlier configure of the same build directory that ran without it. The result
+# is a build that links the import library it found back then while every check
+# here reads the path that was asked for -- the silent downgrade this whole block
+# exists to prevent, arriving through the cache instead of the search. Dropping
+# the stale entries forces FindZLIB down its manual branch, where ZLIB_LIBRARY is
+# the answer. Only done when ZLIB_LIBRARY is set, so a plain build is untouched.
+if(ZLIB_LIBRARY)
+    unset(ZLIB_LIBRARY_RELEASE CACHE)
+    unset(ZLIB_LIBRARY_DEBUG CACHE)
+endif()
+
 find_package(ZLIB REQUIRED)
 if(ZLIB_VERSION_STRING VERSION_LESS 1.2.3)
     message(FATAL_ERROR
@@ -236,6 +250,91 @@ if(NODESTONE_SELF_CONTAINED AND WIN32)
             "-DZLIB_LIBRARY=<path to libz.a>.")
     endif()
     unset(_zlib_library_name)
+endif()
+
+# On ELF a static archive may only be linked into a shared object if every
+# object in it was compiled with -fPIC, and the distributions' libz.a is not.
+# native-v0.3.0 failed exactly here, in the Linux half of the release workflow:
+#
+#   /usr/lib/x86_64-linux-gnu/libz.a(zutil.o): relocation R_X86_64_PC32 against
+#   symbol `z_errmsg' can not be used when making a shared object; recompile
+#   with -fPIC
+#
+# A filename check cannot see that, and neither can a version check: the archive
+# is real, it is static, and it is simply unusable in this configuration. So the
+# property is *proved* instead, by compiling and linking the thinnest possible
+# shared object against it -- the same link the library will eventually do.
+# scripts/fetch-zlib.sh builds the pinned zlib with -fPIC for callers that have
+# no suitable archive (Ubuntu's runner has none), and the workflow passes its
+# output in through -DZLIB_LIBRARY.
+if(NODESTONE_SELF_CONTAINED AND UNIX AND NOT APPLE)
+    get_filename_component(_zlib_library_name "${ZLIB_LIBRARY}" NAME)
+    if(NOT _zlib_library_name MATCHES "\\.a$")
+        message(FATAL_ERROR
+            "NODESTONE_SELF_CONTAINED needs the zlib *static* archive, but found "
+            "${_zlib_library_name}. A shared libz would be a load-time dependency "
+            "of a bundle that is supposed to have none.\n"
+            "Build the pinned one with scripts/fetch-zlib.sh <dir> and pass "
+            "-DZLIB_LIBRARY=<dir>/libzns.a -DZLIB_INCLUDE_DIR=<dir>.")
+    endif()
+    unset(_zlib_library_name)
+
+    set(_zlib_probe_dir "${CMAKE_BINARY_DIR}/CMakeFiles/zlib-pic-probe")
+    # Cached against the archive path: the probe links a real shared object, and
+    # re-running it on every reconfigure would punish a developer for editing a
+    # line of their own source. A different ZLIB_LIBRARY (the only thing the
+    # answer depends on) invalidates it.
+    if(NOT NODESTONE_ZLIB_PIC_PROBED_LIBRARY STREQUAL "${ZLIB_LIBRARY}"
+       OR NOT DEFINED NODESTONE_ZLIB_PIC_OK)
+        file(MAKE_DIRECTORY "${_zlib_probe_dir}")
+        file(WRITE "${_zlib_probe_dir}/probe.c"
+            "#include <zlib.h>\n"
+            "int nodestone_zlib_pic_probe(void) {\n"
+            "    z_stream s;\n"
+            "    s.zalloc = 0; s.zfree = 0; s.opaque = 0;\n"
+            "    if (inflateInit(&s) != Z_OK) return 1;\n"
+            "    inflateEnd(&s);\n"
+            "    return 0;\n"
+            "}\n")
+        # A throwaway project, because try_compile()'s in-source form can only
+        # build an executable or a static library -- and a static library does
+        # not link at all, which is the one thing the probe has to do. Only a
+        # real project can declare a SHARED library.
+        file(WRITE "${_zlib_probe_dir}/CMakeLists.txt"
+            "cmake_minimum_required(VERSION 3.20)\n"
+            "project(zlib_pic_probe C)\n"
+            "add_library(probe SHARED probe.c)\n"
+            "target_link_libraries(probe PRIVATE \"\${PROBE_ZLIB_LIBRARY}\")\n"
+            "target_include_directories(probe PRIVATE \"\${PROBE_ZLIB_INCLUDE_DIR}\")\n")
+        unset(_zlib_pic_ok CACHE)
+        try_compile(_zlib_pic_ok "${_zlib_probe_dir}/build"
+            "${_zlib_probe_dir}" zlib_pic_probe
+            CMAKE_FLAGS
+                "-DPROBE_ZLIB_LIBRARY:FILEPATH=${ZLIB_LIBRARY}"
+                "-DPROBE_ZLIB_INCLUDE_DIR:PATH=${ZLIB_INCLUDE_DIR}"
+            OUTPUT_VARIABLE _zlib_probe_out)
+        set(NODESTONE_ZLIB_PIC_PROBED_LIBRARY "${ZLIB_LIBRARY}" CACHE INTERNAL
+            "zlib archive path the -fPIC link probe was last run against")
+        set(NODESTONE_ZLIB_PIC_OK "${_zlib_pic_ok}" CACHE INTERNAL
+            "whether that archive links into a shared object")
+    endif()
+
+    # Read from the cache, not from the probe's local result: on a reconfigure
+    # the probe is skipped, and testing an unset variable would read as "this
+    # archive is broken" and fail a build that is in fact fine.
+    set(_zlib_pic_ok "${NODESTONE_ZLIB_PIC_OK}")
+    if(NOT _zlib_pic_ok)
+        message(FATAL_ERROR
+            "NODESTONE_SELF_CONTAINED: ${ZLIB_LIBRARY} cannot be linked into a "
+            "shared object, which is exactly what this configuration produces. "
+            "The usual cause is a distribution libz.a built without -fPIC.\n"
+            "Build the pinned zlib with scripts/fetch-zlib.sh <dir> and pass "
+            "-DZLIB_LIBRARY=<dir>/libzns.a -DZLIB_INCLUDE_DIR=<dir>.\n"
+            "--- probe output ---\n${_zlib_probe_out}")
+    endif()
+    unset(_zlib_pic_ok)
+    unset(_zlib_probe_out)
+    unset(_zlib_probe_dir)
 endif()
 message(STATUS "zlib               : ${ZLIB_LIBRARY} (${ZLIB_VERSION_STRING})")
 

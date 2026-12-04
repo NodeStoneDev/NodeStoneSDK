@@ -87,6 +87,43 @@ fork 上还没合并、但发布必须带的补丁放在这里。**目录现在�
 
 注意这里有个边界：这些补丁是**发布侧**的临时措施。真正修在 fork 里、并且向前滚到锁文件之后，`cmake/fork-pending/` 就该是空目录。补丁长期存在说明 fork 那边还没有跟进修——0.3.0 正好是「补丁清零」的那一刻。
 
+### 1.4 `cmake/zlib-ns.lock`
+
+zlib 同样是现编的，理由和 SQLite 不同：不是体积，而是**发行版的归档用不了**。
+自包含构建把 zlib 链进 `libnodestone.so`，而 ELF 上静态库里的每个目标文件都必须
+是 `-fPIC` 编的；Ubuntu 的 `/usr/lib/x86_64-linux-gnu/libz.a` 不是，链接就停在
+
+```
+relocation R_X86_64_PC32 against symbol `z_errmsg' can not be used when making
+a shared object; recompile with -fPIC
+```
+
+`native-v0.3.0` 的 Linux job 就是这样失败的，那个 release 至今没有 Linux 资产。
+文件名和版本号都看不出「这个归档不能进共享库」，所以：
+
+- `CMakeLists.txt` 在 `UNIX AND NOT APPLE` 且自包含时**验证**而不是假设：拿这个
+  归档编一个最小的 shared object，编不过就报错并打印链接器原文；
+- 发版流程用 `scripts/fetch-zlib.sh` 从 pin 现编一份，`-fPIC` 无条件带上。
+
+锁文件的形状与另外两份一致（POSIX shell 赋值）：
+
+```sh
+NS_ZLIB_VERSION=1.4
+NS_ZLIB_URL=https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz
+NS_ZLIB_SHA256=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
+NS_ZLIB_DIRNAME=zlib-1.4
+NS_ZLIB_CFLAGS="-O2 -DNDEBUG -ffunction-sections -fdata-sections -D_LARGEFILE64_SOURCE=1"
+```
+
+`-D_LARGEFILE64_SOURCE=1` 不是装饰：`gzguts.h` 只有经由 `zconf.h` 的这个分支
+才会包含 `<unistd.h>`，少了它 `gzread`/`gzwrite`/`gzlib` 会在没有声明的情况下
+调用 `read()`/`write()`/`lseek()`，编译器按 `int` 推断并截断 64 位偏移。SDK
+自己不用 `gz*`，但这些目标文件在归档里。脚本因此带 `-Wall -Wextra` 且**零警告
+才通过**——有警告就说明 pin 或开关需要看一眼。
+
+Windows job 也从同一份 pin 编，尽管 `ucrt64` 的 `libz.a` 恰好能用：两个平台发
+的必须是同一个 zlib，否则"同一个版本在两边解压行为不同"这种问题不会有人发现。
+
 ---
 
 ## 2. 发布包里有哪些可追溯的东西
@@ -228,13 +265,24 @@ zlib 是新加进来的那一层，它还有一个只有它会踩的坑：**默�
 `--linked-static "zlib@..."` 就成了唯一记录。两者同时出现会被"已经随包发了"
 那条检查拦下来，所以工作流的声明只对自包含配置成立——而工作流只跑这一种配置。
 
+zlib 的版本号也因此不能再用 `pkg-config --modversion zlib`：那个值来自 runner
+上装的发行版包（Windows 是 1.3.2，Linux 是 apt 的版本），而实际链进二进制的是
+`cmake/zlib-ns.lock` 里 pin 的那份（见 `scripts/fetch-zlib.sh`，它把
+`ZLIB_VERSION` 写进 `$GITHUB_ENV`）。用 pkg-config 会让 SBOM 记下一个**没有
+进过二进制**的版本，而且两个平台各记一个不同的错值。所以声明写
+`--linked-static "zlib@${ZLIB_VERSION:-unknown}"`。
+
+同理，`collect-deps.py` 的 `--prefix` 列表**故意不含** zlib 的 pin 目录：那一步
+是"编译器看到的头文件版本"与"发行版包版本"的交叉核对，把 pin 加进去等于拿
+1.4 去对 runner 的 1.3.2 包，每次运行都产生一条永远为真的警告。
+
 所以工作流显式声明它们：
 
 ```bash
 --linked-static "libtorrent@$LIBTORRENT_VERSION" \
 --linked-static "OpenSSL@$(pkg-config --modversion libcrypto)" \
 --linked-static "SQLite@$SQLITE_VERSION" \
---linked-static "zlib@$(pkg-config --modversion zlib)" \
+--linked-static "zlib@${ZLIB_VERSION:-unknown}" \
 --linked-static "GCC libstdc++@$(g++ -dumpversion)" \
 --linked-static "GCC libgcc@$(gcc -dumpversion)" \
 --linked-static "mingw-w64 winpthreads@$(pacman -Q ... | awk '{print $2}')"

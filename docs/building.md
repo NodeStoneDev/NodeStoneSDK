@@ -14,7 +14,7 @@ SDK、其测试和绑定。
 | MinGW-w64 GCC | 编译器 | 16.2.0（MSYS2 **`ucrt64`** 环境） |
 | Boost 头文件 | 公共头文件要用 Boost.Asio，HTTP 走 Boost.Beast | 1.92.0 |
 | OpenSSL | SHA-256、Ed25519、BLAKE2b、TLS | 3.6.2（`libcrypto`；`mingw64` 线为 4.1.0） |
-| zlib | 解 gzip/deflate 响应体（`src/inflate.cpp`） | 1.3.2（要求 `>= 1.2.3`） |
+| zlib | 解 gzip/deflate 响应体（`src/inflate.cpp`） | 1.3.2（要求 `>= 1.2.3`）；发版从 `cmake/zlib-ns.lock` 的 pin 现编，见第 8 节 |
 | SQLite3 | NSCI 缓存 | 3.53.0 |
 | JDK（可选） | Java 绑定 | Zulu 21 |
 | .NET SDK（可选） | .NET 绑定 | 8.0 |
@@ -580,6 +580,33 @@ zlib 是**硬依赖**：`find_package(ZLIB REQUIRED)`，缺了配置阶段直接
 `zlib1.dll`。所以那种情况在配置阶段就被拒绝（见
 `CMakeLists.txt` 里的 import-library 守卫）。
 
+在 ELF 上还多一道：静态库里的**每个目标文件都必须是 `-fPIC` 编的**，否则
+`libnodestone.so` 链接时报
+
+```
+/usr/lib/x86_64-linux-gnu/libz.a(zutil.o): relocation R_X86_64_PC32 against
+symbol `z_errmsg' can not be used when making a shared object; recompile with -fPIC
+```
+
+`native-v0.3.0` 的 Linux job 正是死在这里。发行版的 `libz.a` 就是非 PIC 的，
+文件名和版本号都看不出这一点，所以 `CMakeLists.txt` 不猜而是**证**：拿这个归档
+编一个最小的 shared object 出来，编不过就报错并打印链接器原文。发版流程因此
+不走发行版归档，而是用 `scripts/fetch-zlib.sh` 从 pin 现编一份（无条件带
+`-fPIC`），再通过 `-DZLIB_LIBRARY` 传进去。
+
+```bash
+scripts/fetch-zlib.sh /c/build/zlib-ns
+# 输出 libzns.a + include/，并打印 zlib_library / zlib_include_dir
+cmake -S . -B build -DZLIB_LIBRARY=/c/build/zlib-ns/libzns.a \
+                     -DZLIB_INCLUDE_DIR=/c/build/zlib-ns/include
+```
+
+脚本的编译开关在 `cmake/zlib-ns.lock`，其中 `-D_LARGEFILE64_SOURCE=1` 是
+必需的：`gzguts.h` 只有经由 `zconf.h` 的这个分支才会包含 `<unistd.h>`，
+少了它 `gzread`/`gzwrite`/`gzlib` 会在没有声明的情况下调用 `read()`/`write()`/
+`lseek()`，编译器按 `int` 推断并截断 64 位偏移。SDK 自己不用 `gz*`，但这些
+目标文件在归档里，所以脚本要求**零警告**，有警告即失败。
+
 不用 OpenSSL 自带的 zlib：OpenSSL 3 的 `c_zlib` 是**运行期**通过 DSO 加载
 `zlib1.dll` 的，机器上没有那个 DLL 时 `BIO_f_zlib()` 返回 NULL 而链接照样
 成功——正是上面那条检查要防的形态。
@@ -642,6 +669,8 @@ ABI 里），一个回调也带不了多个种子名。
 | `SQLite::SQLite3` 目标缺失 | CMake ≥ 3.31 重命名了它 | CMake 已使用 `SQLite3::SQLite3` |
 | 配置时 `Could NOT find ZLIB` | 没装 zlib 开发包 | 安装 `mingw-w64-ucrt-x86_64-zlib`（Windows）或 `libz-dev`（Debian/Ubuntu）；故意不在可选项里，见第 8 节 |
 | 配置时报 `NODESTONE_SELF_CONTAINED found the zlib import library ...` | 只找到 `libz.dll.a`，没有静态 `libz.a` | 装带静态库的 zlib 包，或传 `-DZLIB_LIBRARY=<path to libz.a>` |
+| 配置时报 `NODESTONE_SELF_CONTAINED: ... cannot be linked into a shared object` | ELF 上的 `libz.a` 不是 `-fPIC` 编的（Ubuntu 的就不是），链接器报 `relocation R_X86_64_PC32 ... recompile with -fPIC` | 用 `scripts/fetch-zlib.sh <dir>` 现编一份并传 `-DZLIB_LIBRARY=<dir>/libzns.a -DZLIB_INCLUDE_DIR=<dir>`；见第 8 节 |
+| 自包含构建后 `nodestone.dll` 的导入表里仍有 `zlib1.dll` | 传了 `-DZLIB_LIBRARY`，但构建目录里留着更早一次配置写下的 `ZLIB_LIBRARY_RELEASE` 缓存项，`FindZLIB` 只在它为空时才看 `ZLIB_LIBRARY` | 重新配置即可：`CMakeLists.txt` 在给了 `-DZLIB_LIBRARY` 时会清掉那两个过期缓存项。要自查就看 `grep ^ZLIB_LIBRARY build/CMakeCache.txt` |
 | 响应解码失败，报 `cannot decode the gzip-encoded body` / `ended before the stream did` | 镜像给的压缩体坏了，或被中间层截断/篡改 | 不是客户端问题：重试或换源。这两条**故意**不让字节过关（见第 8 节） |
 | 请求失败并报 `the server sent a br-encoded body` | 中间层自作主张改了编码 | 把它关掉（SDK 只声明 `gzip, deflate`），或换源 |
 | 设了代理却仍然直连，或错误里出现 `socks5://` / `only http:// proxies are supported` | 只支持 http 代理；非 http scheme 是显式错误 | 把变量改成 `http://host:port`，或清掉它（见第 7 节） |
