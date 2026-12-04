@@ -63,7 +63,32 @@ NS_LIBTORRENT_BRANCH=NS
 # reached directly -- without the absolute-URI request line or the proxy
 # credentials a proxied seed would carry. src/torrent_engine.cpp sets it from
 # the environment, so a launcher's no_proxy now covers web-seed traffic too.
-NS_LIBTORRENT_COMMIT=5bf5eafb48f48999ba0d77d38bd58acbd129982d
+#
+# ebe7ef592 — "fix(ssl): drop the CA bundle environment loop the SDK no longer
+# feeds". d5b8ee6 added a loop over NODESTONE_CA_BUNDLE / CURL_CA_BUNDLE /
+# SSL_CERT_FILE, on the premise that the compiled-in default path is wrong once
+# the binary moves to another drive. The premise was wrong: the path OpenSSL
+# burns in is absolute, and the relative one anybody measured belonged to
+# libcurl's CURLINFO_CAINFO -- so step 1 of start_session() already yields 121
+# anchors on this toolchain, and the ROOT import adds the rest. NodeStoneSDK
+# 0.3.0 then deleted ca_bundle_path() and the once-per-process _putenv_s() in
+# src/torrent_engine.cpp that fed the variable (d14e31c), leaving a branch that
+# could only fire for a deployment setting one by hand while the comment above
+# it still claimed the SDK points the session at a bundle it ships. No
+# capability is lost by deleting it: SSL_CERT_FILE is OpenSSL's own variable and
+# set_default_verify_paths() honours it.
+#
+# f61b2fbf0 — "fix(web_seed): stop have_files from downgrading a seed that
+# serves every file". The last fork-pending patch, merged upstream: an empty
+# have_files means "this seed has every file", so the old add_ns_web_seeds()
+# silently downgraded an url-list seed that the caller had already supplied at
+# the same URL (resizing its bitfield to "only this file") and, in the other
+# direction, only ever marked file #1 on the seeds it created, because from file
+# #2 on the "did this call create it" test is false. Both cases make
+# web_peer_connection::on_connected() clear every other file's pieces, so those
+# files quietly fall back to BT peers with no alert. The fix tracks the URLs the
+# function itself created and leaves pre-existing seeds alone.
+NS_LIBTORRENT_COMMIT=f61b2fbf07685e1f40ae214dba809ca829707c8e
 
 # Only deps/try_signal is initialised (webtorrent is off, and OpenSSL is used
 # instead of GnuTLS). The gitlink recorded by the pinned commit above governs
