@@ -548,6 +548,7 @@ jobs:
             --linkage static_libtorrent=lto \
             --linkage static_openssl=yes \
             --linkage static_sqlite=pinned-amalgamation \
+            --linkage static_zlib=pinned-source \
             --linkage static_cxx_runtime=yes \
             --linkage trimmed_libtorrent=yes \
             --builder workflow="$GITHUB_REPOSITORY/.github/workflows/native-release.yml"
@@ -1154,6 +1155,7 @@ jobs:
             --linkage static_libtorrent=lto \
             --linkage static_openssl=yes \
             --linkage static_sqlite=pinned-amalgamation \
+            --linkage static_zlib=pinned-source \
             --linkage static_cxx_runtime=yes \
             --linkage trimmed_libtorrent=yes \
             --builder workflow="$GITHUB_REPOSITORY/.github/workflows/native-release.yml"

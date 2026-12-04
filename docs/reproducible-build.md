@@ -191,6 +191,7 @@ Windows job 也从同一份 pin 编，尽管 `ucrt64` 的 `libz.a` 恰好能用�
     "static_libtorrent": "lto",
     "static_openssl": "yes",
     "static_sqlite": "pinned-amalgamation",
+    "static_zlib": "pinned-source",
     "trimmed_libtorrent": "yes"
   },
   "sbom": {
@@ -230,6 +231,10 @@ Windows job 也从同一份 pin 编，尽管 `ucrt64` 的 `libz.a` 恰好能用�
   `files[]` 只有一个哈希，说不出差别在哪。这块是工作流传进来的显式声明
   （`--linkage`），不是从二进制反推的——反推不出来，`strip -s` 之后静态库的
   痕迹只剩代码本身。
+  `static_sqlite` 与 `static_zlib` 都是 `pinned-*`，因为两者都不是发行版给的
+  那个库：SQLite 是 amalgamation 现编，zlib 是 pin 现编（见 1.4 节）。它们的
+  **版本**另有 `dependencies[]` 与 SBOM 记录，这一块只说明"是静态的、而且不是
+  系统那个"。
 - **`sdk_tree_dirty`**：从脏工作区编出来的东西对应不上任何 commit。tag 触发时不可能脏；`workflow_dispatch` 时可能，所以必须显式记下来而不是假装干净。
 
 ### 2.2 SBOM
