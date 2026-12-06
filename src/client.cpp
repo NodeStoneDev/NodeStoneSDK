@@ -197,7 +197,7 @@ Provider Provider::minecraft()
 {
     Provider provider;
     provider.namespace_id = "minecraft";
-    provider.urls = {"https://compass.nodestone.asxz.one"};
+    provider.urls = {"https://compass.nodest.one"};
     provider.minisign_keys = {"RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk"};
     return provider;
 }

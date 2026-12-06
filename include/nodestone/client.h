@@ -68,7 +68,7 @@ struct NS_API Provider {
 
     /**
      * Ordered list of manifest base URLs, e.g.
-     * "https://compass.nodestone.asxz.one". The SDK requests
+     * "https://compass.nodest.one". The SDK requests
      * `<base>/v011/<namespace>/latest.json` from each in turn until one
      * verifies.
      */

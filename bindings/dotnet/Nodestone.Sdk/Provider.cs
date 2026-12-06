@@ -95,7 +95,7 @@ namespace Nodestone
         {
             return new Provider(
                 "minecraft",
-                new[] { "https://compass.nodestone.asxz.one" },
+                new[] { "https://compass.nodest.one" },
                 new[] { "RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk" });
         }
     }

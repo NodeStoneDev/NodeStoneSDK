@@ -149,7 +149,7 @@ for (;;) {
 
 NodestoneProvider provider = {
     .namespace_id  = "minecraft",
-    .urls          = (const char*[]){ "https://compass.nodestone.asxz.one" },
+    .urls          = (const char*[]){ "https://compass.nodest.one" },
     .url_count     = 1,
     .minisign_keys = (const char*[]){ "RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk" },
     .key_count     = 1,

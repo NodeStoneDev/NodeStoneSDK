@@ -102,7 +102,7 @@ If the library cannot be found you get a `DllNotFoundException` naming
 using Nodestone;
 
 // 1. Pick a provider. Minecraft() is the built-in preset
-//    (namespace "minecraft", compass.nodestone.asxz.one, baked-in signing key).
+//    (namespace "minecraft", compass.nodest.one, baked-in signing key).
 Provider provider = Provider.Minecraft();
 
 // 2. Create a client. cacheDir stores manifests/.torrents, downloadDir is where

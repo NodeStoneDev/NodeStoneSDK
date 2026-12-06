@@ -677,7 +677,7 @@ constexpr auto kFirstFamilySlice = std::chrono::milliseconds(250);
  * a broken tunnel), that entry is an AAAA, the v4 addresses listed right behind
  * it are never reached, and a host that answers in 3 ms is reported as
  * unreachable. Measured here: 10 s of budget burned on the first AAAA, then
- * "connecting to compass.nodestone.asxz.one timed out", while the same request
+ * "connecting to compass.nodest.one timed out", while the same request
  * over v4 completed in 3 ms.
  */
 class Connector : public std::enable_shared_from_this<Connector> {

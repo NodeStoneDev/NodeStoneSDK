@@ -77,7 +77,7 @@ public final class Provider {
      */
     public static Provider minecraft() {
         return new Provider("minecraft",
-                Collections.singletonList("https://compass.nodestone.asxz.one"),
+                Collections.singletonList("https://compass.nodest.one"),
                 Collections.singletonList("RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk"));
     }
 

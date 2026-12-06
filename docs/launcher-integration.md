@@ -7,7 +7,7 @@
 | 项目 | 值 |
 | --- | --- |
 | 命名空间 | `minecraft` |
-| 清单源 | `https://compass.nodestone.asxz.one` |
+| 清单源 | `https://compass.nodest.one` |
 | minisign 公钥 | 由源提供（示例：`RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk`） |
 
 在 SDK 中，这些已作为 `Provider::minecraft()` 捆绑提供。要固定你自己的源列表和密钥，请自行构建一个 `Provider`：
@@ -15,7 +15,7 @@
 ```cpp
 Provider provider;
 provider.namespace_id = "minecraft";
-provider.urls         = { "https://compass.nodestone.asxz.one", "https://mirror.example.com" };
+provider.urls         = { "https://compass.nodest.one", "https://mirror.example.com" };
 provider.minisign_keys = { "<key 1>", "<key 2>" };
 ```
 
@@ -99,7 +99,7 @@ SDK 依赖 BitTorrent 引擎原生的 Range 调度、Merkle 校验和对等节�
 
 带 Query String 或 Fragment 的 URL 不能作为 NSFID 标识：NCP-URL 只覆盖 scheme、host 与 path。这类文件要发布成种子，或发布成 `assets.direct_file` 里的直接文件——两条路都允许，按运营需要任选其一。
 
-> **原版客户端。** 未打补丁的 BitTorrent 客户端会忽略 `info["ns-mirrors"]`。如果源运营方部署了一个无状态 307 网关，将 `/<info.name>/<host>/<subpath>` 重定向到源站（例如 `https://webseed.nodestone.asxz.one/`），则种子的顶层会携带一个指向它的 `url-list`；没有该端点就没有 `url-list`。
+> **原版客户端。** 未打补丁的 BitTorrent 客户端会忽略 `info["ns-mirrors"]`。如果源运营方部署了一个无状态 307 网关，将 `/<info.name>/<host>/<subpath>` 重定向到源站（例如 `https://webseed.nodest.one/`），则种子的顶层会携带一个指向它的 `url-list`；没有该端点就没有 `url-list`。
 
 ## 6. 缓存未命中时会发生什么
 
