@@ -1501,6 +1501,40 @@ NSTEST_CASE(e2e, seeds_bytes_to_a_second_client_over_a_tracker)
     std::vector<int> const announcing = tracker.announcing_ports(announced_hash);
     NSTEST_CHECK(announcing.size() >= 2);
 
+    // -- the downloader can seed what it just downloaded --------------------
+    //
+    // The bytes are on the downloader's own disk, under the download layout
+    // (`<download_dir>/<host>/<sub>`, with no directory named after the
+    // torrent). `planSeed()` is the SDK's description of that layout, and the
+    // paths it derives must be the files the download actually wrote -- that is
+    // the self-consistency the seeding contract rests on.
+    SeedPlan const reseed_plan = downloader.client->planSeed(hash);
+    NSTEST_CHECK(reseed_plan.complete());
+    NSTEST_CHECK_EQ(reseed_plan.torrenthash, hash);
+    NSTEST_CHECK(!reseed_plan.files.empty());
+    for (SeedFilePlan const& file : reseed_plan.files)
+        NSTEST_CHECK(nodestone_test::file_exists(file.expected_path));
+
+    // Seeding from that plan reaches `seeding` without the caller supplying a
+    // single path: libtorrent only claims that state after hashing the payload,
+    // so a layout mistake would surface here as a torrent stuck at 0%.
+    NSTEST_CHECK_EQ(downloader.client->seedDownloaded(hash), hash);
+    std::string reseed_state;
+    auto reseed_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    for (;;)
+    {
+        reseed_state = downloader.client->serviceSeed(hash, 100).state;
+        if (reseed_state == "seeding") break;
+        if (std::chrono::steady_clock::now() >= reseed_deadline) break;
+    }
+    NSTEST_CHECK_EQ(reseed_state, std::string("seeding"));
+    downloader.client->stopSeed(hash);
+
+    // A hash this client never downloaded has no cached `.torrent`, so there is
+    // no layout to describe; the plan call says so instead of inventing paths.
+    NSTEST_CHECK_THROWS(downloader.client->planSeed(std::string(64, '0')), Error,
+                        "no cached torrent");
+
     // -- upload metering ----------------------------------------------------
     //
     // `uploadedToday()` is the meter, not the raw libtorrent counter, and it is

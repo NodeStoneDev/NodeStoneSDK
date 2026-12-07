@@ -1740,6 +1740,174 @@ NSTEST_CASE(content_encoding, an_identity_body_passes_through_untouched)
 }
 
 // ---------------------------------------------------------------------------
+// seed plan
+// ---------------------------------------------------------------------------
+//
+// `build_seed_plan()` is the single place that decides where a downloaded
+// torrent's payload is supposed to be. A wrong answer is invisible at runtime --
+// the seeder just reports 0% -- so the layout derived from the download
+// directory is pinned here, together with the two ways a file can be unusable.
+
+namespace {
+
+TorrentFileEntry downloaded_entry(int index, std::string const& rel_path, std::int64_t size)
+{
+    TorrentFileEntry entry;
+    entry.file_index = index;
+    entry.rel_path = rel_path;
+    // libtorrent reports the path with the torrent's own name in front; the
+    // plan has to drop exactly that when it builds the download location.
+    entry.local_path = "nodestone-seed-fixture/" + rel_path;
+    entry.size = size;
+    return entry;
+}
+
+TorrentInspection inspection_of(std::string const& name, std::vector<TorrentFileEntry> files)
+{
+    TorrentInspection inspection;
+    inspection.torrenthash = std::string(64, 'a');
+    inspection.name = name;
+    for (auto const& file : files) inspection.total_size += file.size;
+    inspection.files = std::move(files);
+    return inspection;
+}
+
+std::string absolute_of(std::string const& path)
+{
+    return std::filesystem::absolute(std::filesystem::path(path)).string();
+}
+
+} // namespace
+
+NSTEST_CASE(seed_plan, multi_file_layout_matches_the_download_directory)
+{
+    nstest::TempDir temp("seed-plan");
+    std::string const download_dir = temp.sub("downloads");
+    std::string const alpha_rel = "libraries.minecraft.net/fixture/alpha.txt";
+    std::string const beta_rel = "piston-meta.mojang.com/fixture/beta.txt";
+    std::string const alpha_body = "alpha payload";
+    std::string const beta_body = "beta payload";
+    make_directories(join_path(download_dir, "libraries.minecraft.net/fixture"));
+    make_directories(join_path(download_dir, "piston-meta.mojang.com/fixture"));
+    write_file_atomic(join_path(download_dir, alpha_rel), alpha_body);
+    write_file_atomic(join_path(download_dir, beta_rel), beta_body);
+
+    TorrentInspection inspection = inspection_of(
+        "nodestone-seed-fixture",
+        {downloaded_entry(0, alpha_rel, std::int64_t(alpha_body.size())),
+         downloaded_entry(1, beta_rel, std::int64_t(beta_body.size()))});
+    // Padding files carry no payload and must not show up in the plan.
+    TorrentFileEntry pad;
+    pad.file_index = 2;
+    pad.pad_file = true;
+    pad.size = 7;
+    inspection.files.push_back(pad);
+
+    SeedPlan const plan = build_seed_plan(inspection, download_dir);
+
+    NSTEST_CHECK(plan.complete());
+    NSTEST_CHECK(plan.missing.empty());
+    NSTEST_CHECK(plan.size_mismatch.empty());
+    NSTEST_CHECK_EQ(plan.name, std::string("nodestone-seed-fixture"));
+    // The payload sits directly under the download directory: that is what
+    // makes `content_path == download_dir` self-consistent, and what a launcher
+    // gets wrong when it hands over a directory named after the torrent.
+    NSTEST_CHECK_EQ(plan.content_path, absolute_of(download_dir));
+    NSTEST_CHECK_EQ(plan.files.size(), std::size_t(2));
+    NSTEST_CHECK_EQ(plan.files[0].rel_path, alpha_rel);
+    NSTEST_CHECK_EQ(plan.files[0].expected_path, absolute_of(join_path(download_dir, alpha_rel)));
+    NSTEST_CHECK_EQ(plan.files[0].actual_size, std::int64_t(alpha_body.size()));
+    NSTEST_CHECK(plan.files[0].present);
+    NSTEST_CHECK_EQ(plan.files[1].file_index, 1);
+    NSTEST_CHECK_EQ(plan.files[1].expected_path, absolute_of(join_path(download_dir, beta_rel)));
+    NSTEST_CHECK(plan.files[1].present);
+}
+
+NSTEST_CASE(seed_plan, a_missing_file_is_reported_by_its_index)
+{
+    nstest::TempDir temp("seed-plan-missing");
+    std::string const download_dir = temp.sub("downloads");
+    std::string const alpha_rel = "libraries.minecraft.net/fixture/alpha.txt";
+    std::string const beta_rel = "piston-meta.mojang.com/fixture/beta.txt";
+    std::string const alpha_body = "alpha payload";
+    std::string const beta_body = "beta payload";
+    make_directories(join_path(download_dir, "libraries.minecraft.net/fixture"));
+    write_file_atomic(join_path(download_dir, alpha_rel), alpha_body);
+    // beta.txt is never written: a launcher that got only part of a download
+    // has to see which file is missing, not merely that seeding is incomplete.
+
+    SeedPlan const plan = build_seed_plan(
+        inspection_of("nodestone-seed-fixture",
+                      {downloaded_entry(0, alpha_rel, std::int64_t(alpha_body.size())),
+                       downloaded_entry(1, beta_rel, std::int64_t(beta_body.size()))}),
+        download_dir);
+
+    NSTEST_CHECK(!plan.complete());
+    NSTEST_CHECK_EQ(plan.missing.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(plan.missing[0], 1);
+    NSTEST_CHECK(plan.size_mismatch.empty());
+    NSTEST_CHECK_EQ(plan.files[1].actual_size, std::int64_t(-1));
+    NSTEST_CHECK(!plan.files[1].present);
+    NSTEST_CHECK(plan.files[0].present);
+}
+
+NSTEST_CASE(seed_plan, a_wrong_size_file_is_not_confused_with_a_missing_one)
+{
+    nstest::TempDir temp("seed-plan-size");
+    std::string const download_dir = temp.sub("downloads");
+    std::string const alpha_rel = "libraries.minecraft.net/fixture/alpha.txt";
+    std::string const beta_rel = "piston-meta.mojang.com/fixture/beta.txt";
+    std::string const beta_body = "beta payload";
+    make_directories(join_path(download_dir, "libraries.minecraft.net/fixture"));
+    make_directories(join_path(download_dir, "piston-meta.mojang.com/fixture"));
+    // A truncated file, not an absent one: the two failures need different
+    // launcher behaviour (re-download vs delete-and-retry), so they are kept
+    // in separate lists.
+    write_file_atomic(join_path(download_dir, alpha_rel), std::string("alpha"));
+    write_file_atomic(join_path(download_dir, beta_rel), beta_body);
+
+    SeedPlan const plan = build_seed_plan(
+        inspection_of("nodestone-seed-fixture",
+                      {downloaded_entry(0, alpha_rel, std::int64_t(13)),
+                       downloaded_entry(1, beta_rel, std::int64_t(beta_body.size()))}),
+        download_dir);
+
+    NSTEST_CHECK(!plan.complete());
+    NSTEST_CHECK(plan.missing.empty());
+    NSTEST_CHECK_EQ(plan.size_mismatch.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(plan.size_mismatch[0], 0);
+    NSTEST_CHECK_EQ(plan.files[0].actual_size, std::int64_t(5));
+    NSTEST_CHECK(!plan.files[0].present);
+    NSTEST_CHECK(plan.files[1].present);
+}
+
+NSTEST_CASE(seed_plan, a_single_file_torrent_seeds_from_the_file_itself)
+{
+    nstest::TempDir temp("seed-plan-single");
+    std::string const download_dir = temp.sub("downloads");
+    std::string const name = "nodestone-single.iso";
+    std::string const body = "single file payload";
+    make_directories(download_dir);
+    write_file_atomic(join_path(download_dir, name), body);
+
+    TorrentFileEntry entry;
+    entry.file_index = 0;
+    entry.rel_path.clear(); // a single-file torrent has no path below the root
+    entry.local_path = name;
+    entry.size = std::int64_t(body.size());
+
+    SeedPlan const plan = build_seed_plan(inspection_of(name, {entry}), download_dir);
+
+    NSTEST_CHECK(plan.complete());
+    NSTEST_CHECK_EQ(plan.files.size(), std::size_t(1));
+    NSTEST_CHECK(plan.files[0].rel_path.empty());
+    // seedTorrent() wants the payload file for a single-file torrent, not the
+    // directory holding it: the two content paths are not interchangeable here.
+    NSTEST_CHECK_EQ(plan.content_path, absolute_of(join_path(download_dir, name)));
+    NSTEST_CHECK_EQ(plan.files[0].expected_path, plan.content_path);
+}
+
+// ---------------------------------------------------------------------------
 // entry point
 // ---------------------------------------------------------------------------
 

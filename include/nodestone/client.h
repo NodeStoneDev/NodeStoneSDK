@@ -331,6 +331,57 @@ struct NS_API SeedStatus {
 };
 
 /**
+ * Where one file of a downloaded torrent is expected on disk.
+ *
+ * See `SeedPlan` and `Client::planSeed()` for how the path is derived.
+ */
+struct NS_API SeedFilePlan {
+    /** Index of the file in the torrent's file tree. */
+    int file_index = -1;
+    /**
+     * The torrent-relative path the downloader writes below the download
+     * directory, `<host>/<sub/path>`. Empty for a single-file torrent.
+     */
+    std::string rel_path;
+    /** `rel_path` made absolute against the download directory. */
+    std::string expected_path;
+    /** The size the torrent declares, in bytes. */
+    std::int64_t size = 0;
+    /** The size on disk, in bytes, or -1 when the file is absent. */
+    std::int64_t actual_size = -1;
+    /** True when the file exists with exactly `size` bytes. */
+    bool present = false;
+};
+
+/**
+ * Where a downloaded torrent's files are expected, and which are not usable.
+ *
+ * This is what `Client::planSeed()` returns: a diagnosis of one torrent's
+ * on-disk state under the client's download directory, computed from the
+ * torrent's own file tree without starting a session.
+ */
+struct NS_API SeedPlan {
+    /** 64 lowercase hex characters: the BitTorrent v2 info-hash. */
+    std::string torrenthash;
+    /** `info["name"]`. */
+    std::string name;
+    /**
+     * What to pass as `content_path` when seeding: the download directory for
+     * a multi-file torrent, the payload file for a single-file one.
+     */
+    std::string content_path;
+    /** One entry per payload file, in file-tree order; pad files are skipped. */
+    std::vector<SeedFilePlan> files;
+    /** `file_index` of every file that is absent. */
+    std::vector<int> missing;
+    /** `file_index` of every file that is present with the wrong size. */
+    std::vector<int> size_mismatch;
+
+    /** True when every payload file is present with the right size. */
+    bool complete() const { return missing.empty() && size_mismatch.empty(); }
+};
+
+/**
  * One torrent the current manifest publishes.
  *
  * A launcher uses this to show "which versions can I download" and to pick the
@@ -585,6 +636,26 @@ public:
 
     // -- seeding ----------------------------------------------------------
 
+    // Seeding layout contract.
+    //
+    // `downloadFiles()` does not reproduce the torrent's own directory
+    // structure. Every file is renamed to `<download_dir>/<host>/<sub/path>`:
+    // the torrent-relative path with the torrent's outer directory dropped, so
+    // the payload does not sit under `info["name"]`. A single-file torrent
+    // lands as `<download_dir>/<name>`.
+    //
+    // `seedTorrent()` maps a payload root back onto that layout by taking each
+    // file's torrent-relative path and cutting off its first component. The two
+    // schemes agree if and only if `content_path == download_dir`: then every
+    // file resolves to the path `downloadFiles()` wrote. Any other root — a
+    // `save_path`, a directory named after the torrent, a launcher's own
+    // staging directory — yields paths that do not exist, and libtorrent
+    // silently reports the torrent as 0% complete.
+    //
+    // `planSeed()` and `seedDownloaded()` apply that rule instead of leaving it
+    // to the caller: both derive the content path from the download layout of a
+    // torrent this client downloaded.
+
     /**
      * Seeds one torrent that is already present on disk.
      *
@@ -627,6 +698,34 @@ public:
 
     /** Stops seeding a torrent and removes it from the session (files are kept). */
     void stopSeed(std::string const& torrenthash);
+
+    /**
+     * Plans seeding one torrent this client downloaded, without touching the
+     * session: it expands the torrent's cached file tree into the paths the
+     * download layout should have written, and reports which of them are
+     * missing or have the wrong size. The result is a diagnostic — it never
+     * reads file contents, so it cannot tell good bytes from corrupted ones.
+     *
+     * @throws Error(NotFound) when the cache holds no `.torrent` for this hash,
+     *         which means the torrent was never downloaded by this client.
+     */
+    SeedPlan planSeed(std::string const& torrenthash);
+
+    /**
+     * Seeds a torrent from this client's own download layout: the payload under
+     * `<download_dir>/<host>/<sub/path>`, exactly where `downloadFiles()` put it.
+     * Equivalent to `seedTorrent(torrent_file, {}, planSeed(hash).content_path)`
+     * with the plan computed internally, so a launcher never has to spell out
+     * the layout.
+     *
+     * Does not fail when files are incomplete: the torrent is added anyway and
+     * libtorrent reports it as `downloading` until the missing pieces appear.
+     * Use `planSeed()` first when the caller wants to refuse incomplete payloads.
+     *
+     * @return the torrent's v2 info-hash (64 lowercase hex characters).
+     * @throws Error(NotFound) when the cache holds no `.torrent` for this hash.
+     */
+    std::string seedDownloaded(std::string const& torrenthash);
 
     // -- manifest listing -------------------------------------------------
 

@@ -619,6 +619,51 @@ TorrentInspection TorrentEngine::inspect(std::string const& torrent_file) const
     return out;
 }
 
+SeedPlan build_seed_plan(TorrentInspection const& inspection, std::string const& download_dir)
+{
+    SeedPlan plan;
+    plan.torrenthash = inspection.torrenthash;
+    plan.name = inspection.name;
+    plan.content_path = absolute_target(download_dir);
+
+    for (auto const& entry : inspection.files)
+    {
+        if (entry.pad_file) continue;
+
+        SeedFilePlan file;
+        file.file_index = entry.file_index;
+        file.rel_path = entry.rel_path;
+        file.size = entry.size;
+        // `downloadFiles()` renames every file to `<download_dir>/<host>/<sub>`;
+        // a single-file torrent has no sub-path and keeps the torrent name, the
+        // only place `local_path` is needed.
+        std::string const target = entry.rel_path.empty()
+            ? join_path(plan.content_path, file_name(entry.local_path))
+            : join_path(plan.content_path, entry.rel_path);
+        file.expected_path = absolute_target(target);
+
+        std::error_code ec;
+        bool const regular =
+            std::filesystem::is_regular_file(std::filesystem::path(file.expected_path), ec) && !ec;
+        file.actual_size = regular ? file_size(file.expected_path) : -1;
+        file.present = file.actual_size >= 0 && file.actual_size == file.size;
+        if (file.actual_size < 0)
+            plan.missing.push_back(file.file_index);
+        else if (!file.present)
+            plan.size_mismatch.push_back(file.file_index);
+
+        plan.files.push_back(std::move(file));
+    }
+
+    // A single-file torrent's payload is the one file, so the root a seeder is
+    // handed is the file itself; for a multi-file torrent it is the directory
+    // the per-file rename scheme writes below.
+    if (plan.files.size() == 1 && plan.files.front().rel_path.empty())
+        plan.content_path = plan.files.front().expected_path;
+
+    return plan;
+}
+
 void TorrentEngine::add(std::string const& torrenthash, std::string const& torrent_file,
                         std::string const& save_path, std::vector<WantedFile> const& wanted)
 {

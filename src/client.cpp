@@ -2151,6 +2151,39 @@ void Client::stopSeed(std::string const& torrenthash)
     d.emit(0, "stopped seeding torrent " + torrenthash);
 }
 
+SeedPlan Client::planSeed(std::string const& torrenthash)
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    d.require_running();
+    if (torrenthash.empty())
+        throw Error(ErrorCode::InvalidArgument, "planSeed needs a torrenthash");
+    // The cached .torrent is the only record of the torrent's file tree, so a
+    // hash whose torrent was never downloaded has no layout to describe.
+    std::string const torrent_file = d.store->torrent_path(torrenthash);
+    if (!path_exists(torrent_file))
+        throw Error(ErrorCode::NotFound,
+                    "no cached torrent for " + torrenthash + "; download it first");
+    return detail::build_seed_plan(d.engine->inspect(torrent_file), d.download_dir);
+}
+
+std::string Client::seedDownloaded(std::string const& torrenthash)
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    d.require_running();
+    // `planSeed()` re-takes the same recursive mutex, rejects an empty hash and
+    // produces the content path the seeding layout contract calls for.
+    SeedPlan const plan = planSeed(torrenthash);
+    // Like `seedTorrent()`, trust the hash the engine computed from the torrent
+    // itself rather than the one the caller passed in.
+    std::string const seeded =
+        d.engine->seed(d.store->torrent_path(torrenthash), {}, plan.content_path);
+    d.added.insert(seeded);
+    d.emit(0, "seeding downloaded torrent " + seeded + " from " + plan.content_path);
+    return seeded;
+}
+
 // ---------------------------------------------------------------------------
 // Upload budget
 // ---------------------------------------------------------------------------

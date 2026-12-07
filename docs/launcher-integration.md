@@ -134,7 +134,33 @@ std::int64_t remaining = client->remainingDailyUpload(); // -1 = 没有每日上
 - 计量挂在推进下载的路径上：`downloadFiles()` / `fetchFiles()` 每次上报进度都会顺带采样一次，另在 `shutdown()` / 引擎停止时补采一次，启动器无需自己开定时器。`uploadedToday()` 只读取上一次采样值，不做采样——只做种、不跑下载循环的守护进程，这个数字要到进程收尾时才更新。
 - 界面上的“今日已用 3.2 GiB / 5 GiB”直接用 `uploadedToday()` 与 `remainingDailyUpload()` 即可，不要自己再统计一遍——两套计数器一定会漂移。
 
-## 8. 与协议参考 API 的映射
+## 8. 把下载过的内容重新做种
+
+下载器和做种器常常是同一个客户端：一个版本下载完，顺手继续传给别的玩家。这里有一个容易踩空的地方——**下载布局和做种布局是两套规则**，而它们只在“做种的根目录就是下载目录本身”时才重合。
+
+- **下载布局**：`downloadFiles()` 把种子里的每个文件改名为 `<download_dir>/<host>/<sub/path>`（种子文件树中最外层的那一段被丢掉），单文件种子直接落成 `<download_dir>/<name>`。
+- **做种布局**：`seedTorrent()` 按种子文件树给每个文件重新算路径，并且会切掉每个路径的第一段（通常是目录形式的种子名）。因此它期望的根目录是下载目录**本身**，而不是 `<download_dir>/<name>` 这种多一层的目录。
+
+把下载目录原样传给 `seedTorrent()` 的 `content_path` 正好满足这个条件；换成任何“看起来更像”的父目录，所有目标路径都会指向不存在的文件，而 libtorrent 不会因此报错——种子会安静地停在 `progress == 0`。
+
+`planSeed()` / `seedDownloaded()` 把这条规则固化进 SDK，调用方不必自己拼路径：
+
+```cpp
+SeedPlan plan = client->planSeed(hash);   // 只读缓存里的 .torrent，不建会话
+if (!plan.complete()) {
+    // plan.missing / plan.size_mismatch 是要显示给用户的诊断信息
+}
+std::string seeded = client->seedDownloaded(hash);  // 用同一个客户端做种
+```
+
+- `planSeed()` 把缓存 `.torrent` 的文件树按下载布局展开：每个文件给出**期望**落点（`files[i].expected_path`）、实际大小（`actual_size`，`-1` 表示磁盘上没有这个文件）以及是否匹配；`missing` / `size_mismatch` 是文件索引列表。没有缓存的 `.torrent` 时抛 `Error(NotFound)`——这说明该哈希从未下载过，不是布局问题。
+- `seedDownloaded()` 就是 `planSeed()` + `seedTorrent(torrent_file, {}, plan.content_path)`，并根据单文件/多文件自动选好根目录。
+- 两者都不读取文件内容、也不触发校验：真正的重哈希仍由加入会话后的第一次 recheck 完成，`seedStatus()` 会看到 `checking` → `seeding`。
+- 文件缺失或大小不对时 `seedDownloaded()` 不会失败：种子照常加入，libtorrent 会去补缺失的分片，状态停在 `downloading`。想要“要么完整要么不做”，调用前先看 `planSeed().complete()`。
+
+C ABI 对应 `nodestone_client_plan_seed()` / `nodestone_seed_plan_free()` / `nodestone_client_seed_downloaded()`，见 `docs/c-api.md`。
+
+## 9. 与协议参考 API 的映射
 
 Compass 仓库中的客户端参考实现以 `nsGetTorrent`、`nsGetFile` 和 `nsGetFilesBatch` 来表述协议。本 SDK 恰好实现这三个操作；仅名称不同：
 
@@ -154,7 +180,7 @@ Compass 仓库中的客户端参考实现以 `nsGetTorrent`、`nsGetFile` 和 `n
 
 v0.11 之后 `raw_kv` 位于清单之外的独立文档里（`nsci` 指针所指），因此 `nsGetFile(aNSFID)` 在本 SDK 里的实际步骤是：先经 `raw_kv` 把 NSFID 映射到哈希，再看这个哈希落在 `assets.torrents` 还是 `assets.direct_file`——前者给 `Kind::Torrent`，后者给 `Kind::DirectFile`。同一个条目在跨修订版本时于两个容器之间搬家，启动器不需要改代码，只有拿到的 `DeliveryResult` 种类会跟着变。
 
-## 9. 一个客户端，多个 Provider
+## 10. 一个客户端，多个 Provider
 
 一个启动器常常要同时服务几个互不相关的命名空间（官方 `minecraft`、自建整合包源、第三方镜像）。不要为每个 Provider 各开一个 `Client`：每个实例都会启动自己的 libtorrent 会话、自己的数据库连接和自己的 DHT 状态。一个客户端可以承载任意多个 Provider：
 
@@ -182,7 +208,7 @@ long long minecraft_rev = client->providerRevision("minecraft");  // 无缓存�
 - 命名空间必须唯一，重复注册同一命名空间会抛 `Error(InvalidArgument)`。
 - 清理（`prune()` 与刷新后的自动清理）以**所有** Provider 的并集为准：只被 A 引用的种子不会因为 B 的清单不列它而被删。
 
-## 10. 自检清单
+## 11. 自检清单
 
 - [ ] 至少一个源可达，且其签名和命名空间检查通过
 - [ ] 获取 `latest.json` 后，不在 `assets.torrents` 中的种子哈希被清理
@@ -195,5 +221,6 @@ long long minecraft_rev = client->providerRevision("minecraft");  // 无缓存�
 - [ ] 未命中路径有日志和错误码，且不静默回退
 - [ ] 做种前已调用 `setUploadLimits()`（或通过 `ClientOptions::upload_limits` 传入），并把 `uploadedToday()` / `remainingDailyUpload()` 直接显示给用户
 - [ ] 只有一个客户端实例：`Client::create(std::vector<Provider>)` 承载所有命名空间，不要为每个 Provider 各开一个客户端（那样每个实例都会启动一个小型 libtorrent 会话）
+- [ ] 重新做种前先看 `planSeed()`：缺失或大小不符的文件要么补齐、要么明确告诉用户，不要指望 `seedDownloaded()` 替你判断完整性
 
 第 1–3 项和第 6–9 项由 SDK 强制执行并由端到端测试覆盖；第 4–5 项是启动器的责任（第 4 项是启动器最可能出错的地方，因此在你自己的集成测试中断言它）。第 10–11 项的能力由 SDK 提供（额度执行、多 Provider），开关在启动器手里：不调 `setUploadLimits()` 就没有上限，不用 `create(std::vector<Provider>)` 就没有多命名空间。
