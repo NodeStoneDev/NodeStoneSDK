@@ -542,6 +542,16 @@ Linux job 用 `apt-get install` 装 `libssl-dev libboost-dev libsqlite3-dev`（B
 
 可行的修法（未做）：pin 到一个 digest 固定的容器镜像，或者记录 `dpkg-query -W` 的全量版本并在构建时校验。目前 `build_environment.packages` 里记录了实际版本，所以**事后可以查出差异来自哪里**，但事前无法保证一致。
 
+### 5.1.1 发布矩阵的四个产物各自独立
+
+Windows 与 Linux 各有两个架构任务（`windows-x64`、`windows-arm64`、`linux-x64`、
+`linux-arm64`），它们**不是**彼此的复现：`windows-arm64` 用的是 `clangarm64`
+（Clang + libc++/libc++abi/compiler-rt），`windows-x64` 用的是 `ucrt64`（GCC +
+libstdc++/libgcc），同一个提交也必然产出不同的 `.dll`，而且两个 C++ 运行时
+在 `native.json` 的 `toolchain` / `linkage` 里记的是不同名字。`linux-arm64` 由
+`ubuntu-22.04` 上的 `aarch64-linux-gnu` 交叉工具链编出，glibc 基线与 x64 相同，
+但 5.1 的漂移结论对它同样成立。
+
 ### 5.2 Windows 的 MSYS2 包同理
 
 `msys2/setup-msys2@v2` 带 `update: true`，每次都滚到最新。`build_environment.packages` 记录了 pacman 包的完整版本（如 `mingw-w64-ucrt-x86_64-openssl 3.6.2-2`），但没有 pin。
@@ -559,6 +569,8 @@ strip 掉的正是符号表。发布包不是给调试用的；如果需要定�
 ### 5.5 编译器版本漂移
 
 `toolchain.compiler` 现在记的是 `g++.exe (Rev3, Built by MSYS2 project) 16.2.0` 这样的完整 banner。MSYS2 重打包同一个 GCC 版本会改 `Rev` 号，二进制就可能变。复现者必须用完全相同的工具链包版本，而不只是"16.2.0"。
+
+`windows-arm64` 的 banner 来自 `clang++.exe`，同一道理：MSYS2 重打 `mingw-w64-clang-aarch64-clang` 会改 `Rev` 或 patch 级别，二进制可能随之变化。
 
 ### 5.6 本仓库自身的历史不可追溯
 
