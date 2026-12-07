@@ -40,7 +40,7 @@ CMake 会探测头文件里是否存在这些接口，不存在就直接 `FATAL_
 `git -C <libtorrent-ns> diff --stat ed67c9f96..HEAD`（2026-12-04，pin 在
 `f61b2fbf0`）：
 
-```
+```text
  .github/workflows/nodestone.yml                 |  139 ++++
  CMakeLists.txt                                  |   22 +
  Jamfile                                         |   11 +
@@ -268,7 +268,7 @@ libtorrent 在 `session_impl::start_session()` 里做两件事来决定 HTTPS We
 「libtorrent must come from the NodeStoneDev/libtorrent-ns fork」注释块之后），
 并打印以下之一：
 
-```
+```text
 -- libtorrent         : Nodestone NCP extensions detected (ns-schemes/ns-mirrors, ns_source_filter)
 ```
 
@@ -392,7 +392,7 @@ Web 种子，其 URL 与注入器要算出来的那个**逐字节相同**（例�
 所以这不是一个正在爆发的故障；但它是**静默**的，一旦被源运营方的部署方式
 撞上，排查成本极高。这不是假想的部署形态：为了让原版客户端也能下载，源运营方
 本来就会部署一个无状态 307 网关并在种子顶层放一条指向它的 `url-list`
-（见 [`launcher-integration.md`](launcher-integration.md) 第 5 节）。只要那个
+（见 [`design/webseed.md`](design/webseed.md) 的「为什么不用 `url-list`」）。只要那个
 网关地址与某个 `ns-mirrors` 前缀写成同一个字符串，本条就会触发——而"同一个
 字符串"恰恰是运营方最容易做出来的形态。
 
@@ -475,7 +475,7 @@ target_optional_compile_definitions(torrent-rasterbar PUBLIC FEATURE NAME deprec
 
 **复现。** 在 ABI 2 下编译该测试即失败：
 
-```
+```text
 test/test_nodestone.cpp:263:24: error: no match for 'operator=' (operand types are
 'std::shared_ptr<libtorrent::torrent_info>' and 'const std::shared_ptr<const libtorrent::torrent_info>')
 ```
@@ -559,7 +559,8 @@ fork `405eed1a8` 的 `src/session_impl.cpp:584-615` 就是上游原样的这三�
 
 **为什么这一条比前两条更要紧。** 前两条要特定部署形态才触发，这一条在
 **每一台 Windows 机器上都会发生**，而且现在没有兜底：SDK 已经不再搜索或附带
-任何 CA bundle，两段都只从操作系统信任库取锚点（见 `docs/building.md` 第 6 节）。
+任何 CA bundle，两段都只从操作系统信任库取锚点（见
+[`design/http-stack.md`](design/http-stack.md) 的「TLS 根证书」）。
 所以正常账户上下限是 121 → 56，受限账户下直接归零、每次握手都失败。
 
 **处置：已修在 fork 里，随 pin 进入构建。** fork 的 `7e53019e7`

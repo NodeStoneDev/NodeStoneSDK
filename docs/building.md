@@ -14,7 +14,7 @@ SDK、其测试和绑定。
 | MinGW-w64 GCC | 编译器 | 16.2.0（MSYS2 **`ucrt64`** 环境） |
 | Boost 头文件 | 公共头文件要用 Boost.Asio，HTTP 走 Boost.Beast | 1.92.0 |
 | OpenSSL | SHA-256、Ed25519、BLAKE2b、TLS | 3.6.2（`libcrypto`；`mingw64` 线为 4.1.0） |
-| zlib | 解 gzip/deflate 响应体（`src/inflate.cpp`） | 1.3.2（要求 `>= 1.2.3`）；发版从 `cmake/zlib-ns.lock` 的 pin 现编，见第 8 节 |
+| zlib | 解 gzip/deflate 响应体（`src/inflate.cpp`） | 1.3.2（要求 `>= 1.2.3`）；发版从 `cmake/zlib-ns.lock` 的 pin 现编，见 [`design/http-stack.md`](design/http-stack.md) |
 | SQLite3 | NSCI 缓存 | 3.53.0 |
 | JDK（可选） | Java 绑定 | Zulu 21 |
 | .NET SDK（可选） | .NET 绑定 | 8.0 |
@@ -159,7 +159,7 @@ CMake 自动找到了头文件和库，没有任何 `LIBRARY`/`INCLUDE_DIR` 参�
 
 成功的配置会打印：
 
-```
+```text
 -- libtorrent headers : .../libtorrent-ns/include
 -- libtorrent library : C:/build/lt-ns/libtorrent-rasterbar.dll.a
 -- libtorrent         : Nodestone NCP extensions detected (ns-schemes/ns-mirrors, ns_source_filter)
@@ -198,56 +198,8 @@ CMake 自动找到了头文件和库，没有任何 `LIBRARY`/`INCLUDE_DIR` 参�
 ctest --test-dir /c/build/nodestone-sdk --output-on-failure
 ```
 
-预期：61 个单元测试用例和 23 个端到端测试用例，全部通过。（下面的稳定性
-观察是在端到端套件还只有 17 个用例时做的，用例数量变了，但结论没变。）
-
-### 关于端到端套件曾经的随机退出（已修复）
-
-`nodestone.e2e` 会在**同一进程里连续创建/销毁与用例数相同数量的 libtorrent
-会话**。在这条链路的早期（libtorrent fork 还没打上下面的修复时），Windows 上
-约有 3/40 的概率整个进程提前退出（`0xC0000005`），崩溃点落在 `boost::asio`
-的线程入口，看起来与具体用例无关：
-
-* 每个用例单独跑（`--filter=<case>`，一个进程一个 Client）30 次，0 崩溃；
-* 用 `Client::create()` + `shutdown()` 做 17 轮会话摆动、不带任何下载，15 次 0 崩溃；
-* 真实的启动器式负载（3 个 URL、跨 2 个种子、含 raw_file，进程只建一次
-  Client）连跑 10 次，0 失败。
-
-**根因不是 libtorrent 的线程收尾逻辑，也不是 SDK 逻辑缺陷，而是 Boost.Asio
-的线程后端在同一个库里 ODR 不一致。** mingw-w64 把 `_POSIX_THREADS` 定义在
-`<pthread.h>` 里而不是预定义宏，Boost.Asio 据此推导
-`BOOST_ASIO_HAS_PTHREADS`，进而决定 `detail::thread` 是 `posix_thread` 还是
-`win_thread`。于是**同一个编译单元的 include 顺序就决定了用哪套后端**，而
-libtorrent 两种编译单元都有。两套后端类型不同、内联函数体不同、但 sizeof
-一样，所以两套都被实例化进同一个 DLL 而链接器毫无告警；用一个后端建的线程
-被另一个后端 join 时，后者读取并释放自己不认识的状态，破坏堆，最终在线程
-退出时崩在 `_endthreadex`。
-
-修复在 libtorrent fork 的 `CMakeLists.txt` / `Jamfile` 里，用命令行把后端钉死
-（`BOOST_ASIO_HAS_PTHREADS=1`，PUBLIC 传播），使其不再依赖 include 顺序。
-修复后 `libtorrent-rasterbar.dll` 里 `win_thread` 符号归零，实测：
-
-* 精确复刻 fork CI 配置、修复前：`test_nodestone` 20 次里崩 7 次；
-* 同配置、修复后：30 次全过；
-* SDK e2e，同源码同 ABI，修复前 6 次里崩 3 次，修复后 11 次全过；
-* 本次发版的构建（`SELF_CONTAINED=ON`、`TRIM_LIBTORRENT=ON`）：e2e 连跑 12 次
-  全部 `19 passed, 0 failed`，`nodestone.dll` 里 `win_thread` 符号 0 个、
-  `posix_thread` 269 个。
-* 加上 `NODESTONE_LTO=ON` 之后复测：e2e 连跑 10 次、unit 连跑 5 次全部退出码 0，
-  `ctest` 2/2 通过。LTO 不重新引入这个问题。
-
-**SDK 侧必须自己加这个宏。** fork 里的 `PUBLIC` 传播只对通过 CMake target
-链接的消费者生效，而本项目的 `CMakeLists.txt` 是按路径直接链接
-`libtorrent-rasterbar.a` 的，拿不到那份 usage requirement。`src/http.cpp`
-自己有 `net::io_context`，所以 SDK 的翻译单元也得落在同一个后端上——
-`CMakeLists.txt` 的 `NODESTONE_LIBTORRENT_DEFINITIONS` 在
-`WIN32 AND NOT MSVC` 时追加 `BOOST_ASIO_HAS_PTHREADS=1`，与 fork 保持同一条
-命令行定义。只改一边会把这个 ODR 缺陷请回来。
-
-**这里原先写着“不影响实际使用”，那个结论下得过满。** 该不一致造成的是堆
-损坏，不是一次干净的退出：堆损坏的后果可能是稍后任意位置的其他症状。当时
-那句判断基于“启动器长驻、会话少”的经验观察，方向没错，但不足以支撑“没有
-影响”。现在症状和根因都已被消除，无需再给 e2e 用例逐个起进程或整轮重试。
+预期：61 个单元测试用例和 23 个端到端测试用例全部通过；用例矩阵、夹具与那次
+Boost.Asio ODR 崩溃的完整记录见 [`design/testing.md`](design/testing.md)。
 
 ### 在 Windows 上运行测试
 
@@ -320,337 +272,8 @@ OpenSSL、SQLite3、zlib、MinGW C/C++ 运行时），或将它们保留在
 `PATH` 上；Windows 启动器不能依赖构建机器上的 MSYS2
 安装存在。
 
-**用 `-DNODESTONE_SELF_CONTAINED=ON` 构建则没有闭包这回事**：libtorrent、
-OpenSSL、SQLite、zlib 和 MinGW 运行时全部链进 `nodestone.dll`，`bin/` 下只有它一个
-文件，导入表只剩 Windows 系统 DLL 与 UCRT。发版用的就是这个配置，详见
-[`release-playbook.md`](release-playbook.md)。该配置要求 zlib 的**静态库**
-（`libz.a`）：`ZLIB_USE_STATIC_LIBS` 只是"优先"，找不到静态库时会退回导入库
-而不作声，配置阶段会据此直接报错。代价是单文件 raw 体积从约
-1.9 MB 涨到 14.6 MB，但不再需要分发另外七个 DLL，压缩后的包反而小 25%。
-
-再叠一层 `-DNODESTONE_LTO=ON`（libtorrent 那边同样要
-`-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON`）还能再降一档：跨 libtorrent/SDK
-边界做内联后本地 raw 从 14,630,400 降到 12,880,384，同一棵包树打出的 zip 从
-5,832,592 降到 5,311,092（−10.1%）；CI 上 `.zip` 从 5,909,334 降到 5,395,077。
-默认关着，因为它让链接变成一次 3 分钟、91 个 LTRANS 作业的串行编译，而
-libtorrent 的归档中间产物会涨到 100 MB。可复现性不受影响：同一个
-`SOURCE_DATE_EPOCH` 下两次完整 LTO 链接逐字节相同，CI 连跑两次归档
-sha256 也一致。
-
-## 6. TLS 根证书
-
-SDK 有**两条独立的 TLS 链路**，两边都以操作系统自己的信任库为唯一信任
-来源：没有随包的 CA 证书文件，也没有需要配置的 bundle。
-
-### A 段：`HttpClient`（清单、`.torrent`、raw_file、镜像探测）
-
-`HttpClient` 的 `ssl::context` 只从这两步装载信任锚，**每一步都是追加**，
-任何一步失败都不影响已装载的部分：
-
-1. OpenSSL 编译期默认路径（`set_default_verify_paths()`）。Unix 上这通常
-   就够了；Windows 上一般找不到东西。
-2. Windows **ROOT 证书库**：用 `CertOpenSystemStoreA(0, "ROOT")` 枚举，每张
-   证书经 `d2i_X509()` 后 `X509_STORE_add_cert()` 加进
-   `SSL_CTX_get_cert_store()` 返回的那一个 store。**不调用
-   `SSL_CTX_set_cert_store()`**——它是替换语义，会把第 1 步刚装载的锚点整个
-   丢掉（libtorrent fork 早年正是踩了这个坑）。受限账户下
-   `CertOpenSystemStoreA()` 返回 NULL（`GetLastError() == 5`），此时该步
-   静默跳过，不作致命错误。
-
-本机实测（OpenSSL 3.6.2 / Windows 10）：仅第 2 步导入 **59** 张系统根证书，
-`www.example.com` 与 `piston-meta.mojang.com` 的完整校验链均通过
-（`X509_V_OK`）。`HttpClient::get()` 对
-`https://piston-meta.mojang.com/...`、`https://www.example.com/`、
-`https://api.github.com/` 均返回 200。
-同时 `self-signed.badssl.com`、`expired.badssl.com`、`wrong.host.badssl.com`
-仍然被拒绝（`certificate verify failed`），说明放宽的只是锚点来源，不是
-校验本身。
-
-TLS 校验使用操作系统的信任库，没有需要配置的 bundle：SDK 不读
-`NODESTONE_CA_BUNDLE` / `CURL_CA_BUNDLE` / `SSL_CERT_FILE`，也不在
-DLL 所在目录或平台默认路径里搜索任何 CA 文件。
-
-`ErrorCode::CaBundleMissing`（C ABI 的 `NS_ERROR_CA_BUNDLE_MISSING`，值 **42**）
-的枚举值保留不动（C ABI / Java / .NET / Rust 都绑了这个数字），只是为了 ABI
-兼容：TLS 不再读任何 bundle，`Client::create()` 也不会因为它拒绝创建客户端。
-
-### B 段：libtorrent 的 HTTPS Web 种子
-
-这条链路走 fork 自己 `lt::session` 的 `m_ssl_ctx`，与 `HttpClient` 完全
-无关。
-
-信任锚的装载方式**曾经**是个缺口，现在已修在 fork 里：pin 的提交之前，
-`start_session()` 先 `set_default_verify_paths()` 再用
-`SSL_CTX_set_cert_store()` 装一个私有 store——那是替换而非合并语义，常规
-Windows 账户下 121 个锚点塌成 56 个，`CertOpenSystemStoreA` 本身失败时（受限
-或非交互账户，`GetLastError() == 5`）直接归零。现在改为往 context 已有的 store
-里导入，只有确实没有 store 时才自建。修复随 `cmake/libtorrent-ns.lock` 的 pin
-一起进来（`7e53019e7`），不再是一份 `cmake/fork-pending/` 补丁。
-
-发行包不再附带 `ca-bundle.crt`，SDK 的 `Client::create()` 也不再向环境发布任何
-bundle 路径：两段都只从操作系统信任库取信任锚，没有 bundle 可以配置。B 段的锚点
-合并修复已随 fork 的 pin 进入构建（`7e53019e7`），所以受限账户下也不再需要 bundle
-兜底；`native-release.yml` 与 `nodestone-sys/build.rs` 里不再有与 bundle 相关的
-打包或校验步骤。
-
-## 7. HTTP 代理
-
-SDK 有两条完全独立的网络链路，两条都读同一套代理环境变量：`HttpClient`
-（清单、`.torrent`、raw_file、镜像探测）和 libtorrent 的 web 种子。前者按 curl
-的约定实现得比较完整（CONNECT、逐跳处理、重定向预算），后者只能利用
-libtorrent 的 `settings_pack::proxy_*`——它是 **session 级**的，没有 per-torrent
-覆盖，也没有 `no_proxy`，所以豁免是在 fork 里按每条 web 种子单独判定的。
-
-### 变量与优先级
-
-| 目标 | 依次尝试 | 说明 |
-| --- | --- | --- |
-| `http://` | `http_proxy` → `HTTP_PROXY` → `all_proxy` → `ALL_PROXY` | 小写优先 |
-| `https://` | `https_proxy` → `HTTPS_PROXY` → `all_proxy` → `ALL_PROXY` | 小写优先 |
-
-`HttpClient` 严格按目标 scheme 选；引擎只有一份设置，所以按
-`https_proxy` → `HTTPS_PROXY` → `http_proxy` → `HTTP_PROXY` → `all_proxy` →
-`ALL_PROXY` 的顺序取第一个，`https_proxy` 优先是因为它覆盖面更广（TLS 源）。
-两条链路的 `no_proxy` 语义完全一致。
-
-* **小写优先**：两个大小写形式都存在时用小的那个，这是 curl 的选择，也让
-  "全局设了 `HTTP_PROXY`、只想给这一个进程换掉"成为可能。
-* **空串等于未设置**：`http_proxy=` 不会把请求导向空地址，而是当作没配，
-  继续往下找。这样"临时清掉"不必 `unset`。
-* **`http://` 前缀可有可无**：`proxy.corp:3128` 与
-  `http://proxy.corp:3128` 等价；省略端口时按 http 默认的 80。
-* **只支持 http 代理**。值是 `socks5://`、`https://` 或任何其他 scheme 时，
-  请求**直接失败**并说明原因，不会退回直连——绕过运维设定的代理把流量发到
-  外网，比失败更糟。
-
-### `no_proxy`
-
-逗号分隔，大小写不敏感，命中就走直连：
-
-* `*` 匹配一切，等于关掉代理；
-* `example.com` 匹配 `example.com` 本身和它下面的所有子域（`cdn.example.com`），
-  但**不**匹配 `notexample.com`，也不匹配 `example.com.evil.net`——按标签边界
-  比对，不做裸后缀匹配；
-* 前导点 `.example.com` 与 `*.example.com` 都是同一意思，写不写都行；
-* `example.com:8080` 只在该端口命中，`example.com` 则任意端口都命中。
-
-`no_proxy` 的判定在解析代理值**之前**完成，所以一个写坏的代理变量不会连累
-被排除的内网主机——它照样直连。
-
-**`127.0.0.1` / `localhost` 不会被自动绕过。** 设了代理，连本地源也会走代理。
-这是 curl 的语义，不是缺陷：代理端口在 loopback 上是真实部署（SSH 隧道、本机
-sidecar 都这么用），自动豁免会让那类部署静默失效。要在本地开发时直连，显式写
-`no_proxy=127.0.0.1,localhost`。
-
-这一条对 SDK 自己的端到端测试同样成立，所以 `tests/e2e/e2e_test.cpp` 在启动
-本地源之前会清掉全部八个代理变量（`clear_proxy_environment()`）。否则开发者
-shell 里导出的代理会让整套用例全部报"连不上代理"，看起来像是代理功能坏了，
-实际只是环境被污染。清变量的是测试，不是客户端——客户端保持与 curl 一致。
-
-### 引擎侧的 `no_proxy`：一条种子一个判定
-
-libtorrent 的代理是 session 级设置，但一个 Nodestone torrent 按协议就带着
-**每个 host 一个 HTTP 源**：它的 origin，加上 `ns-mirrors` 里的每个前缀；同一个
-session 里还可能有来自不同 origin 的 torrent。所以"这个 host 走不走代理"只能在
-建每条 web 种子连接时判，不能交给引擎。
-
-fork 为此加了 `settings_pack::ns_no_proxy`（字符串，语法与本节的 `no_proxy`
-相同），在 `torrent_engine.cpp` 里由同一批环境变量填入。命中的种子会：
-TCP 直连目标、请求行用 origin-form、并且**不**带 `Proxy-Authorization`——
-最后一条是关键，否则代理凭据会被送给源站。
-
-对等体（peer）与 tracker 连接不受影响：`ns_no_proxy` 说的是 torrent 自己指定的
-HTTP 源，不是 swarm 连通性。
-
-一个引擎侧的副作用值得知道：一旦配了代理，libtorrent 会按
-`proxy_peer_connections` 改开一个代理用的 UDP 监听 socket，BT 的入站形态随之
-变化。对以 web 种子为主的 Nodestone 下载影响可接受，但如果同一进程既做种又
-要求 BT 入站可连，就把 `no_proxy` 写全、或干脆别在设了代理的 session 上做种。
-
-### 两种代理方式
-
-* **`http://` 目标**：请求行用绝对 URI 形式
-  （`GET http://host/path HTTP/1.1`），TCP 连到代理。
-* **`https://` 目标**：先发 `CONNECT host:443 HTTP/1.1` 建隧道，代理回 2xx
-  之后在同一条 TCP 流上做 TLS 握手。**SNI 和证书校验都针对目标主机，不是
-  代理**，所以中间人拿不到明文；隧道内的请求回到 origin-form，不再带代理
-  凭据。代理回非 2xx（例如 407）时错误信息里带上状态码。
-
-### 代理认证
-
-`http://user:pass@proxy.corp:3128` 里的 userinfo 会生成
-`Proxy-Authorization: Basic <base64>`。凭据**只花在 CONNECT 上**，不进隧道
-内部，代理看不到它转发的请求内容。用户名和密码都支持百分号转义
-（`p%40ss` 之类）。
-
-### 诊断
-
-`Client::diagnostics()` 会多两行：
-
-```
-  proxy:         http://proxy.corp:3128 (from https_proxy)
-  web seed proxy: proxy.corp:3128
-```
-
-`proxy:` 是 `HttpClient` 认的值（from 后面是命中的变量名）。`web seed proxy:`
-是引擎实际生效的代理，只写 `host:port`，有用户名时追加
-`(authenticated)`，**从不含密码**；没配代理时是 `none`。引擎拿到的一个坏值
-不会被藏起来——那一行会写成 `none (configured proxy unused: <原因>)`，因为
-客户端仍能下载（走直连），静默降级才是真正的问题。
-
-密码永远打成 `***`，用户名保留——用户名不是秘密，而且能告诉支持人员是哪个
-账号被代理拒了。值是坏的 scheme 时，这一行直接写出原因，与请求失败的信息
-一致。
-
-### 既有契约在代理路径上同样成立
-
-* **CONNECT 的时间算在连接预算里**（`connect_timeout`），不是总预算。一个
-  接得住 TCP 却永不回应 CONNECT 的代理，算"连得慢"，不算"传得慢"。
-* **整条重定向链共用总预算**（`total_timeout`），代理路径不会让预算翻倍。
-* 512 B/s 低速中止、32 MiB 响应上限、最多 8 次重定向，全部不变。
-* 连不上代理时报的是"连不上代理 `host:port`"，不会误报目标源不可达。
-
-### 没做的事
-
-* **SOCKS4/5**：要新写一套握手，且没有任何证据表明有部署在用；配了
-  `socks5://` 会明确报错，不会静默直连。引擎侧同理——`socks5://` 只会在诊断里
-  报错并直连，不会去猜。要加不难，但 libtorrent 的 SOCKS 路径与 HTTP 代理在
-  socket 形态上不同，值得单独一次改动。
-* **PAC / WPAD 自动配置**：要嵌一个 JS 引擎，代价远超收益。
-* **WinINET / 系统"Internet 选项"里的代理**：那是 IE/Edge 的设置，读它需要
-  WinHTTP API，且会让 SDK 的行为随用户桌面配置漂移，对服务端部署不友好。
-  要代理就设环境变量，这是可复现的。
-
-## 8. HTTP 压缩（`Accept-Encoding`）
-
-`HttpClient` 发出的**每一个**请求都带 `Accept-Encoding: gzip, deflate`，解压在
-`src/inflate.cpp` 里，用的是 zlib 本身。
-
-为什么值得开：SDK 拉的东西重复度极高——NSCI 载荷大半是同样几个输入的派生
-产物，清单源发的 JSON 是文本、压缩比常常一个数量级——而镜像的吞吐才是会话里
-真正变化的部分。压缩省下的是那一段。
-
-### 解码在做什么
-
-* `gzip` / `x-gzip`：按 RFC 1952 解，zlib 校验 CRC32 与 ISIZE 尾部。
-* `deflate`：RFC 9110 说是 zlib 包装（RFC 1950），但线上相当一部分服务器发
-  裸 deflate（RFC 1951）。两者**按头两个字节区分**（CM=8、CINFO≤7、BE 字模
-  31），两种都收。这个嗅探是单向的：判成 zlib 就只按 zlib 解，判错时报错而
-  不是改口去试另一种——反过来的误判会静默产出垃圾字节。
-* 多重编码（`gzip, gzip`）按头部顺序**逆序**剥。
-* `identity` 与缺头部都表示"原样"。
-
-失败即失败，不留"看起来合理"的半成品：流截断（`ended before the stream
-did`）、CRC 不符（`cannot decode the gzip-encoded body`）、标签与内容不符、
-流结束后还有字节，全部让这次传输失败，而不是把短了的字节交给清单解析器或
-写进 piece 缓存。
-
-### 拒绝不是自己请求的编码
-
-收到 `br`、`zstd` 之类没在 `Accept-Encoding` 里出现过的编码时直接失败，而不是
-存下来。这类响应要么来自会自作主张改编码的中间层，要么来自配置错乱的源；两种
-情况下把字节当成载荷都是错的。
-
-### 解压炸弹
-
-解析器的 `body_limit`（`get` 默认 32 MiB）数的是 **socket 上的字节**，看不到
-解压后的体积，所以解码器另有一份计数：解出的字节数超过同一个上限即失败
-（`the decoded body is larger than the configured limit of N bytes`）。
-
-### 进度与 `Content-Length`
-
-`Content-Length` 是线上字节数，解压后对不上。响应一旦带编码，`on_total`
-回调拿到的就是 `-1`（长度未知），而不是一个会让进度条跑过 100% 的数字。
-低速中止用的仍然是线上字节数。
-
-### 与 `Range` 的关系
-
-SDK 的 HTTP 请求不设 `Range`（分片由 libtorrent 的 Web 种子那条腿做，不走
-`HttpClient`）。e2e 的本地源在收到 `Range` 时也不会压缩，因为字节区间寻址的是
-资源本身，编码之后偏移就没有意义了——那条规则写进了本地源，作为一项回归检查。
-
-### 构建期不变式
-
-zlib 是**硬依赖**：`find_package(ZLIB REQUIRED)`，缺了配置阶段直接失败。
-没有"悄悄不发 `Accept-Encoding`"这条退路——那样的构建看起来和正常的完全一样，
-代价要等到有人抱怨"CDN 慢"才显形。
-
-`NODESTONE_SELF_CONTAINED=ON` 还要求的是**静态库**：`ZLIB_USE_STATIC_LIBS` 只是
-"优先"，找不到 `libz.a` 时会退回导入库且不作声，于是"自包含"包里又冒出
-`zlib1.dll`。所以那种情况在配置阶段就被拒绝（见
-`CMakeLists.txt` 里的 import-library 守卫）。
-
-在 ELF 上还多一道：静态库里的**每个目标文件都必须是 `-fPIC` 编的**，否则
-`libnodestone.so` 链接时报
-
-```
-/usr/lib/x86_64-linux-gnu/libz.a(zutil.o): relocation R_X86_64_PC32 against
-symbol `z_errmsg' can not be used when making a shared object; recompile with -fPIC
-```
-
-`native-v0.3.0` 的 Linux job 正是死在这里。发行版的 `libz.a` 就是非 PIC 的，
-文件名和版本号都看不出这一点，所以 `CMakeLists.txt` 不猜而是**证**：拿这个归档
-编一个最小的 shared object 出来，编不过就报错并打印链接器原文。发版流程因此
-不走发行版归档，而是用 `scripts/fetch-zlib.sh` 从 pin 现编一份（无条件带
-`-fPIC`），再通过 `-DZLIB_LIBRARY` 传进去。
-
-```bash
-scripts/fetch-zlib.sh /c/build/zlib-ns
-# 输出 libzns.a + include/，并打印 zlib_library / zlib_include_dir
-cmake -S . -B build -DZLIB_LIBRARY=/c/build/zlib-ns/libzns.a \
-                     -DZLIB_INCLUDE_DIR=/c/build/zlib-ns/include
-```
-
-脚本的编译开关在 `cmake/zlib-ns.lock`，其中 `-D_LARGEFILE64_SOURCE=1` 是
-必需的：`gzguts.h` 只有经由 `zconf.h` 的这个分支才会包含 `<unistd.h>`，
-少了它 `gzread`/`gzwrite`/`gzlib` 会在没有声明的情况下调用 `read()`/`write()`/
-`lseek()`，编译器按 `int` 推断并截断 64 位偏移。SDK 自己不用 `gz*`，但这些
-目标文件在归档里，所以脚本要求**零警告**，有警告即失败。
-
-不用 OpenSSL 自带的 zlib：OpenSSL 3 的 `c_zlib` 是**运行期**通过 DSO 加载
-`zlib1.dll` 的，机器上没有那个 DLL 时 `BIO_f_zlib()` 返回 NULL 而链接照样
-成功——正是上面那条检查要防的形态。
-
-## 9. 停滞检测、取消与并发
-
-这三件事都落在"一次 `downloadFiles()` 怎么推进"上，放在一起说明。
-
-### 停滞窗口 `stall_timeout_seconds`
-
-判据是**载荷字节有没有进展**，与连了几个对等体无关：`total_wanted_done` 涨了
-就重置窗口，否则窗口走完即失败。这样才盖得住旧判据漏掉的形态——对等体连着、
-或者一条 web 种子的 TCP 连接明明活着，却一个字节都不来；从传输层看连接从没
-空闲过，任何 socket 级超时都不会触发。所以错误信息分成两条：`no connected
-peers` 与 `despite N connected peer(s)`，调用方一眼能看出该查网络还是该查源。
-默认 30 秒。C++ 侧填 `0` 关闭这项检查；C ABI 侧填**负数**关闭、填 `0` 是
-"用默认值"，因为 `0` 在那里已经被"取默认值"的约定占掉了（见
-[`c-api.md`](c-api.md)）。
-
-### 取消真的能打断 HTTP
-
-`HttpClient::get` / `download_to_file` 不再用裸 `ioc.run()` 跑到完成，而是每
-50 ms 让出一次并检查 token（`drive()`）。因此卡住的 DNS 解析、卡住的 TLS
-握手、正在拉取的 `latest.json` / `.minisig` / `.torrent` 都会在下一个 50 ms
-切片被打断，报 `NS_ERROR_CANCELLED`，而不是先把 `total_timeout` 走满。这里
-**没有**引入后台 io 线程：仍然是阻塞、驱动到完成，只是驱动改成了带截止的循环。
-
-### 并发下载：一个轮询器，多个种子
-
-`downloadFiles()` 先把整批的种子都 `add()` 进去（或对已在会话里的
-`prioritize()`），然后**一次** `wait_for_all()` 把最多 `max_parallel_torrents`
-个种子放在同一个线程上轮询；一个完成就补下一个。
-
-不能靠"多开几个线程各调 `wait_for()`"来并行：会话只有一条告警队列，每个线程
-`pop_alerts()` 都会抢走别人的告警，于是等待 `cache_flushed_alert` 的那段会空转
-满 60 秒预算。并发上限也不能只写在轮询器里——libtorrent 的 `active_limit`（40）
-和 `connections_limit`（200）是会话级的，`max_web_seed_connections` 是**每种子**
-的，所以把一整批种子提前全加进会话，就等于让它们全部同时传输。这也是为什么
-`add()`/`prioritize()` 被搬进了 `wait_for_all()`，由它按上限逐个放行。
-
-`Progress` 是整批聚合的：`bytes_done`/`files_done` 是已完成组的累计加上在飞
-组的实时值，`bytes_total`/`files_total` 是调用方已知的批次总量。
-`current_nsfid` 取第一个仍在等待的种子的 NSFID——结构体本身没动（它镜像在 C
-ABI 里），一个回调也带不了多个种子名。
+自包含构建（`-DNODESTONE_SELF_CONTAINED=ON`）与 LTO 的体积收益、构建代价和
+可复现性结论见 [`release-playbook.md`](release-playbook.md)。
 
 ## 故障排除
 
@@ -663,18 +286,15 @@ ABI 里），一个回调也带不了多个种子名。
 | 配置时报 “carry the Nodestone web-seed metadata ... but not settings_pack::ns_source_filter” | 旧的打过补丁的树（含被删掉的那份 patch 打出来的） | 同上；这棵树缺 12 行 `settings_pack` 改动，编译一定会失败 |
 | `error: compiling with TORRENT_USE_RTC requires ...` | 缺少 `TORRENT_USE_OPENSSL` 等 | 这些定义由 CMake 目标设置；不要在没有它们的情况下手动编译源码 |
 | 测试以 `-1073741515` 退出 | 找不到运行时 DLL | 将 `C:/msys64/ucrt64/bin` 添加到 `PATH` |
-| 创建客户端即抛 `CaBundleMissing`（42） | 旧版本（≤ v0.1.4）在缺 bundle 时拒绝启动 | 已不再抛出：TLS 默认用系统信任库，见第 6 节；升级 SDK 即可 |
 | 进程退出阶段偶发 `0xC0000005`，栈里是 `tls_atexit.c` / `run_dtor_list` 或 `boost::asio` 的线程入口 | 不是 `thread_local` 析构缺陷，也不是工具链问题：是 Boost.Asio 线程后端 ODR 不一致破坏堆之后的后果（详见「关于端到端套件曾经的随机退出」） | 换工具链没有用（`mingw64` 和 `ucrt64` 都复现）。用带 `BOOST_ASIO_HAS_PTHREADS=1` 修复的 libtorrent fork 重建，见 `docs/libtorrent-patch.md` |
-| HTTPS Web 种子 `certificate verify failed` / `unable to get local issuer certificate`，但普通 https 请求正常 | libtorrent 那条腿的信任锚被替换掉了（受限账户下归零） | 没有可配置的 bundle：SDK 只从操作系统信任库取锚点，这个缺口只能靠修复本身填上。根因见 `docs/libtorrent-patch.md`「已知限制 / 3」；修复在 fork 的 `7e53019e7`，随 `cmake/libtorrent-ns.lock` 的 pin 进入构建 |
+| TLS、代理、HTTP 压缩相关的报错 | 这些机制不在本篇 | 见 [`design/http-stack.md`](design/http-stack.md) 的「故障排除」一节 |
+| 做种加进来但 `progress` 一直是 0、状态停在 `downloading` | 路径没有规范化 | 见 [`seeding.md`](seeding.md) 的路径要求 |
 | `SQLite::SQLite3` 目标缺失 | CMake ≥ 3.31 重命名了它 | CMake 已使用 `SQLite3::SQLite3` |
-| 配置时 `Could NOT find ZLIB` | 没装 zlib 开发包 | 安装 `mingw-w64-ucrt-x86_64-zlib`（Windows）或 `libz-dev`（Debian/Ubuntu）；故意不在可选项里，见第 8 节 |
+| 配置时 `Could NOT find ZLIB` | 没装 zlib 开发包 | 安装 `mingw-w64-ucrt-x86_64-zlib`（Windows）或 `libz-dev`（Debian/Ubuntu）；故意不在可选项里，见 [`design/http-stack.md`](design/http-stack.md) |
 | 配置时报 `NODESTONE_SELF_CONTAINED found the zlib import library ...` | 只找到 `libz.dll.a`，没有静态 `libz.a` | 装带静态库的 zlib 包，或传 `-DZLIB_LIBRARY=<path to libz.a>` |
-| 配置时报 `NODESTONE_SELF_CONTAINED: ... cannot be linked into a shared object` | ELF 上的 `libz.a` 不是 `-fPIC` 编的（Ubuntu 的就不是），链接器报 `relocation R_X86_64_PC32 ... recompile with -fPIC` | 用 `scripts/fetch-zlib.sh <dir>` 现编一份并传 `-DZLIB_LIBRARY=<dir>/libzns.a -DZLIB_INCLUDE_DIR=<dir>`；见第 8 节 |
+| 配置时报 `NODESTONE_SELF_CONTAINED: ... cannot be linked into a shared object` | ELF 上的 `libz.a` 不是 `-fPIC` 编的（Ubuntu 的就不是），链接器报 `relocation R_X86_64_PC32 ... recompile with -fPIC` | 用 `scripts/fetch-zlib.sh <dir>` 现编一份并传 `-DZLIB_LIBRARY=<dir>/libzns.a -DZLIB_INCLUDE_DIR=<dir>`；见 [`design/http-stack.md`](design/http-stack.md) |
 | 自包含构建后 `nodestone.dll` 的导入表里仍有 `zlib1.dll` | 传了 `-DZLIB_LIBRARY`，但构建目录里留着更早一次配置写下的 `ZLIB_LIBRARY_RELEASE` 缓存项，`FindZLIB` 只在它为空时才看 `ZLIB_LIBRARY` | 重新配置即可：`CMakeLists.txt` 在给了 `-DZLIB_LIBRARY` 时会清掉那两个过期缓存项。要自查就看 `grep ^ZLIB_LIBRARY build/CMakeCache.txt` |
-| 响应解码失败，报 `cannot decode the gzip-encoded body` / `ended before the stream did` | 镜像给的压缩体坏了，或被中间层截断/篡改 | 不是客户端问题：重试或换源。这两条**故意**不让字节过关（见第 8 节） |
-| 请求失败并报 `the server sent a br-encoded body` | 中间层自作主张改了编码 | 把它关掉（SDK 只声明 `gzip, deflate`），或换源 |
-| 设了代理却仍然直连，或错误里出现 `socks5://` / `only http:// proxies are supported` | 只支持 http 代理；非 http scheme 是显式错误 | 把变量改成 `http://host:port`，或清掉它（见第 7 节） |
-| 请求走了代理，但本应直连的内网主机 | `no_proxy` 没覆盖到该主机 | 按第 7 节补一条 `no_proxy`（`example.com` 已覆盖其子域，别写成裸后缀以外的形式） |
-| `the proxy at host:port refused the CONNECT ... (HTTP 407)` | 代理要认证，但变量里没有 userinfo | 写成 `http://user:pass@host:port`（见第 7 节） |
-| 本地开发时请求莫名发往代理，报"连不上代理" | 设了代理而 `127.0.0.1`/`localhost` 不会自动绕过（curl 语义） | 加 `no_proxy=127.0.0.1,localhost`，或临时清掉代理变量（见第 7 节） |
-| 本地设了代理，`ctest` 的 e2e 全红 | 旧测试会继承 shell 的代理变量 | 已修：`clear_proxy_environment()` 在 e2e 启动本地源前清掉八个变量；升级到含该提交的版本 |
+
+---
+
+适用 SDK <SDK 版本> · 最后核对 2026-12-07

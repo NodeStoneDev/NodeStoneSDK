@@ -1,140 +1,53 @@
-<!--
-  Nodestone Client SDK — .NET binding documentation.
-  Copyright (c) Nodestone contributors
-  SPDX-License-Identifier: Apache-2.0
--->
+# Nodestone Client SDK — .NET 绑定
 
-# Nodestone Client SDK — .NET binding
+## 1. 产物与安装
 
-Managed C# wrapper over the Nodestone Client SDK's C ABI (`nodestone.dll`).
-Targets **`netstandard2.0`**, so the same assembly loads from launchers on
-.NET Framework 4.7.2+ and from .NET 6 / 7 / 8 applications.
+`Nodestone.Sdk` 是 Nodestone Client SDK C ABI（`nodestone.dll`）的托管 C# 封装，目标框架为 `netstandard2.0`；同一个程序集可被 .NET Framework 4.7.2+ 以及 .NET 6/7/8 的启动器加载。
 
-```
-dotnet/
-├── Nodestone.Sdk/            # the binding (netstandard2.0 class library)
-├── Nodestone.Sdk.Smoke/      # console smoke test (net8.0)
-├── CMakeLists.txt            # optional CMake hook (see "Building via CMake")
-└── README.md
-```
+构建产物：
 
-## Requirements
+* `bindings/dotnet/Nodestone.Sdk/bin/Release/netstandard2.0/Nodestone.Sdk.dll`（`Debug` 同名），以及同名的 XML 文档。
+* `Nodestone.Sdk.Smoke` 与 `Nodestone.Sdk.SeedingSmoke` 两个控制台冒烟程序。
+* native 库 `nodestone.dll`（Windows）、`libnodestone.so`（Linux）、`libnodestone.dylib`（macOS），由 C++ 主构建产出。
 
-* The .NET SDK (any 6.0+ SDK can build a `netstandard2.0` library; the smoke
-  project needs a `net8.0` runtime or a newer one via `RollForward`).
-* The native `nodestone` shared library:
-  * Windows — `nodestone.dll`
-  * Linux — `libnodestone.so`
-  * macOS — `libnodestone.dylib`
-
-  It is produced by the main C++ build (see the SDK root `CMakeLists.txt`).
-
-## Building
+托管程序集按裸名 P/Invoke（`[DllImport("nodestone")]`），OS 必须能找到 native 库。三个办法按省事程度排列：把库复制到输出目录（构建时设 `NODESTONE_NATIVE_DIR` 会自动复制）→ 设 `NATIVE_DLL_SEARCH_DIRECTORIES` → 放进 `PATH` / `LD_LIBRARY_PATH`。找不到库抛 `DllNotFoundException`，找到库但缺符号抛 `EntryPointNotFoundException`。
 
 ```bash
-# from this directory
 dotnet build Nodestone.Sdk/Nodestone.Sdk.csproj -c Release
-dotnet build Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release
+cmake --build build --target nodestone_dotnet   # 版本号由 CMake 注入
 ```
 
-The first build restores `NETStandard.Library.Ref` from NuGet; on an offline
-machine run `dotnet restore` once while connected, then build with
-`--no-restore`.
+版本号只在 SDK 根 `CMakeLists.txt` 的 `project(... VERSION ...)` 定义，CMake 通过 `-p:NodestoneSdkVersion=x.y.z` 传入（`x.y.z` 即 SDK 版本）；不走 CMake 直接 `dotnet build` 会因缺版本号而警告。完整步骤见 [构建文档](../../docs/building.md)。
 
-### The assembly version comes from CMake
+## 2. 最小可运行示例
 
-The SDK version is written in exactly one place: `project(NodestoneSDK VERSION
-...)` in the SDK root `CMakeLists.txt`. CMake passes it to `dotnet build` as
-`-p:NodestoneSdkVersion=<version>`, and `Directory.Build.props` turns it into
-`<Version>` plus `AssemblyVersion` / `FileVersion` (`x.y.z` → `x.y.z.0`).
-
-```bash
-cmake --build <build> --target nodestone_dotnet        # version filled in
-```
-
-A bare `dotnet build` above does not know the version, so the assembly carries
-no SDK version and the build prints a warning saying so. That is deliberate:
-inventing a number there is how the 0.1.0 drift happened. To build without
-CMake and still get a version, pass it explicitly:
-
-```bash
-dotnet build Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.2.0
-```
-
-## Making the native library loadable
-
-The managed assembly P/Invokes the library by its bare name (`[DllImport("nodestone")]`),
-so the OS loader must be able to find `nodestone.dll` / `libnodestone.so` /
-`libnodestone.dylib`. Three ways, in order of convenience:
-
-1. **Copy it next to the managed output.** Place `nodestone.dll` beside
-   `Nodestone.Sdk.dll` in the application's output directory. This is what the
-   smoke project does: set `NODESTONE_NATIVE_DIR` to the directory that
-   contains the native binary and the build copies it into `bin/<cfg>/<tfm>/`.
-
-   ```bash
-   NODESTONE_NATIVE_DIR=/path/to/native/build dotnet build Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj
-   ```
-
-2. **Point the runtime at a directory.** On .NET Core / .NET 5+ set
-   `NATIVE_DLL_SEARCH_DIRECTORIES` (or the individual
-   `DOTNET_`/`CORECLR_` probing variables) to the folder holding the native
-   library:
-
-   ```bash
-   NATIVE_DLL_SEARCH_DIRECTORIES=/path/to/native/build dotnet run ...
-   ```
-
-   In `*.runtimeconfig.json` you can also add it under
-   `configProperties.NATIVE_DLL_SEARCH_DIRECTORIES`.
-
-3. **Put it on the OS search path** (`PATH` on Windows, `LD_LIBRARY_PATH` /
-   `DYLD_LIBRARY_PATH` on Linux/macOS) or install it into a system location.
-
-If the library cannot be found you get a `DllNotFoundException` naming
-`nodestone`; if it is found but a symbol is missing, an
-`EntryPointNotFoundException`. The smoke test maps a load failure to exit code
-`2` with a hint.
-
-## Minimal usage
+`Provider.Minecraft()` 是内置预置；下面的示例创建客户端、取一个文件，再批量下载两个文件并打印结果。
 
 ```csharp
+using System;
+using System.IO;
 using Nodestone;
 
-// 1. Pick a provider. Minecraft() is the built-in preset
-//    (namespace "minecraft", compass.nodest.one, baked-in signing key).
 Provider provider = Provider.Minecraft();
-
-// 2. Create a client. cacheDir stores manifests/.torrents, downloadDir is where
-//    files land. Both directories are created by the caller.
-NodestoneOptions options = new NodestoneOptions
-{
-    ManifestTtlSeconds = 300,
-    EnableLsd = false,                 // false -> explicitly disabled (-1 to native)
-    ExtraTrackers = new[] { "udp://tracker.example:6969" },
-    MaxWebSeedConnections = 64,        // null or 0 -> SDK default (32)
-    SourceFilter = SourceFilterMode.MirrorsOnly,
-};
+NodestoneOptions options = new NodestoneOptions { MaxWebSeedConnections = 64 };
 
 using NodestoneClient client = NodestoneClient.Create(
-    provider, cacheDir: "./cache", downloadDir: "./downloads", options);
+    provider, cacheDir: "./cache", downloadDir: "./downloads", options: options);
 
-// 3. Fetch a file by origin URL. Returns the local path it was written to.
-string path = client.GetFile("https://piston-meta.mojang.com/.../1.21.json");
+string path = client.GetFile("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json");
+Console.WriteLine(path);
 
-// 4. Batches: DownloadFiles takes explicit (nsfid|url, targetPath) requests and
-//    reports byte-level progress.
 BatchResult batch = client.DownloadFiles(
     new[]
     {
-        new FileRequest("url:AAAA...", "assets/a.json"),
-        new FileRequest("https://example/asset.bin"),   // path derived by SDK
+        new FileRequest("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",
+                        Path.GetFullPath("meta/version_manifest_v2.json")),
+        new FileRequest("https://libraries.minecraft.net/com/mojang/brigadier/1.0.0/brigadier-1.0.0.jar"),
     },
     (sender, e) =>
     {
-        Console.WriteLine($"{e.Progress.FilesDone}/{e.Progress.FilesTotal} " +
-                          $"{e.Progress.Fraction:P0} @ {e.Progress.Rate:F0} B/s");
-        return true;             // return false or set e.Cancel = true to abort
+        Console.WriteLine($"{e.Progress.FilesDone}/{e.Progress.FilesTotal} {e.Progress.Fraction:P0}");
+        return true;
     });
 
 foreach (FileResult f in batch.Files)
@@ -143,185 +56,80 @@ foreach (var kv in batch.Failures)
     Console.WriteLine($"FAILED {kv.Key}: {kv.Value}");
 ```
 
-### Key types
+## 3. API 表
 
-| Type | Purpose |
+| 成员 | 用途 |
 | --- | --- |
-| `Provider` | Trust root: namespace id, manifest source URLs, minisign public keys. `Provider.Minecraft()` is the built-in preset. |
-| `NodestoneOptions` | Optional tuning. Every numeric property is nullable: leave it `null` (or 0) for the SDK default; set a `bool?` to `false` to explicitly disable a feature (`-1` on the wire). |
-| `SourceFilterMode` | Which HTTP sources may act as web seeds: `All` (default), `MirrorsOnly`, `OriginOnly`. |
-| `NodestoneClient` | `IDisposable` session. `Create`, `RefreshManifest`, `LocalRevision`, `GetTorrentForUrl`, `GetTorrent`, `GetFile`, `GetFiles`, `DownloadFiles`, `FetchFiles`, `Prune`, `CacheSize`, `Diagnostics`, `Shutdown`, `SetLogCallback`, `SeedTorrent`, `SeedStatus`, `PauseSeed`, `ResumeSeed`, `ServiceSeed`, `StopSeed`. |
-| `SeedStatus` | Seeding snapshot: `TorrentHash`, `Name`, `State`, `Progress`, `TotalSize`, `TotalDone`, `TotalUpload`, `TotalDownload`, `UploadRate`, `DownloadRate`, `NumPeers`, `NumSeeds`, `NumComplete`, `Fraction`, `IsSeeding`. |
-| `TorrentMeta` / `TorrentFile` | Parsed `.torrent` metadata and its file list. |
-| `DeliveryResult` | Union: `Kind` is `Torrent` (has `Torrent`) or `DirectFile` (has `LocalPath`). |
-| `BatchResult` | `Files` written plus `Failures` (`Nsfid → ErrorCode`). |
-| `Progress` / `ProgressEventArgs` / `ProgressCallback` | Download progress; return `false` or set `Cancel` to abort. |
-| `CancellationFlag` | An unmanaged cancellation flag you can flip from another thread and pass to `DownloadFiles`/`FetchFiles`. |
-| `NodestoneSdk` | Static `SdkVersion`, `NcpVersion`, `LibtorrentVersion`, `NsfidForUrl(url)`. |
-| `NodestoneException` | Thrown on any non-zero native status; carries `Code`, `OrigUrl`, `Nsfid`, `LocalRevision`. |
+| `NodestoneClient.Create(provider, cacheDir, downloadDir, options?)` | 打开会话；`options` 传 `null` 用默认值。 |
+| `RefreshManifest()` / `LocalRevision` | 拉取并校验 `latest.json`；返回当前修订号。 |
+| `GetFile(url, targetPath?)` | 解析单个文件，返回落盘路径。 |
+| `GetFiles(urls)` / `DownloadFiles(requests, onProgress?, cancel?)` / `FetchFiles(requests, onProgress?, cancel?)` | 批量下载：只给 URL、给 `(NSFID 或 URL, 目标路径)`，或“整包拉取”。 |
+| `GetTorrentForUrl(url)` / `GetTorrent(hash, targetPath?)` | 返回 `DeliveryResult`，`Kind` 为 `Torrent` 或 `DirectFile`。 |
+| `SeedTorrent` / `SeedStatus` / `ServiceSeed` / `PauseSeed` / `ResumeSeed` / `StopSeed` | 做种接口，见第 6 节。 |
+| `Diagnostics()` / `Prune()` / `CacheSize` | 诊断快照、清理缓存、缓存字节数。 |
+| `SetUploadLimits(limits)` / `UploadLimits` | 上传限速与每日额度。 |
+| `NodestoneSdk.SdkVersion` / `NcpVersion` / `LibtorrentVersion` | 进程级版本串。 |
+| `NodestoneSdk.NsfidForUrl(url)` | 预计算 NSFID，不必先建客户端。 |
+| `NodestoneException` | 非零 native 状态的异常，带 `Code` / `OrigUrl` / `Nsfid` / `LocalRevision`。 |
 
-> The static entry-point class is `NodestoneSdk`, not `Nodestone`: a type named
-> `Nodestone` inside the namespace `Nodestone` would be shadowed by the
-> namespace at the call site (`Nodestone.SdkVersion` would not compile from the
-> global namespace). `NodestoneSdk.SdkVersion` reads naturally and always
-> resolves.
+## 4. 错误码映射
 
-`MaxWebSeedConnections` is the single biggest lever on download throughput:
-Nodestone torrents are pure-HTTP and expose many URL seeds per version, so
-libtorrent's stock default of 3 leaves most of a fast source idle.
-`SourceFilter` decides which of those seeds may be contacted — `All` (the default)
-lets the origin and every mirror compete, `MirrorsOnly` never touches the origin,
-`OriginOnly` ignores mirrors.
+单次调用失败抛 `NodestoneException`，`Code` 是 `ErrorCode`；批量调用的失败**不抛异常**，而是落在 `BatchResult.Failures`（`IReadOnlyDictionary<string, ErrorCode>`）。最常见的一些：
 
-Because `NodestoneOptions` is marshalled field by field into the native struct,
-a field with no counterpart on one side is a real defect, not a no-op. The smoke
-test guards it: it creates the client with `MaxWebSeedConnections = 7` and
-`SourceFilter = OriginOnly`, then asserts that `client.Diagnostics()` reports
-both — a dropped or misaligned field fails the test.
+| `ErrorCode` | 值 | 在本绑定中的表现 |
+| --- | --- | --- |
+| `InvalidArgument` | 1 | 参数为空或不合法（空 NSFID、非法 URL、重复命名空间） |
+| `NotInitialised` | 2 | `Shutdown()` 之后再做下载 |
+| `SourceUnreachable` | 10 | 清单源不可达；TLS 证书校验失败也归这里 |
+| `NoUsableSource` | 12 | 所有源都没通过清单校验 |
+| `NotFound` | 20 | URL 不在清单；异常带 `OrigUrl` / `Nsfid` / `LocalRevision` |
+| `TorrentUnavailable` | 30 | 种子取不到，或 `hash` 已不在会话里 |
+| `TorrentInvalid` | 31 | `.torrent` 解析失败，或不含 v2 info-hash |
+| `Cancelled` | 33 | 进度回调返回 `false`，或 `CancellationFlag` 被置位 |
+| `StorageFailure` | 40 | 缓存/目标目录不可写，或 `.torrent` 文件读不了 |
+| `Internal` | 99 | 未归类的内部错误 |
 
-### Seeding
+注意 `99` 在 .NET 枚举里叫 `Internal`，C++ 枚举里叫 `InternalError`。完整表见 [C API 文档](../../docs/c-api.md)。
 
-`NodestoneClient` can also act as a BitTorrent v2 seed. The six seeding methods
-mirror the C ABI one-for-one; `SeedStatus` is the returned snapshot.
+## 5. 线程与生命周期
 
-```csharp
-using Nodestone;
+* 进度与日志回调在 SDK 的工作线程上触发，不在调用线程；碰 UI 要自己 marshal 回 UI 线程。
+* 进度回调返回 `false`（或把 `e.Cancel` 置为 `true`）会中止传输，并以 `Cancelled` 收尾。
+* 绑定把 `ProgressCallback` / `LogCallback` 委托保存在客户端的私有字段里；自行保存裸函数指针时必须由调用方 root 住委托，否则 GC 回收后回调会崩。
+* `Dispose()` 幂等：先把 native 句柄置零再销毁，重复调用直接返回；`Dispose()` 之后再调用成员抛 `ObjectDisposedException`。
+* `Shutdown()` 只停会话、不释放句柄，可重复调用；之后再做下载由 native 返回 `NotInitialised`。
+* 同一客户端的批调用会串行排队，不要指望并发调用提速。
 
-using NodestoneClient client = NodestoneClient.Create(provider, cacheDir, downloadDir);
+## 6. 做种
 
-// Join a torrent and re-hash whatever is already on disk. The optional
-// contentPath points at a directory laid out like the torrent's file tree, so a
-// payload downloaded earlier is verified instead of re-fetched.
-string hash = client.SeedTorrent("pack.torrent", contentPath: payloadDir);
+`NodestoneClient` 也能作为 BitTorrent v2 种子。六个方法与 C ABI 一一对应：
 
-// Drive the torrent forward, then read where it got to.
-SeedStatus status = client.ServiceSeed(hash, 1000);
-if (status.IsSeeding)
-    Console.WriteLine($"{hash} is serving {status.TotalSize} bytes");
+`SeedTorrent(torrentFile, savePath?, contentPath?)` 加入种子并重新哈希磁盘上已有的数据，返回 v2 info-hash；`ServiceSeed(hash, runForMs)` 推进它并返回快照（不调用就一直停在 `checking`）；`SeedStatus(hash)` 只读；`PauseSeed` / `ResumeSeed` 立即生效、不重新校验；`StopSeed` 把种子移出会话，文件留在磁盘。
 
-client.PauseSeed(hash);    // stays loaded, stops talking to peers
-client.ResumeSeed(hash);   // back to seeding
-client.StopSeed(hash);     // removed from the session; files stay on disk
-```
+`content_path` 指向**载荷本身**：多文件种子给文件树的根目录，单文件种子给那个文件的绝对路径；重新做种自己下载过的数据时传 `downloadDir` 即可。路径必须是规范化的绝对路径——含 `..` 时 libtorrent 根本不会解析，表现为种子加入成功、`Progress` 一直为 `0`。
 
-| Method | Purpose |
-| --- | --- |
-| `SeedTorrent(torrentFile, savePath, contentPath)` | Join and verify a torrent; returns its v2 info-hash. `savePath` and `contentPath` are optional (`null`). |
-| `SeedStatus(hash)` | Current status. Does not advance the torrent. |
-| `ServiceSeed(hash, runForMs = 1000)` | Advance that torrent for up to `runForMs` ms (clamped to 60 000) and return the status. |
-| `PauseSeed(hash)` / `ResumeSeed(hash)` | Pause and resume. Immediate: no re-verification. |
-| `StopSeed(hash)` | Remove from the session. The payload stays on disk. |
+载荷与种子不匹配不抛异常：种子正常加入，`State` 停在 `downloading` 去补缺失分片。详见 [做种文档](../../docs/seeding.md)。
 
-`SeedStatus` exposes `TorrentHash`, `Name`, `State`, `Progress`, `TotalSize`,
-`TotalDone`, `TotalUpload`, `TotalDownload`, `UploadRate`, `DownloadRate`,
-`NumPeers`, `NumSeeds`, `NumComplete`, plus `Fraction` (progress clamped to 0..1)
-and `IsSeeding`.
+## 7. 与 C++ 的差异与坑
 
-`State` is one of `SeedStatus.StateChecking` (`"checking"`, re-hashing the disk),
-`StateDownloading` (`"downloading"`, not complete yet), `StateSeeding`
-(`"seeding"`, complete and being announced), `StateFinished` (`"finished"`,
-complete but no peers right now), `StateStalled` (`"stalled"`, no peers and no
-progress) or `StateError` (`"error"`).
+* **命名冲突。** 命名空间叫 `Nodestone`，静态类叫 `NodestoneSdk`：若静态类型也叫 `Nodestone`，从全局命名空间写 `Nodestone.SdkVersion` 会被解析成命名空间成员而编译失败（CS0234）。入口是 `NodestoneClient.Create(...)`，版本串走 `NodestoneSdk.SdkVersion`。
+* **三态参数。** `bool?` 的 `null` 表示“用默认值”，`false` 表示显式关闭（线上传 `-1`）；数值型 `null` 或 `0` 表示默认。
+* **批量失败不抛。** 逐项结果在 `BatchResult.Files`，失败在 `BatchResult.Failures`；只有整体性错误才抛 `NodestoneException`。
+* **字符串手工 UTF-8 编组。** 输入用 `Marshal.AllocHGlobal` 分配、在 `finally` 释放；绝不能用 `Encoding.Default`，Windows ANSI 代码页会毁掉非 ASCII 路径。
+* **错误枚举名。** 99 在 .NET 是 `Internal`，在 C++ 是 `InternalError`；比较时别按名字照抄。
+* **逐字段编组。** `NodestoneOptions` 一个字段一个字段送进 native 结构体，两边靠字段顺序与名字对齐，没有编译期校验。冒烟测试用 `MaxWebSeedConnections = 7` 加 `OriginOnly` 建客户端，再断言 `Diagnostics()` 能读回这两项。
+* **吞吐杠杆。** `MaxWebSeedConnections` 是单项影响最大的旋钮：Nodestone 种子是纯 HTTP 的，每个版本带很多 URL 种子，libtorrent 默认的 3 会让大部分源闲着。
+* **`SourceFilter`。** `All` 让 origin 与镜像竞争，`MirrorsOnly` 不碰 origin，`OriginOnly` 忽略镜像。
+* **做种状态是字符串。** 用 `SeedStatus.StateSeeding` 等常量比较，不要自己拼字面量。
 
-#### Error codes worth knowing
+## 8. 平台与架构
 
-| Situation | `ErrorCode` (on `NodestoneException.Code`) |
-| --- | --- |
-| `.torrent` file missing or unreadable | `StorageFailure` |
-| `.torrent` unparseable, or carries no v2 info-hash | `TorrentInvalid` |
-| `hash` is not in the session (never seeded, paused-out, or stopped) | `TorrentUnavailable` |
+* `netstandard2.0` 程序集：.NET Framework 4.7.2+ 与 .NET 6/7/8+ 都能加载；冒烟工程目标为 `net8.0`。
+* native 库位数必须与宿主进程一致：x64 进程配 x64 的 `nodestone.dll`，arm64 同理。
+* Windows 用 `PATH` 找 `nodestone.dll`；Linux 用 `LD_LIBRARY_PATH` 找 `libnodestone.so`；macOS 用 `DYLD_LIBRARY_PATH` 找 `libnodestone.dylib`。
+* 只有检测到 `dotnet` 时 CMake 才注册 `nodestone_dotnet` 等目标；没有 .NET SDK 的机器仍可只构建 C++ 库。
+* 加载失败分两类：`DllNotFoundException` 是根本没找到库，`EntryPointNotFoundException` 是找到了但符号对不上（版本不匹配）。
 
-A `SeedTorrent` whose content does **not** match the torrent does not throw: the
-torrent joins and `State` stays `downloading` while it fetches the missing
-pieces. Verification failure is a status, not an exception.
+---
 
-#### Seeding smoke test
-
-`Nodestone.Sdk.SeedingSmoke` drives the whole surface against the checked-in
-fixture in `bindings/test-fixtures/seeding`. No network is involved — the payload
-is already on disk, so reaching `State == "seeding"` only requires libtorrent to
-re-hash and agree. It prints `SKIP` and exits 0 when the fixture is absent.
-
-```sh
-dotnet run --project Nodestone.Sdk.SeedingSmoke -- ../test-fixtures/seeding
-```
-
-```
-== Nodestone .NET seeding smoke test ==
-Fixture:                    .../bindings/test-fixtures/seeding
-Missing .torrent:           StorageFailure
-Torrenthash:                a3a3a7…ee0
-State:                      seeding (1.000 done)
-Total:                      65/65 bytes, 0 peers
-SeedStatus:                 agrees with ServiceSeed
-Paused
-Paused again (idempotent)
-Resumed
-Stopped
-SeedStatus after stop:      TorrentUnavailable
-SeedTorrent(null):          ArgumentNullException
-== seeding smoke test passed ==
-```
-
-Both smoke tests are registered with CTest:
-
-```sh
-ctest -R nodestone.dotnet --output-on-failure
-```
-
-> **Fixture paths must be canonical.** Pass `bindings/test-fixtures/seeding`, not
-> a path with a `..` segment in it. libtorrent does not resolve such a path, and
-> the failure is silent and confusing: the torrent joins, reports `downloading`
-> with `Progress == 0`, and never re-hashes the bytes that are plainly on disk.
-> Both smoke tests call `GetFullPath()` / `toRealPath()` on their argument for
-> this reason.
-
-## Ownership and threading
-
-* Every string returned by native code is freed with `nodestone_string_free`;
-  every `NodestoneTorrentMeta` / `NodestoneDeliveryResult` / `NodestoneBatchResult`
-  with its matching `nodestone_*_free`. The binding copies everything into fully
-  managed objects **before** freeing, and does so in `try`/`finally`, so a throw
-  in the middle of decoding cannot leak.
-* `NodestoneClient` keeps the managed log and progress delegates in private
-  fields for its whole lifetime. Native code stores a raw function pointer, which
-  the GC cannot see; holding the delegate roots the thunk so it is never
-  collected while native code can still call it.
-* All strings cross the boundary as **UTF-8** bytes. The binding allocates inputs
-  with `Marshal.AllocHGlobal` and frees them in `finally`; it deliberately avoids
-  `ByValTStr`/`CharSet.Ansi` and `PtrToStringAnsi`, which would decode through the
-  Windows ANSI code page and corrupt non-ASCII paths. See the class-level comment
-  in `NativeMethods.cs` and `NodestoneOptions.cs` for the full rationale.
-* `Dispose()` is idempotent and zeroes the native handle before destroying it, so
-  a double dispose (or a dispose racing a call) throws
-  `ObjectDisposedException` instead of touching freed memory. `Shutdown()` may be
-  called before `Dispose()` without double-shutting-down the native client.
-
-## Building via CMake (optional)
-
-`CMakeLists.txt` hooks the binding into the main SDK build *without* making the
-.NET SDK a hard requirement: it runs `find_program(DOTNET_EXECUTABLE dotnet)`
-and simply returns (with a `STATUS` message) when no `dotnet` is present, so a
-machine that only wants the C++ library still configures and builds cleanly.
-
-When `dotnet` is found it adds three custom targets. They are custom (not `ALL`)
-targets, so they never run on a plain `cmake --build` — you ask for them by
-name:
-
-```bash
-cmake --build . --target nodestone_dotnet                # builds Nodestone.Sdk
-cmake --build . --target nodestone_dotnet_smoke          # the no-network smoke test
-cmake --build . --target nodestone_dotnet_seeding_smoke  # the seeding smoke test
-```
-
-Both smoke targets invoke `dotnet build` with the configuration derived from
-`CMAKE_BUILD_TYPE` (`Release` for Release/RelWithDebInfo/MinSizeRel, `Debug`
-otherwise).
-
-Each smoke project is also registered with CTest. The test entry puts the SDK's
-output directory and `NODESTONE_LIBTORRENT_RUNTIME_DIR` on `PATH` — nodestone.dll
-needs libtorrent, and the CLR's own probing does not look there:
-
-```bash
-ctest -R nodestone.dotnet --output-on-failure
-```
+适用 SDK <SDK 版本> · 最后核对 2026-12-07

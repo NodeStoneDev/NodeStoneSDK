@@ -312,3 +312,7 @@ long long rev = nodestone_client_provider_revision(client, "minecraft");  /* 无
 | `NodestoneBatchResult` | `nodestone_batch_result_free` |
 | `NodestoneProviderInfo` | `nodestone_provider_info_free`（连内部的字符串数组一起） |
 | 版本字符串 | 永不——静态存储 |
+
+---
+
+适用 SDK <SDK 版本> · 最后核对 2026-12-07

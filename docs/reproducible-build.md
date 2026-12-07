@@ -18,7 +18,7 @@
 
 唯一记录构建输入的文件：
 
-```sh
+```bash
 NS_LIBTORRENT_REPOSITORY=https://github.com/NodeStoneDev/libtorrent-ns
 NS_LIBTORRENT_BRANCH=NS
 NS_LIBTORRENT_COMMIT=f61b2fbf07685e1f40ae214dba809ca829707c8e
@@ -35,7 +35,7 @@ NS_LIBTORRENT_TRY_SIGNAL_COMMIT=105cce59972f925a33aa6b1c3109e4cd3caf583d
 
 四个工作流（`ci.yml` 与 `native-release.yml` 各自的 Windows/Linux job）都调这一个脚本，没有别处再写 `git clone`：
 
-```sh
+```bash
 scripts/fetch-libtorrent.sh <destination-dir>
 ```
 
@@ -93,7 +93,7 @@ zlib 同样是现编的，理由和 SQLite 不同：不是体积，而是**发�
 自包含构建把 zlib 链进 `libnodestone.so`，而 ELF 上静态库里的每个目标文件都必须
 是 `-fPIC` 编的；Ubuntu 的 `/usr/lib/x86_64-linux-gnu/libz.a` 不是，链接就停在
 
-```
+```text
 relocation R_X86_64_PC32 against symbol `z_errmsg' can not be used when making
 a shared object; recompile with -fPIC
 ```
@@ -107,7 +107,7 @@ a shared object; recompile with -fPIC
 
 锁文件的形状与另外两份一致（POSIX shell 赋值）：
 
-```sh
+```bash
 NS_ZLIB_VERSION=1.4
 NS_ZLIB_URL=https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz
 NS_ZLIB_SHA256=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
@@ -250,7 +250,7 @@ Windows job 也从同一份 pin 编，尽管 `ucrt64` 的 `libz.a` 恰好能用�
 
 生成器里有一张 `KNOWLEDGE_BASE` 白名单，正则 → 组件名/许可/上游。遇到白名单外的对象**直接退出**：
 
-```
+```text
 unknown bundled object bin/libfoo.dll: add a KNOWLEDGE_BASE entry to gen-sbom.py
 rather than shipping an unidentified binary
 ```
@@ -296,7 +296,7 @@ zlib 的版本号也因此不能再用 `pkg-config --modversion zlib`：那个�
 分隔符是 `@`（`NAME@VERSION`），因为组件名里带空格（`GCC libstdc++`）。
 每个名字必须在脚本的 `STATIC_LINK_KNOWLEDGE` 表里，否则退出：
 
-```
+```text
 --linked-static libfoo: add an entry to STATIC_LINK_KNOWLEDGE in gen-sbom.py
 rather than declaring an unidentified component
 ```
@@ -304,7 +304,7 @@ rather than declaring an unidentified component
 如果该组件同时作为文件出现在 bundle 里，也退出——声明成静态又随包发一份
 `libssl.dll`，等于把同一份代码数了两次：
 
-```
+```text
 --linked-static OpenSSL: the bundle already ships it as an object;
 declaring it static as well would double-count it
 ```
@@ -361,7 +361,7 @@ bundle 根目录下，覆盖树里除自己以外的每个文件，按路径排�
 
 `cmake/ReproducibleBuild.cmake` 是这些参数的"家"，逐个写了理由：
 
-```
+```text
 -ffile-prefix-map=<build-dir>=. -ffile-prefix-map=<source-dir>=. -ffile-prefix-map=<prefix>=/toolchain
 -frandom-seed=nodestone
 -fno-record-gcc-switches
@@ -372,7 +372,7 @@ bundle 根目录下，覆盖树里除自己以外的每个文件，按路径排�
 
 `-ffile-prefix-map` 是这里最重要的一条。官方 `native-v0.1.4` 的 `libtorrent-rasterbar.dll` 里能直接 `strings` 出：
 
-```
+```text
 D:/a/_temp/msys64/ucrt64/include/boost/asio/...
 D:/W/B/src/mingw-w64/mingw-w64-crt/crt/tls_atexit.c
 ```
@@ -383,7 +383,7 @@ D:/W/B/src/mingw-w64/mingw-w64-crt/crt/tls_atexit.c
 
 这里踩过一个坑，值得记下来：早期版本写的是 `-D__DATE__="Jan  1 1970"`，看起来更"显式"，实际是坏的。那个带空格的引号串要依次活着穿过 CMake 的 flag 拆分、生成的 ninja 命令行、最后是 `argv`——它穿不过去。`gcc` 实际收到的是 `-D__DATE__=Jan` 和 `1` 和 `1970`，报：
 
-```
+```text
 <command-line>: error: 'Jan' was not declared in this scope
 ```
 
@@ -421,7 +421,7 @@ D:/W/B/src/mingw-w64/mingw-w64-crt/crt/tls_atexit.c
 
 这就是为什么两个工作流里的 strip 步骤都先断言：
 
-```sh
+```bash
 [[ -n "${SOURCE_DATE_EPOCH:-}" ]] || { echo "SOURCE_DATE_EPOCH must be set before stripping" >&2; exit 1; }
 ```
 
@@ -435,7 +435,7 @@ LTO 没有破坏这条链路。同一个 `SOURCE_DATE_EPOCH` 下连续两次完�
 
 ### 3.4 处理顺序（不可交换）
 
-```
+```text
 assemble → strip → 计算 sha256 → 写 native.json / SBOM → 写 sha256sums.txt → 打包
 ```
 
@@ -469,7 +469,7 @@ assemble → strip → 计算 sha256 → 写 native.json / SBOM → 写 sha256su
 
 回答两个不同的问题，因为它们失败的原因和修的地方不一样：
 
-```sh
+```bash
 # 只查打包确定性（任何 bundle 都能跑，10 秒内）
 scripts/verify-reproducible.sh --bundle dist/nodestone-native-windows-x64
 
