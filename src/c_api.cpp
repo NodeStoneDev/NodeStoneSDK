@@ -1009,6 +1009,92 @@ extern "C" NS_C_API int nodestone_client_upload_limits(NodestoneClient* client,
     });
 }
 
+extern "C" NS_C_API int nodestone_client_set_upload_policy(NodestoneClient* client,
+                                                           const NodestoneUploadPolicy* policy,
+                                                           NodestoneError* out_error)
+{
+    if (client == nullptr || policy == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and policy are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    if (policy->struct_size < sizeof(NodestoneUploadPolicy))
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT,
+                  "NodestoneUploadPolicy.struct_size is smaller than this SDK's struct");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        UploadPolicy cpp_policy;
+        cpp_policy.seed_on_metered = policy->seed_on_metered != 0;
+        cpp_policy.upload_while_downloading = policy->upload_while_downloading != 0;
+        cpp_policy.detect_network_cost = policy->detect_network_cost != 0;
+        handle->client->setUploadPolicy(cpp_policy);
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API int nodestone_client_upload_policy(NodestoneClient* client,
+                                                       NodestoneUploadPolicy* out_policy,
+                                                       NodestoneError* out_error)
+{
+    if (client == nullptr || out_policy == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and out_policy are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    if (out_policy->struct_size < sizeof(NodestoneUploadPolicy))
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT,
+                  "NodestoneUploadPolicy.struct_size is smaller than this SDK's struct");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        UploadPolicy const current = handle->client->uploadPolicy();
+        out_policy->seed_on_metered = current.seed_on_metered ? 1 : 0;
+        out_policy->upload_while_downloading = current.upload_while_downloading ? 1 : 0;
+        out_policy->detect_network_cost = current.detect_network_cost ? 1 : 0;
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API int nodestone_client_set_network_cost(NodestoneClient* client, int cost,
+                                                          NodestoneError* out_error)
+{
+    if (client == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client is required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    if (cost < NS_NETWORK_COST_UNKNOWN || cost > NS_NETWORK_COST_METERED)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "unknown network cost value");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        handle->client->setNetworkCost(static_cast<NetworkCost>(cost));
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API int nodestone_client_network_cost(NodestoneClient* client, int* out_cost,
+                                                      NodestoneError* out_error)
+{
+    if (client == nullptr || out_cost == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and out_cost are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        *out_cost = static_cast<int>(handle->client->networkCost());
+        return NS_OK;
+    });
+}
+
 extern "C" NS_C_API long long nodestone_client_uploaded_today(NodestoneClient* client)
 {
     if (client == nullptr) return 0;

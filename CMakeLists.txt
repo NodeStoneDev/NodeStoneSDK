@@ -627,6 +627,7 @@ set(NODESTONE_SOURCES
     src/inflate.cpp
     src/manifest.cpp
     src/store.cpp
+    src/net_cost.cpp
     src/torrent_engine.cpp
     src/client.cpp
     src/c_api.cpp)
@@ -713,7 +714,7 @@ if(WIN32)
     # provider here. It is cheap to always ask for -- bcrypt.dll is part of
     # Windows -- and leaving it out links against some builds of libcrypto.a and
     # fails on others, which is worse than the unconditional flag.
-    target_link_libraries(nodestone PRIVATE ws2_32 crypt32 iphlpapi mswsock bcrypt)
+    target_link_libraries(nodestone PRIVATE ws2_32 crypt32 iphlpapi mswsock bcrypt ole32 oleaut32)
 endif()
 target_link_libraries(nodestone PRIVATE Boost::headers)
 

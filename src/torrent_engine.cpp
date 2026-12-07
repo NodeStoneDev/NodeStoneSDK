@@ -216,6 +216,24 @@ struct TorrentEngine::Impl {
     /** True while the daily allowance is spent and uploads are throttled. */
     bool budget_spent = false;
 
+    /** The upload policy in force; the defaults suit a launcher that sets none. */
+    UploadPolicy policy;
+
+    /** The link cost the policy is evaluated against. */
+    NetworkCost cost = NetworkCost::Unknown;
+
+    /** Where `cost` comes from when detection is on; null without a platform probe. */
+    std::unique_ptr<NetworkCostSource> cost_source;
+
+    /** When `cost_source` was last polled, so detection costs one probe per interval. */
+    std::chrono::steady_clock::time_point cost_probed_at{};
+
+    /** Set by Client::set_network_cost(); stops detection from overwriting it. */
+    bool cost_declared = false;
+
+    /** The torrents paused by the policy, never by the caller. */
+    SeedGate gate;
+
     lt::torrent_handle const* find(std::string const& torrenthash) const
     {
         auto const i = torrents.find(torrenthash);
@@ -321,21 +339,86 @@ struct TorrentEngine::Impl {
         if (!running || !session) return;
         budget_spent = limits.daily_limit > 0 && usage.bytes >= limits.daily_limit;
 
-        int rate = limits.rate_limit > 0 ? static_cast<int>(limits.rate_limit) : 0;
-        if (budget_spent)
-        {
-            // libtorrent treats 0 as "unlimited", so a spent allowance is
-            // expressed as the slowest rate it can enforce rather than as 0:
-            // the torrents stay live (peers, trackers, rechecks keep working)
-            // but essentially no payload leaves the machine.
-            rate = 1;
-        }
+        // libtorrent treats 0 as "unlimited", which is why the policy function
+        // returns the configured limit unchanged instead of converting it. A
+        // spent allowance becomes 1 B/s: the torrents stay live (peers,
+        // trackers, rechecks keep working) but no payload leaves the machine.
+        int const rate = static_cast<int>(effective_upload_rate(limits, budget_spent, cost, policy));
 
         // Settings packs are the ABI-stable way to change this at runtime; the
         // member setters are deprecated shims.
         lt::settings_pack pack;
         pack.set_int(lt::settings_pack::upload_rate_limit, rate);
         session->apply_settings(std::move(pack));
+
+        apply_seed_gate();
+    }
+
+    /**
+     * Pauses (or resumes) seeding torrents according to the policy.
+     *
+     * A metered link is handled by leaving the swarm rather than by throttling:
+     * a 1 B/s session cannot finish a BitTorrent handshake inside libtorrent's
+     * ten second timeout, so keeping it alive only wastes a socket and still
+     * leaves DHT, tracker announces and LSD running. Only torrents paused here
+     * are ever resumed, so a seed the launcher paused on purpose stays paused.
+     */
+    void apply_seed_gate()
+    {
+        if (!running || !session) return;
+        if (SeedGate::refusal(cost, policy) != nullptr)
+        {
+            std::set<std::string> seeding;
+            for (auto const& entry : torrents)
+            {
+                lt::torrent_handle const& handle = entry.second;
+                if (!handle.is_valid()) continue;
+                if (!handle.status().is_seeding) continue;
+                seeding.insert(entry.first);
+                handle.pause();
+            }
+            gate.remember(seeding);
+            return;
+        }
+        if (gate.paused().empty()) return;
+        std::set<std::string> const paused = gate.paused();
+        gate.clear();
+        for (std::string const& torrenthash : paused)
+        {
+            lt::torrent_handle const* handle = find(torrenthash);
+            if (handle == nullptr) continue;
+            // `resume()` alone can be overruled by the auto-manager, so the flag
+            // is cleared explicitly: the policy no longer stands in the way.
+            handle->unset_flags(lt::torrent_flags::auto_managed);
+            handle->resume();
+        }
+    }
+
+    /** How often the platform probe may run while detection is on. */
+    static constexpr int cost_probe_interval_seconds = 30;
+
+    /** Refreshes `cost` from the platform probe, at most once per interval. */
+    void refresh_network_cost()
+    {
+        if (!running || !policy.detect_network_cost || cost_declared || !cost_source) return;
+        auto const now = std::chrono::steady_clock::now();
+        if (cost_probed_at.time_since_epoch().count() != 0
+            && now - cost_probed_at < std::chrono::seconds(cost_probe_interval_seconds))
+            return;
+        cost_probed_at = now;
+        NetworkCost probed = NetworkCost::Unknown;
+        try
+        {
+            probed = cost_source->probe();
+        }
+        catch (...)
+        {
+            // A probe that throws is a broken probe, not a reason to stop.
+            probed = NetworkCost::Unknown;
+        }
+        if (probed == cost) return;
+        cost = probed;
+        apply_budget();
     }
 };
 
@@ -502,6 +585,8 @@ void TorrentEngine::start(ClientOptions const& options, std::string const& state
     m_impl->running = true;
     m_impl->torrents.clear();
     m_impl->limits = options.upload_limits;
+    if (m_impl->policy.detect_network_cost && !m_impl->cost_source)
+        m_impl->cost_source = make_platform_network_cost_source();
     m_impl->load_upload_usage();
     m_impl->apply_budget();
 }
@@ -1278,6 +1363,7 @@ std::vector<WaitOutcome> TorrentEngine::wait_for_all(
 
 void TorrentEngine::remove(std::string const& torrenthash)
 {
+    m_impl->gate.forget(torrenthash);
     auto const i = m_impl->torrents.find(torrenthash);
     if (i == m_impl->torrents.end()) return;
     if (m_impl->session && i->second.is_valid())
@@ -1327,6 +1413,12 @@ std::string TorrentEngine::seed(std::string const& torrent_file, std::string con
 {
     if (!m_impl->running || !m_impl->session)
         throw Error(ErrorCode::NotInitialised, "torrent engine is not running");
+
+    // Refusing here rather than after the hash check keeps the failure cheap and
+    // the message about the network: a launcher on a metered link learns why it
+    // cannot seed without a torrent file being read first.
+    if (char const* why = SeedGate::refusal(m_impl->cost, m_impl->policy); why != nullptr)
+        throw Error(ErrorCode::UploadDisabled, std::string("seeding is disabled: ") + why);
 
     std::string const bytes = read_file(torrent_file);
     lt::error_code ec;
@@ -1457,6 +1549,9 @@ void TorrentEngine::pause_seed(std::string const& torrenthash)
 {
     lt::torrent_handle const* found = m_impl->find(torrenthash);
     if (found == nullptr) return;
+    // An explicit call takes ownership of the pause: the policy must not resume
+    // this torrent later behind the caller's back.
+    m_impl->gate.forget(torrenthash);
     found->pause();
 }
 
@@ -1464,6 +1559,7 @@ void TorrentEngine::resume_seed(std::string const& torrenthash)
 {
     lt::torrent_handle const* found = m_impl->find(torrenthash);
     if (found == nullptr) return;
+    m_impl->gate.forget(torrenthash);
     found->resume();
     // A resumed torrent must not be re-adopted by the auto-manager, which could
     // pause it again on its own schedule.
@@ -1518,9 +1614,52 @@ UploadLimits TorrentEngine::upload_limits() const
     return m_impl->limits;
 }
 
+void TorrentEngine::set_upload_policy(UploadPolicy const& policy)
+{
+    m_impl->policy = policy;
+    if (policy.detect_network_cost)
+    {
+        if (!m_impl->cost_source) m_impl->cost_source = make_platform_network_cost_source();
+    }
+    else
+    {
+        // Detection off means the launcher is authoritative; whatever cost is
+        // recorded now stays until the launcher changes it.
+        m_impl->cost_source.reset();
+    }
+    m_impl->apply_budget();
+}
+
+UploadPolicy TorrentEngine::upload_policy() const
+{
+    return m_impl->policy;
+}
+
+void TorrentEngine::set_network_cost(NetworkCost cost)
+{
+    m_impl->cost = cost;
+    // Unknown hands the decision back to detection, which is the only way a
+    // launcher can undo an explicit answer.
+    m_impl->cost_declared = cost != NetworkCost::Unknown;
+    m_impl->apply_budget();
+}
+
+NetworkCost TorrentEngine::network_cost() const
+{
+    return m_impl->cost;
+}
+
+std::size_t TorrentEngine::policy_paused_count() const
+{
+    return m_impl->gate.paused().size();
+}
+
 std::int64_t TorrentEngine::service_upload_budget()
 {
     if (!m_impl->running) return m_impl->usage.bytes;
+    // Cost detection runs first: a link that just turned metered must pause
+    // seeding in the same tick it was noticed in.
+    m_impl->refresh_network_cost();
     m_impl->accumulate_upload_usage();
     return m_impl->usage.bytes;
 }

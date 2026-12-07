@@ -30,6 +30,7 @@
 | `NS_ERROR_STORAGE_FAILURE` | 40 | 无法写入文件/目录 |
 | `NS_ERROR_SIGNATURE_FAILURE` | 41 | minisign 校验失败 |
 | `NS_ERROR_CA_BUNDLE_MISSING` | 42 | 保留值；当前版本不再产生（TLS 默认使用系统信任库） |
+| `NS_ERROR_UPLOAD_DISABLED` | 43 | 计费链路策略禁止做种（见「计费网络」） |
 | `NS_ERROR_INTERNAL` | 99 | 意外的内部错误 |
 
 `nodestone_error_code_name(code)` 为上述任一代码返回一个静态字符串。
@@ -220,6 +221,30 @@ long long remaining = nodestone_client_remaining_daily_upload(client);  /* -1 = 
 - 计量由 SDK 自己做（libtorrent 没有日额度这个概念）：按 **UTC 日期**归零，跨重启保留，计数落在 `<cache_dir>/.nodestone/session/upload-usage.txt`（`NodestoneOptions::session_state_path` 非空时落在那个目录下），非强制写入最多每 5 秒一次。每个种子按 `total_upload` 的增量累加，第一次见到某个种子时只记基线，因此重复加入/移除种子不会重复计数。
 - 额度用尽后**不暂停、不断连**：种子仍在会话里，Tracker 与 Peer 仍在线，重新校验照常，但会话的上传速率被压到 `1` B/s，几乎不出数据；调大 `daily_limit` 或跨过 UTC 零点后恢复。
 - 采样挂在推进下载的路径上，不是独立定时器：`nodestone_client_download_files()` / `nodestone_client_fetch_files()` 每次上报进度都会顺带采样，另在 `nodestone_client_shutdown()` / `nodestone_client_destroy()` 时补采一次。`nodestone_client_uploaded_today()` 只返回上一次采样的值，自身不采样——只做种、不跑下载循环的守护进程，这个数字要到进程收尾时才更新。
+
+### 计费网络（metered link）
+
+「没超出额度」不等于「不上传」：把会话压到 1 B/s 只是让 Peer 连握手都完不成（10 s 超时），DHT、Tracker 与 LSD 的报文照发。要真正在计费网络上不出上行，只能用策略把种子移出做种状态。
+
+```c
+NodestoneUploadPolicy policy = {
+    .struct_size              = sizeof(NodestoneUploadPolicy),
+    .seed_on_metered          = 0,   /* 1 = 计费链路上也允许做种 */
+    .upload_while_downloading = 1,   /* 0 = 计费链路上把上传压到 1 B/s */
+    .detect_network_cost      = 1,   /* 1 = 由 SDK 探测链路费用 */
+};
+nodestone_client_set_upload_policy(client, &policy, &error);
+
+nodestone_client_set_network_cost(client, NS_NETWORK_COST_METERED, &error);
+NodestoneNetworkCost cost = nodestone_client_network_cost(client);
+```
+
+- 计费链路上禁止做种时，SDK 用 `pause()` 把种子移出 swarm，而不是限速：1 B/s 连 BT 握手都完不成，限速只会占着连接不干活。恢复时只 `resume()` 它自己暂停的那些种子，启动器手动暂停的不会被带起来。
+- 默认策略是 `seed_on_metered = 0`、`upload_while_downloading = 1`、`detect_network_cost = 1`。下载中的种子保留上传是刻意的：完全不回传的 leecher 会被 tit-for-tat 掐住，magnet 回退也只剩 Peer 一个来源。
+- `NodestoneUploadPolicy::struct_size` 必须等于 `sizeof(NodestoneUploadPolicy)`，小于它的结构体按 `NS_ERROR_INVALID_ARGUMENT` 拒绝，给后续扩字段留余地。
+- 自动探测只在 Windows 上存在：走 Network List Manager 的 `INetworkCostManager::GetCost`，每 30 秒一次，结果变化才重新应用策略。探测失败、COM 调用出错、非 Windows 一律归为 `NS_NETWORK_COST_UNKNOWN` 并 fail-open（当作非计费链路），不会因为探不到就把上传关掉。其它平台由启动器调用 `nodestone_client_set_network_cost()` 上报；显式设置过非 `UNKNOWN` 值后 SDK 停止探测，再传回 `UNKNOWN` 才交还探测。
+- 计费链路禁止做种时，`nodestone_client_seed_torrent()` 直接返回 `NS_ERROR_UPLOAD_DISABLED`（43），`message` 说明原因；已经做种的种子被暂停而不是移除，载荷与校验状态都保留。
+- 日额度用尽的优先级更高：仍按老行为「保持连接、压到 1 B/s」处理，不受这条策略影响。
 
 ## 多 Provider
 

@@ -2174,6 +2174,42 @@ UploadLimits Client::uploadLimits() const
     return d.engine->upload_limits();
 }
 
+void Client::setUploadPolicy(UploadPolicy const& policy)
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    d.require_running();
+    // The engine owns enforcement, including the pause/resume of torrents that
+    // are already seeding, so nothing is re-validated here.
+    d.engine->set_upload_policy(policy);
+    d.emit(0, "upload policy updated");
+}
+
+UploadPolicy Client::uploadPolicy() const
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    if (!d.engine) return UploadPolicy{};
+    return d.engine->upload_policy();
+}
+
+void Client::setNetworkCost(NetworkCost cost)
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    d.require_running();
+    d.engine->set_network_cost(cost);
+    d.emit(0, std::string("network cost is now ") + network_cost_name(cost));
+}
+
+NetworkCost Client::networkCost() const
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    if (!d.engine) return NetworkCost::Unknown;
+    return d.engine->network_cost();
+}
+
 std::int64_t Client::uploadedToday() const
 {
     Impl& d = *m_impl;
@@ -2427,6 +2463,25 @@ std::string Client::diagnostics() const
     else
         out += "no limit";
     out += " torrent(s) at a time";
+    // A metered link changes what the SDK refuses to do, so a report that omits
+    // it cannot explain "seeding stopped by itself".
+    out += "\n  upload policy: ";
+    if (d.engine)
+    {
+        UploadPolicy const policy = d.engine->upload_policy();
+        out += policy.seed_on_metered ? "seeding on metered links allowed" : "seeding on metered links refused";
+        out += policy.upload_while_downloading ? ", uploads during download allowed" : ", uploads during download refused";
+        out += policy.detect_network_cost ? ", cost detection on" : ", cost detection off";
+        out += "\n  network cost:  ";
+        out += network_cost_name(d.engine->network_cost());
+        out += " (policy paused ";
+        out += std::to_string(d.engine->policy_paused_count());
+        out += " torrent(s))";
+    }
+    else
+    {
+        out += "engine not running";
+    }
     out += "\n  cache dir:     ";
     out += d.store_root;
     out += "\n  download dir:  ";

@@ -69,6 +69,8 @@ enum NodestoneErrorCode {
     NS_ERROR_STORAGE_FAILURE = 40,
     NS_ERROR_SIGNATURE_FAILURE = 41,
     NS_ERROR_CA_BUNDLE_MISSING = 42,
+    /* Seeding was refused because the current network is metered. */
+    NS_ERROR_UPLOAD_DISABLED = 43,
 
     NS_ERROR_INTERNAL = 99
 };
@@ -155,6 +157,47 @@ typedef struct NodestoneUploadLimits {
     /* Maximum payload bytes uploaded per UTC day. 0 = unlimited. */
     long long daily_limit;
 } NodestoneUploadLimits;
+
+/**
+ * Which kind of network the client is on.
+ *
+ * `NS_NETWORK_COST_METERED` covers every link the user pays for by the byte or
+ * has a data cap on: mobile data, tethering, roaming, hotel Wi-Fi. Detection
+ * answers this on Windows; elsewhere a launcher sets it explicitly with
+ * `nodestone_client_set_network_cost()`.
+ */
+typedef enum NodestoneNetworkCost {
+    /* No probe ran, or it failed, or the platform cannot tell. */
+    NS_NETWORK_COST_UNKNOWN = 0,
+    /* An ordinary, unmetered link. */
+    NS_NETWORK_COST_UNMETERED = 1,
+    /* A billed or otherwise expensive link. */
+    NS_NETWORK_COST_METERED = 2
+} NodestoneNetworkCost;
+
+/**
+ * How much the client may upload on the current network.
+ *
+ * "Metered" means a link the user pays for by the byte or has a cap on:
+ * mobile data, a tethered phone, hotel Wi-Fi. Seeding on such a link is off by
+ * default, and off means the torrents are *paused*, not throttled: a
+ * rate-limited torrent stays in the swarm and still spends data on handshakes,
+ * DHT, tracker announces and local peer discovery.
+ *
+ * `struct_size` must be `sizeof(NodestoneUploadPolicy)`. It exists so a newer
+ * SDK can append fields without breaking an older caller; a smaller value is
+ * rejected with `NS_ERROR_INVALID_ARGUMENT`.
+ */
+typedef struct NodestoneUploadPolicy {
+    /* sizeof(NodestoneUploadPolicy). Required. */
+    size_t struct_size;
+    /* Non-zero allows seeding on a metered link. Default 0. */
+    int seed_on_metered;
+    /* Zero clamps the whole session to 1 B/s on a metered link. Default 1. */
+    int upload_while_downloading;
+    /* Non-zero lets the platform report the cost (Windows NLM). Default 1. */
+    int detect_network_cost;
+} NodestoneUploadPolicy;
 
 /**
  * Tuning. Always initialise with `nodestone_options_init()` and then override
@@ -638,6 +681,38 @@ NS_C_API long long nodestone_client_uploaded_today(NodestoneClient* client);
  * Returns 0 once the budget is spent.
  */
 NS_C_API long long nodestone_client_remaining_daily_upload(NodestoneClient* client);
+
+/**
+ * Replaces the upload policy for this client.
+ *
+ * Takes effect immediately: turning seeding off on a metered link pauses every
+ * torrent that is currently seeding, and turning it back on resumes exactly the
+ * torrents the SDK paused -- not the ones the launcher paused itself. Requires
+ * a started client and returns `NS_ERROR_NOT_INITIALISED` otherwise.
+ */
+NS_C_API int nodestone_client_set_upload_policy(NodestoneClient* client,
+                                                const NodestoneUploadPolicy* policy,
+                                                NodestoneError* out_error);
+
+/** Copies the upload policy currently in force into `out_policy`. */
+NS_C_API int nodestone_client_upload_policy(NodestoneClient* client,
+                                            NodestoneUploadPolicy* out_policy,
+                                            NodestoneError* out_error);
+
+/**
+ * Declares the cost of the current network, overriding detection.
+ *
+ * Passing `NS_NETWORK_COST_UNKNOWN` hands the decision back to platform
+ * detection: it is the only way to undo an explicit answer.
+ */
+NS_C_API int nodestone_client_set_network_cost(NodestoneClient* client,
+                                               int cost,
+                                               NodestoneError* out_error);
+
+/** The network cost the policy is currently evaluated against. */
+NS_C_API int nodestone_client_network_cost(NodestoneClient* client,
+                                           int* out_cost,
+                                           NodestoneError* out_error);
 
 /* ------------------------------------------------------------------------- */
 /* Manifest listing                                                           */

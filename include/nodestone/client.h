@@ -98,6 +98,23 @@ struct NS_API Provider {
 };
 
 /**
+ * What the current network link costs the user.
+ *
+ * The SDK reads this from the operating system on Windows (Network List
+ * Manager) and otherwise only learns it from `Client::setNetworkCost()`. A
+ * value of `Unknown` never changes behaviour: an undetected cost must not turn
+ * uploads off for somebody on an ordinary connection.
+ */
+enum class NetworkCost : int {
+    /** Nothing is known: no probe ran, or it failed, or it cannot answer here. */
+    Unknown = 0,
+    /** An ordinary, unmetered link. */
+    Unmetered = 1,
+    /** A billed or otherwise expensive link (mobile data, roaming, a data cap). */
+    Metered = 2,
+};
+
+/**
  * The upload budget a launcher may set at runtime.
  *
  * Both limits are enforced against the BitTorrent session, so they cover peer
@@ -115,6 +132,51 @@ struct NS_API UploadLimits {
     std::int64_t rate_limit = 0;
     /** Maximum payload bytes uploaded per UTC day. 0 = unlimited. */
     std::int64_t daily_limit = 0;
+};
+
+/**
+ * Whether this client may upload on the current network.
+ *
+ * The upload budget above cannot express "do not upload at all": throttling the
+ * session to 1 B/s leaves DHT, tracker announces and LSD untouched, and a
+ * 1 B/s peer connection cannot even finish a BitTorrent handshake before the
+ * 10 s handshake timeout. The only way to actually stay off the wire is to not
+ * be in the swarm, which is what this policy does — it pauses seeding torrents
+ * and refuses new ones while the link is metered.
+ *
+ * The defaults are safe for a launcher that says nothing: seeding on a metered
+ * link is off, uploads for torrents that are still downloading are kept (an
+ * upload-free leecher gets choked by tit-for-tat, and the magnet fallback has
+ * nothing but peers to fetch from), and the cost is probed from the OS.
+ */
+struct NS_API UploadPolicy {
+    /**
+     * Whether seeding is allowed on a metered link.
+     *
+     * `false` (the default) pauses every torrent that is already seeding and
+     * makes `Client::seedTorrent()` fail with `ErrorCode::UploadDisabled`.
+     * Torrents paused this way are resumed by the SDK when the link stops being
+     * metered; torrents the launcher paused itself are left alone.
+     */
+    bool seed_on_metered = false;
+
+    /**
+     * Whether uploads stay allowed while a torrent is downloading on a metered
+     * link. Turn this off to clamp the whole session to 1 B/s on such a link.
+     *
+     * This is session-wide, not per state: with it off, seeding is degraded
+     * too, so it only makes sense together with `seed_on_metered = false`.
+     */
+    bool upload_while_downloading = true;
+
+    /**
+     * Whether the SDK should ask the operating system about the link cost.
+     *
+     * Windows only: the Network List Manager reports mobile, roaming and
+     * data-capped connections. Elsewhere the cost stays `Unknown` until the
+     * launcher calls `Client::setNetworkCost()`.
+     */
+    bool detect_network_cost = true;
 };
 
 // ---------------------------------------------------------------------------
@@ -473,6 +535,38 @@ public:
      */
     std::int64_t remainingDailyUpload() const;
 
+    // -- network cost and upload policy -----------------------------------
+
+    /**
+     * Replaces the upload policy and applies it to the running session.
+     *
+     * Turning seeding on while the current link is metered does not start
+     * anything by itself: the recorded torrents are resumed, and
+     * `seedTorrent()` works again on the next call.
+     */
+    void setUploadPolicy(UploadPolicy const& policy);
+
+    /** The policy currently in force. */
+    UploadPolicy uploadPolicy() const;
+
+    /**
+     * Declares what the current network costs and applies the policy at once.
+     *
+     * A launcher that knows better than the OS — a phone's own data-usage
+     * accounting, a user toggle — calls this instead of relying on detection.
+     * Passing `NetworkCost::Unknown` hands the decision back to detection.
+     */
+    void setNetworkCost(NetworkCost cost);
+
+    /**
+     * The cost in force for the current link, as last detected or declared.
+     *
+     * `Unknown` means no probe has run yet, detection is off or unavailable
+     * (it is Windows-only), or the probe failed. `Unknown` never disables
+     * uploading: it is treated as unmetered everywhere.
+     */
+    NetworkCost networkCost() const;
+
     // -- manifest ---------------------------------------------------------
 
     /**
@@ -605,6 +699,9 @@ public:
      *
      * @return the torrent's v2 info-hash (64 lowercase hex characters).
      * @throws Error(TorrentInvalid) when the file is not a BT v2 torrent.
+     * @throws Error(UploadDisabled) when the link is metered and the upload
+     *         policy forbids seeding there. Nothing is added in that case, so
+     *         no tracker announce, DHT or LSD traffic is produced either.
      */
     std::string seedTorrent(std::string const& torrent_file, std::string const& save_path = {},
                             std::string const& content_path = {});

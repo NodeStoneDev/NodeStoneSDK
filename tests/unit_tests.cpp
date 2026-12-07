@@ -1740,6 +1740,131 @@ NSTEST_CASE(content_encoding, an_identity_body_passes_through_untouched)
 }
 
 // ---------------------------------------------------------------------------
+// upload policy on metered links
+// ---------------------------------------------------------------------------
+
+NSTEST_CASE(upload_policy, an_unknown_link_keeps_the_configured_rate)
+{
+    // Unknown must fail open: a probe that cannot answer is not evidence of a
+    // metered link, and silently refusing to seed because COM failed would be
+    // worse than uploading.
+    UploadLimits limits;
+    limits.rate_limit = 1500;
+    UploadPolicy policy;
+
+    NSTEST_CHECK_EQ(effective_upload_rate(limits, false, NetworkCost::Unknown, policy),
+                    std::int64_t(1500));
+}
+
+NSTEST_CASE(upload_policy, a_spent_daily_budget_wins_over_everything)
+{
+    // The upload budget contract predates the cost policy: when the day's
+    // allowance is gone the session stays connected at 1 B/s until UTC
+    // midnight, even on a link that would otherwise be allowed to seed.
+    UploadLimits limits;
+    limits.rate_limit = 1500;
+    UploadPolicy policy;
+    policy.upload_while_downloading = true;
+
+    NSTEST_CHECK_EQ(effective_upload_rate(limits, true, NetworkCost::Metered, policy),
+                    std::int64_t(1));
+    NSTEST_CHECK_EQ(effective_upload_rate(limits, true, NetworkCost::Unmetered, policy),
+                    std::int64_t(1));
+}
+
+NSTEST_CASE(upload_policy, a_metered_link_stops_uploading_for_downloads_when_asked)
+{
+    // "Do not upload while downloading" has to be a real stop. Throttling would
+    // leave DHT and tracker traffic untouched and only break the handshake.
+    UploadLimits limits;
+    limits.rate_limit = 1500;
+    UploadPolicy policy;
+    policy.upload_while_downloading = false;
+
+    NSTEST_CHECK_EQ(effective_upload_rate(limits, false, NetworkCost::Metered, policy),
+                    std::int64_t(1));
+}
+
+NSTEST_CASE(upload_policy, a_metered_link_keeps_uploading_for_downloads_by_default)
+{
+    // An upload-free leecher gets choked by tit-for-tat and a magnet fallback
+    // has nothing but peers to fetch from, so the default keeps this on.
+    UploadLimits limits;
+    limits.rate_limit = 1500;
+    UploadPolicy policy;
+
+    NSTEST_CHECK_EQ(effective_upload_rate(limits, false, NetworkCost::Metered, policy),
+                    std::int64_t(1500));
+}
+
+NSTEST_CASE(upload_policy, an_unlimited_rate_stays_unlimited)
+{
+    UploadLimits limits;  // rate_limit = 0 means unlimited
+    UploadPolicy policy;
+
+    NSTEST_CHECK_EQ(effective_upload_rate(limits, false, NetworkCost::Metered, policy),
+                    std::int64_t(0));
+}
+
+NSTEST_CASE(upload_policy, refusal_only_comes_from_a_metered_link)
+{
+    UploadPolicy policy;  // seed_on_metered = false
+    NSTEST_CHECK(SeedGate::refusal(NetworkCost::Metered, policy) != nullptr);
+    NSTEST_CHECK(SeedGate::refusal(NetworkCost::Unmetered, policy) == nullptr);
+    NSTEST_CHECK(SeedGate::refusal(NetworkCost::Unknown, policy) == nullptr);
+
+    policy.seed_on_metered = true;
+    NSTEST_CHECK(SeedGate::refusal(NetworkCost::Metered, policy) == nullptr);
+}
+
+NSTEST_CASE(upload_policy, the_gate_remembers_only_what_it_paused)
+{
+    // Restoring must never resurrect a seed the launcher paused on purpose, so
+    // the gate owns the record and forgets a torrent the moment the caller
+    // touches it explicitly.
+    SeedGate gate;
+    NSTEST_CHECK(gate.paused().empty());
+
+    NSTEST_CHECK_EQ(gate.remember({"aaa", "bbb"}), std::size_t(2));
+    NSTEST_CHECK_EQ(gate.paused().size(), std::size_t(2));
+
+    NSTEST_CHECK(gate.forget("aaa"));
+    NSTEST_CHECK(!gate.forget("aaa"));
+    NSTEST_CHECK_EQ(gate.paused().size(), std::size_t(1));
+
+    gate.clear();
+    NSTEST_CHECK(gate.paused().empty());
+}
+
+NSTEST_CASE(upload_policy, cost_names_are_stable)
+{
+    // Diagnostics print these, and the C ABI maps its enum onto the same
+    // values, so the spelling is part of the observable surface.
+    NSTEST_CHECK_EQ(std::string(network_cost_name(NetworkCost::Unknown)), std::string("unknown"));
+    NSTEST_CHECK_EQ(std::string(network_cost_name(NetworkCost::Unmetered)), std::string("unmetered"));
+    NSTEST_CHECK_EQ(std::string(network_cost_name(NetworkCost::Metered)), std::string("metered"));
+}
+
+NSTEST_CASE(upload_policy, a_static_source_walks_the_link_from_metered_to_not)
+{
+    // The seam the engine polls. Walking it proves a probe result change is what
+    // drives the policy, not a decision taken once at start().
+    StaticNetworkCostSource const_init(NetworkCost::Metered);
+    NSTEST_CHECK(SeedGate::refusal(const_init.probe(), UploadPolicy{}) != nullptr);
+
+    StaticNetworkCostSource source(NetworkCost::Metered);
+    UploadPolicy policy;
+    UploadLimits limits;
+    limits.rate_limit = 700;
+
+    NSTEST_CHECK_EQ(effective_upload_rate(limits, false, source.probe(), policy),
+                    std::int64_t(700));
+
+    source.set(NetworkCost::Unmetered);
+    NSTEST_CHECK(SeedGate::refusal(source.probe(), policy) == nullptr);
+}
+
+// ---------------------------------------------------------------------------
 // entry point
 // ---------------------------------------------------------------------------
 
