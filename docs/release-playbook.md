@@ -4,7 +4,7 @@
 
 ## 0. 三个仓库的分工
 
-```
+```text
 NodeStoneDev/libtorrent-ns            NodeStoneDev/NodeStoneSDK             NodeStoneDev/NodeStoneClient
   分支 NS（唯一长期分支）                main                                 main
   BitTorrent v2 + NCP 补丁       →    C/C++ SDK + Java/.NET 绑定       →    Rust 客户端（CLI/daemon）

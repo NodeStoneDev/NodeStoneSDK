@@ -1,289 +1,135 @@
-# Nodestone SDK — Java binding
+# Nodestone Client SDK — Java 绑定
 
-Copyright (c) Nodestone contributors
-SPDX-License-Identifier: Apache-2.0
+## 1. 产物与安装
 
-A thin JNI wrapper over the Nodestone C ABI (`include/nodestone/c_api.h`). The
-Java classes in `src/main/java/io/nodestone/sdk/` are plain data holders and
-one `AutoCloseable` client; all of the actual work happens in
-`src/main/native/nodestone_jni.cpp`.
+`io.nodestone.sdk` 是对 Nodestone C ABI（`include/nodestone/c_api.h`）的 JNI 薄封装：Java 类只是数据载体加一个 `AutoCloseable` 客户端，实际工作都在 `src/main/native/nodestone_jni.cpp` 里。
 
-## Layout
+构建产物：
 
-```
-java/
-├── CMakeLists.txt                     builds nodestone_jni + optional jar
-├── src/main/java/io/nodestone/sdk/    the public Java API
-├── src/main/native/nodestone_jni.cpp  the JNI glue
-└── src/test/java/io/nodestone/sdk/    SmokeTest + SeedingSmokeTest (no network)
-```
+* `build/bindings/java/nodestone_jni.dll`（Windows；目标名特意不带 `lib` 前缀，好让 `System.loadLibrary("nodestone_jni")` 能找到）。
+* `build/bindings/java/nodestone-sdk.jar`（只有找到 `jar` 工具时才生成这个目标）。
+* `build/bindings/java/classes` 与 `build/bindings/java/test-classes`。
 
-## Building the native library
+native 库加载顺序：`-Dnodestone.jni.path=/绝对路径/nodestone_jni.dll` → `System.loadLibrary("nodestone_jni")`（即 `java.library.path`）→ jar 所在目录。三条都失败时 `UnsatisfiedLinkError` 会列出试过的每个位置。
 
-The build is driven from the SDK's top-level CMake project, which already calls
-`add_subdirectory(bindings)`. From `NodestoneSDK/`:
-
-```sh
-cmake -S . -B build -G Ninja
+```bash
 cmake --build build --target nodestone_jni
 ```
 
-That produces `build/bindings/java/nodestone_jni.dll` (on Windows; the bare
-name matters — `System.loadLibrary("nodestone_jni")` does not find a
-`libnodestone_jni.dll`, so a `lib` prefix is explicitly stripped).
+需要 JDK 11 或更新（含 JNI 头文件与导入库）；`find_package(JNI)` 找不到 JDK 时 Java 绑定会被跳过，SDK 其余部分照常构建。完整步骤见 [构建文档](../../docs/building.md)。
 
-### Requirements
-
-* **JDK 11 or newer** with JNI headers and an import library. `find_package(JNI)`
-  is used; if it cannot find a JDK, either pass
-  `-DCMAKE_JAVA_INCLUDE_PATH=...` or export `JAVA_HOME`. On this machine the JDK
-  is Zulu 21 at `D:/Program Files/Zulu/zulu-21`.
-* A C++ toolchain able to build the SDK itself. With MinGW, `nodestone_jni` is
-  linked with `-static` so the DLL has no MinGW runtime dependencies of its own
-  — see *Loading* below.
-
-If no JDK is found the Java binding is skipped with a status message and the
-rest of the SDK still builds; nothing else in the project depends on it.
-
-### Optional: package the classes
-
-```sh
-cmake --build build --target jar      # -> build/bindings/java/nodestone-sdk.jar
-```
-
-The target is only created when a `jar` executable is discovered; if it is
-missing, configuring and building still succeed, the target just does not exist.
-
-## Building the Java classes without CMake
-
-`javac` alone is enough — there are no dependencies beyond the JDK:
-
-```sh
-javac -d out $(find src/main/java -name '*.java')
-```
-
-The CMake targets build the same thing, plus the tests, into the build tree:
-
-```sh
-cmake --build <build> --target nodestone_java_classes       # -> build/bindings/java/classes
-cmake --build <build> --target nodestone_java_test_classes  # -> build/bindings/java/test-classes
-```
-
-## Loading the library
-
-`io.nodestone.sdk.Nodestone` loads the native library once and caches the
-result. It tries, in order:
-
-1. `-Dnodestone.jni.path=/absolute/path/to/nodestone_jni.dll`
-2. `System.loadLibrary("nodestone_jni")` — i.e. `java.library.path`
-3. a `nodestone_jni.dll` sitting next to the jar the classes were loaded from
-
-If all three fail the resulting `UnsatisfiedLinkError` names every location that
-was tried. Calling any entry point before the library loads is safe: the
-accessors call `ensureLoaded()` first, so a load failure reports the real cause
-instead of a bare "no `sdkVersion` in java.library.path".
-
-### Windows: the SDK DLL and the MinGW runtime
-
-`nodestone_jni.dll` depends on the SDK's `nodestone.dll`. When both are built
-from this tree the build copies `nodestone.dll` next to the JNI library, so that
-part is automatic.
-
-A `nodestone.dll` produced by MinGW, however, will itself depend on
-`libstdc++-6.dll` and possibly `libwinpthread-1.dll`. The JVM's library loader
-does **not** search the MinGW `bin` directory, so loading fails with the
-unhelpful message
-
-```
-java.lang.UnsatisfiedLinkError: ...\nodestone_jni.dll: Can't find dependent libraries
-```
-
-even though the file plainly exists. Fix it by putting the directory holding
-those DLLs on `PATH` before starting the JVM:
-
-```sh
-export PATH="/c/msys64/mingw64/bin:$PATH"    # MSYS2 / MinGW
-java -cp out -Dnodestone.jni.path=/abs/path/nodestone_jni.dll your.Main
-```
-
-or copy `libstdc++-6.dll`, `libgcc_s_seh-1.dll` and `libwinpthread-1.dll` next
-to `nodestone_jni.dll`. The JNI library itself is linked statically, but it
-loads `nodestone.dll`, so the full closure of the SDK is needed as well:
-`nodestone.dll`, `libtorrent-rasterbar.dll`, `libcrypto-*-x64.dll`,
-`libcurl-4.dll`, `libsqlite3-0.dll` and their own dependencies.
-
-Note that the JVM does not look in the process working directory either, so
-either use `PATH` or make sure the DLLs sit in the directory that contains
-`nodestone_jni.dll` (which is where the build copies `nodestone.dll` for you).
-
-## Smoke test
-
-`SmokeTest` creates a client in a temporary directory, prints the three version
-strings and closes — twice, to prove `close()` is idempotent. It touches no
-network.
-
-```sh
-javac -d out $(find src/main/java src/test/java -name '*.java')
-java -cp out -Dnodestone.jni.path=<build>/bindings/java/nodestone_jni.dll \
-     io.nodestone.sdk.SmokeTest
-```
-
-Expected output ends in `OK`; the exit status is 0 on success and 1 on failure.
-
-> The JNI library is located through the `nodestone.jni.path` system property,
-> which is passed straight to `System.load()`. Prefer it to
-> `-Djava.library.path`: the JVM's own library-path search does not reliably
-> resolve an absolute Windows path to this DLL, and fails with the misleading
-> "no nodestone_jni in java.library.path" even when the file is exactly where it
-> was pointed. `Nodestone.ensureLoaded()` reads the property first and only falls
-> back to `System.loadLibrary` when it is unset.
-
-Both smoke tests are registered with CTest, which sets the property and the
-`PATH` entries they need:
-
-```sh
-ctest -R nodestone.java --output-on-failure
-```
-
-## Seeding
-
-`NodestoneClient` can also act as a BitTorrent v2 seed. The six seeding methods
-mirror the C ABI one-for-one; `SeedStatus` is the returned snapshot.
+## 2. 最小可运行示例
 
 ```java
-try (NodestoneClient client = NodestoneClient.builder(provider)
-        .cacheDir(cacheDir).downloadDir(downloadDir).build()) {
+import io.nodestone.sdk.*;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.List;
+import java.util.Map;
 
-    // Join a torrent and re-hash whatever is already on disk. The optional
-    // contentPath points at a directory laid out like the torrent's file tree,
-    // so a payload downloaded earlier is verified instead of re-fetched.
-    String hash = client.seedTorrent("pack.torrent", payloadDir.toString());
+Path cacheDir = Paths.get("./cache");
+Path downloadDir = Paths.get("./downloads");
+String jarTarget = downloadDir.toAbsolutePath().resolve("libs/brigadier-1.0.0.jar").toString();
 
-    // Drive the torrent forward, then read where it got to.
-    SeedStatus status = client.serviceSeed(hash, 1000);
-    if (status.isSeeding()) {
-        System.out.println(hash + " is serving " + status.totalSize() + " bytes");
-    }
+Provider provider = Provider.minecraft();
+Options options = Options.builder()
+        .maxWebSeedConnections(64)
+        .sourceFilter(SourceFilter.MIRRORS_ONLY)
+        .build();
 
-    client.pauseSeed(hash);    // stays loaded, stops talking to peers
-    client.resumeSeed(hash);   // back to seeding
-    client.stopSeed(hash);     // removed from the session; files stay on disk
+try (NodestoneClient client = NodestoneClient.create(provider, cacheDir, downloadDir, options)) {
+    System.out.println(client.getFile("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"));
+
+    BatchResult batch = client.downloadFiles(
+            List.of(
+                    FileRequest.to("https://libraries.minecraft.net/com/mojang/brigadier/1.0.0/brigadier-1.0.0.jar", jarTarget),
+                    FileRequest.of("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")),
+            progress -> {
+                System.out.println(progress.filesDone() + "/" + progress.filesTotal());
+                return true;
+            });
+
+    for (FileResult file : batch.files())
+        System.out.println(file.nsfid() + " -> " + file.localPath());
+    for (Map.Entry<String, ErrorCode> entry : batch.failures().entrySet())
+        System.out.println("FAILED " + entry.getKey() + ": " + entry.getValue());
 }
 ```
 
-| Method | Purpose |
+`FileRequest.of(url)` 让 SDK 从 URL 推导目标路径，`FileRequest.to(url, path)` 用你给的绝对路径；两者可以混在同一个列表里。
+
+## 3. API 表
+
+| 成员 | 用途 |
 | --- | --- |
-| `seedTorrent(torrentFile, savePath, contentPath)` | Join and verify a torrent; returns its v2 info-hash. `savePath` and `contentPath` may be `null`. |
-| `seedTorrent(torrentFile, contentPath)` | Same, with `savePath = null`. |
-| `seedTorrent(torrentFile)` | Same, letting the SDK pick both directories. |
-| `seedStatus(hash)` | Current status. Does not advance the torrent. |
-| `serviceSeed(hash, runForMs)` | Advance that torrent for up to `runForMs` ms (clamped to 60 000) and return the status. |
-| `serviceSeed(hash)` | Same, with the SDK's one-second default. |
-| `pauseSeed(hash)` / `resumeSeed(hash)` | Pause and resume. Immediate: no re-verification. |
-| `stopSeed(hash)` | Remove from the session. The payload stays on disk. |
+| `NodestoneClient.create(provider, cacheDir, downloadDir, options?)` | 打开会话；目录不存在会创建。 |
+| `refreshManifest()` / `localRevision()` | 拉取并校验 `latest.json`；返回当前修订号。 |
+| `getFile(url)` / `getFile(url, targetPath)` | 解析单个文件，返回落盘路径。 |
+| `getFiles(urls)` / `downloadFiles(requests, listener?)` / `fetchFiles(requests, listener?)` | 批量下载三态入口。 |
+| `getTorrentForUrl(url)` / `getTorrent(hash, targetPath?)` | 返回 `DeliveryResult`；`isTorrent()` 区分种子与直接文件。 |
+| `seedTorrent` / `seedStatus` / `serviceSeed` / `pauseSeed` / `resumeSeed` / `stopSeed` | 做种，见第 6 节。 |
+| `diagnostics()` / `prune()` / `cacheSize()` | 诊断快照、清理缓存、缓存字节数。 |
+| `setUploadLimits(limits)` / `uploadLimits()` / `uploadedToday()` | 上传限速、每日额度与当日用量。 |
+| `close()` / `isClosed()` | 关闭会话（幂等）。 |
+| `Nodestone.sdkVersion()` / `ncpVersion()` / `libtorrentVersion()` | 进程级版本串。 |
+| `Nodestone.nsfidForUrl(url)` | 预计算 NSFID。 |
+| `NodestoneException` | 非受检异常，带 `errorCode()` / `rawCode()` / `origUrl()` / `nsfid()` / `localRevision()`。 |
 
-`SeedStatus` exposes `torrenthash()`, `name()`, `state()`, `progress()`,
-`totalSize()`, `totalDone()`, `totalUpload()`, `totalDownload()`,
-`uploadRate()`, `downloadRate()`, `numPeers()`, `numSeeds()`, `numComplete()`,
-plus `fraction()` (progress clamped to 0..1) and `isSeeding()`.
+## 4. 错误码映射
 
-`state()` is one of `SeedStatus.STATE_CHECKING` (`"checking"`, re-hashing the
-disk), `STATE_DOWNLOADING` (`"downloading"`, not complete yet), `STATE_SEEDING`
-(`"seeding"`, complete and being announced), `STATE_FINISHED` (`"finished"`,
-complete but no peers right now), `STATE_STALLED` (`"stalled"`, no peers and no
-progress) or `STATE_ERROR` (`"error"`).
+失败以 `NodestoneException`（`RuntimeException`）抛出；`errorCode()` 给枚举，`rawCode()` 给数字。批量调用的逐项失败不抛，在 `batch.failures()` 里，`batch.rawFailureCodes()` 保留原始数字。
 
-### Error codes worth knowing
+| `ErrorCode` | 值 | 在本绑定中的表现 |
+| --- | --- | --- |
+| `INVALID_ARGUMENT` | 1 | 参数为空或不合法 |
+| `NOT_INITIALISED` | 2 | `shutdown()` 之后再做下载 |
+| `SOURCE_UNREACHABLE` | 10 | 清单源不可达；TLS 证书校验失败也归这里 |
+| `NO_USABLE_SOURCE` | 12 | 所有源都没通过清单校验 |
+| `NOT_FOUND` | 20 | URL 不在清单；异常带 `origUrl()` / `nsfid()` / `localRevision()` |
+| `TORRENT_UNAVAILABLE` | 30 | 种子取不到，或 `hash` 已不在会话里 |
+| `TORRENT_INVALID` | 31 | `.torrent` 解析失败，或不含 v2 info-hash |
+| `CANCELLED` | 33 | 监听器返回 `false`，或传输被取消 |
+| `STORAGE_FAILURE` | 40 | 缓存/目标目录不可写 |
+| `INTERNAL` | 99 | 未归类的内部错误 |
 
-| Situation | `ErrorCode` |
-| --- | --- |
-| `.torrent` file missing or unreadable | `StorageFailure` |
-| `.torrent` unparseable, or carries no v2 info-hash | `TorrentInvalid` |
-| `hash` is not in the session (never seeded, paused-out, or stopped) | `TorrentUnavailable` |
+`ErrorCode.fromCode(int)` 从不抛异常：不认识的数字返回 `UNKNOWN(-1)`，这是 Java 独有的常量。完整表见 [C API 文档](../../docs/c-api.md)。
 
-A `seedTorrent` whose content does **not** match the torrent does not throw: the
-torrent joins and `state()` stays `downloading` while it fetches the missing
-pieces. Verification failure is a status, not an exception.
+## 5. 线程与生命周期
 
-### Seeding smoke test
+* 进度与日志回调在 SDK 的 libtorrent 工作线程上触发，不在调用线程；不要直接碰 Swing/JavaFX/Android UI。
+* 监听器里不要回调同一个客户端：批调用会串行化，重入会死锁。
+* `onProgress` 返回 `false` 中止传输，表现为 `CANCELLED`。
+* 监听器抛异常不会被静默吞掉：JNI 层先把它当作中止，再在调用 `downloadFiles()` 的线程上重新抛出。
+* `close()` 幂等，并用在飞调用计数延迟销毁：句柄在最后一个 native 调用返回后才释放。
+* `close()` 不会打断已开始的传输；要提前取消只能让监听器返回 `false`。`close()` 之后的新调用抛 `IllegalStateException`。
 
-`SeedingSmokeTest` drives the whole surface against the checked-in fixture in
-`bindings/test-fixtures/seeding`. No network is involved — the payload is already
-on disk, so reaching `state == "seeding"` only requires libtorrent to re-hash and
-agree. It prints `SKIP` and exits 0 when the fixture is absent.
+## 6. 做种
 
-```sh
-java -cp out io.nodestone.sdk.SeedingSmokeTest bindings/test-fixtures/seeding
-```
+`seedTorrent(torrentFile, savePath?, contentPath?)` 加入种子并重新哈希磁盘上已有的数据，立即返回 v2 info-hash；`serviceSeed(hash, runForMs)` 推进它并返回快照（不调用就一直停在 `checking`）；`seedStatus` 只读；`pauseSeed` / `resumeSeed` 立即生效、不重新校验；`stopSeed` 把种子移出会话，文件留在磁盘。
 
-```
-nodestone seeding smoke test
-  fixture   = .../bindings/test-fixtures/seeding
-  missing .torrent   -> StorageFailure(40)
-  torrenthash        = a3a3a7…ee0
-  state              = seeding (1.0 done)
-  total              = 65/65 bytes, 0 peers
-  paused
-  resumed
-  stopped
-  seedStatus(released) -> TorrentUnavailable(30)
-OK
-```
+`contentPath` 指向**载荷本身**：多文件种子给文件树的根目录，单文件种子给那个文件的绝对路径；重新做种自己下载过的数据时传 `downloadDir`。路径必须是规范化的绝对路径——含 `..` 时 libtorrent 根本不解析，表现为种子加入成功、`progress()` 一直为 `0`。
 
-> **Fixture paths must be canonical.** Pass `bindings/test-fixtures/seeding`, not
-> a path with a `..` segment in it. libtorrent does not resolve such a path, and
-> the failure is silent and confusing: the torrent joins, reports `downloading`
-> with `progress == 0`, and never re-hashes the bytes that are plainly on disk.
-> Both smoke tests call `toRealPath()` / `GetFullPath()` on their argument for
-> this reason.
+载荷与种子不匹配不抛异常：种子正常加入，`state()` 停在 `downloading` 去补缺失分片。详见 [做种文档](../../docs/seeding.md)。
 
-## Tuning: `Options`
+## 7. 与 C++ 的差异与坑
 
-`NodestoneClient.create(provider, cacheDir, downloadDir, options)` takes an
-`Options` built from a fluent builder. Every field mirrors a knob in the C ABI's
-`NodestoneOptions`, and each one is handed to the native struct by name — so a
-field the binding never marshals is unreachable from Java rather than silently
-wrong. The two that matter for throughput:
+* **入口在哪。** 没有 `NodestoneClient.builder(...)` 这种写法，用 `NodestoneClient.create(...)`；`Nodestone` 静态类只放版本串和 `NsfidForUrl`。
+* **未知错误码。** `ErrorCode.fromCode(int)` 永不抛，未知数字返回 `UNKNOWN(-1)`；这个常量不会送到 native 层。
+* **三态布尔。** `enableDht` / `enableLsd` / `failFast` 用 `TriState` 区分“用默认值”与“显式关闭”；数值参数 `0` 表示默认（`maxWebSeedConnections` 默认 32）；`SourceFilter` 没有单独的默认值，`ALL`（`0`）本身就是默认。
+* **字符串编码。** Java `String` 以 UTF-16 取出后转成严格 UTF-8，不走 `GetStringUTFChars` 的 modified UTF-8——后者会破坏 BMP 之外的字符。
+* **路径。** 一律用 `Path`，不要手拼反斜杠分隔符；需要交给 native 的路径用 `toAbsolutePath()`，且不能含 `..`。
+* **监听器异常。** 不会被吞：回调先当中止，异常随后在调用线程重抛，调用方要接住。
+* **取消的边界。** 只能靠监听器返回 `false` 取消；`close()` 不会强杀在飞调用，只是不再接新调用。
+* **Windows 运行时。** MinGW 产物依赖 `libstdc++-6.dll`、`libgcc_s_seh-1.dll` 与 `libwinpthread-1.dll`，JVM 不会去 MinGW 的 `bin` 目录找；必须把该目录放进 `PATH`，或把 DLL 复制到 `nodestone_jni.dll` 旁边。
 
-```java
-Options options = Options.builder()
-        .maxWebSeedConnections(64)          // 0 = SDK default (32)
-        .sourceFilter(SourceFilter.MIRRORS_ONLY)
-        .build();
-```
+## 8. 平台与架构
 
-* `maxWebSeedConnections(int)` — how many concurrent HTTP web-seed connections
-  one torrent may open. Nodestone torrents are pure-HTTP and expose many URL
-  seeds, so this is the single biggest lever on download throughput: libtorrent's
-  stock default of 3 leaves most of a fast HTTP source idle.
-* `sourceFilter(SourceFilter)` — which HTTP sources may act as web seeds.
-  `ALL` (the default, `0` on the wire) lets the origin and every mirror compete;
-  `MIRRORS_ONLY` never contacts the origin host; `ORIGIN_ONLY` ignores mirrors.
+* JDK 11+；`nodestone_jni` 的位数必须与 JVM 一致（x64 JVM 配 x64 DLL）。
+* Windows 产物是 `nodestone_jni.dll`，Linux 是 `libnodestone_jni.so`，macOS 是 `libnodestone_jni.dylib`。
+* Windows 上还要能加载 `nodestone.dll`、`libtorrent-rasterbar.dll`、`libcrypto-*-x64.dll`、`libcurl-4.dll`、`libsqlite3-0.dll` 及其依赖。
+* `System.loadLibrary` 依赖 `java.library.path`；Windows 上优先用 `-Dnodestone.jni.path` 指定绝对路径。
+* 没有 JDK 时 CMake 跳过 Java 绑定，其余目标不受影响。
 
-Unlike the tri-state booleans (`enableDht`, `enableLsd`, `failFast`, which
-distinguish "default" from "explicitly off"), `SourceFilter` has no separate
-default value: `0` *is* the default and it is itself a meaningful setting.
+---
 
-`client.diagnostics()` prints both knobs — `web seeds: N connection(s) per
-torrent` and `source filter: ...` — which is what the smoke test asserts against
-to prove the marshalling round-trips.
-
-## Design notes
-
-* **Threading.** `downloadFiles`/`fetchFiles` may invoke the
-  `ProgressListener` on an SDK worker thread. The callback attaches that thread
-  to the JVM and detaches it again when it is done. Returning `false` from
-  `ProgressListener.onProgress` aborts the transfer and surfaces as
-  `ErrorCode.CANCELLED`; a listener that throws is treated the same as returning
-  `false`, and the exception is rethrown on the calling thread afterwards rather
-  than being silently swallowed.
-* **Lifetime.** `NodestoneClient` keeps a reference count of in-flight calls. A
-  `close()` that races with a running call defers the native destroy until that
-  call returns, so the handle cannot be freed under a live caller. `close()` is
-  idempotent.
-* **Strings.** Java `String`s are converted as UTF-16 rather than through
-  `GetStringUTFChars`, whose modified UTF-8 would corrupt characters outside the
-  Basic Multilingual Plane. The SDK expects strict UTF-8.
-* **Errors.** Every failure comes back as a `NodestoneException` carrying the
-  numeric code (see `ErrorCode`) plus the `origUrl`, `nsfid` and
-  `localRevision` diagnostics the C ABI reports.
+适用 SDK <SDK 版本> · 最后核对 2026-12-07

@@ -1,66 +1,59 @@
-# Seeding test fixture
+# 做种测试夹具
 
-Copyright (c) Nodestone contributors
-SPDX-License-Identifier: Apache-2.0
+## 1. 产物与安装
 
-A two-file BitTorrent v2 torrent plus its payload, already on disk. The Java and
-.NET seeding smoke tests join this torrent and drive it to `seeding` **without
-any network**: libtorrent reaches that state purely by re-hashing the files it
-finds under `payload/`, so the test proves the seeding path end to end while
-staying offline and deterministic.
+本目录是 Java 与 .NET 做种冒烟测试的离线夹具：一个两文件的 BitTorrent v2 种子，加磁盘上已经就位的载荷；libtorrent 只靠重新哈希 `payload/` 就能到 `seeding`，全程不联网。
 
-```
-seeding/
-├── fixture.torrent     BT v2, name = "nodestone-seed-fixture", 2 files, 65 bytes
-├── torrenthash.txt     the torrent's v2 info-hash, one line, no trailing space
-└── payload/            the same bytes, laid out like the torrent's file tree
-    ├── libraries.minecraft.net/fixture/alpha.txt
-    └── piston-meta.mojang.com/fixture/beta.txt
+* `fixture.torrent`：BT v2，name 为 `nodestone-seed-fixture`，2 个文件共 65 字节；`torrenthash.txt` 是它的 v2 info-hash `a3a3a729dee92dbe99ad6ea7817c4efbb64c77ea9dae13870bd80e94593edee0`，分片 16 KiB。
+* `payload/libraries.minecraft.net/fixture/alpha.txt`（33 字节）与 `payload/piston-meta.mojang.com/fixture/beta.txt`（32 字节）就是那两个文件。
+
+## 2. 最小可运行示例
+
+```bash
+ctest --test-dir build -R nodestone.dotnet.seeding --output-on-failure
+ctest --test-dir build -R nodestone.java.seeding --output-on-failure
 ```
 
-The two host-shaped subdirectories are deliberate: Nodestone torrents index
-`<host>/<sub/path>` relative paths, so a fixture that mirrors that shape
-exercises the same code path a real manifest produces.
+测试把 `payload/` 的绝对路径交给 `seedTorrent`，轮询 `serviceSeed` 到 `state()` 为 `seeding` 即通过；夹具缺失时打印 `SKIP` 并以 0 退出。
 
-## Regenerating
+## 3. API 表
 
-`tests/fixture_gen.cpp` regenerates all three artefacts deterministically. It is
-not part of the CMake build — it is a one-off tool, kept in the tree so the
-fixture is reproducible rather than an opaque binary.
+| 成员 | 用途 |
+| --- | --- |
+| `fixture.torrent` | 夹具种子：两个文件、v2 info-hash 见 `torrenthash.txt`。 |
+| `payload/libraries.minecraft.net/fixture/alpha.txt` | 第一个文件的 33 字节载荷。 |
+| `payload/piston-meta.mojang.com/fixture/beta.txt` | 第二个文件的 32 字节载荷。 |
+| `tests/fixture_gen.cpp` | 一次性生成器，重建上面三件产物。 |
 
-```sh
-# with the patched libtorrent (docs/building.md section 1)
-LT=<libtorrent-prefix>
-g++ -std=c++17 -O1 -o fixture_gen tests/fixture_gen.cpp \
-    -DTORRENT_USE_OPENSSL=1 -DTORRENT_USE_LIBCRYPTO=1 -DTORRENT_ABI_VERSION=2 \
-    -I"$LT/include" -L"$LT/lib" -ltorrent-rasterbar -lws2_32 -lwsock32
-./fixture_gen bindings/test-fixtures/seeding
-```
+## 4. 错误码映射
 
-`-lws2_32 -lwsock32` are required on Windows (libtorrent pulls in Winsock) and
-harmless elsewhere. The generator writes `torrenthash.txt` itself, so if you
-regenerate, update the hashes quoted in the two READMEs and in
-`bindings/java/src/test/.../SeedingSmokeTest.java` if they differ.
+两文件都对上才到 `seeding`；对不上不抛异常，只停在 `downloading`。
 
-## Why the generator does its own hashing
+| `ErrorCode` | 值 | 在本夹具里的触发条件 |
+| --- | --- | --- |
+| `TORRENT_INVALID` | 31 | `fixture.torrent` 被改动或截断 |
+| `STORAGE_FAILURE` | 40 | `payload/` 缺文件或读不出来 |
+| `NOT_FOUND` | 20 | 用错 hash 调 `seedStatus` |
 
-It computes the Merkle piece layers in process instead of calling
-`create_torrent::set_piece_hashes()`. The patched libtorrent this SDK builds
-against has a disk-io thread pool that corrupts the heap when used from a short-
-lived standalone program, so `set_piece_hashes()` is never called anywhere in
-this project — see the equivalent logic in `tests/e2e/e2e_test.cpp`. The
-generator mirrors it for the same reason.
+## 5. 线程与生命周期
 
-## A path caveat that costs an hour
+* 冒烟测试先 `seedTorrent` 再循环 `serviceSeed`，不调 `serviceSeed` 种子不会从 `checking` 前进一步；路径由测试自行规范化（Java `toRealPath()`、.NET `GetFullPath()`），CTest 注册时也用 `file(REAL_PATH ...)` 预先解析。
 
-Always pass the fixture directory as a **canonical** path — for example
-`bindings/test-fixtures/seeding`, never something like
-`bindings/java/../test-fixtures/seeding`.
+## 6. 做种
 
-libtorrent does not resolve a `..` segment inside a path on Windows. The failure
-is silent in the worst possible way: the torrent loads, the hash is correct, and
-the status reports `downloading` with `progress == 0` forever, because the
-re-check never looks at the bytes that are plainly sitting in `payload/`. Both
-smoke tests therefore canonicalise their argument (`toRealPath()` /
-`GetFullPath()`), and the CMake test registration passes an already-resolved
-path via `file(REAL_PATH ...)`.
+`contentPath` 传 `payload/` 的绝对路径——它是载荷根，不是保存目录；`savePath` 用测试自己的临时目录。传成非规范路径时种子照样加入，但 `state()` 永远 `downloading`、`progress()` 为 `0`。详见 [做种文档](../../../docs/seeding.md)。
+
+## 7. 与 C++ 的差异与坑
+
+* **按域名铺开是故意的。** Nodestone 种子按 `<host>/<子路径>` 索引相对路径；夹具照抄这个形状，才走到真实清单的同一条代码路径。
+* **生成器自己算哈希。** `tests/fixture_gen.cpp` 不调 `create_torrent::set_piece_hashes()`——补丁版 libtorrent 的 disk-io 线程池会在短命进程里破坏堆；同样的逻辑见 `tests/e2e/e2e_test.cpp`。
+* **不在 CMake 里。** 生成器是一次性工具，按需用 g++ 手工编译（Windows 上额外链 `-lws2_32 -lwsock32`）；重生成后要同步两个 README 与 Java 测试引用的 hash。
+
+## 8. 平台与架构
+
+* 分片 16 KiB、载荷合计 65 字节；Windows 与 Linux 共用同一份夹具，路径一律用正斜杠。
+* 夹具只读：测试不写回 `payload/`，临时目录由测试自建。
+
+---
+
+適用 SDK <SDK 版本> · 最后核对 2026-12-07
