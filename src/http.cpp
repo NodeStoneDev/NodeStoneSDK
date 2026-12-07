@@ -1797,7 +1797,7 @@ bool HttpClient::download_to_file(
     // download next to the destination, then rename: an interrupted transfer
     // must never leave a truncated file that looks complete
     std::string const partial = target_path + ".part";
-    std::FILE* file = std::fopen(partial.c_str(), "wb");
+    std::FILE* file = open_binary_for_write(partial);
     if (file == nullptr)
         throw Error(ErrorCode::StorageFailure, "cannot open for writing: " + partial);
 
@@ -1860,7 +1860,7 @@ bool HttpClient::download_to_file(
 
     if (hop.failed || hop.cancelled) {
         std::error_code ec;
-        std::filesystem::remove(partial, ec);
+        std::filesystem::remove(native(to_path(partial)), ec);
         // Three ways to stop early, and they must not be confused: a failing
         // fwrite is a storage problem, `on_progress` returning false and a
         // tripped token are both cancellations. The `.part` file is already
@@ -1874,18 +1874,20 @@ bool HttpClient::download_to_file(
 
     if (hop.status < 200 || hop.status >= 300) {
         std::error_code ec;
-        std::filesystem::remove(partial, ec);
+        std::filesystem::remove(native(to_path(partial)), ec);
         return false;
     }
 
     std::error_code ec;
-    std::filesystem::rename(partial, target_path, ec);
+    std::filesystem::path const staged = native(to_path(partial));
+    std::filesystem::path const destination = native(to_path(target_path));
+    std::filesystem::rename(staged, destination, ec);
     if (ec) {
-        std::filesystem::remove(target_path, ec);
-        std::filesystem::rename(partial, target_path, ec);
+        std::filesystem::remove(destination, ec);
+        std::filesystem::rename(staged, destination, ec);
         if (ec) {
             std::error_code ignored;
-            std::filesystem::remove(partial, ignored);
+            std::filesystem::remove(staged, ignored);
             throw Error(ErrorCode::StorageFailure,
                         "cannot move download into place: " + target_path);
         }

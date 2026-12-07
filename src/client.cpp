@@ -145,7 +145,7 @@ std::string nsci_digest(std::string const& reference)
  */
 std::string file_sha256(std::string const& path)
 {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(native(to_path(path)), std::ios::binary);
     if (!in) return {};
 
     Sha256Stream hasher;
@@ -1159,7 +1159,7 @@ void Client::Impl::delete_dropped(std::vector<std::string> const& hashes)
         if (!path_exists(path)) continue;
         // The index rows are already gone; a leftover .torrent is only wasted
         // disk space, so failures here are not worth escalating.
-        if (std::remove(path.c_str()) == 0)
+        if (remove_file(path))
             emit(0, "removed stale torrent " + hash);
     }
 }
@@ -1234,12 +1234,12 @@ Obtained Client::Impl::obtain_torrent(std::size_t provider_index, Target const& 
         }
         catch (Error const&)
         {
-            std::remove(path.c_str());
+            remove_file(path);
             throw;
         }
         if (inspection.torrenthash != target.hash)
         {
-            std::remove(path.c_str());
+            remove_file(path);
             throw Error(ErrorCode::IntegrityFailure,
                         "torrent from " + kind + " hashes to " + inspection.torrenthash +
                             ", expected " + target.hash,
@@ -1372,7 +1372,7 @@ Obtained Client::Impl::finish_direct(std::string const& sha, std::string const& 
                     "cannot read back the direct file at " + path, orig_url);
     if (digest != sha)
     {
-        std::remove(path.c_str());
+        remove_file(path);
         throw Error(ErrorCode::IntegrityFailure,
                     "direct file at " + path + " hashes to " + digest + ", expected " + sha,
                     orig_url);
@@ -2312,7 +2312,7 @@ void Client::prune()
         if (!ends_with(name, ".torrent")) continue;
         std::string const hash = name.substr(0, name.size() - 8);
         if (known.find(hash) != known.end()) continue;
-        if (std::remove(path.c_str()) == 0)
+        if (remove_file(path))
         {
             ++removed;
             d.emit(0, "pruned stale torrent " + hash);
@@ -2620,6 +2620,27 @@ std::unique_ptr<Client> Client::create(std::vector<Provider> const& providers,
         throw Error(ErrorCode::InvalidArgument, "cache_dir must not be empty");
     if (download_dir.empty())
         throw Error(ErrorCode::InvalidArgument, "download_dir must not be empty");
+
+#if defined(_WIN32)
+    {
+        // The cache is one SQLite database under the cache root, and SQLite's
+        // Windows VFS still cannot open a path of MAX_PATH characters or more.
+        // The database adds a fixed "/.nodestone/cache/nsci.db" below
+        // cache_dir, so a longer root would fail much later, inside a library
+        // that reports it as a corrupt cache. Say no up front instead.
+        constexpr std::size_t kDatabaseTail = 25;  // "/.nodestone/cache/nsci.db"
+        constexpr std::size_t kMaxPath = 260;       // MAX_PATH, terminator included
+        std::error_code ec;
+        std::filesystem::path const absolute = std::filesystem::absolute(to_path(cache_dir), ec);
+        std::size_t const length = to_utf8(ec ? to_path(cache_dir) : absolute).size();
+        if (length + kDatabaseTail >= kMaxPath)
+            throw Error(ErrorCode::InvalidArgument,
+                        "cache_dir is too long for the Windows cache database: " +
+                            std::to_string(length) + " characters, but at most " +
+                            std::to_string(kMaxPath - kDatabaseTail - 1) +
+                            " fit before the database path reaches MAX_PATH");
+    }
+#endif
 
     // TLS verification now starts from the operating system's trust store, so
     // there is no ca-bundle.crt to insist on: a deployment without

@@ -14,6 +14,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -22,6 +24,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace nodestone {
@@ -89,6 +92,36 @@ std::string parent_path(std::string const& path);
 std::string file_name(std::string const& path);
 /** Strips a leading "./" and normalizes separators to '/'. */
 std::string to_posix_path(std::string path);
+
+// ---------------------------------------------------------------------------
+// filesystem paths
+// ---------------------------------------------------------------------------
+//
+// The API speaks UTF-8; the OS does not. These are the only functions that
+// cross between the two, because the conversion rules disagree: libstdc++ reads
+// a narrow std::string as UTF-8, while the CRT reads a narrow fopen() argument
+// as the ANSI code page. Mixed, a Chinese directory name creates one file and
+// writes another one next to it.
+
+/** UTF-8 API string to a path. Invalid UTF-8 throws Error(InvalidArgument). */
+std::filesystem::path to_path(std::string const& utf8);
+/** The UTF-8 form of a path, for handing back to callers. */
+std::string to_utf8(std::filesystem::path const& path);
+/**
+ * A path the OS can be handed directly: absolute, lexically normalized, with
+ * '\\' separators, and carrying the \\?\ prefix on Windows (which is what lifts
+ * the 260-character limit). Identity on POSIX. Idempotent, so an already
+ * prefixed path comes back unchanged.
+ */
+std::filesystem::path native(std::filesystem::path const& path);
+/** native() as text. Keeps the prefix, so it is for diagnostics, not callers. */
+std::string native_string(std::filesystem::path const& path);
+/** UTF-8 text for an error code (ec.message() is ANSI-encoded on Windows). */
+std::string describe(std::error_code const& ec);
+/** Removes a file, including one past MAX_PATH or with a non-ASCII name. */
+bool remove_file(std::string const& path);
+/** Opens a file for binary writing. Returns null on failure. */
+std::FILE* open_binary_for_write(std::string const& path);
 
 /** Current time as seconds since the Unix epoch. */
 std::int64_t now_seconds();
