@@ -12,6 +12,8 @@ SDK、其测试和绑定。
 | CMake | 配置/构建 | 4.5.0-rc1（要求 `>= 3.20`） |
 | Ninja | 生成器 | 任意 |
 | MinGW-w64 GCC | 编译器 | 16.2.0（MSYS2 **`ucrt64`** 环境） |
+| MinGW-w64 Clang（可选） | Windows arm64 的编译器 | MSYS2 **`clangarm64`** 环境，见 2.1 |
+| GCC aarch64 交叉工具链（可选） | Linux arm64 的交叉编译 | `gcc-aarch64-linux-gnu`，见 2.1 |
 | Boost 头文件 | 公共头文件要用 Boost.Asio，HTTP 走 Boost.Beast | 1.92.0 |
 | OpenSSL | SHA-256、Ed25519、BLAKE2b、TLS | 3.6.2（`libcrypto`；`mingw64` 线为 4.1.0） |
 | zlib | 解 gzip/deflate 响应体（`src/inflate.cpp`） | 1.3.2（要求 `>= 1.2.3`）；发版从 `cmake/zlib-ns.lock` 的 pin 现编，见 [`design/http-stack.md`](design/http-stack.md) |
@@ -191,6 +193,51 @@ CMake 自动找到了头文件和库，没有任何 `LIBRARY`/`INCLUDE_DIR` 参�
   `-p:NodestoneSdkVersion=${PROJECT_VERSION}` 传给 `dotnet build`，派生规则见
   `bindings/dotnet/Directory.Build.props`；不经过 CMake 直接 `dotnet build`
   时该属性为空，构建会给出警告而不是自己编一个版本号。
+
+### 2.1 其他架构
+
+发布矩阵覆盖 `windows-x64`、`windows-arm64`、`linux-x64`、`linux-arm64`，
+命名、目标三元组与 ABI 见 `native-release.yml` 的矩阵：
+
+| 产物 | 目标三元组 | ABI | 工具链 |
+| --- | --- | --- | --- |
+| `nodestone-native-windows-x64` | `x86_64-pc-windows-gnu` | `gnu-ucrt64` | MSYS2 `ucrt64`（GCC），链接 GNU libstdc++/libgcc |
+| `nodestone-native-windows-arm64` | `aarch64-w64-mingw32` | `clang-clangarm64` | MSYS2 `clangarm64`（Clang），链接 libc++/libc++abi/compiler-rt |
+| `nodestone-native-linux-x64` | `x86_64-unknown-linux-gnu` | `gnu` | `ubuntu-22.04` 原生 GCC |
+| `nodestone-native-linux-arm64` | `aarch64-unknown-linux-gnu` | `gnu` | `ubuntu-22.04` + `gcc-aarch64-linux-gnu` 交叉，glibc 基线同 x64 |
+
+Windows arm64 跑在 `windows-11-arm` 上原生构建：`windows-latest` 是 x86_64，而且
+没有 `aarch64-w64-mingw32` 的 sysroot，在上面交叉不出 MSYS2 的 arm64 包。Linux
+arm64 反过来是交叉编译：用 arm64 跑者就失去 `ubuntu-22.04` 这个 glibc 基线，
+而交叉工具链来自同一个发行版，gcc 与 libstdc++ 版本和 x64 任务完全一致。
+
+Linux arm64 的构建产物在 CI 里从不执行：依赖闭包扫描读 ELF 的 `DT_NEEDED`
+（`readelf -d`）而不是调 `ldd`（`ldd` 会去执行被检查的对象），并且逐个核对
+`readelf -h` 的 `Machine` 字段，确保没有任何 x64 文件混进 arm64 包。
+
+本地交叉编译 Linux arm64 可以直接复刻：
+
+```bash
+sudo dpkg --add-architecture arm64
+sudo apt-get update
+sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+  libssl-dev:arm64 libboost-dev:arm64 libsqlite3-dev:arm64 libz-dev:arm64
+export PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+cmake -S . -B build-arm64 -G Ninja \
+  -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+  -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+  -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+  -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+  -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
+  -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY \
+  -DNODESTONE_LIBTORRENT_ROOT=<libtorrent 构建目录>
+```
+
+**32 位（`i686`/`x86`）不发布。** libtorrent、OpenSSL、SQLite 在本生态里到处
+都是 64 位构建，也没有任何启动器发 x86 二进制；一个没人用、没人测的矩阵项不如
+没有。要真加，需要：libtorrent fork 与 pinned SQLite/zlib 的 `i686-w64-mingw32`
+构建、MSYS2 `mingw32`/`clang32` 环境里的一套 Boost 与 OpenSSL，以及至少一个
+跑得起来的 x86 启动器或 e2e 宿主——最后这条目前不存在。
 
 ## 3. 运行测试
 
@@ -665,9 +712,18 @@ ABI 里），一个回调也带不了多个种子名。
 | `SQLite::SQLite3` 目标缺失 | CMake ≥ 3.31 重命名了它 | CMake 已使用 `SQLite3::SQLite3` |
 | 配置时 `Could NOT find ZLIB` | 没装 zlib 开发包 | 安装 `mingw-w64-ucrt-x86_64-zlib`（Windows）或 `libz-dev`（Debian/Ubuntu）；故意不在可选项里，见 [`design/http-stack.md`](design/http-stack.md) |
 | 配置时报 `NODESTONE_SELF_CONTAINED found the zlib import library ...` | 只找到 `libz.dll.a`，没有静态 `libz.a` | 装带静态库的 zlib 包，或传 `-DZLIB_LIBRARY=<path to libz.a>` |
-| 配置时报 `NODESTONE_SELF_CONTAINED: ... cannot be linked into a shared object` | ELF 上的 `libz.a` 不是 `-fPIC` 编的（Ubuntu 的就不是），链接器报 `relocation R_X86_64_PC32 ... recompile with -fPIC` | 用 `scripts/fetch-zlib.sh <dir>` 现编一份并传 `-DZLIB_LIBRARY=<dir>/libzns.a -DZLIB_INCLUDE_DIR=<dir>`；见 [`design/http-stack.md`](design/http-stack.md) |
 | 自包含构建后 `nodestone.dll` 的导入表里仍有 `zlib1.dll` | 传了 `-DZLIB_LIBRARY`，但构建目录里留着更早一次配置写下的 `ZLIB_LIBRARY_RELEASE` 缓存项，`FindZLIB` 只在它为空时才看 `ZLIB_LIBRARY` | 重新配置即可：`CMakeLists.txt` 在给了 `-DZLIB_LIBRARY` 时会清掉那两个过期缓存项。要自查就看 `grep ^ZLIB_LIBRARY build/CMakeCache.txt` |
+| 配置时报 `NODESTONE_SELF_CONTAINED: ... cannot be linked into a shared object` | ELF 上的 `libz.a` 不是 `-fPIC` 编的（Ubuntu 的就不是），链接器报 `relocation R_X86_64_PC32 ... recompile with -fPIC` | 用 `scripts/fetch-zlib.sh <dir>` 现编一份并传 `-DZLIB_LIBRARY=<dir>/libzns.a -DZLIB_INCLUDE_DIR=<dir>`；见第 8 节 |
+| 自包含构建后 `nodestone.dll` 的导入表里仍有 `libsqlite3-0.dll` | 发行版的 `libsqlite3.dll.a` 或 `libsqlite3.so` 是导入库，自包含也只会把它原样链进去 | 用 `scripts/fetch-sqlite.sh <dir>` 现编的静态库：`-DSQLite3_LIBRARY=<dir>/libsqlite3ns.a -DSQLite3_INCLUDE_DIR=<dir>`。给了 `SQLite3_LIBRARY` 却仍是导入库时，配置阶段会直接报错；如果构建目录里还留着旧的 `SQLITE3_*` 缓存项，重新配置会报路径不一致，清掉 `CMakeCache.txt` 即可 |
+| 响应解码失败，报 `cannot decode the gzip-encoded body` / `ended before the stream did` | 镜像给的压缩体坏了，或被中间层截断/篡改 | 不是客户端问题：重试或换源。这两条**故意**不让字节过关（见第 8 节） |
+| 请求失败并报 `the server sent a br-encoded body` | 中间层自作主张改了编码 | 把它关掉（SDK 只声明 `gzip, deflate`），或换源 |
+| 错误里出现 `only http://, socks5:// and socks5h:// proxies are supported` | 写了 `socks4://`、`https://` 或其他不支持的 scheme；这是显式报错，不会退回直连 | 改成 `http://`、`socks5://` 或 `socks5h://`（见第 7 节） |
+| `socks5://` 代理下名字解析失败，而直连正常 | `socks5://` 由本地解析 DNS，本地解析不了内网名 | 改用 `socks5h://`，让代理解析（见第 7 节） |
+| 请求走了代理，但本应直连的内网主机 | `no_proxy` 没覆盖到该主机 | 按第 7 节补一条 `no_proxy`（`example.com` 已覆盖其子域，别写成裸后缀以外的形式） |
+| `the proxy at host:port refused the CONNECT ... (HTTP 407)` | 代理要认证，但变量里没有 userinfo | 写成 `http://user:pass@host:port`（见第 7 节） |
+| 本地开发时请求莫名发往代理，报"连不上代理" | 设了代理而 `127.0.0.1`/`localhost` 不会自动绕过（curl 语义） | 加 `no_proxy=127.0.0.1,localhost`，或临时清掉代理变量（见第 7 节） |
+| 本地设了代理，`ctest` 的 e2e 全红 | 旧测试会继承 shell 的代理变量 | 已修：`clear_proxy_environment()` 在 e2e 启动本地源前清掉八个变量；升级到含该提交的版本 |
 
 ---
 
-适用 SDK <SDK 版本> · 最后核对 2026-12-07
+适用 SDK <SDK 版本> · 最后核对 2026-12-08

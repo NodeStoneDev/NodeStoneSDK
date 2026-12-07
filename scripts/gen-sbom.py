@@ -256,6 +256,23 @@ STATIC_LINK_KNOWLEDGE = {
                    "https://gcc.gnu.org/", "libgcc"),
     "mingw-w64 winpthreads": ("MIT AND BSD-3-Clause",
                               "https://github.com/mingw-w64/mingw-w64", "winpthreads"),
+    # The Windows arm64 bundle is built in MSYS2's CLANGARM64, which links the
+    # llvm-mingw C++ runtime instead of GNU's: libc++ (LLVM, with the standard
+    # exception clause), compiler-rt builtins, and libunwind, which is the
+    # MSYS2 package the release workflow and docs name (LLVM license too).
+    "LLVM libc++": ("Apache-2.0 WITH LLVM-exception",
+                    "https://libcxx.llvm.org/", "libcxx"),
+    "LLVM compiler-rt": ("Apache-2.0 WITH LLVM-exception",
+                         "https://compiler-rt.llvm.org/", "compiler-rt"),
+    "LLVM libunwind": ("Apache-2.0 WITH LLVM-exception",
+                       "https://github.com/llvm/llvm-project/tree/main/libunwind",
+                       "libunwind"),
+    # Clang's C++ drivers add these two to every link; they are not optional
+    # parts of the SDL's runtime the way libc++ is.
+    "LLVM libc++abi": ("Apache-2.0 WITH LLVM-exception",
+                       "https://libcxxabi.llvm.org/", "libcxxabi"),
+    "LLVM C++ headers": ("Apache-2.0 WITH LLVM-exception",
+                         "https://libcxx.llvm.org/", "libcxx"),
 }
 
 

@@ -135,11 +135,34 @@ if(NODESTONE_SELF_CONTAINED AND WIN32 AND NOT MSVC)
     # -static-libstdc++ alone still leave an import of libwinpthread-1.dll:
     # MinGW resolves std::thread through it, and `-lpthread` on the shared
     # linker line is too early to win against the implicit one.
-    set(CMAKE_CXX_STANDARD_LIBRARIES
-        "-Wl,-Bstatic -lstdc++ -lwinpthread -Wl,-Bdynamic -lkernel32 -luser32 -lgdi32 -lwinspool -lshell32 -lole32 -loleaut32 -luuid -lcomdlg32 -ladvapi32"
-        CACHE STRING "Standard libraries for a self-contained build" FORCE)
-    set(CMAKE_SHARED_LINKER_FLAGS
-        "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--gc-sections -static-libgcc -static-libstdc++")
+    #
+    # Which C++ runtime gets folded in depends on the MSYS2 environment, not on
+    # the machine width: UCRT64 (gcc, x86_64) ships libstdc++, CLANGARM64
+    # (clang, aarch64 -- the only Windows arm64 toolchain in the release
+    # matrix, where CMAKE_SYSTEM_PROCESSOR is ARM64) ships libc++ and has no
+    # libstdc++.a at all, so asking for -lstdc++ there is a hard link failure.
+    # The compiler is what actually picks the runtime, so it drives the choice;
+    # the import-library list after -Bdynamic is the MinGW driver default and is
+    # the same for both. The MSVC branch above is untouched: MSVC has neither
+    # -Bstatic nor these library names.
+    set(_ns_win_import_libs
+        "-lkernel32 -luser32 -lgdi32 -lwinspool -lshell32 -lole32 -loleaut32 -luuid -lcomdlg32 -ladvapi32")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        # libc++abi holds the C++ ABI (__cxa_*, operator new) and libunwind the
+        # unwinder; neither comes from libgcc here. -static-libstdc++ is left out
+        # on purpose: it would name a library this toolchain does not provide.
+        set(CMAKE_CXX_STANDARD_LIBRARIES
+            "-Wl,-Bstatic -lc++ -lc++abi -lunwind -lwinpthread -Wl,-Bdynamic ${_ns_win_import_libs}"
+            CACHE STRING "Standard libraries for a self-contained build" FORCE)
+        set(CMAKE_SHARED_LINKER_FLAGS
+            "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--gc-sections -static-libgcc")
+    else()
+        set(CMAKE_CXX_STANDARD_LIBRARIES
+            "-Wl,-Bstatic -lstdc++ -lwinpthread -Wl,-Bdynamic ${_ns_win_import_libs}"
+            CACHE STRING "Standard libraries for a self-contained build" FORCE)
+        set(CMAKE_SHARED_LINKER_FLAGS
+            "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--gc-sections -static-libgcc -static-libstdc++")
+    endif()
 elseif(NODESTONE_SELF_CONTAINED)
     # glibc stays dynamic (a static libc breaks NSS and dlopen); the C++ runtime
     # can be folded in, provided every consumer links with the same libstdc++.
@@ -171,13 +194,106 @@ if(NODESTONE_SELF_CONTAINED)
 endif()
 
 find_package(OpenSSL REQUIRED)
-find_package(SQLite3 REQUIRED)
+
+# SQLite: required, and required to be the library that is actually linked.
+#
+# The same failure this file prevents for zlib happened here first, and more
+# quietly: with NODESTONE_SELF_CONTAINED the bundle is supposed to depend on
+# nothing but the platform, but the SDK linked whatever import library
+# FindSQLite3 found first, so the "self-contained" nodestone.dll still imported
+# libsqlite3-0.dll. The release workflow's closure walk then copied that DLL
+# into the bundle, so the bundle looked complete while the library was not
+# self-contained at all.
+#
+# FindSQLite3's `SQLite3_LIBRARY` variable is not a parameter the way FindZLIB's
+# is: the module drops it from the cache at its start and finds on its own, so
+# -DSQLite3_LIBRARY=... was accepted and then silently ignored. The search is
+# therefore done here, ahead of the module -- explicit path first, then the
+# module -- and a -DSQLite3_LIBRARY that is not what gets found aborts the
+# configure, because the SBOM, THIRD-PARTY-NOTICES.txt and native.json all
+# describe whatever the workflow said it linked.
+set(_ns_sqlite_asked "${SQLite3_LIBRARY}")
+set(_ns_sqlite_include_asked "${SQLite3_INCLUDE_DIR}")
+set(SQLite3_LIBRARY "")
+set(SQLite3_INCLUDE_DIR "")
+# Explicit zlib-style override first. The archive name check below does the
+# trust; this only answers "which file", never "is it usable".
+if(_ns_sqlite_asked)
+    if(NOT EXISTS "${_ns_sqlite_asked}")
+        message(FATAL_ERROR
+            "SQLite3_LIBRARY points at ${_ns_sqlite_asked}, which does not exist. "
+            "Build the pinned amalgamation with scripts/fetch-sqlite.sh <dir>.")
+    endif()
+    get_filename_component(_ns_sqlite_asked_dir "${_ns_sqlite_asked}" DIRECTORY)
+    if(_ns_sqlite_include_asked)
+        set(SQLite3_INCLUDE_DIR "${_ns_sqlite_include_asked}")
+    elseif(EXISTS "${_ns_sqlite_asked_dir}/sqlite3.h")
+        set(SQLite3_INCLUDE_DIR "${_ns_sqlite_asked_dir}")
+    endif()
+    set(SQLite3_LIBRARY "${_ns_sqlite_asked}")
+endif()
+
+if(NOT SQLite3_LIBRARY)
+    find_package(SQLite3 REQUIRED)
+endif()
 # SQLite3::SQLite3 exists only in CMake >= 4.3 (the rewritten FindSQLite3).
 # Older CMake (e.g. Ubuntu runners ship 3.22/3.28) provides only the
-# deprecated SQLite::SQLite3 target, so bridge it for portability.
-if(NOT TARGET SQLite3::SQLite3 AND TARGET SQLite::SQLite3)
-    add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
+# deprecated SQLite::SQLite3 target, so bridge it for portability. A
+# modeless find_package() creates no target, so the imported target the rest of
+# this file links against is declared from the two variables either way.
+if(NOT TARGET SQLite3::SQLite3)
+    if(TARGET SQLite::SQLite3)
+        add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
+    else()
+        add_library(SQLite3::SQLite3 UNKNOWN IMPORTED)
+        set_target_properties(SQLite3::SQLite3 PROPERTIES
+            IMPORTED_LOCATION "${SQLite3_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${SQLite3_INCLUDE_DIR}")
+    endif()
 endif()
+
+if(_ns_sqlite_asked)
+    get_filename_component(_ns_sqlite_asked_abs "${_ns_sqlite_asked}" ABSOLUTE)
+    get_filename_component(_ns_sqlite_found_abs "${SQLite3_LIBRARY}" ABSOLUTE)
+    if(NOT _ns_sqlite_asked_abs STREQUAL _ns_sqlite_found_abs)
+        message(FATAL_ERROR
+            "SQLite3_LIBRARY was set to ${_ns_sqlite_asked_abs} but the build "
+            "would link ${_ns_sqlite_found_abs}. What the bundle says it linked "
+            "has to be what it linked. Remove the stale SQLITE3_* entries from "
+            "the build directory's CMakeCache.txt, or configure into a fresh "
+            "directory, and try again.")
+    endif()
+    unset(_ns_sqlite_asked_abs)
+    unset(_ns_sqlite_found_abs)
+endif()
+
+# A Windows import library ends in .dll.a (WhatWG builds use .lib) and an ELF
+# shared object in .so or .so.N; either one leaves a load-time dependency in a
+# bundle that is supposed to have none. The same rule as zlib's: a filename
+# check, because the archive's usability cannot be seen from its name, but the
+# fact that it is not an archive can.
+if(NODESTONE_SELF_CONTAINED)
+    get_filename_component(_ns_sqlite_library_name "${SQLite3_LIBRARY}" NAME)
+    if(_ns_sqlite_library_name MATCHES "\\.dll\\.a$" OR
+       _ns_sqlite_library_name MATCHES "\\.lib$" OR
+       _ns_sqlite_library_name MATCHES "\\.so$" OR
+       _ns_sqlite_library_name MATCHES "\\.so\\.[0-9]")
+        message(FATAL_ERROR
+            "NODESTONE_SELF_CONTAINED found the shared SQLite library "
+            "${_ns_sqlite_library_name}, not a static archive. The bundle would "
+            "still need it at run time. Build the pinned amalgamation with "
+            "scripts/fetch-sqlite.sh <dir> and pass "
+            "-DSQLite3_LIBRARY=<dir>/libsqlite3ns.a -DSQLite3_INCLUDE_DIR=<dir>.")
+    endif()
+    # The header's own version, which is the only statement of which SQLite the
+    # archive was compiled from; FindSQLite3 would have parsed it from a pin.
+    file(STRINGS "${SQLite3_INCLUDE_DIR}/sqlite3.h" _ns_sqlite_version_line
+        REGEX "^#define SQLITE_VERSION +\"[0-9]+\\.[0-9]+\\.[0-9]+\"" LIMIT_COUNT 1)
+    string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" SQLite3_VERSION "${_ns_sqlite_version_line}")
+    unset(_ns_sqlite_version_line)
+    unset(_ns_sqlite_library_name)
+endif()
+message(STATUS "sqlite             : ${SQLite3_LIBRARY} (${SQLite3_VERSION})")
 
 # zlib: gzip/deflate response decoding (src/inflate.cpp).
 #

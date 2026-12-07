@@ -101,6 +101,9 @@ PACMAN_FAMILY_OF_PREFIX = {
     "ucrt64": "mingw-w64-ucrt-x86_64-",
     "mingw64": "mingw-w64-x86_64-",
     "clang64": "mingw-w64-clang-x86_64-",
+    # CLANGARM64, the llvm-mingw environment the Windows arm64 bundle is built
+    # in. It is the same toolchain family as clang64 with an aarch64 target.
+    "clangarm64": "mingw-w64-clang-aarch64-",
 }
 
 DPKG_PACKAGES = {

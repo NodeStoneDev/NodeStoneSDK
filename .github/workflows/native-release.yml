@@ -4,9 +4,21 @@ name: native-release
 # assets on the native-v* tag:
 #
 #   Windows x86_64 (nodestone-native-windows-x64.zip)
+#   Windows arm64  (nodestone-native-windows-arm64.zip)
 #     nodestone.dll + GNU import library + headers
-#   Linux x86_64 (nodestone-native-linux-x64.tar.gz)
-#     libnodestone.so + genuine .so closure + headers
+#   Linux x86_64   (nodestone-native-linux-x64.tar.gz)
+#   Linux aarch64  (nodestone-native-linux-arm64.tar.gz)
+#     libnodestone.so + .so closure + headers
+#
+# 32-bit hosts are not built. libtorrent, OpenSSL and SQLite are carried as
+# 64-bit builds everywhere in this ecosystem, and no launcher ships an x86
+# binary, so an i686 bundle here would be a matrix entry with no consumer and
+# no test. docs/building.md section 2.1 records what adding one would take.
+#
+# The architecture travels as variables set once per job -- NS_ARCH (x64 or
+# arm64, the suffix of every asset name), NS_TARGET (the GNU target triple
+# written into native.json) and NS_{C,CXX} (the compiler that produced it) --
+# so a job's asset name and its toolchain cannot drift apart.
 #
 # Since v0.2.1 both are self-contained for everything that is not the platform
 # itself: libtorrent, OpenSSL, SQLite and the C++ runtime are linked into the one
@@ -60,7 +72,37 @@ permissions:
 
 jobs:
   bundle:
-    runs-on: windows-latest
+    name: windows-${{ matrix.arch }}
+    # The arm64 entry needs an arm64 Windows host: the SDK is built with MinGW
+    # environments (GCC/ucrt64, Clang/clangarm64), and windows-latest is x86_64
+    # with no aarch64-w64-mingw32 sysroot on it, so cross-compiling there is not
+    # an option. windows-11-arm runs natively and is what CLANGARM64 targets.
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            msystem: UCRT64
+            msysarch: mingw-w64-ucrt-x86_64
+            compiler: gcc
+            cc: gcc
+            cxx: g++
+            target: x86_64-pc-windows-gnu
+            abi: gnu-ucrt64
+          - arch: arm64
+            runner: windows-11-arm
+            msystem: CLANGARM64
+            msysarch: mingw-w64-clang-aarch64
+            compiler: clang
+            cc: clang
+            cxx: clang++
+            # The llvm-mingw target triple, which is what clang links for and
+            # what the bundle records. Not aarch64-pc-windows-msvc: nothing in
+            # this bundle is built with MSVC.
+            target: aarch64-w64-mingw32
+            abi: clang-clangarm64
     defaults:
       run:
         shell: msys2 {0}
@@ -72,20 +114,33 @@ jobs:
           # SOURCE_DATE_EPOCH, and so .git exists to prove the tree is clean.
           fetch-depth: 0
 
-      - name: Set up MSYS2 (ucrt64)
+      - name: Record the matrix entry
+        run: |
+          set -euo pipefail
+          echo "NS_ARCH=${{ matrix.arch }}" >> "$GITHUB_ENV"
+          echo "NS_TARGET=${{ matrix.target }}" >> "$GITHUB_ENV"
+          echo "NS_ABI=${{ matrix.abi }}" >> "$GITHUB_ENV"
+          echo "NS_MSYSARCH=${{ matrix.msysarch }}" >> "$GITHUB_ENV"
+          echo "NS_CC=${{ matrix.cc }}" >> "$GITHUB_ENV"
+          echo "NS_CXX=${{ matrix.cxx }}" >> "$GITHUB_ENV"
+          echo "architecture: ${{ matrix.arch }} (${{ matrix.target }}, ${{ matrix.msystem }})"
+
+      - name: Set up MSYS2 (${{ matrix.msystem }})
         uses: msys2/setup-msys2@v2
         with:
-          msystem: UCRT64
+          msystem: ${{ matrix.msystem }}
           update: true
+          # Only the compiler package name differs between the environments
+          # (gcc for UCRT64, clang for CLANGARM64); the rest differ by family
+          # prefix. No curl: HTTP has been Boost.Beast since 0.2.
           install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-openssl
-            mingw-w64-ucrt-x86_64-curl
-            mingw-w64-ucrt-x86_64-sqlite3
-            mingw-w64-ucrt-x86_64-zlib
-            mingw-w64-ucrt-x86_64-boost
+            ${{ matrix.msysarch }}-${{ matrix.compiler }}
+            ${{ matrix.msysarch }}-cmake
+            ${{ matrix.msysarch }}-ninja
+            ${{ matrix.msysarch }}-openssl
+            ${{ matrix.msysarch }}-sqlite3
+            ${{ matrix.msysarch }}-zlib
+            ${{ matrix.msysarch }}-boost
             git
             unzip
             zip
@@ -94,8 +149,10 @@ jobs:
       - name: Determine build epoch, version and reproducible flags
         run: |
           set -euo pipefail
-          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
-          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
+          export PATH="$MINGW_PREFIX/bin:${PREFIX:+$PREFIX/bin:}$PATH"
+          # Derived from the compiler this matrix entry configured: the arm64
+          # job has no gcc in its environment at all.
+          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v "$NS_CC")")")")"
 
           # One timestamp for the whole build, taken from the commit rather than
           # from the clock: the same commit must produce the same bytes whenever
@@ -169,11 +226,12 @@ jobs:
       - name: Build patched libtorrent
         run: |
           set -euo pipefail
-          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
-          # Derive the real ucrt64 prefix from the gcc that is actually on PATH,
-          # so this works regardless of where setup-msys2 installed MSYS2.
-          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
-          echo "ucrt64 prefix: $PREFIX"
+          export PATH="$MINGW_PREFIX/bin:${PREFIX:+$PREFIX/bin:}$PATH"
+          # Derive the real toolchain prefix from the compiler this matrix entry
+          # configured, so this works regardless of where setup-msys2 installed
+          # MSYS2 and without assuming the environment has a gcc (arm64 does not).
+          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v "$NS_CC")")")")"
+          echo "toolchain prefix: $PREFIX"
 
           # The one place the libtorrent input is decided. Reads
           # cmake/libtorrent-ns.lock, fetches that exact commit, asserts the
@@ -200,10 +258,13 @@ jobs:
           # side: libtorrent inlined into a non-LTO translation unit leaves two
           # definitions of Boost.Asio's keyword_tss_ptr<...>::value_ and the
           # link stops on "multiple definition".
-          cmake -S /c/build/libtorrent-ns -B /c/build/lt-ucrt -G Ninja \
+          # One build tree per architecture: every later step reads this
+          # directory, so a second matrix entry reusing it would link the
+          # first one's archive.
+          cmake -S /c/build/libtorrent-ns -B /c/build/lt-$NS_ARCH -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER="$PREFIX/bin/gcc.exe" \
-            -DCMAKE_CXX_COMPILER="$PREFIX/bin/g++.exe" \
+            -DCMAKE_C_COMPILER="$PREFIX/bin/$NS_CC.exe" \
+            -DCMAKE_CXX_COMPILER="$PREFIX/bin/$NS_CXX.exe" \
             -DBUILD_SHARED_LIBS=OFF \
             -Dwebtorrent=OFF \
             -Dlogging=OFF -Dmutable-torrents=OFF -Dshare-mode=OFF \
@@ -214,12 +275,12 @@ jobs:
             -DOPENSSL_ROOT_DIR="$PREFIX" \
             -DCMAKE_C_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections" \
             -DCMAKE_CXX_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections"
-          cmake --build /c/build/lt-ucrt
+          cmake --build /c/build/lt-$NS_ARCH
 
       - name: Build pinned SQLite
         run: |
           set -euo pipefail
-          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
+          export PATH="$MINGW_PREFIX/bin:${PREFIX:+$PREFIX/bin:}$PATH"
           # A pinned amalgamation compiled here, not the distro's libsqlite3.
           # The SDK uses 19 entry points; the distro enables FTS3/4/5, JSON1 and
           # RTREE, which are 26.5% of sqlite3.o's text and cannot be dropped at
@@ -232,7 +293,7 @@ jobs:
       - name: Build pinned zlib
         run: |
           set -euo pipefail
-          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
+          export PATH="$MINGW_PREFIX/bin:${PREFIX:+$PREFIX/bin:}$PATH"
           # The pinned zlib, not the distribution's. The switch that matters here
           # is -fPIC, which scripts/fetch-zlib.sh always passes: the release
           # bundle links zlib *into* the SDK library, and an archive without
@@ -249,19 +310,23 @@ jobs:
 
       - name: Build SDK
         run: |
-          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
-          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
+          export PATH="$MINGW_PREFIX/bin:${PREFIX:+$PREFIX/bin:}$PATH"
+          # Derived from the compiler this matrix entry configured: the arm64
+          # job has no gcc in its environment at all.
+          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v "$NS_CC")")")")"
           # The SDK is compiled with the same reproducibility flags as libtorrent.
           # A build where one library carries -ffile-prefix-map and the other does
           # not still embeds the runner's paths in half the bundle.
-          cmake -S . -B /c/build/nodestone-sdk -G Ninja \
+          # ${NS_ARCH}: two matrix entries sharing one cache would
+          # silently rebuild nothing.
+          cmake -S . -B /c/build/nodestone-sdk-$NS_ARCH -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_FLAGS="$REPRO_FLAGS" \
             -DCMAKE_CXX_FLAGS="$REPRO_FLAGS" \
-            -DCMAKE_C_COMPILER="$PREFIX/bin/gcc.exe" \
-            -DCMAKE_CXX_COMPILER="$PREFIX/bin/g++.exe" \
-            -DNODESTONE_LIBTORRENT_ROOT=C:/build/lt-ucrt \
-            -DNODESTONE_LIBTORRENT_LIBRARY=C:/build/lt-ucrt/libtorrent-rasterbar.a \
+            -DCMAKE_C_COMPILER="$PREFIX/bin/$NS_CC.exe" \
+            -DCMAKE_CXX_COMPILER="$PREFIX/bin/$NS_CXX.exe" \
+            -DNODESTONE_LIBTORRENT_ROOT=C:/build/lt-$NS_ARCH \
+            -DNODESTONE_LIBTORRENT_LIBRARY=C:/build/lt-$NS_ARCH/libtorrent-rasterbar.a \
             -DNODESTONE_LIBTORRENT_INCLUDE_DIR=C:/build/libtorrent-ns/include \
             -DNODESTONE_SELF_CONTAINED=ON \
             -DNODESTONE_TRIM_LIBTORRENT=ON \
@@ -274,24 +339,26 @@ jobs:
             -DNODESTONE_BUILD_BINDINGS=OFF \
             -DCMAKE_PREFIX_PATH="$PREFIX" \
             -DOPENSSL_ROOT_DIR="$PREFIX"
-          cmake --build /c/build/nodestone-sdk
+          cmake --build /c/build/nodestone-sdk-$NS_ARCH
 
       - name: Assemble native bundle
         run: |
-          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
-          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
+          export PATH="$MINGW_PREFIX/bin:${PREFIX:+$PREFIX/bin:}$PATH"
+          # Derived from the compiler this matrix entry configured: the arm64
+          # job has no gcc in its environment at all.
+          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v "$NS_CC")")")")"
           SYSTEMBIN="$(cygpath -m "$MINGW_PREFIX/bin")"
-          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-x64"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-$NS_ARCH"
           mkdir -p "$DEST/include/nodestone" "$DEST/lib" "$DEST/bin"
           cp include/nodestone/*.h "$DEST/include/nodestone/"
           # export.h includes nodestone/nodestone_version.h, which CMake
           # generates from project(VERSION) rather than keeping in the source
           # tree. Shipping the four checked-in headers alone produces a bundle
           # that cannot compile ("nodestone/nodestone_version.h: No such file").
-          cp /c/build/nodestone-sdk/include/nodestone/nodestone_version.h \
+          cp /c/build/nodestone-sdk-$NS_ARCH/include/nodestone/nodestone_version.h \
              "$DEST/include/nodestone/"
-          cp /c/build/nodestone-sdk/libnodestone.dll.a "$DEST/lib/"
-          cp /c/build/nodestone-sdk/nodestone.dll "$DEST/bin/"
+          cp /c/build/nodestone-sdk-$NS_ARCH/libnodestone.dll.a "$DEST/lib/"
+          cp /c/build/nodestone-sdk-$NS_ARCH/nodestone.dll "$DEST/bin/"
 
           # Compute the transitive non-system DLL closure starting from the core
           # DLLs. On a self-contained build this finds nothing: libtorrent,
@@ -300,7 +367,7 @@ jobs:
           # The walk stays because it is what proves that -- a bundle that
           # silently still needed a DLL would otherwise ship without it, and the
           # failure would appear on a user's machine instead of here.
-          python - "$DEST/bin" /c/build/lt-ucrt "$SYSTEMBIN" <<'PY'
+          python - "$DEST/bin" /c/build/lt-$NS_ARCH "$SYSTEMBIN" <<'PY'
           import subprocess, os, sys, shutil
           dest, lt, msysu = sys.argv[1:4]
           objdump = shutil.which("objdump") or os.path.join(msysu, "objdump.exe")
@@ -378,14 +445,14 @@ jobs:
           #include "nodestone/export.h"
           int main() { return NODESTONE_SDK_VERSION_MAJOR; }
           CPP
-          g++ -std=c++17 -fsyntax-only -I "$DEST/include" "$RUNNER_TEMP/header_check.cpp"
+          "$PREFIX/bin/$NS_CXX.exe" -std=c++17 -fsyntax-only -I "$DEST/include" "$RUNNER_TEMP/header_check.cpp"
           echo "bundle headers compile against $DEST/include"
 
       - name: Strip bundled binaries
         run: |
           set -euo pipefail
-          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
-          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-x64"
+          export PATH="$MINGW_PREFIX/bin:${PREFIX:+$PREFIX/bin:}$PATH"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-$NS_ARCH"
 
           # Official bundles up to native-v0.1.4 shipped unstripped: 5.3 MB of
           # the 11.7 MB libtorrent DLL was COFF symbol table. Stripping is not
@@ -397,7 +464,7 @@ jobs:
           # produce different bytes (measured: the 4-byte TimeDateStamp and the
           # trailing checksum field).
           [[ -n "${SOURCE_DATE_EPOCH:-}" ]] || { echo "SOURCE_DATE_EPOCH must be set before stripping" >&2; exit 1; }
-          STRIP="$(dirname "$(command -v gcc)")/strip.exe"
+          STRIP="$PREFIX/bin/strip.exe"
           [[ -x "$STRIP" ]] || { echo "no strip at $STRIP" >&2; exit 1; }
           "$STRIP" --version | head -1
 
@@ -418,11 +485,12 @@ jobs:
       - name: Generate SBOM
         run: |
           set -euo pipefail
-          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
+          export PATH="$MINGW_PREFIX/bin:${PREFIX:+$PREFIX/bin:}$PATH"
           # Recomputed rather than read from $GITHUB_ENV: the value has to be
-          # the prefix of the gcc this step will actually run.
-          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
-          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-x64"
+          # Recomputed rather than read from $GITHUB_ENV: the value has to be
+          # the prefix of the compiler this job actually configured.
+          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v "$NS_CC")")")")"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-$NS_ARCH"
           OUT="$RUNNER_TEMP/build-deps.json"
 
           # What the compiler actually saw, for the reproducer: header versions,
@@ -435,38 +503,50 @@ jobs:
           # run -- a permanent warning nobody should learn to ignore.
           python scripts/collect-deps.py --prefix "$PREFIX" --bundle-dir "$DEST" --out "$OUT"
 
+          # UCRT64 links GNU libstdc++ and libgcc; CLANGARM64 links LLVM's
+          # libc++, libc++abi and compiler-rt, so the runtime named in the SBOM
+          # follows the job. libc++abi has no GNU counterpart, so its argument
+          # is assembled here and left empty for UCRT64: an unquoted empty
+          # expansion vanishes, and the backslash on its line vanishes with it
+          # rather than continuing the next line into the middle of the call.
+          GEN_STATIC=""
+          if [ "$NS_ARCH" = arm64 ]; then
+            GEN_STATIC="--linked-static \"LLVM libc++abi@$(pacman -Q ${NS_MSYSARCH}-libc++abi | awk '{print $2}')\""
+          fi
+
           python scripts/gen-sbom.py \
             --bundle-dir "$DEST" \
             --out "$DEST/sbom.cdx.json" \
             --deps-json "$OUT" \
-            --name nodestone-native-windows-x64 \
+            --name nodestone-native-windows-$NS_ARCH \
             --sdk-version "$SDK_VERSION" \
             --sdk-commit "$SDK_COMMIT" \
             --libtorrent-commit "$LIBTORRENT_COMMIT" \
             --libtorrent-version "$LIBTORRENT_VERSION" \
             --libtorrent-version-revision "${LIBTORRENT_VERSION_REVISION:-}" \
-            --target x86_64-pc-windows-gnu \
-            --abi gnu-ucrt64 \
+            --target "$NS_TARGET" \
+            --abi "$NS_ABI" \
             --ncp-version v0.11 \
             --linked-static "libtorrent@$LIBTORRENT_VERSION" \
             --linked-static "OpenSSL@$(pkg-config --modversion libcrypto 2>/dev/null || echo unknown)" \
             --linked-static "SQLite@${SQLITE_VERSION:-unknown}" \
             --linked-static "zlib@${ZLIB_VERSION:-unknown}" \
-            --linked-static "GCC libstdc++@$("$PREFIX/bin/g++.exe" -dumpversion)" \
-            --linked-static "GCC libgcc@$("$PREFIX/bin/gcc.exe" -dumpversion)" \
-            --linked-static "mingw-w64 winpthreads@$(pacman -Q mingw-w64-ucrt-x86_64-winpthreads 2>/dev/null | awk '{print $2}' || true)" \
+            --linked-static "${{ matrix.msystem == 'UCRT64' && 'GCC libstdc++' || 'LLVM libc++' }}@$("$PREFIX/bin/$NS_CXX.exe" -dumpversion)" \
+            --linked-static "mingw-w64 winpthreads@$(pacman -Q ${NS_MSYSARCH}-winpthreads 2>/dev/null | awk '{print $2}' || true)" \
+            --linked-static "${{ matrix.msystem == 'UCRT64' && 'GCC libgcc' || 'LLVM compiler-rt' }}@$(@test "$NS_ARCH" = arm64 && pacman -Q ${NS_MSYSARCH}-compiler-rt 2>/dev/null || "$PREFIX/bin/$NS_CC.exe" -dumpversion)" \
             --workflow-ref "$GITHUB_REPOSITORY/.github/workflows/native-release.yml@$SDK_COMMIT" \
             --runner-image "$ImageOS-$ImageVersion" \
-            --source-date-epoch "$SOURCE_DATE_EPOCH"
+            --source-date-epoch "$SOURCE_DATE_EPOCH" ${GEN_STATIC}
 
       - name: Generate third-party notices
         run: |
           set -euo pipefail
-          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
+          export PATH="$MINGW_PREFIX/bin:${PREFIX:+$PREFIX/bin:}$PATH"
           # Recomputed rather than read from $GITHUB_ENV: the value has to be
-          # the prefix of the gcc this step will actually run.
-          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
-          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-x64"
+          # Recomputed rather than read from $GITHUB_ENV: the value has to be
+          # the prefix of the compiler this job actually configured.
+          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v "$NS_CC")")")")"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-$NS_ARCH"
 
           # Every component named in the SBOM must be accompanied by its licence
           # text; a bundle that lists a library but not its terms is worse than
@@ -490,11 +570,12 @@ jobs:
       - name: Write native.json
         run: |
           set -euo pipefail
-          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
+          export PATH="$MINGW_PREFIX/bin:${PREFIX:+$PREFIX/bin:}$PATH"
           # Recomputed rather than read from $GITHUB_ENV: the value has to be
-          # the prefix of the gcc this step will actually run.
-          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
-          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-x64"
+          # Recomputed rather than read from $GITHUB_ENV: the value has to be
+          # the prefix of the compiler this job actually configured.
+          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v "$NS_CC")")")")"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-$NS_ARCH"
 
           # Hash the libtorrent objects this build produced, before the copy in
           # the bundle loses the distinction: commit + patches + compiler
@@ -525,9 +606,9 @@ jobs:
           python scripts/gen-native-json.py \
             --bundle-dir "$DEST" \
             --out "$DEST/native.json" \
-            --name nodestone-native-windows-x64 \
-            --target x86_64-pc-windows-gnu \
-            --abi gnu-ucrt64 \
+            --name nodestone-native-windows-$NS_ARCH \
+            --target "$NS_TARGET" \
+            --abi "$NS_ABI" \
             --ncp-version v0.11 \
             --cmake-version "$SDK_VERSION" \
             "${EXPECT_ARGS[@]}" \
@@ -539,8 +620,8 @@ jobs:
             --deps-json "$RUNNER_TEMP/build-deps.json" \
             --sbom "$DEST/sbom.cdx.json" \
             --notices "$DEST/THIRD-PARTY-NOTICES.txt" \
-            --toolchain cc="$PREFIX/bin/gcc.exe" \
-            --toolchain cxx="$PREFIX/bin/g++.exe" \
+            --toolchain cc="$PREFIX/bin/$NS_CC.exe" \
+            --toolchain cxx="$PREFIX/bin/$NS_CXX.exe" \
             --builder ci="GitHub Actions" \
             --builder runner_os="$RUNNER_OS" \
             --builder runner_arch="$RUNNER_ARCH" \
@@ -549,7 +630,7 @@ jobs:
             --linkage static_openssl=yes \
             --linkage static_sqlite=pinned-amalgamation \
             --linkage static_zlib=pinned-source \
-            --linkage static_cxx_runtime=yes \
+            --linkage "static_cxx_runtime=${{ matrix.msystem == 'UCRT64' && 'yes' || 'libc++' }}" \
             --linkage trimmed_libtorrent=yes \
             --builder workflow="$GITHUB_REPOSITORY/.github/workflows/native-release.yml"
 
@@ -558,8 +639,8 @@ jobs:
       - name: Write checksums and pack
         run: |
           set -euo pipefail
-          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
-          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-x64"
+          export PATH="$MINGW_PREFIX/bin:${PREFIX:+$PREFIX/bin:}$PATH"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-windows-$NS_ARCH"
 
           # sha256sums.txt covers the tree but not itself. Generated last, and
           # sorted by path, so its own bytes are a function of the content only.
@@ -598,13 +679,13 @@ jobs:
           # "can't open file '/d/a/.../dist/D:\\a\\...\\scripts/pack.py'".
           cd "$GITHUB_WORKSPACE/dist"
           python ../scripts/pack.py \
-            --root nodestone-native-windows-x64 \
-            --prefix nodestone-native-windows-x64 \
-            --out nodestone-native-windows-x64.zip \
+            --root nodestone-native-windows-$NS_ARCH \
+            --prefix nodestone-native-windows-$NS_ARCH \
+            --out nodestone-native-windows-$NS_ARCH.zip \
             --format zip \
             --epoch "$SOURCE_DATE_EPOCH"
-          sha256sum nodestone-native-windows-x64.zip > nodestone-native-windows-x64.zip.sha256
-          cat nodestone-native-windows-x64.zip.sha256
+          sha256sum nodestone-native-windows-$NS_ARCH.zip > nodestone-native-windows-$NS_ARCH.zip.sha256
+          cat nodestone-native-windows-$NS_ARCH.zip.sha256
 
       - name: Publish release asset
         if: startsWith(github.ref, 'refs/tags/native-v')
@@ -624,20 +705,21 @@ jobs:
                  --notes "Prebuilt native layer for NodeStoneClient. Windows x64: one self-contained nodestone.dll plus headers and import library. Linux x64: libnodestone.so plus headers. Each archive carries native.json (full build provenance: SDK commit, libtorrent commit and patches, toolchain, per-file sha256), sbom.cdx.json (CycloneDX 1.5), THIRD-PARTY-NOTICES.txt and licenses/." \
                  || true
           gh release upload "$GITHUB_REF_NAME" \
-            "$GITHUB_WORKSPACE/dist/nodestone-native-windows-x64.zip" \
-            "$GITHUB_WORKSPACE/dist/nodestone-native-windows-x64.zip.sha256" \
+            "$GITHUB_WORKSPACE/dist/nodestone-native-windows-$NS_ARCH.zip" \
+            "$GITHUB_WORKSPACE/dist/nodestone-native-windows-$NS_ARCH.zip.sha256" \
             --clobber --repo "$GITHUB_REPOSITORY"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nodestone-native-windows-x64
+          name: nodestone-native-windows-$NS_ARCH
           path: |
-            dist/nodestone-native-windows-x64.zip
-            dist/nodestone-native-windows-x64.zip.sha256
+            dist/nodestone-native-windows-$NS_ARCH.zip
+            dist/nodestone-native-windows-$NS_ARCH.zip.sha256
 
   # ---------------------------------------------------------------------------
-  # Linux x86_64 native bundle, published to the SAME native-v* release.
+  # Linux native bundles (x86_64 and aarch64), published to the SAME
+  # native-v* release.
   #
   # Builds libtorrent + SDK from source on Ubuntu 22.04 (glibc 2.35, a
   # conservative baseline) and assembles nodestone-native-linux-x64.tar.gz:
@@ -656,13 +738,35 @@ jobs:
   # apt versions are not pinned yet).
   # ---------------------------------------------------------------------------
   bundle-linux:
+    name: linux-${{ matrix.arch }}
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-unknown-linux-gnu
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
     steps:
       - name: Checkout SDK
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      - name: Record the matrix entry
+        run: |
+          set -euo pipefail
+          echo "NS_ARCH=${{ matrix.arch }}" >> "$GITHUB_ENV"
+          echo "NS_TARGET=${{ matrix.target }}" >> "$GITHUB_ENV"
+          echo "architecture: ${{ matrix.arch }} (${{ matrix.target }})"
+
+      # aarch64 is cross-compiled on the x86_64 runner rather than built on an
+      # arm64 one: ubuntu-22.04 is the glibc baseline this bundle promises, and
+      # an arm64 runner would pin whatever glibc its image happens to ship. The
+      # cross toolchain comes from the same distribution, so gcc and libstdc++
+      # are the versions the x64 job uses. Built binaries never run: the
+      # closure scan parses ELF instead of calling ldd.
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
@@ -670,6 +774,14 @@ jobs:
             build-essential cmake ninja-build libssl-dev libboost-dev \
             libsqlite3-dev libz-dev pkg-config ca-certificates \
             patchelf
+          if [[ "${{ matrix.arch }}" == arm64 ]]; then
+            sudo dpkg --add-architecture arm64
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+              libssl-dev:arm64 libboost-dev:arm64 libsqlite3-dev:arm64 \
+              libz-dev:arm64
+          fi
 
       - name: Determine build epoch, version and reproducible flags
         run: |
@@ -716,6 +828,38 @@ jobs:
           echo "REPRO_FLAGS=$REPRO_FLAGS" >> "$GITHUB_ENV"
           echo "reproducible flags: $REPRO_FLAGS"
 
+          # Cross-compilation is expressed entirely through CMake: the target
+          # toolchain, the aarch64 sysroot the :arm64 packages live in, and the
+          # pkg-config search path for them. All of it is empty on x64, where
+          # the native compiler and the host sysroot are already correct.
+          CROSS=()
+          if [[ "${{ matrix.arch }}" == arm64 ]]; then
+            CROSS=(
+              -DCMAKE_SYSTEM_NAME=Linux
+              -DCMAKE_SYSTEM_PROCESSOR=aarch64
+              -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc
+              -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++
+              -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER
+              -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY
+              -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY
+            )
+            NS_CC=aarch64-linux-gnu-gcc
+            NS_CXX=aarch64-linux-gnu-g++
+            # dpkg puts the :arm64 headers under the multiarch sysroot and the
+            # .pc files under the multiarch library dir; the native pkg-config
+            # path would otherwise answer for x64 packages that are installed too.
+            PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+            export PKG_CONFIG_LIBDIR
+            echo "PKG_CONFIG_LIBDIR=$PKG_CONFIG_LIBDIR" >> "$GITHUB_ENV"
+            echo "PKG_CONFIG_ALLOW_CROSS=1" >> "$GITHUB_ENV"
+            export PKG_CONFIG_ALLOW_CROSS=1
+          else
+            NS_CC=gcc
+            NS_CXX=g++
+          fi
+          echo "NS_CC=$NS_CC" >> "$GITHUB_ENV"
+          echo "NS_CXX=$NS_CXX" >> "$GITHUB_ENV"
+
       - name: Build patched libtorrent
         run: |
           set -euo pipefail
@@ -742,7 +886,8 @@ jobs:
             -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF \
             -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
             -DCMAKE_C_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections -fPIC" \
-            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections -fPIC"
+            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections -fPIC" \
+            "${CROSS[@]}"
           cmake --build "$LT_BUILD"
 
       - name: Build pinned SQLite
@@ -804,7 +949,8 @@ jobs:
             -DZLIB_LIBRARY="$ZLIB_LIBRARY" \
             -DZLIB_INCLUDE_DIR="$ZLIB_INCLUDE_DIR" \
             -DNODESTONE_BUILD_TESTS=OFF \
-            -DNODESTONE_BUILD_BINDINGS=OFF
+            -DNODESTONE_BUILD_BINDINGS=OFF \
+            "${CROSS[@]}"
           cmake --build "$SDK_BUILD"
 
       - name: Assemble native bundle
@@ -812,7 +958,7 @@ jobs:
           set -euo pipefail
           LT_BUILD="$RUNNER_TEMP/lt-build"
           SDK_BUILD="$RUNNER_TEMP/sdk-build"
-          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-x64"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-$NS_ARCH"
           mkdir -p "$DEST/include/nodestone" "$DEST/lib"
           cp include/nodestone/*.h "$DEST/include/nodestone/"
           # The generated version header is part of the public interface: export.h
@@ -826,21 +972,33 @@ jobs:
 
           # Genuine, self-contained runtime closure.
           #
-          # Walk ldd over the seed libraries, copy every non-glibc resolved .so
-          # into lib/, AND recreate each library's SONAME symlink (e.g.
+          # Walk each library's DT_NEEDED graph, copy every non-glibc library it
+          # reaches into lib/, AND recreate each library's SONAME symlink (e.g.
           # libstdc++.so.6 -> libstdc++.so.6.0.30). The SONAME is what DT_NEEDED
           # entries reference, so without the symlink dynamic linking fails at
           # runtime even though the real file is present.
-          export LD_LIBRARY_PATH="$LT_BUILD:$SDK_BUILD:$DEST/lib:${LD_LIBRARY_PATH:-}"
-          python3 - "$DEST/lib" <<'PY'
+          #
+          # readelf + the loader's search path, not ldd: ldd executes the object
+          # to be linked, and the arm64 objects cannot run on this x64 runner.
+          # (Neither can glibc's loader open them, hence the search below rather
+          # than LD_LIBRARY_PATH.)
+          python3 - "$DEST/lib" "$LT_BUILD:$SDK_BUILD" "${{ matrix.arch }}" <<'PY'
           import subprocess, os, sys, shutil
           dest = sys.argv[1]
+          extra = [d for d in sys.argv[2].split(":") if d]
+          arch = sys.argv[3]
+          # dmidecode-free architecture test: readelf -h prints the ELF machine.
+          MACHINE = {"x64": "Advanced Micro Devices X86-64",
+                     "arm64": "AArch64"}[arch]
+          SEARCH = extra + ["/usr/lib/%s-linux-gnu" % ("x86_64" if arch == "x64" else "aarch64"),
+                            "/lib/%s-linux-gnu" % ("x86_64" if arch == "x64" else "aarch64"),
+                            "/usr/lib", "/lib"]
           # glibc / dynamic loader: NOT bundled. Everything else is.
           SYSTEM = {
               "libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2",
               "librt.so.1", "libresolv.so.2", "libutil.so.1", "libnsl.so.1",
               "libanl.so.1", "libmvec.so.1", "ld-linux-x86-64.so.2",
-              "linux-vdso.so.1",
+              "ld-linux-aarch64.so.1", "linux-vdso.so.1",
           }
           def soname(path):
               # Prefer readelf -d; fall back to objdump -p.
@@ -856,23 +1014,38 @@ jobs:
                   if "SONAME" in line:
                       return line.split()[-1].strip()
               return None
-          def deps(path):
-              out = subprocess.run(["ldd", path], capture_output=True, text=True)
+          def needed(path):
+              out = subprocess.run(["readelf", "-d", path], capture_output=True, text=True).stdout
               res = []
-              for line in out.stdout.splitlines():
-                  line = line.strip()
-                  if "=>" in line:
-                      rhs = line.split("=>", 1)[1].strip()
-                      if rhs.startswith("("):
-                          continue
-                      p = rhs.split(" (")[0].strip()
-                      if p and os.path.exists(p):
-                          res.append(os.path.realpath(p))
-                  elif line.startswith("/"):
-                      p = line.split(" (")[0].strip()
-                      if p and os.path.exists(p):
-                          res.append(os.path.realpath(p))
+              for line in out.splitlines():
+                  m = re.search(r"\(NEEDED\).*\[(.+?)\]", line)
+                  if m:
+                      res.append(m.group(1).strip())
               return res
+          def resolve(name):
+              # Same order a loader would use: the build trees, then the
+              # architecture's library directories. Only regular files count.
+              for d in SEARCH:
+                  p = os.path.join(d, name)
+                  if os.path.isfile(p) and os.path.realpath(p) not in visited:
+                      return os.path.realpath(p)
+              for d in SEARCH:
+                  p = os.path.join(d, name)
+                  if os.path.isfile(p):
+                      return os.path.realpath(p)
+              return None
+          def machine(path):
+              out = subprocess.run(["readelf", "-h", path], capture_output=True, text=True).stdout
+              m = re.search(r"^\s*Machine:\s+(.+)$", out, re.MULTILINE)
+              return m.group(1).strip() if m else None
+          def check_machine(path):
+              # The whole point of the arm64 job is that nothing x64 slips into
+              # the bundle, and nothing here would fail to load at build time to
+              # say so.
+              got = machine(path)
+              if got != MACHINE:
+                  sys.exit("%s is built for %r, this job builds %r"
+                           % (os.path.basename(path), got, MACHINE))
 
           # Seed with the libs already placed in lib/ -- on a self-contained
           # build that is only libnodestone.so, and the whole walk below finds
@@ -885,9 +1058,14 @@ jobs:
                   seeds.append(os.path.realpath(p))
 
           # BFS the dependency graph, collecting every non-glibc library once.
+          # Anything that cannot be resolved is reported, never skipped: a
+          # silently missing library becomes an archive that will not load.
           queue = list(seeds)
           visited = set(seeds)
           libs = {}   # realpath -> set of basenames it is referenced by
+          missing = []
+          for p in seeds:
+              check_machine(p)
           while queue:
               cur = queue.pop()
               so = soname(cur)
@@ -897,13 +1075,23 @@ jobs:
               if so:
                   refs.add(so)
               refs.add(bn)
-              for p in deps(cur):
+              for name in needed(cur):
+                  if name in SYSTEM:
+                      continue
+                  p = resolve(name)
+                  if p is None:
+                      missing.append("%s: NEEDED %s not found" % (bn, name))
+                      continue
                   if p in visited:
                       continue
                   visited.add(p)
-                  if os.path.basename(p) in SYSTEM:
-                      continue
+                  check_machine(p)
                   queue.append(p)
+          if missing:
+              print("UNRESOLVED SHARED LIBRARIES:")
+              for m in sorted(set(missing)):
+                  print("  " + m)
+              sys.exit(1)
 
           # Copy every collected real file into lib/ (skip ones already there,
           # e.g. the seed libnodestone/libtorrent files).
@@ -952,6 +1140,7 @@ jobs:
               "libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2",
               "librt.so.1", "libresolv.so.2", "libutil.so.1", "libnsl.so.1",
               "libanl.so.1", "libmvec.so.1", "ld-linux-x86-64.so.2",
+              "ld-linux-aarch64.so.1",
           }
           present = set(os.listdir(dest))
           problems = []
@@ -997,13 +1186,9 @@ jobs:
           print("bundle structure OK: all DT_NEEDED names (non-glibc) resolve inside lib/")
           PY
 
-          echo "--- linkage sanity (should resolve everything except glibc) ---"
-          LD_LIBRARY_PATH="$DEST/lib" ldd "$DEST/lib/libnodestone.so" | sed -n '1,60p'
-          if LD_LIBRARY_PATH="$DEST/lib" ldd "$DEST/lib/libnodestone.so" 2>/dev/null | grep -q 'not found'; then
-            echo "ERROR: unresolved shared-library dependency:" >&2
-            LD_LIBRARY_PATH="$DEST/lib" ldd "$DEST/lib/libnodestone.so" | grep 'not found' >&2
-            exit 1
-          fi
+          echo "--- linkage sanity (should name only glibc outside lib/) ---"
+          readelf -d "$DEST/lib/libnodestone.so" \
+            | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'
 
           # As on Windows: TLS verification uses the operating system trust
           # store, so no CA file is shipped or looked for here.
@@ -1019,13 +1204,13 @@ jobs:
           #include "nodestone/export.h"
           int main() { return NODESTONE_SDK_VERSION_MAJOR; }
           CPP
-          g++ -std=c++17 -fsyntax-only -I "$DEST/include" "$RUNNER_TEMP/header_check.cpp"
+          "$NS_CXX" -std=c++17 -fsyntax-only -I "$DEST/include" "$RUNNER_TEMP/header_check.cpp"
           echo "bundle headers compile against $DEST/include"
 
       - name: Strip bundled binaries
         run: |
           set -euo pipefail
-          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-x64"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-$NS_ARCH"
 
           # --strip-unneeded removes symbols the loader does not need while
           # keeping the dynamic symbol table, so exports and DT_NEEDED survive.
@@ -1057,7 +1242,7 @@ jobs:
       - name: Generate SBOM
         run: |
           set -euo pipefail
-          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-x64"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-$NS_ARCH"
           OUT="$RUNNER_TEMP/build-deps.json"
 
           # /usr is the prefix here, stated rather than guessed: apt installs the
@@ -1069,21 +1254,21 @@ jobs:
             --bundle-dir "$DEST" \
             --out "$DEST/sbom.cdx.json" \
             --deps-json "$OUT" \
-            --name nodestone-native-linux-x64 \
+            --name nodestone-native-linux-$NS_ARCH \
             --sdk-version "$SDK_VERSION" \
             --sdk-commit "$SDK_COMMIT" \
             --libtorrent-commit "$LIBTORRENT_COMMIT" \
             --libtorrent-version "$LIBTORRENT_VERSION" \
             --libtorrent-version-revision "${LIBTORRENT_VERSION_REVISION:-}" \
-            --target x86_64-unknown-linux-gnu \
+            --target "$NS_TARGET" \
             --abi gnu \
             --ncp-version v0.11 \
             --linked-static "libtorrent@$LIBTORRENT_VERSION" \
             --linked-static "OpenSSL@$(pkg-config --modversion libcrypto)" \
             --linked-static "SQLite@${SQLITE_VERSION:-unknown}" \
             --linked-static "zlib@${ZLIB_VERSION:-unknown}" \
-            --linked-static "GCC libstdc++@$(g++ -dumpversion)" \
-            --linked-static "GCC libgcc@$(gcc -dumpversion)" \
+            --linked-static "GCC libstdc++@$("$NS_CXX" -dumpversion)" \
+            --linked-static "GCC libgcc@$("$NS_CC" -dumpversion)" \
             --workflow-ref "$GITHUB_REPOSITORY/.github/workflows/native-release.yml@$SDK_COMMIT" \
             --runner-image "$ImageOS-$ImageVersion" \
             --source-date-epoch "$SOURCE_DATE_EPOCH"
@@ -1091,7 +1276,7 @@ jobs:
       - name: Generate third-party notices
         run: |
           set -euo pipefail
-          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-x64"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-$NS_ARCH"
 
           # Linux pulls a much larger closure through the distro's curl (GnuTLS,
           # nettle, GMP, Kerberos, OpenLDAP, SASL...), and every one of those is
@@ -1116,7 +1301,7 @@ jobs:
       - name: Write native.json
         run: |
           set -euo pipefail
-          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-x64"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-$NS_ARCH"
           LT_BUILD="$RUNNER_TEMP/lt-build"
 
           # The archive is the input the SDK linked; libtorrent is no longer a
@@ -1134,8 +1319,8 @@ jobs:
           python3 scripts/gen-native-json.py \
             --bundle-dir "$DEST" \
             --out "$DEST/native.json" \
-            --name nodestone-native-linux-x64 \
-            --target x86_64-unknown-linux-gnu \
+            --name nodestone-native-linux-$NS_ARCH \
+            --target "$NS_TARGET" \
             --abi gnu \
             --ncp-version v0.11 \
             --cmake-version "$SDK_VERSION" \
@@ -1165,7 +1350,7 @@ jobs:
       - name: Write checksums and pack
         run: |
           set -euo pipefail
-          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-x64"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-linux-$NS_ARCH"
 
           # Follow symlinks when hashing: a SONAME link's target is what the
           # loader actually maps, and the link itself carries no content.
@@ -1197,14 +1382,14 @@ jobs:
           # the Windows job (there the absolute form breaks under MSYS python).
           cd "$GITHUB_WORKSPACE/dist"
           python3 ../scripts/pack.py \
-            --root nodestone-native-linux-x64 \
-            --prefix nodestone-native-linux-x64 \
-            --out nodestone-native-linux-x64.tar.gz \
+            --root nodestone-native-linux-$NS_ARCH \
+            --prefix nodestone-native-linux-$NS_ARCH \
+            --out nodestone-native-linux-$NS_ARCH.tar.gz \
             --format tar.gz \
             --epoch "$SOURCE_DATE_EPOCH"
-          sha256sum nodestone-native-linux-x64.tar.gz > nodestone-native-linux-x64.tar.gz.sha256
-          cat nodestone-native-linux-x64.tar.gz.sha256
-          echo "size: $(stat -c %s nodestone-native-linux-x64.tar.gz) bytes"
+          sha256sum nodestone-native-linux-$NS_ARCH.tar.gz > nodestone-native-linux-$NS_ARCH.tar.gz.sha256
+          cat nodestone-native-linux-$NS_ARCH.tar.gz.sha256
+          echo "size: $(stat -c %s nodestone-native-linux-$NS_ARCH.tar.gz) bytes"
 
       - name: Publish release asset
         if: startsWith(github.ref, 'refs/tags/native-v')
@@ -1221,14 +1406,14 @@ jobs:
                  --notes "Prebuilt native layer for NodeStoneClient. Windows x64: one self-contained nodestone.dll plus headers and import library. Linux x64: libnodestone.so plus headers. Each archive carries native.json (full build provenance: SDK commit, libtorrent commit and patches, toolchain, per-file sha256), sbom.cdx.json (CycloneDX 1.5), THIRD-PARTY-NOTICES.txt and licenses/." \
                  || true
           gh release upload "$GITHUB_REF_NAME" \
-            "$GITHUB_WORKSPACE/dist/nodestone-native-linux-x64.tar.gz" \
-            "$GITHUB_WORKSPACE/dist/nodestone-native-linux-x64.tar.gz.sha256" \
+            "$GITHUB_WORKSPACE/dist/nodestone-native-linux-$NS_ARCH.tar.gz" \
+            "$GITHUB_WORKSPACE/dist/nodestone-native-linux-$NS_ARCH.tar.gz.sha256" \
             --clobber --repo "$GITHUB_REPOSITORY"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nodestone-native-linux-x64
+          name: nodestone-native-linux-$NS_ARCH
           path: |
-            dist/nodestone-native-linux-x64.tar.gz
-            dist/nodestone-native-linux-x64.tar.gz.sha256
+            dist/nodestone-native-linux-$NS_ARCH.tar.gz
+            dist/nodestone-native-linux-$NS_ARCH.tar.gz.sha256
