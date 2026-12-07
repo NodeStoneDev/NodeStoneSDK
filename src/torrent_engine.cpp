@@ -129,10 +129,15 @@ std::string nsfid_of(std::string const& orig_url)
  */
 std::string absolute_target(std::string const& path)
 {
+    // What goes over the ABI is UTF-8 with ordinary separators and no
+    // long-path prefix of our own: libtorrent adds that prefix itself when it
+    // opens the file, and a prefixed path would stop it from doing so. Keep
+    // the destination absolute and free of `..`, because libtorrent resolves
+    // it against the process working directory.
     std::error_code ec;
-    auto const resolved = std::filesystem::absolute(std::filesystem::path(path), ec);
+    auto const resolved = std::filesystem::absolute(to_path(path), ec);
     if (ec) return path;
-    return resolved.string();
+    return to_utf8(resolved.lexically_normal());
 }
 
 } // anonymous namespace

@@ -146,9 +146,44 @@ std::string blake2b512(std::string const& bytes)
     return digest;
 }
 
+namespace {
+
+/**
+ * The path in the form this file's own reads need.
+ *
+ * The helpers below have to be able to look at what the SDK wrote, including
+ * a path longer than MAX_PATH; Win32 only reaches those with the \\?\ prefix,
+ * and nothing here can borrow the SDK's helper for it without making the test
+ * agree with the code under test by construction. Only absolute paths long
+ * enough to need it are rewritten, so every other case is untouched.
+ */
+std::filesystem::path readable_path(std::string const& utf8)
+{
+    std::filesystem::path path(utf8);
+#if defined(_WIN32)
+    std::wstring text = path.native();
+    bool const prefixed = text.size() >= 4 && text[0] == L'\\' && text[1] == L'\\' &&
+                          (text[2] == L'?' || text[2] == L'.') && text[3] == L'\\';
+    if (!prefixed && text.size() > 240)
+    {
+        for (wchar_t& c : text)
+            if (c == L'/') c = L'\\';
+        if (text.size() >= 2 && text[0] == L'\\' && text[1] == L'\\')
+            return std::filesystem::path(L"\\\\?\\UNC\\" + text.substr(2));
+        return std::filesystem::path(L"\\\\?\\" + text);
+    }
+#endif
+    return path;
+}
+
+} // namespace
+
 std::string read_whole_file(std::string const& path)
 {
-    std::ifstream in(path, std::ios::binary);
+    // Through fs::path: the narrow fstream constructor reads the bytes in the
+    // ANSI code page, and the cases under test create paths that are not
+    // representable there. This helper has to be able to name them.
+    std::ifstream in(readable_path(path), std::ios::binary);
     if (!in) throw std::runtime_error("cannot open " + path);
     std::ostringstream buffer;
     buffer << in.rdbuf();
@@ -1571,7 +1606,7 @@ int free_loopback_port()
 void write_file(std::string const& path, std::string const& bytes)
 {
     make_dirs(path.substr(0, path.find_last_of("/\\")));
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    std::ofstream out(readable_path(path), std::ios::binary | std::ios::trunc);
     if (!out) throw std::runtime_error("cannot write " + path);
     out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     if (!out) throw std::runtime_error("short write to " + path);
@@ -1584,14 +1619,14 @@ std::string read_file(std::string const& path)
 
 bool file_exists(std::string const& path)
 {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(readable_path(path), std::ios::binary);
     return static_cast<bool>(in);
 }
 
 void remove_tree(std::string const& path)
 {
     std::error_code ec;
-    std::filesystem::remove_all(path, ec);
+    std::filesystem::remove_all(readable_path(path), ec);
 }
 
 void make_dirs(std::string const& path)

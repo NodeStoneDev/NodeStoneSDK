@@ -142,6 +142,13 @@ public:
     std::string const& path() const { return m_path; }
     std::string sub(std::string const& name) const;
 
+    /**
+     * A path below this one that is at least `min_length` characters long, for
+     * the cases that only fail past MAX_PATH. Nothing is created: the caller
+     * makes the directories, which is the step under test.
+     */
+    std::string deep(std::size_t min_length) const;
+
 private:
     std::string m_path;
 };

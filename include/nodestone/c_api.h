@@ -15,8 +15,12 @@
  *  - Handles are opaque pointers. Free them with the matching `_destroy()`.
  *  - Strings returned to the caller are owned by the caller and must be
  *    released with `nodestone_string_free()`, unless documented otherwise.
- *  - All inputs are treated as UTF-8 (on Windows, paths are converted to wide
- *    characters internally, so `C:\游戏\缓存` works).
+ *  - All inputs are treated as UTF-8. Paths are converted to the platform's
+ *    native form at the filesystem boundary and, on Windows, handed to the OS
+ *    with the \\?\ prefix, so names such as `C:\游戏\缓存` and paths beyond
+ *    MAX_PATH work. The cache root is the one exception: SQLite cannot open a
+ *    database path of MAX_PATH characters or more, so an oversized `cache_dir`
+ *    is rejected up front with InvalidArgument.
  */
 
 #ifndef NODESTONE_C_API_H

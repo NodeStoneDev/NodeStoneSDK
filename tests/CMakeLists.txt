@@ -85,7 +85,14 @@ endif()
 # --- shared bits -----------------------------------------------------------
 
 add_library(nodestone_test_framework STATIC test_framework.cpp)
-target_include_directories(nodestone_test_framework PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+# The framework builds its scratch paths with the SDK's own helpers, so it needs
+# the same headers the implementation sees.
+target_include_directories(nodestone_test_framework PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${NODESTONE_GENERATED_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_compile_definitions(nodestone_test_framework PUBLIC NODESTONE_STATIC)
 
 # --- unit ------------------------------------------------------------------
 

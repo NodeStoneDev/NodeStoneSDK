@@ -6,12 +6,29 @@
 
 #include "test_framework.h"
 
+#include "../src/internal.h"
+
 #include <chrono>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <random>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace nstest {
+
+namespace fs = std::filesystem;
+namespace detail = nodestone::detail;
 
 std::vector<TestCase>& registry()
 {
@@ -94,28 +111,79 @@ int run_all(int argc, char** argv)
     return failed == 0 ? 0 : 1;
 }
 
+namespace {
+
+// fs::remove_all() enumerates through libstdc++, which misreads a \\?\ path:
+// handed a 285 character directory it listed the entries of the drive root.
+// Win32 understands the prefix, so walk the tree with it and remove each
+// directory after its children.
+void remove_tree(std::string const& path)
+{
+#if defined(_WIN32)
+    std::vector<std::wstring> pending;
+    pending.push_back(detail::native(detail::to_path(path)).native());
+    std::vector<std::wstring> directories;
+    while (!pending.empty())
+    {
+        std::wstring const directory = pending.back();
+        pending.pop_back();
+        directories.push_back(directory);
+
+        WIN32_FIND_DATAW data;
+        HANDLE const handle = ::FindFirstFileW((directory + L"\\*").c_str(), &data);
+        if (handle == INVALID_HANDLE_VALUE) continue;
+        do
+        {
+            if (std::wcscmp(data.cFileName, L".") == 0 || std::wcscmp(data.cFileName, L"..") == 0)
+                continue;
+            std::wstring const child = directory + L"\\" + data.cFileName;
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                pending.push_back(child);
+            else
+                ::DeleteFileW(child.c_str());
+        } while (::FindNextFileW(handle, &data));
+        ::FindClose(handle);
+    }
+    for (auto it = directories.rbegin(); it != directories.rend(); ++it)
+        ::RemoveDirectoryW(it->c_str());
+#else
+    std::error_code ec;
+    fs::remove_all(path, ec);
+#endif
+}
+
+} // namespace
+
 TempDir::TempDir(std::string const& label)
 {
     std::error_code ec;
     auto const stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     std::random_device device;
     std::uint32_t const salt = device();
-    m_path = (std::filesystem::temp_directory_path(ec)
-              / ("nodestone-test-" + label + "-" + std::to_string(stamp) + "-"
-                 + std::to_string(salt)))
-                 .string();
-    std::filesystem::create_directories(m_path, ec);
+    m_path = detail::to_utf8(fs::temp_directory_path(ec) /
+                             ("nodestone-test-" + label + "-" + std::to_string(stamp) + "-" +
+                              std::to_string(salt)));
+    fs::create_directories(detail::native(detail::to_path(m_path)), ec);
 }
 
 TempDir::~TempDir()
 {
-    std::error_code ec;
-    std::filesystem::remove_all(m_path, ec);
+    // Not remove_all(): a test may have created a tree longer than MAX_PATH,
+    // and libstdc++ misreads those paths here (see remove_tree).
+    remove_tree(m_path);
 }
 
 std::string TempDir::sub(std::string const& name) const
 {
-    return (std::filesystem::path(m_path) / name).string();
+    return detail::to_utf8(detail::to_path(m_path) / detail::to_path(name));
+}
+
+std::string TempDir::deep(std::size_t min_length) const
+{
+    std::string path = m_path;
+    for (unsigned i = 1; path.size() < min_length; ++i)
+        path = detail::join_path(path, "segment-" + std::to_string(i));
+    return path;
 }
 
 } // namespace nstest

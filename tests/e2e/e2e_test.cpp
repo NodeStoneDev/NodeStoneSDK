@@ -505,9 +505,26 @@ struct Sandbox {
 
     Sandbox(std::string const& label, std::string const& source_base,
             ClientOptions options = ClientOptions{})
+        : cache_dir(world().temp.sub("cache-" + label)),
+          download_dir(world().temp.sub("download-" + label))
     {
-        cache_dir = world().temp.sub("cache-" + label);
-        download_dir = world().temp.sub("download-" + label);
+        open(source_base, options);
+    }
+
+    /**
+     * The same client, with the directories chosen by the caller: a case about
+     * path handling has to be able to name them itself.
+     */
+    Sandbox(std::string const& source_base, std::string cache, std::string download,
+            ClientOptions options = ClientOptions{})
+        : cache_dir(cache), download_dir(download)
+    {
+        open(source_base, options);
+    }
+
+private:
+    void open(std::string const& source_base, ClientOptions options)
+    {
         nodestone_test::make_dirs(cache_dir);
         nodestone_test::make_dirs(download_dir);
 
@@ -1835,6 +1852,141 @@ NSTEST_CASE(e2e, honours_no_proxy_for_web_seeds)
     // ... and the payload really was fetched, so "no proxy" did not mean "no
     // download": the origin served the object directly.
     NSTEST_CHECK(w.origin.saw_path("/assets/objects/1/1a/1abc"));
+}
+
+// ---------------------------------------------------------------------------
+// Path handling
+// ---------------------------------------------------------------------------
+
+/** Copies a directory tree; the fixture has no helper for it. */
+void copy_tree(std::string const& from, std::string const& to)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(to, ec);
+    for (auto const& entry : std::filesystem::recursive_directory_iterator(from, ec))
+    {
+        std::string const relative = entry.path().lexically_relative(from).string();
+        std::string const target = join(to, relative);
+        if (entry.is_directory())
+            std::filesystem::create_directories(target, ec);
+        else
+            std::filesystem::copy_file(entry.path(), target, ec);
+    }
+}
+
+// The delivery path with Chinese directory names: one character the ANSI code
+// page cannot spell is enough to make a file unopenable later, so this is the
+// case that used to leave the client convinced a download had failed after it
+// had actually written every byte somewhere else.
+NSTEST_CASE(e2e, delivers_into_a_chinese_directory)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1,
+        {{w.small_torrent.torrenthash,
+          nlohmann::json{{"url", {"http://127.0.0.1:" +
+                                      std::to_string(w.origin.port()) +
+                                      "/torrents/small.torrent"}}}}},
+        {{"url:" + nodestone_test::base64_encode("https://127.0.0.1/assets/objects/1/1a/1abc"),
+          w.small_torrent.torrenthash}});
+
+    // 中文 / 缓存 / 下载, spelled as UTF-8 bytes rather than as wide literals so
+    // the test binary's source encoding cannot matter.
+    std::string const root = w.temp.sub("\xE4\xB8\xAD\xE6\x96\x87");
+    std::string const download = join(root, "\xE4\xB8\x8B\xE8\xBD\xBD");
+    Sandbox sandbox(w.publish("chinese-delivery", manifest, w.trusted_comment(1)),
+                    join(root, "\xE7\xBC\x93\xE5\xAD\x98"), download);
+    sandbox.client->refreshManifest();
+
+    BatchResult const result =
+        sandbox.client->fetchFiles({"https://127.0.0.1/assets/objects/1/1a/1abc"});
+    NSTEST_CHECK(result.failures.empty());
+    std::string const path = result.files.begin()->second.local_path;
+    NSTEST_CHECK(nodestone_test::file_exists(path));
+    NSTEST_CHECK_EQ(nodestone_test::read_file(path), std::string("small asset\n"));
+
+    // The bytes landed where the caller asked, not where a re-encoding put them.
+    NSTEST_CHECK(path.find(download) == 0);
+    // The cache database was created under the Chinese root as well.
+    NSTEST_CHECK(nodestone_test::file_exists(
+        join(sandbox.cache_dir, ".nodestone/cache/nsci.db")));
+}
+
+#if defined(_WIN32)
+// MAX_PATH is where unprefixed Win32 stops, and a download directory below it
+// is the case that used to build a tree nothing could read back: libtorrent
+// added the prefix for its own writes, the SDK did not for its reads, and the
+// client reported a complete file as missing forever.
+NSTEST_CASE(e2e, downloads_into_a_path_beyond_max_path)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1,
+        {{w.small_torrent.torrenthash,
+          nlohmann::json{{"url", {"http://127.0.0.1:" +
+                                      std::to_string(w.origin.port()) +
+                                      "/torrents/small.torrent"}}}}},
+        {{"url:" + nodestone_test::base64_encode("https://127.0.0.1/assets/objects/1/1a/1abc"),
+          w.small_torrent.torrenthash}});
+
+    // Only the download directory is long: the cache root has its own budget
+    // (SQLite cannot open a database path of MAX_PATH or more).
+    std::string const root = w.temp.deep(300);
+    Sandbox sandbox(w.publish("long-delivery", manifest, w.trusted_comment(1)),
+                    w.temp.sub("cache-long"), join(root, "download"));
+    NSTEST_CHECK(sandbox.download_dir.size() > 260);
+
+    sandbox.client->refreshManifest();
+    BatchResult const result =
+        sandbox.client->fetchFiles({"https://127.0.0.1/assets/objects/1/1a/1abc"});
+    NSTEST_CHECK(result.failures.empty());
+    std::string const path = result.files.begin()->second.local_path;
+    NSTEST_CHECK(path.size() > 260);
+    NSTEST_CHECK(nodestone_test::file_exists(path));
+    NSTEST_CHECK_EQ(nodestone_test::read_file(path), std::string("small asset\n"));
+}
+#endif
+
+// Seeding reads the payload back off disk before it can serve it, so a payload
+// under a Chinese path exercises the same conversion from the other direction.
+NSTEST_CASE(e2e, seeds_from_a_chinese_content_path)
+{
+    World& w = world();
+
+    std::string const payload_root = join(w.temp.sub("build"), "minecraft-1.21-full");
+    std::string const chinese_root = join(w.temp.sub("\xE4\xB8\xAD\xE6\x96\x87"), "minecraft");
+    copy_tree(payload_root, chinese_root);
+
+    std::string const torrent_dir = w.temp.sub("seed-torrents-chinese");
+    nodestone_test::make_dirs(torrent_dir);
+    std::string const torrent_file = join(torrent_dir, "fixture.torrent");
+    nodestone_test::write_file(torrent_file, w.torrent.bytes);
+
+    std::string const cache_dir = w.temp.sub("cache-seed-chinese");
+    std::string const dl_dir = w.temp.sub("download-seed-chinese");
+    ClientOptions options;
+    options.enable_dht = false;
+    options.enable_lsd = false;
+    options.manifest_ttl_seconds = 0;
+    auto client = Client::create(provider_for("http://127.0.0.1:1/unused"), cache_dir, dl_dir,
+                                 options);
+
+    std::string const hash = client->seedTorrent(torrent_file, {}, chinese_root);
+    NSTEST_CHECK_EQ(hash, w.torrent.torrenthash);
+
+    std::string state;
+    SeedStatus status;
+    for (int i = 0; i < 100; ++i)
+    {
+        status = client->serviceSeed(hash, 100);
+        state = status.state;
+        if (state == "seeding") break;
+    }
+    // "seeding" is only reachable once every piece has been read back and
+    // hashed, so this is the assertion that the Chinese path was readable.
+    NSTEST_CHECK_EQ(state, std::string("seeding"));
+    NSTEST_CHECK(status.progress >= 1.0f);
+    NSTEST_CHECK_EQ(status.total_done, status.total_size);
 }
 
 // ---------------------------------------------------------------------------

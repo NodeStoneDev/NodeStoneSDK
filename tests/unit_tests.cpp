@@ -1053,6 +1053,30 @@ NSTEST_CASE(store, creates_its_schema_and_round_trips_meta)
     NSTEST_CHECK(!store.get_meta("missing").has_value());
 }
 
+NSTEST_CASE(store, opens_under_a_chinese_cache_dir)
+{
+    // The cache root reaches SQLite as UTF-8, and SQLite does its own
+    // conversion, so a non-ASCII directory is a different path from the SDK's
+    // own file writes: the schema has to land there and the .torrent area
+    // under it has to be creatable.
+    nstest::TempDir temp("store-unicode");
+    // "缓存/游戏", spelled in bytes so the test does not depend on the
+    // compiler's source encoding.
+    std::string const root =
+        join_path(temp.path(), "\xE7\xBC\x93\xE5\xAD\x98/\xE6\xB8\xB8\xE6\x88\x8F");
+    Store store(root);
+
+    NSTEST_CHECK_EQ(store.get_revision(), -1LL);
+    store.set_revision(7);
+    NSTEST_CHECK_EQ(store.get_revision(), 7LL);
+    store.set_meta("namespace", "minecraft");
+    auto const value = store.get_meta("namespace");
+    NSTEST_CHECK(value.has_value());
+    NSTEST_CHECK_EQ(*value, std::string("minecraft"));
+
+    NSTEST_CHECK(is_directory(store.torrents_dir()));
+}
+
 NSTEST_CASE(store, applies_a_manifest_and_prunes_dead_hashes)
 {
     nstest::TempDir temp("store-apply");
@@ -1216,6 +1240,190 @@ NSTEST_CASE(util, path_helpers_behave_on_this_platform)
     write_file_atomic(join_path(nested, "f.txt"), "hello");
     NSTEST_CHECK_EQ(read_file(join_path(nested, "f.txt")), std::string("hello"));
     NSTEST_CHECK_EQ(file_size(join_path(nested, "f.txt")), 5LL);
+
+    // A non-ASCII name is where the two conventions used to split: the
+    // directory was created from the UTF-8 bytes, and the file written through
+    // the narrow CRT under a name re-encoded to the ANSI code page, so it
+    // appeared as mojibake next to the directory it belonged in.
+    //
+    // "测试/缓存" and "测试.txt", spelled in bytes so the test does not depend
+    // on the compiler's source encoding (and stays valid once u8"" is char8_t).
+    std::string const unicode_dir =
+        join_path(nested, "\xE6\xB5\x8B\xE8\xAF\x95/\xE7\xBC\x93\xE5\xAD\x98");
+    make_directories(unicode_dir);
+    NSTEST_CHECK(is_directory(unicode_dir));
+
+    std::string const unicode_name = "\xE6\xB5\x8B\xE8\xAF\x95.txt";
+    std::string const unicode_file = join_path(unicode_dir, unicode_name);
+    write_file_atomic(unicode_file, "unicode");
+    NSTEST_CHECK_EQ(read_file(unicode_file), std::string("unicode"));
+    NSTEST_CHECK_EQ(file_size(unicode_file), 7LL);
+
+    // The bytes round-trip unchanged, so a caller that hands the same name back
+    // reaches the same file instead of a look-alike.
+    NSTEST_CHECK_EQ(file_name(unicode_file), unicode_name);
+
+    // to_posix_path only rewrites separators, so the UTF-8 name survives it.
+    std::string const unicode_posix = to_posix_path(unicode_file);
+    NSTEST_CHECK(unicode_posix.find('\\') == std::string::npos);
+    NSTEST_CHECK(unicode_posix.find(unicode_name) != std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// paths
+// ---------------------------------------------------------------------------
+//
+// The API takes UTF-8 and the OS does not, so every path crosses a conversion
+// and, on Windows, a prefix that lifts MAX_PATH. These pin the parts that are
+// easy to get subtly wrong.
+
+NSTEST_CASE(paths, native_makes_an_absolute_prefixed_path)
+{
+    std::string const relative = join_path("a", "b");
+    std::string const resolved = to_utf8(native(to_path(relative)));
+#if defined(_WIN32)
+    // Without the prefix the OS stops at MAX_PATH; with it, separators must be
+    // plain backslashes and no ".." may remain, because the prefix turns off
+    // the normalization that would otherwise handle both.
+    NSTEST_CHECK_EQ(resolved.rfind("\\\\?\\", 0), std::size_t(0));
+    NSTEST_CHECK(resolved.find('/') == std::string::npos);
+    NSTEST_CHECK(resolved.find("..") == std::string::npos);
+    NSTEST_CHECK(resolved.size() > relative.size());
+
+    // Applying it twice must not stack a second prefix.
+    NSTEST_CHECK_EQ(to_utf8(native(to_path(resolved))), resolved);
+#else
+    // POSIX has no such prefix, so native() is the identity.
+    NSTEST_CHECK_EQ(resolved, relative);
+#endif
+
+    // ".." is resolved before anything is prefixed, so a relative path with one
+    // in it still names a real location.
+    std::string const dotted = join_path("a", join_path("..", "b"));
+    std::string const normalized = to_utf8(native(to_path(dotted)));
+    NSTEST_CHECK(normalized.find("..") == std::string::npos);
+    NSTEST_CHECK_EQ(file_name(normalized), std::string("b"));
+}
+
+NSTEST_CASE(paths, native_handles_unc_and_device_paths)
+{
+#if defined(_WIN32)
+    // A share path keeps its own form: \\?\UNC\ instead of \\?\C:\.
+    NSTEST_CHECK_EQ(to_utf8(native(to_path("\\\\server\\share\\dir\\file.bin"))),
+                    std::string("\\\\?\\UNC\\server\\share\\dir\\file.bin"));
+
+    // A caller that builds paths with forward slashes means the same share.
+    NSTEST_CHECK_EQ(to_utf8(native(to_path("//server/share/dir/file.bin"))),
+                    std::string("\\\\?\\UNC\\server\\share\\dir\\file.bin"));
+
+    // An already prefixed path comes back unchanged, prefix included.
+    std::string const prefixed = "\\\\?\\C:\\already\\prefixed";
+    NSTEST_CHECK_EQ(to_utf8(native(to_path(prefixed))), prefixed);
+
+    // A device path is not a file path and must not gain a second prefix.
+    NSTEST_CHECK_EQ(to_utf8(native(to_path("\\\\.\\NUL"))), std::string("\\\\.\\NUL"));
+
+    // Forward slashes are converted here because the prefix disables Win32's
+    // own conversion, and \\?\C:/a/b is not the same file as \\?\C:\a\b.
+    std::string const swapped = to_utf8(native(to_path("C:/a/b")));
+    NSTEST_CHECK_EQ(swapped.rfind("\\\\?\\C:\\a\\b", 0), std::size_t(0));
+#else
+    // Backslashes are ordinary characters in a POSIX file name.
+    NSTEST_CHECK_EQ(to_utf8(native(to_path("\\\\server\\share"))),
+                    std::string("\\\\server\\share"));
+#endif
+}
+
+NSTEST_CASE(paths, rejects_non_utf8_input_with_an_error)
+{
+    // GBK bytes for "测试": what a Windows console program passes if it assumes
+    // the API takes whatever the ANSI code page produces. Silently reinterpreting
+    // them would create a file nobody can find again, so this has to fail loudly.
+    std::string const gbk("\xB2\xE2\xCA\xD4");
+
+    bool threw = false;
+    try {
+        to_path(gbk);
+    } catch (Error const& error) {
+        threw = true;
+        NSTEST_CHECK_EQ(static_cast<int>(error.code()),
+                        static_cast<int>(ErrorCode::InvalidArgument));
+    }
+    NSTEST_CHECK(threw);
+
+    // The message names the problem, so a launcher can tell the user to send
+    // UTF-8 instead of guessing at a storage failure.
+    NSTEST_CHECK_THROWS(to_path(gbk), Error, "UTF-8");
+
+    // A lone continuation byte and a truncated sequence are both rejected; a
+    // decoder that only checks the lead byte would accept both.
+    NSTEST_CHECK_THROWS(to_path(std::string("\x80")), Error, "UTF-8");
+    NSTEST_CHECK_THROWS(to_path(std::string("\xE6\xB5")), Error, "UTF-8");
+    // A surrogate half encoded as UTF-8 is not a code point and cannot name a
+    // file either.
+    NSTEST_CHECK_THROWS(to_path(std::string("\xED\xA0\x80")), Error, "UTF-8");
+}
+
+NSTEST_CASE(paths, round_trips_a_long_path)
+{
+#if defined(_WIN32)
+    std::size_t const target_length = 300; // past MAX_PATH
+#else
+    std::size_t const target_length = 3000; // past PATH_MAX on most systems
+#endif
+    nstest::TempDir temp("long-path");
+    std::string const deep = temp.deep(target_length);
+    NSTEST_CHECK(deep.size() >= target_length);
+
+    // Every one of these used to fail past the limit, and some of them failed
+    // silently: fs::exists() reports false with ec == 0 for a path it cannot
+    // even ask about, which the completeness check then read as "not done".
+    make_directories(deep);
+    NSTEST_CHECK(is_directory(deep));
+
+    std::string const file = join_path(deep, "leaf.bin");
+    write_file_atomic(file, "deep");
+    NSTEST_CHECK_EQ(read_file(file), std::string("deep"));
+    NSTEST_CHECK_EQ(file_size(file), 4LL);
+    NSTEST_CHECK(path_exists(file));
+
+    // list_directory reports the caller's spelling back, without the prefix the
+    // iterator had to use internally.
+    auto const entries = list_directory(deep);
+    NSTEST_CHECK_EQ(entries.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(file_name(entries.front()), std::string("leaf.bin"));
+    NSTEST_CHECK(entries.front().find("\\\\?\\") == std::string::npos);
+}
+
+NSTEST_CASE(paths, refuses_a_cache_dir_that_leaves_no_room_for_the_database)
+{
+#if defined(_WIN32)
+    // The cache is one SQLite database at "<cache_dir>/.nodestone/cache/nsci.db",
+    // and SQLite's Windows VFS stops at MAX_PATH. Refusing the root up front is
+    // the only answer that does not surface later as a corrupt cache.
+    nstest::TempDir temp("budget");
+    std::string const long_dir = temp.deep(300);
+
+    Provider provider;
+    provider.namespace_id = "minecraft";
+    provider.urls = {"https://compass.nodest.one"};
+    provider.minisign_keys = {"RWQexample"};
+
+    bool threw = false;
+    try {
+        Client::create(provider, long_dir, temp.sub("download"), ClientOptions());
+    } catch (Error const& error) {
+        threw = true;
+        NSTEST_CHECK_EQ(static_cast<int>(error.code()),
+                        static_cast<int>(ErrorCode::InvalidArgument));
+        NSTEST_CHECK(std::string(error.what()).find("cache_dir") != std::string::npos);
+    }
+    NSTEST_CHECK(threw);
+
+    // Nothing was created: the check runs before the cache root is made, so a
+    // caller can retry with a shorter directory without cleaning up first.
+    NSTEST_CHECK(!path_exists(join_path(long_dir, ".nodestone")));
+#endif
 }
 
 NSTEST_CASE(util, trimming_handles_the_whitespace_a_json_parser_leaves)
