@@ -190,10 +190,15 @@ nodestone_string_free(hash);
 | `nodestone_client_service_seed(client, hash, run_for_ms, &status, &err)` | 推进该种子至多 `run_for_ms` 毫秒并读状态 |
 | `nodestone_client_pause_seed` / `nodestone_client_resume_seed` | 暂停 / 恢复做种 |
 | `nodestone_client_stop_seed(client, hash, &err)` | 停止做种并从会话移除（磁盘文件保留） |
+| `nodestone_client_plan_seed(client, hash, &plan, &err)` | 按下载布局算出每个文件的期望路径与缺失/大小不符清单；不加入会话 |
+| `nodestone_seed_plan_free(&plan)` | 释放 `plan` 内的字符串与数组（全零结构体也安全） |
+| `nodestone_client_seed_downloaded(client, hash, &hash_out, &err)` | 把本客户端下载过的内容按下载布局重新做种；返回 v2 info-hash（拥有） |
 
 `NodestoneSeedStatus.state` 是以下静态字符串之一（无需释放）：`checking`（校验磁盘）、`downloading`（尚未完成）、`seeding`（已完成并对外做种）、`finished`（已完成但暂无对等体）、`stalled`（无对等体且无进展）、`error`。`NodestoneSeedStatus` 中的 `torrenthash` / `name` 指针在下一次对该 client 的种子状态调用前有效。
 
 错误码：`.torrent` 不存在或不可读返回 `NS_ERROR_STORAGE_FAILURE`（读文件在底层直接抛 `StorageFailure`，不是 NotFound）；`.torrent` 无法解析或不含 v2 info-hash 返回 `NS_ERROR_TORRENT_INVALID`；`hash` 不在会话中返回 `NS_ERROR_TORRENT_UNAVAILABLE`。载荷与种子不匹配不会让 `nodestone_client_seed_torrent` 失败——种子正常加入，`state` 停在 `downloading` 并去补齐缺失分片，校验失败是一个状态而不是异常。
+
+`nodestone_client_plan_seed()` 是 `nodestone_client_seed_downloaded()` 的“先看再做”版本：它不加入会话，只把缓存里的 `.torrent` 文件树按下载布局展开成 `NodestoneSeedPlan`——每个文件的 `file_index` / `rel_path` / `expected_path` / `size` / `actual_size`（`-1` 表示磁盘上没有这个文件）/ `present`，外加 `missing` 与 `size_mismatch` 两个文件索引列表。`missing_count == 0 && size_mismatch_count == 0` 时 `nodestone_client_seed_downloaded()` 可以直接做种；否则种子照样加入、状态停在 `downloading`。缓存里没有该哈希的 `.torrent` 时两个调用都返回 `NS_ERROR_NOT_FOUND`。`NodestoneSeedPlan` 内的指针由 SDK 分配（`new[]`），用完必须调用 `nodestone_seed_plan_free()`，对全零结构体调用同样安全。
 
 `bindings/test-fixtures/seeding/` 里有一个离线测试夹具（2 文件、65 字节的 BT v2 种子 + 已落盘的 payload），Java 与 .NET 的 `*SeedingSmokeTest` 都用它验证整条链路：传参时必须给**规范路径**（不能带 `..` 段），否则 libtorrent 无法解析该路径，种子的 payload 不会被重新哈希，`state` 会一直停在 `downloading` 且 `progress == 0`。
 

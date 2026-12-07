@@ -653,6 +653,73 @@ NS_C_API int nodestone_client_service_seed(NodestoneClient* client, const char* 
 NS_C_API int nodestone_client_stop_seed(NodestoneClient* client, const char* torrenthash,
                                         NodestoneError* out_error);
 
+/**
+ * Where one file of a downloaded torrent is expected on disk. Mirrors
+ * `nodestone::SeedFilePlan`. Every string belongs to the plan and is released
+ * with `nodestone_seed_plan_free()`.
+ */
+typedef struct NodestoneSeedFilePlan {
+    int file_index;
+    /** `<host>/<sub/path>`; "" (never NULL) for a single-file torrent. */
+    const char* rel_path;
+    /** Absolute path the downloader writes this file to. */
+    const char* expected_path;
+    long long size;
+    /** Bytes on disk, or -1 when the file is absent. */
+    long long actual_size;
+    /** 1 when the file exists with exactly `size` bytes. */
+    int present;
+} NodestoneSeedFilePlan;
+
+/**
+ * Where a downloaded torrent's files are expected, and which are missing or the
+ * wrong size. Mirrors `nodestone::SeedPlan`.
+ *
+ * `missing` and `size_mismatch` hold `file_index` values and may be NULL when
+ * their count is 0. Release the whole plan with `nodestone_seed_plan_free()`.
+ */
+typedef struct NodestoneSeedPlan {
+    const char* torrenthash;
+    const char* name;
+    /** Pass as `content_path` to the seeding calls. */
+    const char* content_path;
+    const NodestoneSeedFilePlan* files;
+    size_t file_count;
+    const int* missing;
+    size_t missing_count;
+    const int* size_mismatch;
+    size_t size_mismatch_count;
+} NodestoneSeedPlan;
+
+/**
+ * Fills `out_plan` with where the torrent `torrenthash` was expected to land on
+ * disk and whether it is all there.
+ *
+ * `torrenthash` names a torrent this client downloaded; its cached `.torrent` is
+ * what identifies the files. The check is a stat() per file: nothing is
+ * fetched, deleted or modified. Call it before
+ * `nodestone_client_seed_downloaded()` to find out whether seeding can serve
+ * the whole torrent.
+ *
+ * Returns NS_ERROR_NOT_FOUND when no `.torrent` for the hash is cached.
+ */
+NS_C_API int nodestone_client_plan_seed(NodestoneClient* client, const char* torrenthash,
+                                        NodestoneSeedPlan* out_plan, NodestoneError* out_error);
+
+/** Releases a plan filled by `nodestone_client_plan_seed()` (safe on a zeroed one). */
+NS_C_API void nodestone_seed_plan_free(NodestoneSeedPlan* plan);
+
+/**
+ * Seeds a torrent whose payload this client downloaded, deriving the content
+ * path from the download layout instead of asking the caller for one.
+ *
+ * Equivalent to taking `content_path` from `nodestone_client_plan_seed()` and
+ * calling `nodestone_client_seed_torrent()`. The returned string is the v2
+ * info-hash, owned by the caller and released with `nodestone_string_free()`.
+ */
+NS_C_API int nodestone_client_seed_downloaded(NodestoneClient* client, const char* torrenthash,
+                                              char** out_torrenthash, NodestoneError* out_error);
+
 /* ------------------------------------------------------------------------- */
 /* Upload budget                                                              */
 /* ------------------------------------------------------------------------- */

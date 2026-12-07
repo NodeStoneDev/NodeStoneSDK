@@ -753,6 +753,17 @@ struct TorrentInspection {
     std::int64_t total_size = 0;
 };
 
+/**
+ * Works out where a downloaded torrent's files are expected on disk and whether
+ * they are all there.
+ *
+ * `download_dir` is the client's download directory; the paths in the result are
+ * absolute and built exactly like the destinations `downloadFiles()` hands to
+ * libtorrent, so the plan describes where this SDK's own downloader wrote the
+ * payload. Pure: it stats files but opens no session and uses no network.
+ */
+SeedPlan build_seed_plan(TorrentInspection const& inspection, std::string const& download_dir);
+
 /** One file the caller wants from a torrent, and where it should land. */
 struct WantedFile {
     int file_index = -1;

@@ -961,6 +961,116 @@ extern "C" NS_C_API int nodestone_client_stop_seed(NodestoneClient* client,
     });
 }
 
+namespace {
+
+/**
+ * Copies `plan` into the C struct. Every string is duplicated with new[],
+ * because the C ABI has no container to hang them on; the counts recorded here
+ * are what `nodestone_seed_plan_free()` walks to release them again.
+ */
+void fill_seed_plan(NodestoneSeedPlan& out, SeedPlan const& plan)
+{
+    out.torrenthash = duplicate(plan.torrenthash);
+    out.name = duplicate(plan.name);
+    out.content_path = duplicate(plan.content_path);
+    out.file_count = plan.files.size();
+    out.missing_count = plan.missing.size();
+    out.size_mismatch_count = plan.size_mismatch.size();
+
+    if (!plan.files.empty())
+    {
+        auto* files = new NodestoneSeedFilePlan[plan.files.size()];
+        for (std::size_t i = 0; i < plan.files.size(); ++i)
+        {
+            SeedFilePlan const& from = plan.files[i];
+            NodestoneSeedFilePlan& to = files[i];
+            std::memset(&to, 0, sizeof(to));
+            to.file_index = from.file_index;
+            to.rel_path = duplicate(from.rel_path);
+            to.expected_path = duplicate(from.expected_path);
+            to.size = from.size;
+            to.actual_size = from.actual_size;
+            to.present = from.present ? 1 : 0;
+        }
+        out.files = files;
+    }
+    if (!plan.missing.empty())
+    {
+        auto* ids = new int[plan.missing.size()];
+        for (std::size_t i = 0; i < plan.missing.size(); ++i) ids[i] = plan.missing[i];
+        out.missing = ids;
+    }
+    if (!plan.size_mismatch.empty())
+    {
+        auto* ids = new int[plan.size_mismatch.size()];
+        for (std::size_t i = 0; i < plan.size_mismatch.size(); ++i) ids[i] = plan.size_mismatch[i];
+        out.size_mismatch = ids;
+    }
+}
+
+} // anonymous namespace
+
+extern "C" NS_C_API int nodestone_client_plan_seed(NodestoneClient* client, const char* torrenthash,
+                                                   NodestoneSeedPlan* out_plan,
+                                                   NodestoneError* out_error)
+{
+    if (client == nullptr || torrenthash == nullptr || out_plan == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT,
+                  "client, torrenthash and out_plan are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    std::memset(out_plan, 0, sizeof(*out_plan));
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        SeedPlan const plan = handle->client->planSeed(torrenthash);
+        fill_seed_plan(*out_plan, plan);
+        if (out_plan->torrenthash == nullptr || out_plan->name == nullptr
+            || out_plan->content_path == nullptr)
+            throw Error(ErrorCode::InternalError, "out of memory");
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API void nodestone_seed_plan_free(NodestoneSeedPlan* plan)
+{
+    if (plan == nullptr) return;
+    delete[] plan->torrenthash;
+    delete[] plan->name;
+    delete[] plan->content_path;
+    for (std::size_t i = 0; i < plan->file_count; ++i)
+    {
+        delete[] plan->files[i].rel_path;
+        delete[] plan->files[i].expected_path;
+    }
+    delete[] plan->files;
+    delete[] plan->missing;
+    delete[] plan->size_mismatch;
+    std::memset(plan, 0, sizeof(*plan));
+}
+
+extern "C" NS_C_API int nodestone_client_seed_downloaded(NodestoneClient* client,
+                                                         const char* torrenthash,
+                                                         char** out_torrenthash,
+                                                         NodestoneError* out_error)
+{
+    if (client == nullptr || torrenthash == nullptr || out_torrenthash == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT,
+                  "client, torrenthash and out_torrenthash are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    *out_torrenthash = nullptr;
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        std::string const hash = handle->client->seedDownloaded(torrenthash);
+        *out_torrenthash = duplicate(hash);
+        if (*out_torrenthash == nullptr)
+            throw Error(ErrorCode::InternalError, "out of memory");
+        return NS_OK;
+    });
+}
+
 /* ------------------------------------------------------------------------- */
 /* Upload budget                                                              */
 /* ------------------------------------------------------------------------- */
