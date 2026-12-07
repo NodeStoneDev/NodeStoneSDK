@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <mutex>
@@ -249,6 +250,8 @@ struct ProviderState {
     long long revision = -1;
     std::int64_t fetched_at = 0;
     std::string last_error;
+    /** Why the last refresh of this provider failed; Ok when it never did. */
+    ErrorCode last_error_code = ErrorCode::Ok;
 };
 
 struct Client::Impl {
@@ -277,8 +280,26 @@ struct Client::Impl {
      */
     std::recursive_mutex mutex;
 
-    /** Unix time of the last successful manifest fetch, for the cooldown. */
-    std::int64_t last_fetch = 0;
+    /**
+     * Unix time of the last refresh attempt, successful or not.
+     *
+     * Attempts are throttled to one per wall-clock second so that a burst of
+     * lookups inside a single API call cannot stampede the sources when the
+     * TTL says every entry is stale (`manifest_ttl_seconds == 0`). The gate is
+     * deliberately not the retry cooldown: a same-second repeat of a *success*
+     * is just as pointless as a same-second repeat of a failure.
+     */
+    std::int64_t last_attempt_at = 0;
+    /**
+     * Why the last refresh pass failed; Ok when the last one refreshed at
+     * least one provider.
+     *
+     * Kept next to `refresh_retry_after` because a caller that only sees
+     * `NotFound` needs to know whether the miss was answered from a manifest
+     * that was actually current or from one that could not be refreshed.
+     */
+    ErrorCode last_error_code = ErrorCode::Ok;
+    std::string last_error_message;
     /**
      * Unix time before which a cache miss must not try the network again.
      *
@@ -401,14 +422,42 @@ struct Client::Impl {
     /** Every direct-file digest the loaded providers still publish. */
     std::set<std::string> direct_file_keep_set() const;
 
-    /** Refreshes one provider from its own sources; returns its revision. */
-    long long refresh_provider(ProviderState& state, CancellationToken const& cancel);
+    /** Refreshes one provider from its own sources; returns its revision.
+     *
+     * `deadline` bounds the whole pass that owns this call: a provider that
+     * could not be refreshed before it is reported as failed instead of
+     * spending another connect timeout.
+     */
+    long long refresh_provider(ProviderState& state, CancellationToken const& cancel,
+                               std::chrono::steady_clock::time_point deadline);
+
+    /** What one refresh pass achieved, so a caller can tell "refreshed" from
+     * "kept the cached copy". */
+    struct RefreshReport {
+        long long revision = 0;
+        bool refreshed = false;
+    };
 
     /** Refreshes every provider, keeping cached state on failure. */
-    long long refresh_manifests(CancellationToken const& cancel);
+    RefreshReport refresh_manifests(CancellationToken const& cancel);
 
-    /** Fetches, verifies and applies `latest.json`; returns the revision. */
-    long long fetch_manifest(CancellationToken const& cancel);
+    /**
+     * Makes the loaded manifests fresh enough to answer a lookup.
+     *
+     * Returns true when it refreshed, false when it served the cached state.
+     * Throws `Cancelled` (the caller's decision) and, when nothing is cached
+     * at all, the reason the sources were rejected: a cold client with a dead
+     * network has no answer to give, and pretending otherwise would turn a
+     * configuration error into a silent `NotFound`.
+     */
+    bool ensure_manifest_fresh(CancellationToken const& cancel);
+
+    /**
+     * The batch-entry variant: reports the failure instead of throwing, so one
+     * attempt covers every entry of the batch and the code can be mapped onto
+     * each entry that could not be resolved.
+     */
+    ErrorCode ensure_manifests_for_entries(CancellationToken const& cancel);
 
     // -- resolution --------------------------------------------------------
 
@@ -453,15 +502,14 @@ long long Client::refreshManifest(CancellationToken const& cancel)
     Impl& d = *m_impl;
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
     d.require_running();
-    return d.refresh_manifests(cancel);
+    // An explicit refresh is a statement that the caller wants the network
+    // consulted now, so it bypasses both the TTL and the retry cooldown. That
+    // is what makes it a usable escape hatch after a failed background refresh.
+    d.refresh_retry_after = 0;
+    return d.refresh_manifests(cancel).revision;
 }
 
-long long Client::Impl::fetch_manifest(CancellationToken const& cancel)
-{
-    return refresh_manifests(cancel);
-}
-
-long long Client::Impl::refresh_manifests(CancellationToken const& cancel)
+Client::Impl::RefreshReport Client::Impl::refresh_manifests(CancellationToken const& cancel)
 {
     bool usable = false;
     bool refreshed = false;
@@ -470,17 +518,39 @@ long long Client::Impl::refresh_manifests(CancellationToken const& cancel)
     long long first_revision = -1;
     std::string rollback_message;
     long long rollback_revision = -1;
+    ErrorCode last_code = ErrorCode::Ok;
+    std::string last_message;
+
+    // One pass has one wall-clock budget. Several providers, each with several
+    // sources, would otherwise keep a launcher waiting for every connect
+    // timeout in turn -- and a cold start has nothing else to answer with.
+    std::chrono::steady_clock::time_point const deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(kManifestRefreshBudgetSeconds);
+
+    // Recorded up front rather than on success: the same-second gate in
+    // `ensure_manifest_fresh()` exists to stop a repeat of a *failed* attempt,
+    // which would otherwise pay the timeout twice within one API call.
+    last_attempt_at = now_seconds();
 
     for (std::size_t i = 0; i < providers.size(); ++i)
     {
         ProviderState& state = providers[i];
+        if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
         try
         {
-            refresh_provider(state, cancel);
+            refresh_provider(state, cancel, deadline);
             refreshed = true;
+            state.last_error_code = ErrorCode::Ok;
         }
         catch (Error const& error)
         {
+            // Cancellation is the caller's answer, not a source outage.
+            // Folding it into "kept its cached manifest" would swallow it.
+            if (error.code() == ErrorCode::Cancelled) throw;
+
+            state.last_error_code = error.code();
+            last_code = error.code();
+            last_message = error.what();
             if (i == 0)
             {
                 first_code = error.code();
@@ -501,22 +571,113 @@ long long Client::Impl::refresh_manifests(CancellationToken const& cancel)
     }
 
     if (!usable)
+    {
+        last_error_code = first_code;
+        last_error_message = first_message;
         throw Error(first_code,
                     first_message.empty() ? "no manifest source is configured" : first_message,
                     {}, {}, first_revision);
+    }
 
     // A rollback is a refusal, not an outage. Surfacing it even though a cached
     // manifest kept the client usable is what makes a mirror that rewinds the
     // namespace visible instead of silently pinned. Real servers do restart
     // with a lower revision, so it is only fatal when nothing refreshed at all.
     if (!refreshed && !rollback_message.empty())
+    {
+        last_error_code = ErrorCode::RevisionRollback;
+        last_error_message = rollback_message;
         throw Error(ErrorCode::RevisionRollback, rollback_message, {}, {},
                     rollback_revision >= 0 ? rollback_revision : first_revision);
+    }
 
-    return highest_revision();
+    // A pass where every provider kept its cache is a failure that the caller
+    // still has data for; remember why, so diagnostics can explain a stale
+    // answer without re-reading the log.
+    last_error_code = refreshed ? ErrorCode::Ok : last_code;
+    last_error_message = refreshed ? std::string{} : last_message;
+
+    RefreshReport report;
+    report.revision = highest_revision();
+    report.refreshed = refreshed;
+    return report;
 }
 
-long long Client::Impl::refresh_provider(ProviderState& state, CancellationToken const& cancel)
+bool Client::Impl::ensure_manifest_fresh(CancellationToken const& cancel)
+{
+    std::int64_t const now = now_seconds();
+
+    bool any_stale = false;
+    for (ProviderState const& state : providers)
+    {
+        if (manifest_is_stale(options.manifest_ttl_seconds, state.has_manifest, state.fetched_at,
+                              now))
+        {
+            any_stale = true;
+            break;
+        }
+    }
+    // Nothing to do: every provider is inside its TTL. This is the common path,
+    // and it must stay free of both a lock-free store read and a network call.
+    if (!any_stale) return false;
+
+    // The sources were tried already: either the retry cooldown is running
+    // after a failure, or this very wall-clock second saw an attempt. Repeating
+    // it would not produce a different answer, and would make one API call pay
+    // the timeout twice.
+    if (now < refresh_retry_after) return false;
+    if (now <= last_attempt_at) return false;
+
+    if (!has_manifest())
+    {
+        // Cold client: there is no cached answer to serve, so the failure is
+        // the result. Letting it escape here is what keeps "the SDK is offline
+        // and nothing is cached" distinguishable from "this entry is gone".
+        refresh_manifests(cancel);
+        return true;
+    }
+
+    try
+    {
+        RefreshReport const report = refresh_manifests(cancel);
+        return report.refreshed;
+    }
+    catch (Error const& error)
+    {
+        // Cancellation is the caller's decision and a rewound mirror is a
+        // refusal worth surfacing: neither is "keep the stale copy". Anything
+        // else is an outage, and an outage must not fail a launch that still
+        // has a usable mapping.
+        if (error.code() == ErrorCode::Cancelled ||
+            error.code() == ErrorCode::RevisionRollback)
+            throw;
+
+        refresh_retry_after = now_seconds() + manifest_retry_delay(options.manifest_ttl_seconds);
+        emit(1, "manifest refresh failed, serving the cached copy: " + std::string(error.what()));
+        return false;
+    }
+}
+
+ErrorCode Client::Impl::ensure_manifests_for_entries(CancellationToken const& cancel)
+{
+    try
+    {
+        ensure_manifest_fresh(cancel);
+    }
+    catch (Error const& error)
+    {
+        // The batch maps this code onto every entry it could not resolve. A
+        // cancellation still ends the batch, and a rollback is reported to the
+        // caller as the reason its entries are missing instead of NotFound.
+        if (error.code() == ErrorCode::Cancelled) throw;
+        emit(1, "manifest refresh before a batch failed: " + std::string(error.what()));
+        return error.code();
+    }
+    return ErrorCode::Ok;
+}
+
+long long Client::Impl::refresh_provider(ProviderState& state, CancellationToken const& cancel,
+                                         std::chrono::steady_clock::time_point deadline)
 {
     Provider const& provider = state.provider;
     long long const local_revision = state.revision;
@@ -529,6 +690,19 @@ long long Client::Impl::refresh_provider(ProviderState& state, CancellationToken
     for (std::string const& base : provider.urls)
     {
         if (tried >= options.max_sources_to_try) break;
+        // The budget belongs to the pass, not to this provider: once it is
+        // spent, the remaining sources are reported as unavailable rather than
+        // tried, because the caller is waiting on a lookup that the network is
+        // evidently not going to answer.
+        if (std::chrono::steady_clock::now() >= deadline)
+        {
+            emit(1, "manifest refresh budget spent before trying " + base);
+            last_message = "manifest refresh budget (" +
+                           std::to_string(kManifestRefreshBudgetSeconds) +
+                           " s) spent before trying " + base;
+            last_code = ErrorCode::SourceUnreachable;
+            break;
+        }
         ++tried;
 
         // A cancelled batch must not spend its remaining budget walking the
@@ -541,7 +715,7 @@ long long Client::Impl::refresh_provider(ProviderState& state, CancellationToken
 
         try
         {
-            HttpResponse const response = http.get(url);
+            HttpResponse const response = http.get(url, cancel);
             if (response.status != 200)
             {
                 emit(1, "manifest source returned HTTP " +
@@ -552,7 +726,7 @@ long long Client::Impl::refresh_provider(ProviderState& state, CancellationToken
             }
             manifest_body = response.body;
 
-            HttpResponse const signature = http.get(url + ".minisig");
+            HttpResponse const signature = http.get(url + ".minisig", cancel);
             if (signature.status != 200)
             {
                 emit(1, "manifest signature returned HTTP " +
@@ -565,6 +739,10 @@ long long Client::Impl::refresh_provider(ProviderState& state, CancellationToken
         }
         catch (Error const& error)
         {
+            // A cancelled transfer is the caller's decision; reporting it as an
+            // unreachable source would make the batch look like a network
+            // outage and hide the cancellation.
+            if (error.code() == ErrorCode::Cancelled) throw;
             emit(1, "manifest source unreachable: " + url + " (" + error.what() + ")");
             last_message = error.what();
             last_code = ErrorCode::SourceUnreachable;
@@ -717,6 +895,7 @@ long long Client::Impl::refresh_provider(ProviderState& state, CancellationToken
         }
         catch (Error const& error)
         {
+            if (error.code() == ErrorCode::Cancelled) throw;
             emit(2, "entry index refused for " + url + ": " + error.what());
             last_message = error.what();
             last_code = error.code();
@@ -729,7 +908,7 @@ long long Client::Impl::refresh_provider(ProviderState& state, CancellationToken
         state.revision = state.manifest.revision;
         state.fetched_at = now_seconds();
         state.last_error.clear();
-        last_fetch = state.fetched_at;
+        state.last_error_code = ErrorCode::Ok;
 
         // Caching is best-effort: a read-only cache directory must not turn a
         // verified manifest into a failed launch.
@@ -1098,41 +1277,40 @@ void Client::Impl::expand_pending_torrents()
 
 NsciRow Client::Impl::resolve(std::string const& nsfid, CancellationToken const& cancel)
 {
-    // Cheap path: the entry is already indexed.
-    if (auto const row = store->lookup(nsfid)) return *row;
+    // Cheap path: the entry is already indexed. That is not the same as current,
+    // though: a source that published a new revision rewrites the very row this
+    // lookup is about to return, so an entry older than the TTL is refreshed
+    // first. A failed refresh deliberately falls through to the cached row --
+    // serving yesterday's mapping beats failing a launch.
+    if (auto const row = store->lookup(nsfid))
+    {
+        try
+        {
+            ensure_manifest_fresh(cancel);
+        }
+        catch (Error const& error)
+        {
+            if (error.code() == ErrorCode::Cancelled) throw;
+            // Only a rewound mirror gets here; the entry itself is still
+            // published by the copy we have, so it stays answerable.
+            emit(1, "manifest refresh before resolving " + nsfid + " failed: " + error.what());
+        }
+        if (auto const refreshed_row = store->lookup(nsfid)) return *refreshed_row;
+        return *row;
+    }
 
     expand_pending_torrents();
     if (auto const row = store->lookup(nsfid)) return *row;
 
-    // Step 2: refresh, but only the providers that are past their own cooldown
-    // — otherwise a launcher asking for a few hundred URLs that genuinely are
-    // not in any manifest would hammer every source. A provider whose sources
-    // are unreachable simply keeps its cached manifest.
-    std::int64_t const now = now_seconds();
-    if (now >= refresh_retry_after)
-    {
-        for (ProviderState& state : providers)
-        {
-            bool const cooling_down =
-                state.fetched_at > 0 && (now - state.fetched_at) < options.manifest_ttl_seconds;
-            if (cooling_down) continue;
-            try
-            {
-                refresh_provider(state, cancel);
-            }
-            catch (Error const& error)
-            {
-                // A refresh that fails leaves the cache as it was; the miss is
-                // still reported below with the revision we actually have. The
-                // cooldown starts now for the whole batch, so a resolution
-                // storm against a dead network does not turn into one connect
-                // timeout per URL.
-                refresh_retry_after = now + std::max(options.manifest_ttl_seconds, 1);
-                emit(1, std::string("manifest refresh during a cache miss failed for '") +
-                            state.provider.namespace_id + "': " + error.what());
-            }
-        }
-    }
+    // Step 2: the entry is not indexed, so ask the sources -- but only when the
+    // TTL says the manifest we hold may be out of date. A miss against a fresh
+    // manifest is a genuine miss, and fetching anyway would turn a batch of
+    // unknown URLs into a batch of connect attempts.
+    //
+    // Unlike the hit path this one lets the failure escape: with nothing cached
+    // the caller has no answer to fall back on, and the reason (unreachable,
+    // rejected, rolled back) is the useful part of the result.
+    ensure_manifest_fresh(cancel);
 
     if (auto const row = store->lookup(nsfid)) return *row;
 
@@ -1500,16 +1678,44 @@ Obtained Client::Impl::obtain_direct(std::size_t provider_index, Target const& t
             if (expired && !refreshed)
             {
                 refreshed = true;
+                // The one-shot retry is a lookup, so it obeys the same budget as
+                // any other refresh pass: a dead source must not hold a batch
+                // open for the sum of every connect timeout.
+                std::chrono::steady_clock::time_point const deadline =
+                    std::chrono::steady_clock::now() +
+                    std::chrono::seconds(kManifestRefreshBudgetSeconds);
+                // A failed pass just set the cooldown; retrying through it would
+                // pay the timeout twice for the same answer. The caller is told
+                // the download failed instead, and an explicit refreshManifest()
+                // clears the cooldown.
+                if (now_seconds() < refresh_retry_after)
+                {
+                    throw Error(ErrorCode::DownloadFailed,
+                                "no direct-file URL delivered " + target.hash + ": " +
+                                    last_error + " (manifest refresh retry is cooling down)",
+                                target.orig_url, target.nsfid, store->get_revision());
+                }
                 emit(1, "direct file " + target.hash + " is not downloadable from its published "
                               "links (" + last_error + "); refreshing the manifest once");
                 try
                 {
-                    refresh_provider(providers[provider_index], cancel);
+                    refresh_provider(providers[provider_index], cancel, deadline);
+                    // The retry succeeded, so the cooldown a previous failure
+                    // installed no longer describes this provider.
+                    refresh_retry_after = 0;
                 }
                 catch (Error const& error)
                 {
                     // The retry below then fails on the same expired links and
                     // is reported as DownloadFailed, which is the honest result.
+                    // Cancellation is the caller's answer, not a source outage.
+                    if (error.code() == ErrorCode::Cancelled) throw;
+                    // A burst of expired URLs must not pay one refresh each, so
+                    // the failure installs the same cooldown the implicit path
+                    // uses. It is the floor rather than the TTL-following delay:
+                    // one expired link is often a rotated CDN origin and the
+                    // caller may retry the download in a minute, not in fifteen.
+                    refresh_retry_after = now_seconds() + kManifestRetryFloorSeconds;
                     emit(1, "refresh before retrying " + target.hash + " failed: " +
                                   error.what());
                 }
@@ -1564,9 +1770,12 @@ DeliveryResult Client::getTorrentFrom(std::string const& torrenthash,
         throw Error(ErrorCode::InvalidArgument, "a Target Hash is 64 hex characters");
 
     // A hash we have never seen may belong to a manifest published after this
-    // client last refreshed. Anything already expanded needs no manifest at all.
+    // client last looked. Anything already expanded needs no manifest at all.
+    // Asking for an unknown hash is not by itself a reason to force a fetch:
+    // the TTL decides, so calling this in a loop does not turn into one fetch
+    // per hash.
     if (!d.publishes_target(torrenthash) && !d.store->is_expanded(torrenthash))
-        d.refresh_manifests(cancel);
+        d.ensure_manifest_fresh(cancel);
 
     Target target;
     target.hash = torrenthash;
@@ -1634,6 +1843,12 @@ BatchResult Client::getFiles(std::vector<std::string> const& orig_urls,
     d.require_running();
 
     BatchResult result;
+
+    // One freshness decision for the whole batch: resolving each entry would
+    // otherwise make the same call again per URL, and with a short TTL that is
+    // one connect timeout per missing entry.
+    ErrorCode const ensure_code = d.ensure_manifests_for_entries(cancel);
+
     for (std::string const& url : orig_urls)
     {
         if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
@@ -1672,8 +1887,15 @@ BatchResult Client::getFiles(std::vector<std::string> const& orig_urls,
         catch (Error const& error)
         {
             if (error.code() == ErrorCode::Cancelled) throw;
+            // A miss is only a miss when the manifest behind it was actually
+            // current. When the batch could not refresh, the reason it could
+            // not is the honest answer for every entry it failed to resolve.
+            ErrorCode const code = (error.code() == ErrorCode::NotFound &&
+                                    ensure_code != ErrorCode::Ok)
+                                       ? ensure_code
+                                       : error.code();
             if (!nsfid.empty())
-                result.failures[nsfid] = error.code();
+                result.failures[nsfid] = code;
             else
                 d.emit(1, "cannot resolve " + url + ": " + error.what());
         }
@@ -1704,6 +1926,8 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
     std::vector<Item> items;
 
     // -- 1. resolve --------------------------------------------------------
+    // One freshness decision for the whole batch; see `getFiles()`.
+    ErrorCode const ensure_code = d.ensure_manifests_for_entries(cancel);
     for (FileRequest const& request : requests)
     {
         if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
@@ -1720,7 +1944,11 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
         {
             // Cancellation is not a per-file failure: the whole batch is over.
             if (error.code() == ErrorCode::Cancelled) throw;
-            if (!nsfid.empty()) result.failures[nsfid] = error.code();
+            ErrorCode const code = (error.code() == ErrorCode::NotFound &&
+                                    ensure_code != ErrorCode::Ok)
+                                       ? ensure_code
+                                       : error.code();
+            if (!nsfid.empty()) result.failures[nsfid] = code;
             if (d.options.fail_fast) throw;
         }
     }
@@ -2240,13 +2468,53 @@ std::string magnet_display_name(std::string const& magnet)
 
 } // namespace
 
+namespace detail {
+
+bool manifest_is_stale(int ttl_seconds, bool has_manifest, std::int64_t fetched_at,
+                       std::int64_t now)
+{
+    // A negative TTL is the opt-out: the manifest only changes when the caller
+    // says so. Checked before anything else, because "no manifest" would
+    // otherwise force a fetch the caller explicitly disabled.
+    if (ttl_seconds < 0) return false;
+    // Nothing to trust, however recent the (absent) fetch looks.
+    if (!has_manifest) return true;
+    // A cached manifest restored without its timestamp cannot be dated; using
+    // it would mean trusting a body of unknown age forever.
+    if (fetched_at <= 0) return true;
+    // TTL 0 is "always stale": the caller wants every lookup that may reach the
+    // network to see a freshly verified manifest.
+    if (ttl_seconds == 0) return true;
+    return (now - fetched_at) >= ttl_seconds;
+}
+
+std::int64_t manifest_retry_delay(int ttl_seconds)
+{
+    // The delay follows the TTL so a fast-changing namespace retries quickly,
+    // but a TTL below the floor is indistinguishable from "always stale", and
+    // retrying that often against a dead source is what the floor prevents.
+    std::int64_t const requested = ttl_seconds > 0 ? ttl_seconds : kManifestRetryFloorSeconds;
+    std::int64_t const floored = std::max(requested, kManifestRetryFloorSeconds);
+    return std::min(floored, kManifestRetryCeilingSeconds);
+}
+
+} // namespace detail
+
 std::vector<TorrentListing> Client::listTorrents()
+{
+    return listTorrents(CancellationToken{});
+}
+
+std::vector<TorrentListing> Client::listTorrents(CancellationToken const& cancel)
 {
     Impl& d = *m_impl;
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
     d.require_running();
 
-    if (!d.has_manifest()) d.refresh_manifests(CancellationToken{});
+    // Listing reads the union of the loaded manifests, so it goes through the
+    // same freshness rule as a lookup: a cached manifest older than the TTL is
+    // refreshed first, and an unreachable source falls back to it.
+    d.ensure_manifest_fresh(cancel);
 
     std::vector<TorrentListing> out;
     Manifest const manifest = d.union_manifest();
@@ -2434,6 +2702,37 @@ std::string Client::diagnostics() const
     out += "\n  revision:      ";
     out += std::to_string(d.store->get_revision());
 
+    // Manifest freshness decides whether a lookup answers from cache or
+    // reaches the network, which is the first thing to know when entries look
+    // stale or a launch stalls.
+    out += "\n  manifest TTL:  ";
+    if (d.options.manifest_ttl_seconds < 0)
+        out += "manual refresh only";
+    else
+    {
+        out += std::to_string(d.options.manifest_ttl_seconds);
+        out += "s";
+    }
+    std::int64_t const now = now_seconds();
+    out += "\n  last refresh:  ";
+    if (d.last_attempt_at <= 0)
+        out += "never attempted";
+    else
+    {
+        std::int64_t const age = now - d.last_attempt_at;
+        out += std::to_string(age > 0 ? age : 0);
+        out += "s ago";
+    }
+    out += "\n  refresh retry: ";
+    if (now >= d.refresh_retry_after)
+        out += "not scheduled";
+    else
+    {
+        out += "in ";
+        out += std::to_string(d.refresh_retry_after - now);
+        out += "s";
+    }
+
     out += "\n  providers:     ";
     out += std::to_string(d.providers.size());
     for (std::size_t i = 0; i < d.providers.size(); ++i)
@@ -2446,6 +2745,20 @@ std::string Client::diagnostics() const
         out += ", revision ";
         out += std::to_string(state.revision);
         out += state.has_manifest ? ", manifest loaded" : ", no manifest";
+        if (state.has_manifest)
+        {
+            if (state.fetched_at > 0)
+            {
+                std::int64_t const age = now - state.fetched_at;
+                out += ", fetched ";
+                out += std::to_string(age > 0 ? age : 0);
+                out += "s ago";
+            }
+            else
+            {
+                out += ", fetch time unknown";
+            }
+        }
         if (!state.last_error.empty())
         {
             out += ", last error: ";

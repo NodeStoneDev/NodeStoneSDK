@@ -633,14 +633,25 @@ public:
     /**
      * Lists every torrent the current manifest publishes.
      *
-     * Uses the manifest already loaded by `refreshManifest()`; if none is
-     * loaded yet it refreshes first. The result is verified data — the manifest
-     * it comes from passed the minisign/namespace checks — and is sorted by
-     * torrent hash for stable output. `total_size` is -1: sizes are only known
-     * once a torrent has been resolved and expanded, which this listing
-     * deliberately does not trigger.
+     * Goes through the same freshness rule as a lookup: a cached manifest older
+     * than `ClientOptions::manifest_ttl_seconds` is refreshed first, and an
+     * unreachable source falls back to the cached copy. A client that has no
+     * manifest yet refreshes before answering. The result is verified data —
+     * the manifest it comes from passed the minisign/namespace checks — and is
+     * sorted by torrent hash for stable output. `total_size` is -1: sizes are
+     * only known once a torrent has been resolved and expanded, which this
+     * listing deliberately does not trigger.
      */
     std::vector<TorrentListing> listTorrents();
+
+    /**
+     * As above, but a refresh this call triggers can be cancelled.
+     *
+     * Without a token the implicit refresh may spend a connect timeout against
+     * every configured source before a caller that is shutting down gets the
+     * lock back.
+     */
+    std::vector<TorrentListing> listTorrents(CancellationToken const& cancel);
 
     // -- housekeeping -----------------------------------------------------
 

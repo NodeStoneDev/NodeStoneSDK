@@ -504,7 +504,7 @@ struct Sandbox {
     std::unique_ptr<Client> client;
 
     Sandbox(std::string const& label, std::string const& source_base,
-            ClientOptions options = ClientOptions{})
+            ClientOptions options = ClientOptions{}, int manifest_ttl_seconds = 3600)
     {
         cache_dir = world().temp.sub("cache-" + label);
         download_dir = world().temp.sub("download-" + label);
@@ -517,7 +517,10 @@ struct Sandbox {
         options.enable_lsd = false;
         options.connect_timeout_seconds = 10;
         options.request_timeout_seconds = 30;
-        options.manifest_ttl_seconds = 0;
+        // A long TTL by default: these cases call refreshManifest() when they
+        // want a new view, so an implicit refresh would only add requests. The
+        // case that tests freshness itself passes its own value.
+        options.manifest_ttl_seconds = manifest_ttl_seconds;
 
         client = Client::create(provider_for(source_base), cache_dir, download_dir, options);
         client->setLogCallback([this](int level, std::string const& message) {
@@ -672,6 +675,37 @@ NSTEST_CASE(e2e, refresh_verifies_and_caches_a_signed_manifest)
     std::string const diagnostics = sandbox.client->diagnostics();
     NSTEST_CHECK(diagnostics.find("minecraft") != std::string::npos);
     NSTEST_CHECK(diagnostics.find(w.torrent.torrenthash) != std::string::npos);
+}
+
+NSTEST_CASE(e2e, a_lookup_past_the_ttl_refreshes_the_manifest_first)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}},
+        {{w.nsfid_by_url[w.client_json_url], w.torrent.torrenthash}});
+    std::string const source = w.publish("ttl", manifest, w.trusted_comment(1));
+    std::string const manifest_path =
+        "/src/ttl/" + std::string(NODESTONE_NCP_PATH_VERSION) + "/minecraft/latest.json";
+
+    // One second makes staleness observable without a long sleep, and a cache
+    // directory of this case's own guarantees the first lookup is a cold start.
+    Sandbox sandbox("ttl", source, ClientOptions{}, 1);
+
+    sandbox.client->getFile(w.client_json_url, {});
+    int const after_cold = w.origin.count_path(manifest_path);
+    NSTEST_CHECK(after_cold >= 1);
+
+    // Inside the TTL the cached manifest answers: the second lookup must not pay
+    // another round trip, which is what the TTL is for.
+    sandbox.client->getFile(w.client_json_url, {});
+    NSTEST_CHECK_EQ(w.origin.count_path(manifest_path), after_cold);
+
+    // Past the TTL the cached copy is no longer authoritative, so the lookup
+    // refreshes before answering. Without this the client would serve a stale
+    // manifest until the process restarted, which is the failure this fixes.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    sandbox.client->getFile(w.client_json_url, {});
+    NSTEST_CHECK_EQ(w.origin.count_path(manifest_path), after_cold + 1);
 }
 
 NSTEST_CASE(e2e, rejects_a_tampered_manifest)
@@ -1306,7 +1340,7 @@ NSTEST_CASE(e2e, seed_torrent_rechecks_disk_and_reaches_seeding)
     ClientOptions options;
     options.enable_dht = false;
     options.enable_lsd = false;
-    options.manifest_ttl_seconds = 0;
+    options.manifest_ttl_seconds = 3600;
     auto client = Client::create(provider_for("http://127.0.0.1:1/unused"), cache_dir, dl_dir, options);
 
     std::string const hash = client->seedTorrent(torrent_file, {}, payload_root);
@@ -1384,7 +1418,7 @@ NSTEST_CASE(e2e, seeds_bytes_to_a_second_client_over_a_tracker)
     ClientOptions seeder_options;
     seeder_options.enable_dht = false;
     seeder_options.enable_lsd = false;
-    seeder_options.manifest_ttl_seconds = 0;
+    seeder_options.manifest_ttl_seconds = 3600;
     seeder_options.connect_timeout_seconds = 10;
     seeder_options.request_timeout_seconds = 30;
     seeder_options.extra_trackers = {tracker_url};
