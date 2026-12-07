@@ -1739,6 +1739,20 @@ NSTEST_CASE(content_encoding, an_identity_body_passes_through_untouched)
     NSTEST_CHECK_EQ(decoder.decoded_bytes(), std::size_t(11));
 }
 
+NSTEST_CASE(tls_trust, the_anchor_report_says_which_sources_loaded)
+{
+    // On Windows the machine or user ROOT store must open. The old code opened
+    // "ROOT" through the user profile with write access, which a restricted
+    // process cannot do, and it swallowed the failure -- so this test exists to
+    // keep "no anchors at all" from ever looking like success again.
+    HttpClient client;
+    TrustAnchorReport const report = client.trustAnchors();
+#ifdef _WIN32
+    NSTEST_CHECK(report.counts.machine_root_opened || report.counts.user_root_opened);
+    NSTEST_CHECK(report.counts.machine_root + report.counts.user_root > 0);
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // entry point
 // ---------------------------------------------------------------------------

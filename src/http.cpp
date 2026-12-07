@@ -41,6 +41,8 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <openssl/pem.h>
+
 #include <string>
 #include <system_error>
 #include <type_traits>
@@ -430,77 +432,221 @@ namespace net = boost::asio;
 namespace ssl = net::ssl;
 using system_error_code = boost::system::error_code;
 
-#ifdef _WIN32
 /**
- * Adds every certificate in a Windows certificate store to `store`.
+ * Number of objects (certificates and CRLs) currently held by `store`.
  *
- * The certificates are *added* to the store OpenSSL already has, never
- * installed over it. ssl::context::set_default_verify_paths() has just filled
- * that store from the CA file compiled into OpenSSL — a path that MSYS2 bakes
- * in at build time and that resolves against the current drive on Windows, so
- * it frequently holds nothing. Replacing the store would discard whatever those
- * default paths did find; adding to it can only widen trust.
- *
- * A store that cannot be opened is not an error. CertOpenSystemStoreA() returns
- * NULL for a restricted or non-interactive account (GetLastError() == 5), and
- * the caller still has the default paths. Refusing to start
- * there would turn "fewer anchors than usual" into "no TLS at all".
- *
- * Returns the number of certificates added, for diagnostics and tests.
+ * Every source below reports how many anchors it contributed by measuring this
+ * count before and after: adding a certificate the store already trusts leaves
+ * the count unchanged, so the delta is exactly the number of new anchors.
  */
-int add_windows_root_certificates(::X509_STORE* store, char const* store_name)
+int store_object_count(::X509_STORE* store)
 {
     if (store == nullptr) return 0;
+    STACK_OF(X509_OBJECT)* const objects = ::X509_STORE_get0_objects(store);
+    return objects != nullptr ? sk_X509_OBJECT_num(objects) : 0;
+}
 
-    HCERTSTORE const system_store = ::CertOpenSystemStoreA(0, store_name);
-    if (system_store == nullptr) return 0;
+/**
+ * Adds every certificate in a PEM file to `store`.
+ *
+ * A missing or unreadable file is not an error: each bundle is an optional
+ * extra source, loaded after the system stores have already gone in.
+ */
+int add_pem_file_certificates(::X509_STORE* store, std::string const& path)
+{
+    if (store == nullptr || path.empty()) return 0;
+    ::BIO* bio = ::BIO_new_file(path.c_str(), "rb");
+    if (bio == nullptr) return 0;
+    int const before = store_object_count(store);
+    for (;;) {
+        ::X509* certificate = ::PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+        if (certificate == nullptr) break;
+        // A duplicate (same subject and key) is expected and is not a failure.
+        ::X509_STORE_add_cert(store, certificate);
+        ::X509_free(certificate);
+    }
+    ::BIO_free(bio);
+    return store_object_count(store) - before;
+}
 
-    int added = 0;
+#ifdef _WIN32
+/**
+ * Opens a certificate store for reading, without going through the user profile.
+ *
+ * CertOpenSystemStoreA() is the obvious call, but it opens "ROOT" as the current
+ * user: it resolves the store through the profile and asks for write access. In
+ * a restricted, service, or sandboxed process the profile is not loaded (or not
+ * writable), the call fails with ERROR_ACCESS_DENIED (5), and the process
+ * silently continues with no system anchors at all -- which is exactly how
+ * "certificate verify failed" reaches a launcher on a user's machine while the
+ * developer's machine verifies the same host.
+ *
+ * CertOpenStore(CERT_STORE_PROV_SYSTEM_W, ...) names the location explicitly and
+ * CERT_STORE_READONLY_FLAG asks for read access only, which the machine store
+ * grants without a profile. `location` is CERT_SYSTEM_STORE_LOCAL_MACHINE or
+ * CERT_SYSTEM_STORE_CURRENT_USER.
+ */
+HCERTSTORE open_readonly_system_store(DWORD location, wchar_t const* name)
+{
+    return ::CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+                           location | CERT_STORE_READONLY_FLAG, name);
+}
+
+/**
+ * Adds every certificate in an open store to `store`.
+ *
+ * `seen` receives how many certificates the store held, which is what tells
+ * "the store was empty" apart from "the store could not be opened": the latter
+ * leaves `seen` at zero with a non-zero error on the caller's side.
+ *
+ * CertEnumCertificatesInStore() *releases* the context passed to it, so the loop
+ * must not free it as well -- doing both is a double free inside crypt32, and
+ * the enumeration callback is exactly where it crashes.
+ */
+int add_certificates_from_store(::X509_STORE* store, HCERTSTORE system_store, int& seen)
+{
+    seen = 0;
+    if (store == nullptr || system_store == nullptr) return 0;
+    int const before = store_object_count(store);
     ::PCCERT_CONTEXT context = nullptr;
-    // CertEnumCertificatesInStore() *releases* the context passed to it, so the
-    // loop must not free it as well — doing both is a double free inside
-    // crypt32, and the enumeration callback is exactly where it crashes.
     while ((context = ::CertEnumCertificatesInStore(system_store, context)) != nullptr) {
+        ++seen;
         // d2i_X509() advances the pointer it is given, so hand it a local copy.
         unsigned char const* der = context->pbCertEncoded;
         ::X509* certificate = ::d2i_X509(nullptr, &der, static_cast<long>(context->cbCertEncoded));
         if (certificate != nullptr) {
-            // X509_STORE_add_cert() takes its own reference; a duplicate is
-            // expected for a certificate already present and is not a failure.
+            // X509_STORE_add_cert() takes its own reference.
             ::X509_STORE_add_cert(store, certificate);
             ::X509_free(certificate);
-            ++added;
         }
     }
-    ::CertCloseStore(system_store, 0);
-    return added;
+    return store_object_count(store) - before;
+}
+
+/**
+ * The directory of the module this code is linked into (the DLL, or the
+ * executable when the SDK is linked statically), as UTF-8.
+ *
+ * Empty when it cannot be determined, in which case the bundle lookup beside
+ * the module is simply skipped.
+ */
+std::string module_directory()
+{
+    // The address of a static object in this translation unit identifies the
+    // module that contains it without hard-coding a file name.
+    static int const module_marker = 0;
+    HMODULE module = nullptr;
+    if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              reinterpret_cast<LPCWSTR>(&module_marker), &module))
+        return {};
+
+    wchar_t path[MAX_PATH] = {};
+    DWORD const length = ::GetModuleFileNameW(module, path, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return {};
+
+    std::wstring const directory = std::filesystem::path(path).parent_path().wstring();
+    if (directory.empty()) return {};
+    int const size = ::WideCharToMultiByte(CP_UTF8, 0, directory.c_str(),
+                                           static_cast<int>(directory.size()), nullptr, 0,
+                                           nullptr, nullptr);
+    if (size <= 0) return {};
+    std::string out(static_cast<std::size_t>(size), '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, directory.c_str(), static_cast<int>(directory.size()),
+                          out.data(), size, nullptr, nullptr);
+    return out;
 }
 #endif
 
 /**
  * Seeds `context` with the operating system's trust anchors.
  *
- * This is the only source of roots: the compiled-in default paths go in first,
- * then the Windows ROOT store. Both steps are additive and either can fail
- * without invalidating the other, so a restricted account still ends up with
- * whatever the other step found instead of with no TLS at all.
+ * The sources are additive, in this order, and each one is optional:
+ *
+ *   1. OpenSSL's compiled-in default paths -- the whole answer on Linux, and
+ *      usually nothing on Windows because MSYS2 bakes in a path that resolves
+ *      against the current drive,
+ *   2. the Windows ROOT store in the machine location,
+ *   3. the same store in the current-user location (the retry that still works
+ *      when the machine store is restricted),
+ *   4. a PEM file named by NODESTONE_CA_BUNDLE,
+ *   5. `nodestone-ca.pem` beside the SDK module,
+ *   6. a PEM file named by SSL_CERT_FILE.
+ *
+ * Nothing replaces the store: a source that cannot be read contributes zero
+ * anchors, and the sources that could be read stay trusted. The returned counts
+ * are what `diagnostics()` reports, because "verification failed" cannot be
+ * diagnosed without knowing which sources were actually consulted.
  */
-void load_trust_anchors(ssl::context& context)
+TrustAnchorReport load_trust_anchors(ssl::context& context)
 {
-    // OpenSSL's compiled-in default paths. On a normal Unix install this is the
-    // whole answer; on Windows it usually finds nothing.
-    system_error_code ignored;
-    context.set_default_verify_paths(ignored);
+    TrustAnchorReport report;
+    ::X509_STORE* const store = ::SSL_CTX_get_cert_store(context.native_handle());
+    if (store == nullptr) return report;
 
-    // The platform store. This is the difference between "works on the
-    // developer's machine" and "works on a user's machine": a launcher ships on
-    // machines with no MSYS2 installation, so the CA file MSYS2 bakes into
-    // OpenSSL is often absent and the ROOT store is all there is.
+    // 1. Compiled-in defaults. X509_STORE_set_default_paths() is the call
+    //    ssl::context::set_default_verify_paths() makes; its return value is the
+    //    only way to tell whether it found a file or directory at all.
+    report.counts.default_paths_ok = ::X509_STORE_set_default_paths(store) == 1;
+    report.counts.default_paths = store_object_count(store);
+
+    // 2./3. The platform store. A launcher ships on machines with no MSYS2
+    //       installation, so the CA file compiled into OpenSSL is often absent
+    //       and the ROOT store is all there is.
 #ifdef _WIN32
-    if (::X509_STORE* store = ::SSL_CTX_get_cert_store(context.native_handle()))
-        add_windows_root_certificates(store, "ROOT");
+    if (HCERTSTORE const machine =
+            open_readonly_system_store(CERT_SYSTEM_STORE_LOCAL_MACHINE, L"ROOT")) {
+        report.counts.machine_root_opened = true;
+        report.counts.machine_root =
+            add_certificates_from_store(store, machine, report.counts.machine_root_seen);
+        ::CertCloseStore(machine, 0);
+    } else {
+        report.counts.machine_root_error = ::GetLastError();
+    }
+
+    if (HCERTSTORE const user =
+            open_readonly_system_store(CERT_SYSTEM_STORE_CURRENT_USER, L"ROOT")) {
+        report.counts.user_root_opened = true;
+        report.counts.user_root =
+            add_certificates_from_store(store, user, report.counts.user_root_seen);
+        ::CertCloseStore(user, 0);
+    } else {
+        report.counts.user_root_error = ::GetLastError();
+    }
 #endif
+
+    // 4. An explicit bundle, for deployments that ship a private CA.
+    if (char const* bundle = std::getenv("NODESTONE_CA_BUNDLE");
+        bundle != nullptr && *bundle != '\0') {
+        report.ca_bundle_path = bundle;
+        report.counts.ca_bundle = add_pem_file_certificates(store, report.ca_bundle_path);
+    }
+
+#ifdef _WIN32
+    // 5. A bundle dropped next to the SDK: the launcher-friendly alternative to
+    //    an environment variable, which a desktop app cannot always expect.
+    std::string const directory = module_directory();
+    if (!directory.empty()) {
+        std::string const candidate = directory + "\\nodestone-ca.pem";
+        if (std::filesystem::exists(candidate)) {
+            report.dll_bundle_path = candidate;
+            report.counts.dll_bundle = add_pem_file_certificates(store, candidate);
+        }
+    }
+#endif
+
+    // 6. OpenSSL's own override variable, honoured last so it can top up a
+    //    machine that sets it for other software.
+    if (char const* cert_file = std::getenv("SSL_CERT_FILE");
+        cert_file != nullptr && *cert_file != '\0') {
+        report.ssl_cert_file_path = cert_file;
+        report.counts.ssl_cert_file = add_pem_file_certificates(store, report.ssl_cert_file_path);
+    }
+
+    return report;
 }
+
+
 namespace http = beast::http;
 using tcp = net::ip::tcp;
 
@@ -1530,6 +1676,9 @@ struct HttpClient::Impl {
     Settings settings;
     std::unique_ptr<ssl::context> tls;
 
+    /** Filled in when the context is built; read by trustAnchors(). */
+    TrustAnchorReport anchors;
+
     /**
      * The TLS context is built once per client, on first use. Doing it lazily
      * keeps an HTTP-only deployment from paying for (or failing on) a trust-store
@@ -1542,7 +1691,7 @@ struct HttpClient::Impl {
 
         auto context = std::make_unique<ssl::context>(ssl::context::tls_client);
         context->set_options(ssl::context::default_workarounds);
-        load_trust_anchors(*context);
+        anchors = load_trust_anchors(*context);
 
         tls = std::move(context);
         return *tls;
@@ -1573,6 +1722,19 @@ struct HttpClient::Impl {
 HttpClient::HttpClient() : m_impl(new Impl) {}
 
 HttpClient::~HttpClient() = default;
+
+TrustAnchorReport HttpClient::trustAnchors()
+{
+    // Building the context is what loads the anchors, and it is cached; a caller
+    // asking for the report is asking for exactly that side effect.
+    try {
+        (void)m_impl->tls_context();
+    } catch (std::exception const&) {
+        // The report is the useful output here: a store that could not be
+        // loaded is zero counts with the platform error recorded.
+    }
+    return m_impl->anchors;
+}
 
 void HttpClient::configure(std::string user_agent, int connect_timeout_seconds,
                            int total_timeout_seconds, std::int64_t max_body_bytes)
