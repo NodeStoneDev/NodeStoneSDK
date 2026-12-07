@@ -77,6 +77,17 @@ enum class ErrorCode : int {
      */
     CaBundleMissing = 42,
 
+    /**
+     * Uploading is disabled by the upload policy for the current network.
+     *
+     * Raised by `Client::seedTorrent()` when the link is detected (or was
+     * declared) as metered and `UploadPolicy::seed_on_metered` is off. The
+     * torrent is not added at all: joining a swarm with upload turned off would
+     * still announce to trackers, DHT and LSD, which is exactly the traffic the
+     * policy exists to avoid.
+     */
+    UploadDisabled = 43,
+
     /** Anything not covered above. */
     InternalError = 99,
 };

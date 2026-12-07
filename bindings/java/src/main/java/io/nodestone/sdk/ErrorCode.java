@@ -59,6 +59,8 @@ public enum ErrorCode {
     SIGNATURE_FAILURE(41, "SignatureFailure"),
     /** Retained for ABI compatibility; this SDK never returns it (TLS trusts the OS store). */
     CA_BUNDLE_MISSING(42, "CaBundleMissing"),
+    /** The upload policy forbids seeding on the current network. */
+    UPLOAD_DISABLED(43, "UploadDisabled"),
 
     /** Anything not covered above. */
     INTERNAL(99, "InternalError"),

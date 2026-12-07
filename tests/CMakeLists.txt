@@ -32,6 +32,7 @@ set(NODESTONE_TEST_CORE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/inflate.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/manifest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/store.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/net_cost.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/torrent_engine.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/client.cpp)
 
@@ -79,7 +80,8 @@ if(WIN32)
     # need listing here because the test core links libtorrent statically; when
     # libtorrent is a DLL it imports them itself. The real target in
     # CMakeLists.txt lists them for the same reason.
-    target_link_libraries(nodestone_test_core PUBLIC ws2_32 crypt32 iphlpapi mswsock)
+    target_link_libraries(nodestone_test_core PUBLIC ws2_32 crypt32 iphlpapi mswsock
+        ole32 oleaut32)
 endif()
 
 # --- shared bits -----------------------------------------------------------

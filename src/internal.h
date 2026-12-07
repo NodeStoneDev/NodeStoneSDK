@@ -777,6 +777,92 @@ struct TorrentSeedState {
 };
 
 /**
+ * Where a link cost comes from.
+ *
+ * The engine only ever polls this on its own tick thread, so an implementation
+ * may be slow but must not block forever and must not throw: anything other
+ * than a definite answer becomes `NetworkCost::Unknown`, which fails open.
+ */
+class NetworkCostSource {
+public:
+    virtual ~NetworkCostSource() = default;
+
+    /** Probes the cost of the link right now. */
+    virtual NetworkCost probe() = 0;
+};
+
+/** A source that always answers the same way: the seam unit tests use. */
+class StaticNetworkCostSource final : public NetworkCostSource {
+public:
+    explicit StaticNetworkCostSource(NetworkCost cost = NetworkCost::Unknown);
+
+    NetworkCost probe() override;
+
+    /** Changes the answer, so one test can walk a link from metered to not. */
+    void set(NetworkCost cost);
+
+private:
+    NetworkCost m_cost;
+};
+
+/**
+ * The platform probe, or null when this platform has none.
+ *
+ * Windows returns a source backed by the Network List Manager; every other
+ * platform returns null, because there is no cost signal without pulling in
+ * D-Bus, and the SDK does not take dependencies for this. Launchers on those
+ * platforms report the cost through `Client::setNetworkCost()`.
+ */
+std::unique_ptr<NetworkCostSource> make_platform_network_cost_source();
+
+/**
+ * The upload rate limit the session should run at.
+ *
+ * A spent daily budget wins over everything: 1 B/s keeps the connection up
+ * without moving payload. On a metered link the policy decides, and only the
+ * two extremes exist because throttling is not a policy — a rate of 1 B/s
+ * cannot complete a handshake, so it only wastes a connection.
+ */
+std::int64_t effective_upload_rate(UploadLimits const& limits, bool budget_spent,
+                                   NetworkCost cost, UploadPolicy const& policy);
+
+/** Stable lowercase name for logs and diagnostics: "unknown", "unmetered", "metered". */
+char const* network_cost_name(NetworkCost cost) noexcept;
+
+/**
+ * Which torrents seeding must be off for right now.
+ *
+ * Owns the record of torrents *it* paused, so restoring never resurrects a seed
+ * the launcher paused on purpose.
+ */
+class SeedGate {
+public:
+    /**
+     * Why seeding is refused, or null when it is allowed.
+     *
+     * Only the link cost can refuse. A spent daily budget deliberately keeps
+     * the older behaviour -- connections stay up at 1 B/s until UTC midnight --
+     * because that is what the upload-budget contract promises callers.
+     */
+    static char const* refusal(NetworkCost cost, UploadPolicy const& policy);
+
+    /** Records `torrenthashes` as paused by this gate, returning how many were. */
+    std::size_t remember(std::set<std::string> const& torrenthashes);
+
+    /** Stops tracking one torrent (it was removed); true when it was tracked. */
+    bool forget(std::string const& torrenthash);
+
+    /** Stops tracking everything, e.g. when the engine is re-created. */
+    void clear();
+
+    /** The hashes this gate paused. */
+    std::set<std::string> const& paused() const;
+
+private:
+    std::set<std::string> m_paused;
+};
+
+/**
  * A single libtorrent session shared by one `Client`.
  *
  * The engine is a thin, deliberately small wrapper: it adds torrents, restricts
@@ -950,6 +1036,28 @@ public:
 
     /** Payload bytes uploaded today, without re-sampling the session. */
     std::int64_t uploaded_today() const;
+
+    // -- network cost and upload policy ------------------------------------
+
+    /** Replaces the policy and re-evaluates what the session may upload. */
+    void set_upload_policy(UploadPolicy const& policy);
+
+    UploadPolicy upload_policy() const;
+
+    /** Declares the link cost, overriding (and stopping) detection. */
+    void set_network_cost(NetworkCost cost);
+
+    NetworkCost network_cost() const;
+
+    /**
+     * Re-probes the cost when detection is on and the last probe is older than
+     * `kNetworkCostProbeIntervalSeconds`. Called from the upload-budget tick, so
+     * a stalled or absent probe can never block a caller.
+     */
+    void refresh_network_cost();
+
+    /** How many torrents are paused because of the upload policy, not the user. */
+    std::size_t policy_paused_count() const;
 
 private:
     /** Fills aggregate swarm counters (peers, rates, totals) into `out`. */

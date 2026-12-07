@@ -68,6 +68,8 @@ namespace Nodestone
 
         /// <summary>Retained for ABI compatibility; this SDK never returns it (TLS trusts the OS store).</summary>
         CaBundleMissing = 42,
+        /// <summary>The upload policy forbids seeding on the current network.</summary>
+        UploadDisabled = 43,
 
         /// <summary>Anything not covered above.</summary>
         Internal = 99,
