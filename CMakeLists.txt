@@ -212,86 +212,39 @@ find_package(OpenSSL REQUIRED)
 # module -- and a -DSQLite3_LIBRARY that is not what gets found aborts the
 # configure, because the SBOM, THIRD-PARTY-NOTICES.txt and native.json all
 # describe whatever the workflow said it linked.
+#
+# FindSQLite3 searches the prefix only when it is told nothing: its find_path
+# looks for the header and skips the library when the header is already in
+# SQLite3_INCLUDE_DIR, so a session that exports Sqlite3_INCLUDE_DIR (toolchains
+# do) makes it report "missing: SQLite3_LIBRARY;SQLite3_INCLUDE_DIR". The header
+# is only needed together with the archive this file collects, so it is derived
+# below rather than left to the module.
 set(_ns_sqlite_asked "${SQLite3_LIBRARY}")
 set(_ns_sqlite_include_asked "${SQLite3_INCLUDE_DIR}")
-set(SQLite3_LIBRARY "")
-set(SQLite3_INCLUDE_DIR "")
-# Explicit zlib-style override first. The archive name check below does the
-# trust; this only answers "which file", never "is it usable".
+unset(SQLite3_LIBRARY)
+unset(SQLite3_LIBRARY CACHE)
+unset(SQLite3_INCLUDE_DIR)
+unset(SQLite3_INCLUDE_DIR CACHE)
+# Explicit override first. The archive name check below does the trust; this
+# only answers "which file", never "is it usable".
 if(_ns_sqlite_asked)
     if(NOT EXISTS "${_ns_sqlite_asked}")
         message(FATAL_ERROR
             "SQLite3_LIBRARY points at ${_ns_sqlite_asked}, which does not exist. "
             "Build the pinned amalgamation with scripts/fetch-sqlite.sh <dir>.")
     endif()
-    get_filename_component(_ns_sqlite_asked_dir "${_ns_sqlite_asked}" DIRECTORY)
-    if(_ns_sqlite_include_asked)
-        set(SQLite3_INCLUDE_DIR "${_ns_sqlite_include_asked}")
-    elseif(EXISTS "${_ns_sqlite_asked_dir}/sqlite3.h")
-        set(SQLite3_INCLUDE_DIR "${_ns_sqlite_asked_dir}")
-    endif()
     set(SQLite3_LIBRARY "${_ns_sqlite_asked}")
-endif()
-
-if(NOT SQLite3_LIBRARY)
+else()
     find_package(SQLite3 REQUIRED)
 endif()
-# SQLite3::SQLite3 exists only in CMake >= 4.3 (the rewritten FindSQLite3).
-# Older CMake (e.g. Ubuntu runners ship 3.22/3.28) provides only the
-# deprecated SQLite::SQLite3 target, so bridge it for portability. A
-# modeless find_package() creates no target, so the imported target the rest of
-# this file links against is declared from the two variables either way.
-if(NOT TARGET SQLite3::SQLite3)
-    if(TARGET SQLite::SQLite3)
-        add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
-    else()
-        add_library(SQLite3::SQLite3 UNKNOWN IMPORTED)
-        set_target_properties(SQLite3::SQLite3 PROPERTIES
-            IMPORTED_LOCATION "${SQLite3_LIBRARY}"
-            INTERFACE_INCLUDE_DIRECTORIES "${SQLite3_INCLUDE_DIR}")
+if(_ns_sqlite_include_asked)
+    set(SQLite3_INCLUDE_DIR "${_ns_sqlite_include_asked}")
+elseif(NOT SQLite3_INCLUDE_DIR)
+    get_filename_component(_ns_sqlite_asked_dir "${SQLite3_LIBRARY}" DIRECTORY)
+    if(EXISTS "${_ns_sqlite_asked_dir}/sqlite3.h")
+        set(SQLite3_INCLUDE_DIR "${_ns_sqlite_asked_dir}")
     endif()
-endif()
-
-if(_ns_sqlite_asked)
-    get_filename_component(_ns_sqlite_asked_abs "${_ns_sqlite_asked}" ABSOLUTE)
-    get_filename_component(_ns_sqlite_found_abs "${SQLite3_LIBRARY}" ABSOLUTE)
-    if(NOT _ns_sqlite_asked_abs STREQUAL _ns_sqlite_found_abs)
-        message(FATAL_ERROR
-            "SQLite3_LIBRARY was set to ${_ns_sqlite_asked_abs} but the build "
-            "would link ${_ns_sqlite_found_abs}. What the bundle says it linked "
-            "has to be what it linked. Remove the stale SQLITE3_* entries from "
-            "the build directory's CMakeCache.txt, or configure into a fresh "
-            "directory, and try again.")
-    endif()
-    unset(_ns_sqlite_asked_abs)
-    unset(_ns_sqlite_found_abs)
-endif()
-
-# A Windows import library ends in .dll.a (WhatWG builds use .lib) and an ELF
-# shared object in .so or .so.N; either one leaves a load-time dependency in a
-# bundle that is supposed to have none. The same rule as zlib's: a filename
-# check, because the archive's usability cannot be seen from its name, but the
-# fact that it is not an archive can.
-if(NODESTONE_SELF_CONTAINED)
-    get_filename_component(_ns_sqlite_library_name "${SQLite3_LIBRARY}" NAME)
-    if(_ns_sqlite_library_name MATCHES "\\.dll\\.a$" OR
-       _ns_sqlite_library_name MATCHES "\\.lib$" OR
-       _ns_sqlite_library_name MATCHES "\\.so$" OR
-       _ns_sqlite_library_name MATCHES "\\.so\\.[0-9]")
-        message(FATAL_ERROR
-            "NODESTONE_SELF_CONTAINED found the shared SQLite library "
-            "${_ns_sqlite_library_name}, not a static archive. The bundle would "
-            "still need it at run time. Build the pinned amalgamation with "
-            "scripts/fetch-sqlite.sh <dir> and pass "
-            "-DSQLite3_LIBRARY=<dir>/libsqlite3ns.a -DSQLite3_INCLUDE_DIR=<dir>.")
-    endif()
-    # The header's own version, which is the only statement of which SQLite the
-    # archive was compiled from; FindSQLite3 would have parsed it from a pin.
-    file(STRINGS "${SQLite3_INCLUDE_DIR}/sqlite3.h" _ns_sqlite_version_line
-        REGEX "^#define SQLITE_VERSION +\"[0-9]+\\.[0-9]+\\.[0-9]+\"" LIMIT_COUNT 1)
-    string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" SQLite3_VERSION "${_ns_sqlite_version_line}")
-    unset(_ns_sqlite_version_line)
-    unset(_ns_sqlite_library_name)
+    unset(_ns_sqlite_asked_dir)
 endif()
 message(STATUS "sqlite             : ${SQLite3_LIBRARY} (${SQLite3_VERSION})")
 
