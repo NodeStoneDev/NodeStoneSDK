@@ -2244,8 +2244,8 @@ NSTEST_CASE(seed_plan, multi_file_layout_matches_the_download_directory)
 {
     nstest::TempDir temp("seed-plan");
     std::string const download_dir = temp.sub("downloads");
-    std::string const alpha_rel = "libraries.minecraft.net/fixture/alpha.txt";
-    std::string const beta_rel = "piston-meta.mojang.com/fixture/beta.txt";
+    std::string const alpha_rel = join_path("libraries.minecraft.net", join_path("fixture", "alpha.txt"));
+    std::string const beta_rel = join_path("piston-meta.mojang.com", join_path("fixture", "beta.txt"));
     std::string const alpha_body = "alpha payload";
     std::string const beta_body = "beta payload";
     make_directories(join_path(download_dir, "libraries.minecraft.net/fixture"));
@@ -2288,8 +2288,8 @@ NSTEST_CASE(seed_plan, a_missing_file_is_reported_by_its_index)
 {
     nstest::TempDir temp("seed-plan-missing");
     std::string const download_dir = temp.sub("downloads");
-    std::string const alpha_rel = "libraries.minecraft.net/fixture/alpha.txt";
-    std::string const beta_rel = "piston-meta.mojang.com/fixture/beta.txt";
+    std::string const alpha_rel = join_path("libraries.minecraft.net", join_path("fixture", "alpha.txt"));
+    std::string const beta_rel = join_path("piston-meta.mojang.com", join_path("fixture", "beta.txt"));
     std::string const alpha_body = "alpha payload";
     std::string const beta_body = "beta payload";
     make_directories(join_path(download_dir, "libraries.minecraft.net/fixture"));
@@ -2316,8 +2316,8 @@ NSTEST_CASE(seed_plan, a_wrong_size_file_is_not_confused_with_a_missing_one)
 {
     nstest::TempDir temp("seed-plan-size");
     std::string const download_dir = temp.sub("downloads");
-    std::string const alpha_rel = "libraries.minecraft.net/fixture/alpha.txt";
-    std::string const beta_rel = "piston-meta.mojang.com/fixture/beta.txt";
+    std::string const alpha_rel = join_path("libraries.minecraft.net", join_path("fixture", "alpha.txt"));
+    std::string const beta_rel = join_path("piston-meta.mojang.com", join_path("fixture", "beta.txt"));
     std::string const beta_body = "beta payload";
     make_directories(join_path(download_dir, "libraries.minecraft.net/fixture"));
     make_directories(join_path(download_dir, "piston-meta.mojang.com/fixture"));
