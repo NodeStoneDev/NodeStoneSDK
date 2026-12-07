@@ -433,31 +433,42 @@ void TorrentEngine::start(ClientOptions const& options, std::string const& state
     // which is why the per-host part of no_proxy cannot be applied here and is
     // instead handed to the engine's web-seed filter below.
     {
-        std::string proxy_host;
-        int proxy_port = 0;
-        std::string proxy_user;
-        std::string proxy_password;
+        EngineProxy engine_proxy;
         std::string detail;
         m_impl->proxy_detail.clear();
         m_impl->proxy_summary.clear();
-        if (engine_proxy_settings(proxy_host, proxy_port, proxy_user, proxy_password, detail)) {
-            pack.set_int(lt::settings_pack::proxy_type, proxy_user.empty() && proxy_password.empty()
-                                                            ? lt::settings_pack::http
-                                                            : lt::settings_pack::http_pw);
-            pack.set_str(lt::settings_pack::proxy_hostname, proxy_host);
-            pack.set_int(lt::settings_pack::proxy_port, proxy_port);
-            pack.set_str(lt::settings_pack::proxy_username, proxy_user);
-            pack.set_str(lt::settings_pack::proxy_password, proxy_password);
-            // libtorrent resolves through the proxy by default, which is what
-            // the HTTP client does too: the origin names stay out of the local
-            // resolver.
-            pack.set_bool(lt::settings_pack::proxy_hostnames, true);
+        if (engine_proxy_settings(engine_proxy, detail)) {
+            bool const socks = engine_proxy.kind == ProxyKind::Socks5;
+            // libtorrent's socks5_pw only sends a user name when one is set; a
+            // password on its own would be dropped, so it counts as no
+            // credentials and the handshake fails loudly at the proxy instead.
+            bool const authenticated = !engine_proxy.user.empty();
+            lt::settings_pack::proxy_type_t type = lt::settings_pack::none;
+            if (socks) {
+                type = authenticated ? lt::settings_pack::socks5_pw : lt::settings_pack::socks5;
+            } else {
+                type = authenticated ? lt::settings_pack::http_pw : lt::settings_pack::http;
+            }
+            pack.set_int(lt::settings_pack::proxy_type, type);
+            pack.set_str(lt::settings_pack::proxy_hostname, engine_proxy.host);
+            pack.set_int(lt::settings_pack::proxy_port, engine_proxy.port);
+            pack.set_str(lt::settings_pack::proxy_username, engine_proxy.user);
+            pack.set_str(lt::settings_pack::proxy_password, engine_proxy.password);
+            // The DNS side must match what the HTTP client does for the same
+            // value, or a manifest fetched through socks5 and a web seed for
+            // the same host would resolve from two different places. socks5h
+            // is the only form that hands the name to the proxy.
+            pack.set_bool(lt::settings_pack::proxy_hostnames, engine_proxy.remote_dns);
             pack.set_bool(lt::settings_pack::proxy_peer_connections, true);
             pack.set_bool(lt::settings_pack::proxy_tracker_connections, true);
             // The password never appears in a diagnostic report; only the
-            // server, the port and whether a credential is in use.
-            m_impl->proxy_summary = proxy_host + ":" + std::to_string(proxy_port);
-            if (!proxy_user.empty()) m_impl->proxy_summary += " (authenticated)";
+            // scheme, the server, the port and whether a credential is in use.
+            m_impl->proxy_summary = socks
+                ? (engine_proxy.remote_dns ? "socks5h://" : "socks5://")
+                : "http://";
+            m_impl->proxy_summary += engine_proxy.host + ":" +
+                std::to_string(engine_proxy.port);
+            if (authenticated) m_impl->proxy_summary += " (authenticated)";
         } else if (!detail.empty()) {
             // A proxy was configured but cannot be used. Failing the whole
             // client would be worse than downloading: the HTTP client still

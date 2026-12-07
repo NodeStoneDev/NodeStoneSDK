@@ -1117,8 +1117,499 @@ void HttpProxy::handle_connection(std::uintptr_t socket_handle)
 }
 
 // ---------------------------------------------------------------------------
-// TrackerServer
+// Socks5Proxy
 // ---------------------------------------------------------------------------
+
+namespace {
+
+/** Reads exactly `count` bytes; throws when the peer closes early. */
+void read_exact(NS_SOCK socket_handle, void* out, std::size_t count, char const* what)
+{
+    std::size_t got = 0;
+    while (got < count)
+    {
+        int const read = ::recv(socket_handle, static_cast<char*>(out) + got,
+                                static_cast<int>(count - got), 0);
+        if (read <= 0) throw std::runtime_error(std::string("socks5: peer closed during ") + what);
+        got += static_cast<std::size_t>(read);
+    }
+}
+
+void write_exact(NS_SOCK socket_handle, void const* data, std::size_t count)
+{
+    std::size_t sent = 0;
+    while (sent < count)
+    {
+        int const wrote = ::send(socket_handle, static_cast<char const*>(data) + sent,
+                                 static_cast<int>(count - sent), 0);
+        if (wrote <= 0) throw std::runtime_error("socks5: send failed");
+        sent += static_cast<std::size_t>(wrote);
+    }
+}
+
+/**
+ * Runs one connection; a malformed one fails only itself, so the fixture keeps
+ * serving and a later request can still show what the client actually sent.
+ */
+void trace_errors(void (Socks5Proxy::*body)(std::uintptr_t), Socks5Proxy* proxy,
+                  std::uintptr_t socket_handle)
+{
+    try
+    {
+        (proxy->*body)(socket_handle);
+    }
+    catch (std::exception const& e)
+    {
+    }
+    catch (...)
+    {
+    }
+}
+
+/** Copies bytes both ways until one side closes. */
+void pump(NS_SOCK a, NS_SOCK b)
+{
+    char buffer[16384];
+    for (;;)
+    {
+        fd_set read_set;
+        FD_ZERO(&read_set);
+        FD_SET(a, &read_set);
+        FD_SET(b, &read_set);
+        int const highest = static_cast<int>(a > b ? a : b);
+        timeval timeout{};
+        timeout.tv_sec = 30;
+        int const ready = ::select(highest + 1, &read_set, nullptr, nullptr, &timeout);
+        if (ready <= 0) return;
+
+        for (int side = 0; side < 2; ++side)
+        {
+            NS_SOCK from = side == 0 ? a : b;
+            NS_SOCK to = side == 0 ? b : a;
+            if (!FD_ISSET(from, &read_set)) continue;
+            int const got = ::recv(from, buffer, sizeof(buffer), 0);
+            if (got <= 0) return;
+            write_exact(to, buffer, static_cast<std::size_t>(got));
+        }
+    }
+}
+
+} // namespace
+
+/** Reads exactly `count` bytes at the HTTP head of a request, one byte at a time. */
+std::string read_http_head(NS_SOCK socket)
+{
+    std::string head;
+    for (;;)
+    {
+        char byte = 0;
+        int const n = ::recv(socket, &byte, 1, 0);
+        if (n <= 0) throw std::runtime_error("socks5: client closed before the request head");
+        head.push_back(byte);
+        if (head.size() >= 4 && head.compare(head.size() - 4, 4, "\r\n\r\n") == 0) return head;
+        if (head.size() > 65536) throw std::runtime_error("socks5: request head is too long");
+    }
+}
+
+/** Reads a length-prefixed (one byte) string. */
+std::string read_exact_string(NS_SOCK socket_handle, unsigned char length, char const* what)
+{
+    std::string text(length, '\0');
+    if (length > 0)
+        read_exact(socket_handle, static_cast<void*>(&text[0]), length, what);
+    return text;
+}
+
+Socks5Proxy::Socks5Proxy() = default;
+
+Socks5Proxy::~Socks5Proxy()
+{
+    try
+    {
+        stop();
+    }
+    catch (...)
+    {
+    }
+}
+
+void Socks5Proxy::start()
+{
+    // Whatever the fixture was told to serve before start() is kept; only the
+    // runtime state starts fresh.
+    if (started_) return;
+
+#ifdef _WIN32
+    ensure_winsock();
+#endif
+
+    NS_SOCK listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listener == NS_INVALID) throw std::runtime_error("socks5: socket() failed");
+
+    int yes = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR,
+               reinterpret_cast<char const*>(&yes), sizeof(yes));
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    if (::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
+    {
+        NS_CLOSE(listener);
+        throw std::runtime_error("socks5: bind() failed");
+    }
+    if (::listen(listener, 16) != 0)
+    {
+        NS_CLOSE(listener);
+        throw std::runtime_error("socks5: listen() failed");
+    }
+
+    sockaddr_in bound{};
+    socklen_t length = sizeof(bound);
+    if (getsockname(listener, reinterpret_cast<sockaddr*>(&bound), &length) != 0)
+    {
+        NS_CLOSE(listener);
+        throw std::runtime_error("socks5: getsockname() failed");
+    }
+
+    m_port = ntohs(bound.sin_port);
+    m_listener = static_cast<std::uintptr_t>(listener);
+    started_ = true;
+    m_thread = std::thread([this] { accept_loop(); });
+}
+
+void Socks5Proxy::start_origin(std::string root)
+{
+    m_origin_root = std::move(root);
+}
+
+void Socks5Proxy::stop()
+{
+    if (!started_) return;
+    started_ = false;
+    // Closing the listener is what unblocks accept(); the accept loop observes
+    // the failure and returns, so the join below cannot hang.
+    NS_SOCK listener = static_cast<NS_SOCK>(m_listener);
+    m_listener = static_cast<std::uintptr_t>(-1);
+    if (listener != NS_INVALID) shutdown(listener, SD_BOTH), NS_CLOSE(listener);
+    if (m_thread.joinable()) m_thread.join();
+}
+
+std::string Socks5Proxy::base(std::string const& scheme) const
+{
+    return scheme + "://127.0.0.1:" + std::to_string(m_port);
+}
+
+void Socks5Proxy::set_auth(std::string user, std::string password)
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    m_user = std::move(user);
+    m_password = std::move(password);
+}
+
+int Socks5Proxy::tunnels() const
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    return m_tunnels;
+}
+
+std::vector<std::string> Socks5Proxy::targets() const
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    return m_targets;
+}
+
+int Socks5Proxy::named_targets() const
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    int count = 0;
+    for (bool const named : m_named)
+        if (named) ++count;
+    return count;
+}
+
+std::vector<std::string> Socks5Proxy::request_log() const
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    return m_paths;
+}
+
+bool Socks5Proxy::saw_url_containing(std::string const& fragment) const
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    return std::any_of(m_paths.begin(), m_paths.end(), [&fragment](std::string const& path) {
+        return path.find(fragment) != std::string::npos;
+    });
+}
+
+bool Socks5Proxy::saw_path(std::string const& path) const
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    return std::find(m_paths.begin(), m_paths.end(), path) != m_paths.end();
+}
+
+void Socks5Proxy::clear_log()
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    m_targets.clear();
+    m_named.clear();
+    m_paths.clear();
+    m_tunnels = 0;
+}
+
+std::string Socks5Proxy::serve_origin_request(std::string const& request)
+{
+    std::string const crlf = "\r\n";
+    auto const refuse = [&](char const* status) {
+        return std::string("HTTP/1.1 ") + status + crlf + "Content-Length: 0" + crlf +
+            "Connection: close" + crlf + crlf;
+    };
+
+    auto const line_end = request.find("\r\n");
+    if (line_end == std::string::npos) return refuse("400 Bad Request");
+    std::string const line = request.substr(0, line_end);
+    auto const first_space = line.find(' ');
+    auto const second_space = first_space == std::string::npos
+        ? std::string::npos
+        : line.find(' ', first_space + 1);
+    if (first_space == std::string::npos) return refuse("400 Bad Request");
+
+    std::string const method = line.substr(0, first_space);
+    std::string const target = second_space == std::string::npos
+        ? line.substr(first_space + 1)
+        : line.substr(first_space + 1, second_space - first_space - 1);
+    if (method != "GET" || target.empty()) return refuse("405 Method Not Allowed");
+
+    std::string const path = target_path(target);
+    std::string file;
+    {
+        std::lock_guard<std::mutex> guard(m_mutex);
+        m_paths.push_back(path);
+        if (path.find("..") == std::string::npos) file = m_origin_root + path;
+    }
+
+    std::string body;
+    try
+    {
+        body = nodestone_test::read_file(file);
+    }
+    catch (...)
+    {
+        return refuse("404 Not Found");
+    }
+
+    return std::string("HTTP/1.1 200 OK") + crlf +
+        "Content-Type: application/octet-stream" + crlf +
+        "Content-Length: " + std::to_string(body.size()) + crlf +
+        "Connection: close" + crlf + crlf + body;
+}
+
+std::string Socks5Proxy::target_path(std::string const& target)
+{
+    auto const scheme_end = target.find("://");
+    if (scheme_end == std::string::npos) return target;
+    auto const slash = target.find('/', scheme_end + 3);
+    return slash == std::string::npos ? std::string("/") : target.substr(slash);
+}
+
+void Socks5Proxy::accept_loop()
+{
+    // One thread per connection: a tunnel pointed back at this fixture must not
+    // wait behind the connection that is carrying it.
+    std::vector<std::thread> workers;
+    for (;;)
+    {
+        sockaddr_in peer{};
+        socklen_t peer_length = sizeof(peer);
+        NS_SOCK client = ::accept(static_cast<NS_SOCK>(m_listener), reinterpret_cast<sockaddr*>(&peer), &peer_length);
+        if (client == NS_INVALID) break;  // The listener was closed by stop().
+        workers.emplace_back([this, client] {
+            trace_errors(&Socks5Proxy::handle_connection, this, client);
+            NS_CLOSE(client);
+        });
+    }
+    for (auto& worker : workers)
+        if (worker.joinable()) worker.join();
+}
+
+void Socks5Proxy::handle_connection(std::uintptr_t socket_handle)
+{
+    NS_SOCK client = static_cast<NS_SOCK>(socket_handle);
+
+    // The first byte says which of the two roles this connection wants: a
+    // SOCKS5 greeting starts with its version, anything else starts an HTTP
+    // request from a client that ignored the proxy.
+    unsigned char first = 0;
+    read_exact(client, &first, 1, "greeting");
+    bool const is_socks = first == 0x05;
+    if (is_socks)
+    {
+        std::vector<unsigned char> offer{first};
+        unsigned char method_count = 0;
+        read_exact(client, &method_count, 1, "greeting");
+        offer.push_back(method_count);
+        if (method_count != 0)
+        {
+            std::vector<unsigned char> methods(method_count);
+            read_exact(client, methods.data(), method_count, "methods");
+            offer.insert(offer.end(), methods.begin(), methods.end());
+        }
+        if (m_origin_root.empty()) serve_socks_tunnel(client, offer);
+        else serve_origin_through_socks(client, offer);
+        return;
+    }
+
+    if (m_origin_root.empty()) throw std::runtime_error("socks5: not a SOCKS5 greeting");
+    serve_origin_plain(client, first);
+}
+
+/** Answers a non-proxy connection with the origin's own files. */
+void Socks5Proxy::serve_origin_plain(std::uintptr_t client, unsigned char first)
+{
+    std::string request(1, static_cast<char>(first));
+    request += read_http_head(client);
+    std::string const answer = serve_origin_request(request);
+    write_exact(client, answer.data(), answer.size());
+}
+
+/**
+ * Runs the conversation from the greeting already read to the tunnelled
+ * request, and reports the CONNECT request the client sent. The tunnel itself
+ * is the caller's business: this fixture either dials the target or answers.
+ */
+void Socks5Proxy::accept_connect_request(
+    std::uintptr_t client, std::vector<unsigned char> const& greeting, std::string& target, std::string& port)
+{
+    // Greeting: VER, NMETHODS, METHODS. The version byte was read by the
+    // caller, which needed it to tell a proxy client from a direct one.
+    std::string user;
+    std::string password;
+    {
+        std::lock_guard<std::mutex> guard(m_mutex);
+        user = m_user;
+        password = m_password;
+    }
+
+    if (greeting.size() < 2) throw std::runtime_error("socks5: truncated greeting");
+    unsigned char const method_count = greeting[1];
+    std::vector<unsigned char> const methods(greeting.begin() + 2, greeting.end());
+
+    auto const offers = [&](unsigned char method) {
+        return std::find(methods.begin(), methods.end(), method) != methods.end();
+    };
+    // No credentials configured means "no auth", never "credentials missing":
+    // a fixture that demanded auth by accident would test the wrong thing.
+    unsigned char const chosen = user.empty() ? 0x00 : (offers(0x02) ? 0x02 : 0xFF);
+    unsigned char const method_reply[2] = {0x05, chosen};
+    write_exact(client, method_reply, sizeof(method_reply));
+    if (chosen == 0xFF) throw std::runtime_error("socks5: no acceptable method");
+
+    if (chosen == 0x02)
+    {
+
+        // RFC 1929 username/password sub-negotiation.
+        unsigned char sub[2] = {0, 0};
+        read_exact(client, sub, 2, "credentials");
+        if (sub[0] != 0x01) throw std::runtime_error("socks5: wrong sub-negotiation version");
+        std::string const got_user = read_exact_string(client, sub[1], "user name");
+        unsigned char password_length[1] = {0}; read_exact(client, password_length, 1, "password length");
+        std::string const got_password = read_exact_string(client, password_length[0], "password");
+        bool const ok = got_user == user && got_password == password;
+        unsigned char const status[2] = {0x01, static_cast<unsigned char>(ok ? 0x00 : 0x01)};
+        write_exact(client, status, sizeof(status));
+        if (!ok) throw std::runtime_error("socks5: wrong credentials");
+    }
+
+    // Request: VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT.
+    unsigned char request[4] = {0, 0, 0, 0};
+    read_exact(client, request, 4, "request");
+    if (request[0] != 0x05) throw std::runtime_error("socks5: wrong request version");
+    if (request[1] != 0x01) throw std::runtime_error("socks5: only CONNECT is supported");
+
+    bool named = false;
+    switch (request[3])
+    {
+    case 0x01:
+    {
+        in_addr address{};
+        read_exact(client, &address, 4, "address");
+        char text[INET_ADDRSTRLEN] = {0};
+        ::inet_ntop(AF_INET, &address, text, sizeof(text));
+        target = text;
+        break;
+    }
+    case 0x03:
+    {
+        unsigned char length = 0;
+        read_exact(client, &length, 1, "address length");
+        target = read_exact_string(client, length, "address");
+        named = true;
+        break;
+    }
+    case 0x04:
+    {
+        in6_addr address{};
+        read_exact(client, &address, 16, "address");
+        char text[INET6_ADDRSTRLEN] = {0};
+        ::inet_ntop(AF_INET6, &address, text, sizeof(text));
+        target = text;
+        break;
+    }
+    default:
+        throw std::runtime_error("socks5: unknown address type");
+    }
+
+    unsigned char port_bytes[2] = {0, 0};
+    read_exact(client, port_bytes, 2, "port");
+    port = std::to_string((port_bytes[0] << 8) | port_bytes[1]);
+
+    {
+        std::lock_guard<std::mutex> guard(m_mutex);
+        ++m_tunnels;
+        m_targets.push_back(target);
+        m_named.push_back(named);
+    }
+
+    unsigned char const success[10] = {0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0};
+    write_exact(client, success, sizeof(success));
+}
+
+/** Dials whatever the client asked for and forwards the bytes both ways. */
+void Socks5Proxy::serve_socks_tunnel(std::uintptr_t client, std::vector<unsigned char> const& greeting)
+{
+    std::string target;
+    std::string port;
+    accept_connect_request(client, greeting, target, port);
+
+    NS_SOCK origin = connect_to(target, port);
+    try
+    {
+        pump(client, origin);
+    }
+    catch (...)
+    {
+        NS_CLOSE(origin);
+        throw;
+    }
+    NS_CLOSE(origin);
+}
+
+/**
+ * Serves as the origin behind a tunnel pointed back at this fixture. Dialing
+ * would come straight back here, so the request is answered in place: it can
+ * only have arrived once CONNECT succeeded, which is exactly what the test
+ * has to observe.
+ */
+void Socks5Proxy::serve_origin_through_socks(std::uintptr_t client, std::vector<unsigned char> const& greeting)
+{
+    std::string target;
+    std::string port;
+    accept_connect_request(client, greeting, target, port);
+    std::string const head = read_http_head(client);
+    std::string const answer = serve_origin_request(head);
+    write_exact(client, answer.data(), answer.size());
+}
 
 TrackerServer::TrackerServer() = default;
 

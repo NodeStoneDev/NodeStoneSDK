@@ -393,7 +393,7 @@ bundle 路径：两段都只从操作系统信任库取信任锚，没有 bundle
 兜底；`native-release.yml` 与 `nodestone-sys/build.rs` 里不再有与 bundle 相关的
 打包或校验步骤。
 
-## 7. HTTP 代理
+## 7. 代理（HTTP / SOCKS5）
 
 SDK 有两条完全独立的网络链路，两条都读同一套代理环境变量：`HttpClient`
 （清单、`.torrent`、raw_file、镜像探测）和 libtorrent 的 web 种子。前者按 curl
@@ -419,9 +419,14 @@ libtorrent 的 `settings_pack::proxy_*`——它是 **session 级**的，没有 
   继续往下找。这样"临时清掉"不必 `unset`。
 * **`http://` 前缀可有可无**：`proxy.corp:3128` 与
   `http://proxy.corp:3128` 等价；省略端口时按 http 默认的 80。
-* **只支持 http 代理**。值是 `socks5://`、`https://` 或任何其他 scheme 时，
-  请求**直接失败**并说明原因，不会退回直连——绕过运维设定的代理把流量发到
-  外网，比失败更糟。
+* **支持的 scheme 只有三种**：`http://`（可省略）、`socks5://`、`socks5h://`。
+  省略端口时 SOCKS5 按 1080。值是 `socks4://`、`https://`（代理自身走 TLS，
+  本 SDK 不支持）或其他 scheme 时，请求**直接失败**并说明原因，不会退回直连
+  ——绕过运维设定的代理把流量发到外网，比失败更糟。
+* **`socks5://` 与 `socks5h://` 的差别在谁解析域名**：前者在本地解析、只把
+  IP 发给代理（代价是 DNS 泄漏到本机，但代理看不到你访问谁）；后者把域名交给
+  代理（`ATYP=0x03`），适合本机解析不到目标名、或本机 DNS 被污染的环境。这与
+  curl 的同名 scheme 语义一致。
 
 ### `no_proxy`
 
@@ -476,12 +481,51 @@ HTTP 源，不是 swarm 连通性。
   代理**，所以中间人拿不到明文；隧道内的请求回到 origin-form，不再带代理
   凭据。代理回非 2xx（例如 407）时错误信息里带上状态码。
 
+SOCKS5 则是另一种形态：它是一条**透明字节流**隧道，握手一次之后 TLS 握手、
+请求、响应体全部原样跑在同一条流上。所以 SOCKS5 对 `http://` 目标同样生效
+（不像 CONNECT 只用在 `https://` 上），也没有"绝对 URI 形式"这一说。
+
 ### 代理认证
 
 `http://user:pass@proxy.corp:3128` 里的 userinfo 会生成
 `Proxy-Authorization: Basic <base64>`。凭据**只花在 CONNECT 上**，不进隧道
 内部，代理看不到它转发的请求内容。用户名和密码都支持百分号转义
 （`p%40ss` 之类）。
+
+`socks5://user:pass@proxy.example.com:1080` 则走 RFC 1929 用户名/密码子协商：
+客户端在方法协商里同时给出 `0x00`（无认证）与 `0x02`（用户名密码），代理选哪个
+就用哪个；代理两个都不接受时请求失败并说明原因，不会悄悄直连。密码在缓冲区里
+用完后立即清零，错误信息与诊断里都不出现。
+
+### SOCKS5 握手做了什么
+
+握手是**同步完成的**，与同一次请求里随后那个异步 exchange 相比，它多占的
+只有一次往返的时间：
+
+1. `VER=0x05`，方法表按"有无凭据"给出 `[0x02, 0x00]` 或 `[0x00]`；
+2. 代理选 `0x02` 时发 RFC 1929 子协商；
+3. `CONNECT` 请求：`socks5h://` 发域名（`ATYP=0x03`），`socks5://` 先本地解析
+   再发 `ATYP=0x01`/`0x04`；
+4. 回复按帧读：先 4 字节头，再按 `ATYP` 读剩下的 BND 地址与端口，**一个字节都
+   不多读**——否则 origin 的第一段响应会被吞进握手缓冲区，表现为请求超时。
+
+回复不是 `0x00` 时报错，并给出可读的原因（规则拒绝、主机不可达等）。握手之后
+的连接与直连等价，`connect_timeout` 覆盖整段握手。
+
+### 诊断
+
+`Client::diagnostics()` 会多两行：
+
+```
+  proxy:         socks5h://alice:***@proxy.corp:1080 (from all_proxy)
+  web seed proxy: proxy.corp:1080 (authenticated)
+```
+
+`proxy:` 写的是 `HttpClient` 认的 scheme（`http://`、`socks5://`、`socks5h://`），
+from 后面是命中的变量名。`web seed proxy:` 的作用是让引擎看到同样的配置：
+`ProxyKind::Socks5` 映射到 libtorrent 的 `proxy_type=socks5`/`socks5_pw`，
+`remote_dns` 映射到 `proxy_hostnames=true`；`no_proxy` 仍由 `ns_no_proxy`
+按种子判定。重点是引擎与客户端**认同一个值、不认两个不同的值**。
 
 ### 诊断
 
@@ -512,10 +556,10 @@ HTTP 源，不是 swarm 连通性。
 
 ### 没做的事
 
-* **SOCKS4/5**：要新写一套握手，且没有任何证据表明有部署在用；配了
-  `socks5://` 会明确报错，不会静默直连。引擎侧同理——`socks5://` 只会在诊断里
-  报错并直连，不会去猜。要加不难，但 libtorrent 的 SOCKS 路径与 HTTP 代理在
-  socket 形态上不同，值得单独一次改动。
+* **SOCKS4 / SOCKS4a**：SOCKS5 的部署面已经完全覆盖它，多一种 scheme 只是多
+  一条需要维护的握手路径；配了 `socks4://` 会明确报错，不会静默直连。
+* **`https://` 形式的代理**（HTTP/1.1 over TLS 到代理本身）：要额外一层 TLS
+  到代理，且真实部署极少；同样显式报错。
 * **PAC / WPAD 自动配置**：要嵌一个 JS 引擎，代价远超收益。
 * **WinINET / 系统"Internet 选项"里的代理**：那是 IE/Edge 的设置，读它需要
   WinHTTP API，且会让 SDK 的行为随用户桌面配置漂移，对服务端部署不友好。

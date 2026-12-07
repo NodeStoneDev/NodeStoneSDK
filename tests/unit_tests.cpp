@@ -60,13 +60,13 @@ NSTEST_CASE(url, drops_only_a_default_port)
                     std::string("https://example.com/a"));
     NSTEST_CHECK_EQ(normalize_url("http://example.com:80/a"),
                     std::string("http://example.com/a"));
-    // The default port of the *other* scheme is not a default here, and the
-    // file tree cannot address a port at all: keeping one would publish an
-    // identifier no client could ever expand.
-    NSTEST_CHECK_THROWS(normalize_url("https://example.com:80/a"),
-                        Error, "port 80 is not the https default");
-    NSTEST_CHECK_THROWS(normalize_url("http://example.com:8080/a"),
-                        Error, "port 8080 is not the http default");
+    // The default port of the *other* scheme is not a default here, so it is
+    // kept: the HTTP layer already accepts such a URL, and an identifier that
+    // refused it would disagree with the URL it names.
+    NSTEST_CHECK_EQ(normalize_url("https://example.com:80/a"),
+                    std::string("https://example.com:80/a"));
+    NSTEST_CHECK_EQ(normalize_url("http://example.com:8080/a"),
+                    std::string("http://example.com:8080/a"));
 }
 
 NSTEST_CASE(url, percent_decoding_is_canonical)
@@ -127,6 +127,7 @@ NSTEST_CASE(url, normalizes_a_realistic_table)
         {"https://example.com", "https://example.com/"},
         {"https://example.com/", "https://example.com/"},
         {"https://example.com:443/a", "https://example.com/a"},
+        {"https://example.com:8443/a", "https://example.com:8443/a"},
         {"http://example.com:80/a", "http://example.com/a"},
         {"https://example.com./a", "https://example.com/a"},
         {"https://example.com/%41%62%63", "https://example.com/Abc"},
@@ -1278,19 +1279,18 @@ NSTEST_CASE(version, the_default_user_agent_carries_the_sdk_version)
 // proxy configuration
 // ---------------------------------------------------------------------------
 
-NSTEST_CASE(proxy, a_non_http_scheme_is_refused_instead_of_ignored)
+NSTEST_CASE(proxy, an_unknown_scheme_is_refused_instead_of_ignored)
 {
-    // A socks:// or https:// value must not degrade into a direct connection:
-    // routing around an operator's proxy setting is worse than failing, because
-    // the traffic then leaves by a path nobody chose.
+    // A scheme this build cannot speak must not degrade into a direct
+    // connection: routing around an operator's proxy setting is worse than
+    // failing, because the traffic then leaves by a path nobody chose.
     ProxyEndpoint endpoint;
     std::string detail;
 
-    NSTEST_CHECK(!parse_proxy_endpoint("socks5://127.0.0.1:1080", "http_proxy",
+    NSTEST_CHECK(!parse_proxy_endpoint("socks4://127.0.0.1:1080", "http_proxy",
                                       endpoint, detail));
-    NSTEST_CHECK(detail.find("socks5://") != std::string::npos);
+    NSTEST_CHECK(detail.find("socks4://") != std::string::npos);
     NSTEST_CHECK(detail.find("http_proxy") != std::string::npos);
-    NSTEST_CHECK(detail.find("only http://") != std::string::npos);
 
     NSTEST_CHECK(!parse_proxy_endpoint("https://proxy.example.com:8080", "https_proxy",
                                       endpoint, detail));
@@ -1311,6 +1311,41 @@ NSTEST_CASE(proxy, a_non_http_scheme_is_refused_instead_of_ignored)
     // No port means 80, the http default, not 1080 or 8080.
     NSTEST_CHECK(parse_proxy_endpoint("proxy.example.com", "http_proxy", endpoint, detail));
     NSTEST_CHECK_EQ(endpoint.port, 80);
+}
+
+NSTEST_CASE(proxy, socks5_and_socks5h_parse_with_the_port_and_dns_side)
+{
+    ProxyEndpoint endpoint;
+    std::string detail;
+
+    // socks5:// is the port every SOCKS5 deployment uses, and the name is
+    // resolved locally: the proxy only ever sees an address.
+    NSTEST_CHECK(parse_proxy_endpoint("socks5://proxy.example.com", "all_proxy",
+                                      endpoint, detail));
+    NSTEST_CHECK_EQ(endpoint.kind, ProxyKind::Socks5);
+    NSTEST_CHECK_EQ(endpoint.port, 1080);
+    NSTEST_CHECK_EQ(endpoint.host, std::string("proxy.example.com"));
+    NSTEST_CHECK(!endpoint.remote_dns);
+
+    // socks5h:// hands the name to the proxy instead, which is the difference
+    // that matters on a machine whose own resolver cannot see the name.
+    NSTEST_CHECK(parse_proxy_endpoint("socks5h://proxy.example.com:9050", "https_proxy",
+                                      endpoint, detail));
+    NSTEST_CHECK_EQ(endpoint.kind, ProxyKind::Socks5);
+    NSTEST_CHECK_EQ(endpoint.port, 9050);
+    NSTEST_CHECK(endpoint.remote_dns);
+
+    // RFC 1929 credentials ride in the same userinfo field an http proxy uses.
+    NSTEST_CHECK(parse_proxy_endpoint("socks5://alice:s3cr3t@127.0.0.1:1080", "all_proxy",
+                                      endpoint, detail));
+    NSTEST_CHECK_EQ(endpoint.user, std::string("alice"));
+    NSTEST_CHECK_EQ(endpoint.password, std::string("s3cr3t"));
+
+    // http stays the default kind, so an existing configuration is unaffected.
+    NSTEST_CHECK(parse_proxy_endpoint("proxy.example.com:3128", "http_proxy", endpoint,
+                                      detail));
+    NSTEST_CHECK_EQ(endpoint.kind, ProxyKind::Http);
+    NSTEST_CHECK(!endpoint.remote_dns);
 }
 
 NSTEST_CASE(proxy, no_proxy_matches_wildcard_domain_and_host_port)
@@ -1452,41 +1487,48 @@ NSTEST_CASE(proxy, the_engine_prefers_https_proxy_and_reports_no_proxy)
 
     EnvScope scope;
 
-    std::string host;
-    int port = 0;
-    std::string user;
-    std::string password;
     std::string detail;
 
+    auto engine = [&detail]() {
+        EngineProxy out;
+        bool const found = engine_proxy_settings(out, detail);
+        return std::make_pair(found, out);
+    };
+
     // Nothing configured: no proxy, and no complaint.
-    NSTEST_CHECK(!engine_proxy_settings(host, port, user, password, detail));
+    NSTEST_CHECK(!engine().first);
     NSTEST_CHECK(detail.empty());
     NSTEST_CHECK_EQ(engine_no_proxy(), std::string(""));
 
     // http_proxy alone is enough.
     EnvScope::set("http_proxy", "http://proxy.example.com:3128");
-    NSTEST_CHECK(engine_proxy_settings(host, port, user, password, detail));
-    NSTEST_CHECK_EQ(host, std::string("proxy.example.com"));
-    NSTEST_CHECK_EQ(port, 3128);
-    NSTEST_CHECK(user.empty());
+    NSTEST_CHECK(engine().first);
+    NSTEST_CHECK_EQ(engine().second.host, std::string("proxy.example.com"));
+    NSTEST_CHECK_EQ(engine().second.port, 3128);
+    NSTEST_CHECK(engine().second.user.empty());
+    NSTEST_CHECK_EQ(engine().second.kind, ProxyKind::Http);
 
     // https_proxy takes precedence over it, and its credentials come along.
     EnvScope::set("https_proxy", "http://alice:s3cr3t@secure-proxy.example.com:8080");
-    NSTEST_CHECK(engine_proxy_settings(host, port, user, password, detail));
-    NSTEST_CHECK_EQ(host, std::string("secure-proxy.example.com"));
-    NSTEST_CHECK_EQ(port, 8080);
-    NSTEST_CHECK_EQ(user, std::string("alice"));
-    NSTEST_CHECK_EQ(password, std::string("s3cr3t"));
+    NSTEST_CHECK(engine().first);
+    NSTEST_CHECK_EQ(engine().second.host, std::string("secure-proxy.example.com"));
+    NSTEST_CHECK_EQ(engine().second.port, 8080);
+    NSTEST_CHECK_EQ(engine().second.user, std::string("alice"));
+    NSTEST_CHECK_EQ(engine().second.password, std::string("s3cr3t"));
 
     // no_proxy is passed through untouched: the engine decides per web seed.
     EnvScope::set("no_proxy", "intranet.example, .corp.example:8080");
     NSTEST_CHECK_EQ(engine_no_proxy(), std::string("intranet.example, .corp.example:8080"));
 
-    // A socks5:// value cannot be represented in libtorrent's http-only proxy
-    // setting used here, so it is reported rather than silently dropped.
-    EnvScope::set("https_proxy", "socks5://127.0.0.1:1080");
-    NSTEST_CHECK(!engine_proxy_settings(host, port, user, password, detail));
-    NSTEST_CHECK(detail.find("https_proxy") != std::string::npos);
+    // A SOCKS5 proxy reaches the engine with its kind and DNS side intact: the
+    // SDK maps kind to libtorrent's socks5/socks5_pw and remote_dns to
+    // proxy_hostnames, so a mismatched pair would send web-seed traffic around
+    // the proxy the HTTP client is using.
+    EnvScope::set("https_proxy", "socks5h://127.0.0.1:1080");
+    NSTEST_CHECK(engine().first);
+    NSTEST_CHECK_EQ(engine().second.kind, ProxyKind::Socks5);
+    NSTEST_CHECK_EQ(engine().second.port, 1080);
+    NSTEST_CHECK(engine().second.remote_dns);
 }
 
 // ---------------------------------------------------------------------------

@@ -271,10 +271,18 @@ private:
 };
 
 /**
- * An http proxy read from the environment, as `http://[user:pass@]host[:port]`.
+ * How the proxy is spoken to. The scheme of the environment value selects it:
+ * `http://` (also the default when no scheme is written), `socks5://` and
+ * `socks5h://`. `https://` and `socks4://` proxies do not exist in this build,
+ * and are rejected rather than skipped.
+ */
+enum class ProxyKind { Http, Socks5 };
+
+/**
+ * A proxy read from the environment, as `scheme://[user:pass@]host[:port]`.
  *
- * Only http:// proxies are supported. A socks5:// or https:// value is rejected
- * by parse_proxy_endpoint() instead of being ignored, because falling back to a
+ * A value that names a transport this build does not speak is rejected by
+ * parse_proxy_endpoint() instead of being ignored, because falling back to a
  * direct connection would send the request around a proxy an operator
  * configured on purpose — which is worse than failing.
  */
@@ -284,6 +292,15 @@ struct ProxyEndpoint {
     std::string user;     // percent-decoded, empty when the URL had no userinfo
     std::string password; // percent-decoded, empty when absent
     std::string source;   // the environment variable the value came from
+    ProxyKind kind = ProxyKind::Http;
+
+    /**
+     * SOCKS5 only: send the origin host name to the proxy (ATYP 3) instead of
+     * resolving it locally first. `socks5h://` sets this, matching curl -- the
+     * `h` stands for "host name at the proxy", which keeps DNS off the local
+     * resolver entirely.
+     */
+    bool remote_dns = false;
 };
 
 /**
@@ -291,7 +308,7 @@ struct ProxyEndpoint {
  * ignored, and an empty host or out-of-range port is rejected.
  *
  * `detail` receives a message that names `source`, so a failure reads
- * "the proxy in https_proxy uses the "socks5://" scheme" rather than a bare
+ * "the proxy in https_proxy uses the "socks4://" scheme" rather than a bare
  * syntax error the user cannot act on.
  */
 bool parse_proxy_endpoint(std::string const& value, std::string const& source,
@@ -309,28 +326,43 @@ bool proxy_bypasses(std::string const& no_proxy_list, std::string const& host, i
 /**
  * The proxy the environment would use, for `diagnostics()`.
  *
- * "none" when nothing is configured, otherwise `http://host:port (from NAME)`.
+ * "none" when nothing is configured, otherwise
+ * `scheme://[user:***@]host:port (from NAME)`, with the scheme spelled out so a
+ * support engineer can tell which transport a machine is actually using.
  * A password never appears: it is printed as `***`.
  */
 std::string proxy_status_summary();
 
 /**
  * The proxy the *engine* (libtorrent, and therefore every HTTP web seed) should
- * use, read from the same variables the HTTP client reads.
+ * use, read from the same variables the HTTP client reads. Keeping the kind and
+ * the DNS side in one struct keeps the call site from having to re-derive them
+ * from the raw environment a second time.
+ */
+struct EngineProxy {
+    std::string host;
+    int port = 0;
+    std::string user;
+    std::string password;
+    ProxyKind kind = ProxyKind::Http;
+    bool remote_dns = false;
+};
+
+/**
+ * Fills `out` with the proxy the engine should use. Returns false when no proxy
+ * is configured, which leaves the engine's proxy settings untouched.
+ * `https_proxy` wins over `http_proxy` because libtorrent has one proxy for
+ * both schemes and TLS sources are the ones a deployment cares about; a setup
+ * that points them at different servers cannot be represented here, and the
+ * HTTP client remains the only place that can.
  *
- * Returns false when no proxy is configured, which leaves the engine's proxy
- * settings untouched. `https_proxy` wins over `http_proxy` because libtorrent
- * has one proxy for both schemes and TLS sources are the ones a deployment
- * cares about; a setup that points them at different servers cannot be
- * represented here, and the HTTP client remains the only place that can.
- *
- * Only `http://` proxies are understood, for the same reason as the HTTP
- * client: a `socks5://` value is reported through `detail` and leaves the
+ * `http`, `socks5` and `socks5h` are all understood, and the engine maps each
+ * to the matching libtorrent proxy type (including RFC 1929 authentication).
+ * A value this build cannot use is reported through `detail` and leaves the
  * engine direct, instead of silently sending traffic around a proxy an operator
  * configured on purpose. `detail` is also where a malformed value is explained.
  */
-bool engine_proxy_settings(std::string& host, int& port, std::string& user,
-                           std::string& password, std::string& detail);
+bool engine_proxy_settings(EngineProxy& out, std::string& detail);
 
 /**
  * The `no_proxy` list, as given in the environment, for the engine's per-web-

@@ -26,9 +26,13 @@
 #include <boost/asio/connect.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
+#include <optional>
+#include <boost/asio/read.hpp>
 #include <boost/asio/ssl.hpp>
 #include <boost/asio/ssl/host_name_verification.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/write.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/ssl.hpp>
@@ -87,9 +91,18 @@ namespace detail {
 //     proxy it inherited from the parent process;
 //   * `all_proxy` is the fallback for both schemes.
 //
-// Only http:// proxies are understood. A socks5:// or https:// value is an
+// http://, socks5:// and socks5h:// proxies are understood; the scheme names
+// the transport, and the variable still names the target. `socks5` resolves the
+// origin locally and `socks5h` hands the host name to the proxy, which is the
+// same split curl implements. Any other scheme (https://, socks4://) is an
 // error rather than something to skip: silently connecting directly would send
 // the request around a proxy that was configured on purpose.
+//
+// Credentials go where curl reads them from and nowhere else: `user:password@`
+// in the value itself, for either transport. `socks5://user:password@host:1080`
+// means RFC 1929 user name / password auth; `http://user:password@host:8080`
+// means the Proxy-Authorization the existing CONNECT / absolute-form path
+// already sends.
 
 namespace {
 
@@ -207,12 +220,22 @@ bool parse_proxy_endpoint(std::string const& value, std::string const& source,
         rest.erase(0, marker + 3);
     }
 
-    // "socks5://" and "https://" are named explicitly instead of being treated
-    // as a syntax error: the operator set something deliberate, and the answer
-    // they need is "this build only speaks http proxies".
-    if (scheme != "http") {
+    // The scheme selects the transport; the variable still selects the target.
+    // A deliberate value this build cannot speak is named back to the operator,
+    // because "we only do http" is an answer they can act on, while silently
+    // going direct is not.
+    ProxyKind kind = ProxyKind::Http;
+    bool remote_dns = false;
+    int default_port = 80;
+    if (scheme == "http") {
+        // default above
+    } else if (scheme == "socks5" || scheme == "socks5h") {
+        kind = ProxyKind::Socks5;
+        remote_dns = scheme == "socks5h";
+        default_port = 1080; // the port every SOCKS5 deployment uses by default
+    } else {
         detail = "the proxy in " + source + " uses the \"" + scheme +
-            "://\" scheme, but only http:// proxies are supported";
+            "://\" scheme, but only http://, socks5:// and socks5h:// proxies are supported";
         return false;
     }
 
@@ -235,15 +258,34 @@ bool parse_proxy_endpoint(std::string const& value, std::string const& source,
 
     out.host = ascii_lower(host);
     // An http proxy without a port is port 80, which is what curl assumes and
-    // what every "http_proxy=host" line in a shell profile means.
-    out.port = port == 0 ? 80 : port;
+    // what every "http_proxy=host" line in a shell profile means. SOCKS5 uses
+    // 1080 the same way.
+    out.port = port == 0 ? default_port : port;
     out.user.clear();
     out.password.clear();
     out.source = source;
+    out.kind = kind;
+    out.remote_dns = remote_dns;
     if (!userinfo.empty()) {
         auto const colon = userinfo.find(':');
         out.user = percent_decode(userinfo.substr(0, colon));
         if (colon != std::string::npos) out.password = percent_decode(userinfo.substr(colon + 1));
+    }
+
+    if (kind == ProxyKind::Socks5) {
+        // RFC 1929 carries both fields behind a one-byte length, so anything
+        // longer would be truncated on the wire and rejected by the proxy with
+        // a message about a credential the operator never typed.
+        if (out.user.size() > 255 || out.password.size() > 255) {
+            detail = "the proxy in " + source +
+                " has credentials longer than the 255 bytes SOCKS5 authentication allows";
+            return false;
+        }
+        if (out.user.empty() && !out.password.empty()) {
+            detail = "the proxy in " + source +
+                " carries a password without a user name, which SOCKS5 cannot send";
+            return false;
+        }
     }
     return true;
 }
@@ -297,6 +339,19 @@ struct ProxyDecision {
 };
 
 /**
+ * Names the variable that carries the proxy for one scheme.
+ *
+ * The scheme-specific names come first and `all_proxy` follows, which is what
+ * curl does. The lowercase name wins within a pair for the reason given at the
+ * top of this section.
+ */
+EnvValue proxy_value_for(bool tls)
+{
+    return tls ? first_env({"https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"})
+               : first_env({"http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"});
+}
+
+/**
  * Chooses the proxy for one hop, or reports why it cannot.
  *
  * Read per hop rather than once per client, so a redirect that crosses schemes
@@ -306,9 +361,7 @@ ProxyDecision decide_proxy(bool tls, std::string const& host, int port)
 {
     ProxyDecision out;
 
-    EnvValue const configured = tls
-        ? first_env({"https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"})
-        : first_env({"http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"});
+    EnvValue const configured = proxy_value_for(tls);
     if (configured.empty()) return out;
 
     // no_proxy is consulted before the value is parsed: an exclusion list is
@@ -344,8 +397,7 @@ std::string connect_authority(UrlParts const& parts, int port)
 
 } // namespace
 
-bool engine_proxy_settings(std::string& host, int& port, std::string& user,
-                           std::string& password, std::string& detail)
+bool engine_proxy_settings(EngineProxy& out, std::string& detail)
 {
     // One proxy for the engine, so the scheme split of the HTTP client cannot
     // be reproduced: prefer https_proxy, because an https:// source is the one
@@ -366,10 +418,12 @@ bool engine_proxy_settings(std::string& host, int& port, std::string& user,
         return false;
     }
 
-    host = endpoint.host;
-    port = endpoint.port;
-    user = endpoint.user;
-    password = endpoint.password;
+    out.host = endpoint.host;
+    out.port = endpoint.port;
+    out.user = endpoint.user;
+    out.password = endpoint.password;
+    out.kind = endpoint.kind;
+    out.remote_dns = endpoint.remote_dns;
     return true;
 }
 
@@ -399,7 +453,9 @@ std::string proxy_status_summary()
         std::string detail;
         if (!parse_proxy_endpoint(found.value, found.name, endpoint, detail)) return detail;
 
-        std::string out = "http://";
+        std::string out = endpoint.kind == ProxyKind::Socks5
+            ? (endpoint.remote_dns ? "socks5h://" : "socks5://")
+            : "http://";
         if (!endpoint.user.empty()) {
             // The user name is worth seeing — it identifies which credential a
             // deployment is using — but the password never is.
@@ -1340,6 +1396,66 @@ private:
  * `run_for` returns the number of handlers executed, so an idle context exits
  * the loop through `stopped()` exactly as a plain `run()` would have.
  */
+/**
+ * Settles one asynchronous step: `done` is set when its handler runs, `error`
+ * names why it did not.
+ *
+ * Every step of a handshake has to answer *why* it continued, so that the
+ * subsequent code never has to guess whether a handler ran or whether the
+ * context was simply empty.
+ */
+struct Step {
+    bool done = false;
+    std::string error;
+};
+
+/**
+ * Runs `step` to completion, giving up when the caller cancels or `until`
+ * passes.
+ *
+ * `on_cancel` delivers the reason -- the ``cancelled` flag the caller checks, or
+ * the detail the proxy gave. A proxy that stops talking mid-handshake never
+ * times out on its own -- an async read waits for an expiry that only an
+ * operation arms -- so the poll below is what keeps a cancel from hanging the
+ * request, and a post keeps a cancelled socket from outliving the context. The
+ * deadline is checked here for the same reason the socket timer alone is not
+ * enough: once the write has finished, the handler that delivers the expiry is
+ * queued behind this loop and never runs.
+ */
+template <typename StepFn, typename CancelFn>
+Step await_step(net::io_context& ioc, CancellationToken const& cancel, TimePoint until,
+                StepFn&& step, CancelFn&& on_cancel)
+{
+    // Shared with the handler: the operation may still complete after this
+    // function gave up on it, and it must not write into a dead local.
+    auto state = std::make_shared<Step>();
+    step([state](system_error_code ec, std::size_t) {
+        // Only the handler closes a step. An expiry that fires before it (the
+        // socket timer above) is the operation failing, not the step ending.
+        if (state->done) return;
+        if (ec) state->error = ec.message();
+        state->done = true;
+    });
+    for (;;) {
+        // The last run_for() drains the handlers the completion posted.
+        ioc.run_for(std::chrono::milliseconds(20));
+        if (state->done) return *state;
+        if (until != TimePoint::max() && Clock::now() >= until) {
+            Step timed_out;
+            timed_out.error = "timed out";
+            return timed_out;
+        }
+        if (!cancel.cancelled()) continue;
+        Step cancelled;
+        cancelled.error = on_cancel();
+        if (!state->done) {
+            net::post(ioc, [] {});
+            ioc.run_for(std::chrono::milliseconds(20));
+        }
+        return cancelled;
+    }
+}
+
 bool drive(net::io_context& ioc, CancellationToken const& cancel)
 {
     while (!ioc.stopped()) {
@@ -1354,6 +1470,458 @@ bool drive(net::io_context& ioc, CancellationToken const& cancel)
     }
     return !cancel.cancelled();
 }
+
+/**
+ * Opens a SOCKS5 tunnel (RFC 1928) through `proxy`, authenticating with a user
+ * name and password (RFC 1929) when the environment supplied one.
+ *
+ * Beast speaks HTTP proxies and nothing else, and libtorrent's socks5_stream is
+ * an internal of the fork — http.cpp has to stay usable against the public
+ * libtorrent headers alone, so the handshake is spelled out here. It is short:
+ * a greeting, a method answer, optionally one credential exchange, one CONNECT
+ * request and its reply. After that the socket is an opaque byte stream and the
+ * rest of the hop does not know a proxy was involved.
+ *
+ * DNS is where `socks5://` and `socks5h://` differ. The first resolves the
+ * origin here and sends the address (the proxy never learns the name); the
+ * second sends the name and lets the proxy resolve it, which is what curl means
+ * by the `h` and what a machine with a broken local resolver or a split tunnel
+ * needs.
+ *
+ * Like Tunnel, every step is bounded by `deadlines.connect`: a proxy that
+ * accepts the TCP connection and then stops talking is a slow connect. The
+ * steps wait in run() below rather than in nested completion chains, so the
+ * caller gets back one verdict instead of a request it can no longer stop.
+ */
+class Socks5Handshake {
+public:
+    Socks5Handshake(beast::tcp_stream& socket, Deadlines deadlines, ProxyEndpoint proxy,
+                    std::string origin_host, int origin_port, CancellationToken const& cancel,
+                    net::io_context& ioc)
+        : m_socket(socket)
+        , m_deadlines(deadlines)
+        , m_proxy(std::move(proxy))
+        , m_origin_host(std::move(origin_host))
+        , m_origin_port(origin_port)
+        , m_label("the SOCKS5 proxy at " + m_proxy.host + ":" + std::to_string(m_proxy.port))
+        , m_cancel(cancel)
+        , m_ioc(ioc)
+        , m_resolver(socket.get_executor())
+    {
+        // The connect phase left its expiry armed, and an expiry fires on its
+        // own: left as it was, it would fire during this handshake and close a
+        // socket that is already connected.
+        socket.expires_never();
+    }
+
+    /**
+     * Negotiates the tunnel and reports whether the socket now carries the
+     * origin's bytes.
+     *
+     * Every step runs to completion inside this call, so the caller never
+     * inherits a context that still holds handlers for a request it has
+     * already decided about. `detail` receives the one-line reason on failure.
+     */
+    bool run(std::string& detail)
+    {
+        // Greeting, then credentials when asked for, then CONNECT. Three steps
+        // at most, so a plain loop bounds it without relying on the protocol.
+        for (int step = 0; step < 3; ++step) {
+            if (m_step == Phase::Done) return true;
+            if (!negotiate_step(detail)) return false;
+        }
+        if (m_step == Phase::Done) return true;
+        detail = m_label + " did not finish a SOCKS5 greeting the session supports";
+        return false;
+    }
+
+private:
+    enum class Phase { Greeting, Credentials, Request, Done };
+
+    bool negotiate_step(std::string& detail)
+    {
+        switch (m_step) {
+        case Phase::Greeting: {
+            // What this client is willing to speak: "no authentication" and,
+            // when a credential exists, user name / password. GSSAPI would mean
+            // a Kerberos exchange this client has no business starting.
+            m_out.clear();
+            m_out.push_back('\x05');
+            if (m_proxy.user.empty()) {
+                m_out.push_back('\x01');
+                m_out.push_back('\x00');
+            } else {
+                m_out.push_back('\x02');
+                m_out.push_back('\x02');
+                m_out.push_back('\x00');
+            }
+            if (!exchange("the SOCKS5 greeting to " + m_label, 2, detail)) return false;
+            return accept_method(detail);
+        }
+
+        case Phase::Credentials: {
+            m_out.clear();
+            m_out.push_back('\x01'); // RFC 1929 sub-negotiation
+            m_out.push_back(static_cast<char>(m_proxy.user.size()));
+            m_out += m_proxy.user;
+            m_out.push_back(static_cast<char>(m_proxy.password.size()));
+            m_out += m_proxy.password;
+            // The buffer is scrubbed before the answer is inspected: an error
+            // message or a log line is exactly where a password should not be.
+            bool const ok = exchange("the credentials for " + m_label, 2, detail);
+            m_out.clear();
+            if (!ok) return false;
+            bool const acc = accept_credentials(detail);
+            return acc;
+        }
+
+        case Phase::Request: {
+            if (m_proxy.remote_dns) {
+                if (m_origin_host.size() > 255) {
+                    detail = "the host name " + m_origin_host +
+                        " does not fit in a SOCKS5 request";
+                    return false;
+                }
+            } else {
+                // socks5:// resolves here and sends the address, so the proxy
+                // never learns the name; socks5h:// skips this entirely.
+                system_error_code address_ec;
+                net::ip::address const literal = net::ip::make_address(m_origin_host, address_ec);
+                if (address_ec) {
+                    m_socket.expires_at(m_deadlines.connect);
+                    tcp::resolver::results_type results;
+                    Step resolved = await_step(
+                        m_ioc, m_cancel, m_deadlines.connect,
+                        [this, &results](auto&& handler) {
+                            // async_resolve answers (error, results); the
+                            // shared step only needs the first.
+                            m_resolver.async_resolve(
+                                m_origin_host, std::to_string(m_origin_port),
+                                [&results, handler](system_error_code ec,
+                                                    tcp::resolver::results_type found) mutable {
+                                    results = std::move(found);
+                                    handler(ec, 0);
+                                });
+                        },
+                        [this] {
+                            return "resolving " + m_origin_host +
+                                " before the SOCKS5 request was cancelled";
+                        });
+                    if (!resolved.done) {
+                        detail = resolved.error;
+                        return false;
+                    }
+                    if (!resolved.error.empty() || results.empty()) {
+                        detail = "resolving " + m_origin_host +
+                            " locally before a SOCKS5 request failed" +
+                            (resolved.error.empty() ? std::string() : ": " + resolved.error) +
+                            " (use socks5h:// to let the proxy resolve it)";
+                        return false;
+                    }
+                    m_address = results.begin()->endpoint().address();
+                } else {
+                    m_address = literal;
+                }
+            }
+
+            m_out.clear();
+            m_out.push_back('\x05');
+            m_out.push_back('\x01'); // CONNECT
+            m_out.push_back('\x00');
+            if (m_proxy.remote_dns) {
+                m_out.push_back('\x03'); // a name, resolved by the proxy
+                m_out.push_back(static_cast<char>(m_origin_host.size()));
+                m_out += m_origin_host;
+            } else if (m_address.is_v4()) {
+                m_out.push_back('\x01');
+                auto const bytes = m_address.to_v4().to_bytes();
+                m_out.append(reinterpret_cast<char const*>(bytes.data()), bytes.size());
+            } else {
+                m_out.push_back('\x04');
+                auto const bytes = m_address.to_v6().to_bytes();
+                m_out.append(reinterpret_cast<char const*>(bytes.data()), bytes.size());
+            }
+            // The port is big-endian on the wire; the order the machine uses
+            // has no meaning here.
+            m_out.push_back(static_cast<char>((m_origin_port >> 8) & 0xFF));
+            m_out.push_back(static_cast<char>(m_origin_port & 0xFF));
+
+            return read_reply(detail);
+        }
+
+        default:
+            detail = m_label + " did not finish a SOCKS5 greeting the session supports";
+            return false;
+        }
+    }
+
+    /**
+     * Sends `m_out`, then reads `read_size` bytes into `m_in` unless that is 0.
+     *
+     * Each half runs to completion, so on return `m_in` holds the whole answer
+     * and the socket is idle and ready for the next step -- or the call failed
+     * and `detail` says why. A read counts the buffer as the whole message, so
+     * a step must never ask for more bytes than its own answer holds, or the
+     * next answer's first bytes are consumed here.
+     */
+    bool exchange(std::string const& what, std::size_t read_size, std::string& detail)
+    {
+        // Both helpers drop whatever handlers a previous step left behind, so
+        // the step about to start is the only one the context can serve.
+        restart();
+        m_socket.expires_at(m_deadlines.connect);
+        Step wrote = await_step(
+            m_ioc, m_cancel, m_deadlines.connect,
+            [this](auto&& handler) { net::async_write(m_socket, net::buffer(m_out), handler); },
+            [this, &what] { return "sending " + what + " was cancelled"; });
+        if (!wrote.done) {
+            detail = wrote.error;
+            return false;
+        }
+        if (!wrote.error.empty()) {
+            detail = "sending " + what + " failed: " + wrote.error;
+            return false;
+        }
+
+        if (read_size == 0) return true;
+
+        restart();
+        m_socket.expires_at(m_deadlines.connect);
+        Step read = await_step(
+            m_ioc, m_cancel, m_deadlines.connect,
+            [this, read_size](auto&& handler) {
+                net::async_read(m_socket, net::buffer(m_in.data(), read_size), handler);
+            },
+            [this, &what] { return "waiting for " + what + " to answer was cancelled"; });
+        // A failed wait leaves its read pending on the context. It has to be
+        // cancelled before anything else touches the socket, and the context
+        // has to run afterwards for stream teardown: a pending timer that is
+        // merely dropped keeps being armed each time the context is restarted,
+        // and the next step then fails the instant it begins.
+        if (!read.done || !read.error.empty()) {
+            m_socket.cancel();
+            m_ioc.run_for(std::chrono::milliseconds(20));
+        }
+        if (!read.done) {
+            detail = read.error;
+            return false;
+        }
+        if (!read.error.empty()) {
+            detail = "reading the answer to " + what + " failed: " + read.error;
+            return false;
+        }
+        return true;
+    }
+
+    /** Interprets the two-byte method answer in `m_in`. */
+    bool accept_method(std::string& detail)
+    {
+        if (static_cast<unsigned char>(m_in[0]) != 0x05) {
+            detail = m_label + " answered with something that is not SOCKS5";
+            return false;
+        }
+        switch (static_cast<unsigned char>(m_in[1])) {
+        case 0x00:
+            m_step = Phase::Request;
+            return true;
+        case 0x02:
+            if (m_proxy.user.empty()) {
+                detail = m_label +
+                    " asked for a user name and password, but the proxy setting carried none"
+                    " [DBG user='" + m_proxy.user + "' pw='" + m_proxy.password + "']";
+                return false;
+            }
+            m_step = Phase::Credentials;
+            return true;
+        case 0xFF:
+            detail = m_label + " accepted none of the authentication methods this client offered";
+            return false;
+        default:
+            detail = m_label + " chose an authentication method that was not offered";
+            return false;
+        }
+    }
+
+    /** Interprets the two-byte answer to the user name and password. */
+    bool accept_credentials(std::string& detail)
+    {
+        if (static_cast<unsigned char>(m_in[1]) == 0x00) {
+            m_step = Phase::Request;
+            return true;
+        }
+        detail = m_label + " rejected the user name and password";
+        return false;
+    }
+
+    /**
+     * Reads exactly `count` wire bytes into `m_tail`, telling `detail` why the
+     * wait failed the way exchange() does.
+     *
+     * The answer to a CONNECT request is read into its own buffer: `m_in` is
+     * only ever as large as the message being read, so a reply that overran it
+     * cannot happen -- and separating the two keeps the expected reply from
+     * being blocked by anything that came before it.
+     */
+    bool read_reply_frame(std::size_t count)
+    {
+        if (count == 0) return true;
+        restart();
+        std::size_t const offset = m_reply_filled;
+        // The tail is at most a bound IPv6 address and its port (18 bytes), so
+        // one read covers it. async_read with a plain buffer counts the buffer
+        // as the whole message, so the read ends exactly at the frame's edge
+        // and never eats into the origin's first response byte.
+        m_socket.expires_at(m_deadlines.connect);
+        Step read = await_step(
+            m_ioc, m_cancel, m_deadlines.connect,
+            [this, count, offset](auto&& handler) {
+                net::async_read(m_socket, net::buffer(m_reply.data() + offset, count), handler);
+            },
+            [this] { return "reading the SOCKS5 reply from " + m_label + " was cancelled"; });
+        if (!read.done) {
+            m_failure = read.error;
+            return false;
+        }
+        if (!read.error.empty()) {
+            m_failure = "reading the SOCKS5 reply from " + m_label + " failed: " + read.error;
+            return false;
+        }
+        m_reply_filled = offset + count;
+        return true;
+    }
+
+    /**
+     * Makes the context runnable again before a step starts.
+     *
+     * Each step's wait below runs the context with a short timeout, and a run
+     * that found nothing to do leaves the context stopped. Without a restart
+     * the next step's handler is queued into a stopped context and the wait
+     * spins on it until the deadline, which is how a handshake that should cost
+     * one round trip times out on its second step. The restart counts only once
+     * run() has returned, so the zero-length run here completes it.
+     */
+    void restart()
+    {
+        if (m_ioc.stopped()) m_ioc.restart();
+        m_ioc.run_for(std::chrono::milliseconds(0));
+    }
+
+    /** Reports a failed reply read and hands its reason to the caller. */
+    bool fail(std::string& detail) const
+    {
+        detail = m_failure;
+        return false;
+    }
+
+    /**
+     * How many bytes the rest of the reply occupies after its ATYP byte: the
+     * bound address and port, whose length depends on the address type.
+     *
+     * Only the length matters -- the bound address says nothing the client
+     * needs -- but it has to be consumed, or the first HTTP bytes would be read
+     * as if they were still SOCKS. Called with `type` as read from the wire.
+     */
+    static std::size_t reply_tail_size(unsigned char type, unsigned char first_tail)
+    {
+        switch (type) {
+        case 0x01: return 4 + 2;
+        case 0x04: return 16 + 2;
+        case 0x03: return 1 + static_cast<std::size_t>(first_tail) + 2;
+        default: return 0;
+        }
+    }
+
+    /**
+     * Reads the whole answer to the request: the four-byte head, the address
+     * type, then the bound address and port.
+     *
+     * Reading in these units is what keeps the reply from eating the bytes that
+     * follow it: the HTTP response starts immediately after the bound address,
+     * so any over-read would be data that never reaches the caller.
+     */
+    bool read_reply(std::string& detail)
+    {
+        // The request is written without reading anything back, so the stream
+        // is refilled for the first time at the reply's first byte. Each frame
+        // is read on its own: a read that covered both would decide the split
+        // by how the bytes happened to arrive.
+        if (!exchange("the SOCKS5 request to " + m_label, 0, detail)) return false;
+        m_reply_filled = 0;
+        if (!read_reply_frame(4)) return fail(detail);
+        if (static_cast<unsigned char>(m_reply[0]) != 0x05) {
+            detail = m_label + " answered the SOCKS5 request with something that is not SOCKS5";
+            return false;
+        }
+        std::size_t tail = 0;
+        switch (static_cast<unsigned char>(m_reply[3])) {
+        case 0x01:
+            tail = 4 + 2; // an IPv4 address and the port
+            break;
+        case 0x04:
+            tail = 16 + 2; // an IPv6 address and the port
+            break;
+        case 0x03:
+            // The name's length is its own byte, so it is read first and the
+            // name then read exactly.
+            if (!read_reply_frame(1)) return fail(detail);
+            tail = static_cast<std::size_t>(m_reply[4]) + 2;
+            break;
+        default:
+            detail = m_label + " sent a SOCKS5 reply with an unknown address type";
+            return false;
+        }
+        if (!read_reply_frame(tail)) return fail(detail);
+        unsigned char const code = static_cast<unsigned char>(m_reply[1]);
+        if (code != 0x00) {
+            detail = m_label + " refused the connection to " + origin() + " (" +
+                reply_reason(code) + ")";
+            return false;
+        }
+        m_step = Phase::Done;
+        return true;
+    }
+
+    std::string origin() const
+    {
+        return m_origin_host + ":" + std::to_string(m_origin_port);
+    }
+
+    static char const* reply_reason(unsigned char code)
+    {
+        switch (code) {
+        case 0x01: return "general failure";
+        case 0x02: return "connection not allowed by ruleset";
+        case 0x03: return "network unreachable";
+        case 0x04: return "host unreachable";
+        case 0x05: return "connection refused";
+        case 0x06: return "TTL expired";
+        case 0x07: return "command not supported";
+        case 0x08: return "address type not supported";
+        default: return "unexpected reply code";
+        }
+    }
+
+    beast::tcp_stream& m_socket;
+    Deadlines m_deadlines;
+    ProxyEndpoint m_proxy;
+    std::string const m_origin_host;
+    int const m_origin_port;
+    std::string const m_label;
+    CancellationToken const& m_cancel;
+    net::io_context& m_ioc;
+    tcp::resolver m_resolver;
+    net::ip::address m_address;
+    Phase m_step = Phase::Greeting;
+    std::array<unsigned char, 64> m_in{};
+    // The bound address and port of the reply: at most a named address plus
+    // its port, which is 258 bytes, and `m_tail_filled` says how much of it is
+    // readable.
+    std::array<unsigned char, 512> m_reply{};
+    std::size_t m_reply_filled = 0;
+    std::string m_failure;
+    std::string m_out;
+};
+
 
 void open_tunnel(net::io_context& ioc, Settings const& settings, Deadlines deadlines,
                  ProxyEndpoint const& proxy, AbsoluteUrl const& absolute,
@@ -1471,7 +2039,44 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
     // be driven again for the exchange itself.
     ioc.restart();
 
-    if (proxy.use && absolute.tls) {
+    if (proxy.use && proxy.endpoint.kind == ProxyKind::Socks5) {
+        // SOCKS5 is a transparent byte-stream tunnel, so it is negotiated once
+        // here and everything after it -- the TLS handshake, the request, the
+        // body -- runs unchanged. That is also why it applies to http:// as
+        // well as https://, unlike the CONNECT tunnel below.
+        //
+        // run() drives its own steps on `ioc`, so no step is left pending when
+        // it returns -- not even on a cancel or a failure, which matters because
+        // the caller below returns on those paths and `ioc` then dies with the
+        // request.
+        Socks5Handshake handshake(socket, deadlines, proxy.endpoint, absolute.parts.host,
+                                  absolute.port, cancel, ioc);
+        std::string detail;
+        bool const opened = handshake.run(detail);
+        // The handshake leaves the connect expiry armed either way -- it re-arms
+        // it per step, and a step that gave up may have left its timer pending.
+        // The exchange arms its own, so this count has to go: a timer that is
+        // merely dropped keeps being re-armed whenever the context is restarted,
+        // and the next step would then fail the instant it begins.
+        socket.expires_never();
+        if (!opened) {
+            hop.cancelled = cancel.cancelled();
+            hop.failed = true;
+            hop.detail = hop.cancelled ? "request cancelled" : detail;
+            return;
+        }
+    }
+    // The handshake drove `ioc` to completion for itself; the exchange below
+    // would post into a stopped context and never run, so the context starts
+    // again exactly as it does after the CONNECT tunnel.
+    ioc.restart();
+
+    // An http:// proxy fronts the connection with a CONNECT tunnel, and only
+    // for TLS: a plain http:// request goes to it verbatim, in absolute-URI
+    // form. Neither rule applies to SOCKS5, which is already tunnelled above.
+    bool const via_http = proxy.use && proxy.endpoint.kind == ProxyKind::Http;
+
+    if (via_http && absolute.tls) {
         // The tunnel must exist before the handshake: TLS is end-to-end, and the
         // SNI plus the certificate checks below are for the origin host, never
         // for the proxy that happens to carry the bytes.
@@ -1508,11 +2113,13 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
             hop.detail = "request cancelled";
         }
     } else {
-        // A proxy is spoken to in absolute-URI form ("GET http://host/path"),
-        // which is what lets one connection front many origins.
-        std::string const target = proxy.use ? absolute.effective_url : absolute.target;
+        // An http proxy is spoken to in absolute-URI form ("GET http://host/path"),
+        // which is what lets one connection front many origins. A SOCKS5 proxy
+        // is a tunnel and gets origin-form with no credentials: there is
+        // nothing for it to route on and nothing to authenticate with.
+        std::string const target = via_http ? absolute.effective_url : absolute.target;
         std::string const authorization =
-            proxy.use ? proxy_authorization_header(proxy.endpoint) : std::string();
+            via_http ? proxy_authorization_header(proxy.endpoint) : std::string();
         auto exchange =
             std::make_shared<Exchange<beast::tcp_stream>>(socket, settings, deadlines, body_limit,
                                                           hop);
@@ -1526,6 +2133,7 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
 }
 
 } // namespace
+
 struct HttpClient::Impl {
     Settings settings;
     std::unique_ptr<ssl::context> tls;
