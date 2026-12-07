@@ -342,8 +342,9 @@ std::string normalize_url(std::string const& url)
                     "an IPv6 literal host is not an identifier: " + url);
 
     // Split off the port. Everything after the last ':' must be decimal digits;
-    // only the scheme's default port may appear, and it is dropped.
+    // the value is reported back through `port`.
     std::string host = authority;
+    int port = -1;
     auto const colon = authority.rfind(':');
     if (colon != std::string::npos)
     {
@@ -364,11 +365,12 @@ std::string normalize_url(std::string const& url)
                 throw Error(ErrorCode::InvalidArgument,
                             "URL port is out of range: " + url);
         }
-        auto const port = static_cast<int>(value);
-        if (port != default_port)
-            throw Error(ErrorCode::InvalidArgument,
-                        "port " + std::to_string(port) + " is not the " + scheme
-                            + " default, so the URL is not an identifier: " + url);
+        // An explicit port is kept rather than refused: the HTTP layer has
+        // always accepted `http://127.0.0.1:PORT/...`, so the identifier layer
+        // has to accept the same URLs or the two disagree about what a URL is.
+        // A port equal to the scheme default is dropped, so `port` stays -1
+        // then, and callers fall back to that default exactly as before.
+        port = (static_cast<int>(value) == default_port) ? -1 : static_cast<int>(value);
     }
 
     host = ascii_lower(host);
@@ -399,6 +401,11 @@ std::string normalize_url(std::string const& url)
     out += scheme;
     out += "://";
     out += host;
+    if (port >= 0)
+    {
+        out += ':';
+        out += std::to_string(port);
+    }
     out += normalize_path(
         (path_begin == std::string::npos) ? std::string() : url.substr(path_begin), url);
     return out;

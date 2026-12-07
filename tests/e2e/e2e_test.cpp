@@ -59,7 +59,6 @@
 #include <libtorrent/span.hpp>
 
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
@@ -1067,7 +1066,8 @@ NSTEST_CASE(e2e, rejects_a_magnet_on_a_direct_file_entry)
     // instead of handing the caller a delivery it cannot use.
     std::string const manifest = make_manifest(
         1, {}, {{w.raw_file_nsfid, w.raw_file_hash}},
-        {{w.raw_file_hash, magnetic_delivery(magnet_for(w.raw_file_hash, "raw"))}});
+        {{w.raw_file_hash,
+          magnetic_delivery(magnet_for(w.raw_file_hash, "raw"))}});
     Sandbox sandbox("direct-file-magnet",
                     w.publish("direct-file-magnet", manifest, w.trusted_comment(1)));
 
@@ -1839,6 +1839,47 @@ private:
     }
 };
 
+/**
+ * Clears the engine's proxy selection for the case's lifetime.
+ *
+ * `parse_proxy_endpoint` only accepts http, socks5 and socks5h, so pointing the
+ * engine at the http fixture is just the way to turn its proxy setting off.
+ * Without this the engine would follow `all_proxy` and sit behind an
+ * unreachable proxy, which is not what a web-seed case is testing.
+ */
+struct EngineProxyEnvironment {
+    explicit EngineProxyEnvironment(std::string value)
+    {
+        set(value);
+    }
+    ~EngineProxyEnvironment()
+    {
+        set({});
+    }
+    EngineProxyEnvironment(EngineProxyEnvironment const&) = delete;
+    EngineProxyEnvironment& operator=(EngineProxyEnvironment const&) = delete;
+
+private:
+    static void set(std::string const& value)
+    {
+#ifdef _WIN32
+        _putenv_s("all_proxy", value.c_str());
+        _putenv_s("ALL_PROXY", value.c_str());
+#else
+        if (value.empty())
+        {
+            unsetenv("all_proxy");
+            unsetenv("ALL_PROXY");
+        }
+        else
+        {
+            setenv("all_proxy", value.c_str(), 1);
+            setenv("ALL_PROXY", value.c_str(), 1);
+        }
+#endif
+    }
+};
+
 } // namespace
 
 NSTEST_CASE(e2e, fetches_web_seeds_through_the_configured_proxy)
@@ -1903,6 +1944,8 @@ NSTEST_CASE(e2e, honours_no_proxy_for_web_seeds)
     // so the exemption has to be applied per web seed -- that is the behaviour
     // under test.
     ProxyEnvironment const environment(proxy.base(), "127.0.0.1");
+    // Keep the engine itself off the proxy: this case is about the web seeds.
+    EngineProxyEnvironment const engine_environment({});
     Sandbox sandbox("no-proxy", w.publish("no-proxy", manifest, w.trusted_comment(1)));
     sandbox.client->refreshManifest();
 
@@ -1920,6 +1963,119 @@ NSTEST_CASE(e2e, honours_no_proxy_for_web_seeds)
     // ... and the payload really was fetched, so "no proxy" did not mean "no
     // download": the origin served the object directly.
     NSTEST_CHECK(w.origin.saw_path("/assets/objects/1/1a/1abc"));
+}
+
+NSTEST_CASE(e2e, fetches_web_seeds_through_a_socks5_proxy)
+{
+    World& w = world();
+
+    // The fixture is both the proxy and the origin: the signed lock and the
+    // manifest it names are published under its own authority, so the only way
+    // the bytes can arrive is a SOCKS5 CONNECT it unwraps itself. The origin's
+    // HTTP server is not used at all.
+    //
+    // The payload travels inside the manifest (an `integrated` raw file), which
+    // keeps this case to exactly one proxied hop -- the manifest GET -- rather
+    // than also covering the HTTP client's other paths.
+    nodestone_test::Socks5Proxy proxy;
+    proxy.start_origin(w.origin_root);
+    proxy.start();
+
+    // The payload the engine pulls is served by the ordinary origin; the web
+    // seed the manifest names is the fixture, because that is what the engine
+    // dials and therefore what the tunnel has to carry.
+    std::string const body = "small asset\n";
+    std::string const object_url = "https://127.0.0.1/assets/objects/1/1a/1abc";
+    std::string const manifest = make_manifest(
+        1,
+        {{w.small_torrent.torrenthash,
+          nlohmann::json{{"url", {"http://127.0.0.1:" + std::to_string(w.origin.port()) +
+                                      "/torrents/small.torrent"}}}}},
+        {{"url:" + nodestone_test::base64_encode(object_url), w.small_torrent.torrenthash}});
+
+    // The lock, its manifest and the engine all go through the same proxy, the
+    // way one exported socks5:// setting covers them. Only the proxy's own
+    // authority is exempt: that is the origin.
+    ProxyEnvironment const environment(proxy.base("socks5"),
+                                       "127.0.0.1:" + std::to_string(proxy.port()));
+    EngineProxyEnvironment const engine_environment(proxy.base("socks5"));
+    Sandbox sandbox("socks5", w.publish("socks5", manifest, w.trusted_comment(1)));
+    // The log is cleared before the refresh: the manifest GET is the hop under
+    // test, so it has to be the traffic that gets recorded.
+    proxy.clear_log();
+    NSTEST_CHECK_EQ(sandbox.client->refreshManifest(), 1LL);
+
+    BatchResult const result = sandbox.client->fetchFiles({object_url});
+    NSTEST_CHECK(result.failures.empty());
+    NSTEST_CHECK_EQ(result.files.size(), std::size_t(1));
+    if (!result.files.empty())
+        NSTEST_CHECK_EQ(nodestone_test::read_file(result.files.begin()->second.local_path), body);
+
+    // The web seed itself was fetched down the tunnel.
+    NSTEST_CHECK(proxy.saw_url_containing("/assets/objects/1/1a/1abc"));
+    NSTEST_CHECK(proxy.tunnels() >= 1);
+
+    // The manifest was fetched through a tunnel: socks5:// resolves names here,
+    // so the target arrives as an address.
+    NSTEST_CHECK(proxy.saw_path("/src/socks5/" NODESTONE_NCP_PATH_VERSION "/minecraft/latest.json"));
+    NSTEST_CHECK(proxy.tunnels() >= 1);
+    std::vector<std::string> const targets = proxy.targets();
+    NSTEST_CHECK(!targets.empty());
+    if (!targets.empty()) NSTEST_CHECK_EQ(targets.front(), std::string("127.0.0.1"));
+
+    // And the diagnostics agree with what actually happened for web seeds.
+    std::string const diagnostics = sandbox.client->diagnostics();
+    NSTEST_CHECK(diagnostics.find("web seed proxy:") != std::string::npos);
+    NSTEST_CHECK(diagnostics.find(proxy.base("socks5")) != std::string::npos);
+}
+
+NSTEST_CASE(e2e, sends_socks5_credentials_to_the_proxy)
+{
+    World& w = world();
+
+    nodestone_test::Socks5Proxy proxy;
+    proxy.start_origin(w.origin_root);
+    proxy.start();
+    proxy.set_auth("nodestone", "s3cret");
+
+    // The payload the engine pulls is served by the ordinary origin; the web
+    // seed the manifest names is the fixture, because that is what the engine
+    // dials and therefore what the tunnel has to carry.
+    std::string const body = "small asset\n";
+    std::string const object_url = "https://127.0.0.1/assets/objects/1/1a/1abc";
+    std::string const manifest = make_manifest(
+        1,
+        {{w.small_torrent.torrenthash,
+          nlohmann::json{{"url", {"http://127.0.0.1:" + std::to_string(w.origin.port()) +
+                                      "/torrents/small.torrent"}}}}},
+        {{"url:" + nodestone_test::base64_encode(object_url), w.small_torrent.torrenthash}});
+
+    // The proxy refuses a greeting that does not offer method 0x02 and a frame
+    // that does not match, so a completed fetch is proof that the user name and
+    // password reached the wire in RFC 1929 form.
+    std::string const proxy_url =
+        "socks5://nodestone:s3cret@127.0.0.1:" + std::to_string(proxy.port());
+    ProxyEnvironment const environment(proxy_url, "127.0.0.1:" + std::to_string(proxy.port()));
+    EngineProxyEnvironment const engine_environment(proxy_url);
+    Sandbox sandbox("socks5-auth", w.publish("socks5-auth", manifest, w.trusted_comment(1)));
+    // The log is cleared before the refresh: the manifest GET is the hop under
+    // test, so it has to be the traffic that gets recorded.
+    proxy.clear_log();
+    NSTEST_CHECK_EQ(sandbox.client->refreshManifest(), 1LL);
+
+    BatchResult const result = sandbox.client->fetchFiles({object_url});
+    NSTEST_CHECK(result.failures.empty());
+    NSTEST_CHECK_EQ(result.files.size(), std::size_t(1));
+    if (!result.files.empty())
+        NSTEST_CHECK_EQ(nodestone_test::read_file(result.files.begin()->second.local_path), body);
+
+    // The web seed itself was fetched down the tunnel, through the credential.
+    NSTEST_CHECK(proxy.saw_url_containing("/assets/objects/1/1a/1abc"));
+    NSTEST_CHECK(proxy.tunnels() >= 1);
+    NSTEST_CHECK(proxy.saw_path("/src/socks5-auth/" NODESTONE_NCP_PATH_VERSION "/minecraft/latest.json"));
+    // socks5:// resolves names here, so the tunnel target is an address.
+    NSTEST_CHECK(proxy.tunnels() >= 1);
+    NSTEST_CHECK_EQ(proxy.named_targets(), 0);
 }
 
 // ---------------------------------------------------------------------------

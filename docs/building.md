@@ -272,8 +272,381 @@ OpenSSL、SQLite3、zlib、MinGW C/C++ 运行时），或将它们保留在
 `PATH` 上；Windows 启动器不能依赖构建机器上的 MSYS2
 安装存在。
 
-自包含构建（`-DNODESTONE_SELF_CONTAINED=ON`）与 LTO 的体积收益、构建代价和
-可复现性结论见 [`release-playbook.md`](release-playbook.md)。
+**用 `-DNODESTONE_SELF_CONTAINED=ON` 构建则没有闭包这回事**：libtorrent、
+OpenSSL、SQLite、zlib 和 MinGW 运行时全部链进 `nodestone.dll`，`bin/` 下只有它一个
+文件，导入表只剩 Windows 系统 DLL 与 UCRT。发版用的就是这个配置，详见
+[`release-playbook.md`](release-playbook.md)。该配置要求 zlib 的**静态库**
+（`libz.a`）：`ZLIB_USE_STATIC_LIBS` 只是"优先"，找不到静态库时会退回导入库
+而不作声，配置阶段会据此直接报错。代价是单文件 raw 体积从约
+1.9 MB 涨到 14.6 MB，但不再需要分发另外七个 DLL，压缩后的包反而小 25%。
+
+再叠一层 `-DNODESTONE_LTO=ON`（libtorrent 那边同样要
+`-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON`）还能再降一档：跨 libtorrent/SDK
+边界做内联后本地 raw 从 14,630,400 降到 12,880,384，同一棵包树打出的 zip 从
+5,832,592 降到 5,311,092（−10.1%）；CI 上 `.zip` 从 5,909,334 降到 5,395,077。
+默认关着，因为它让链接变成一次 3 分钟、91 个 LTRANS 作业的串行编译，而
+libtorrent 的归档中间产物会涨到 100 MB。可复现性不受影响：同一个
+`SOURCE_DATE_EPOCH` 下两次完整 LTO 链接逐字节相同，CI 连跑两次归档
+sha256 也一致。
+
+## 6. TLS 根证书
+
+SDK 有**两条独立的 TLS 链路**，两边都以操作系统自己的信任库为唯一信任
+来源：没有随包的 CA 证书文件，也没有需要配置的 bundle。
+
+### A 段：`HttpClient`（清单、`.torrent`、raw_file、镜像探测）
+
+`HttpClient` 的 `ssl::context` 只从这两步装载信任锚，**每一步都是追加**，
+任何一步失败都不影响已装载的部分：
+
+1. OpenSSL 编译期默认路径（`set_default_verify_paths()`）。Unix 上这通常
+   就够了；Windows 上一般找不到东西。
+2. Windows **ROOT 证书库**：用 `CertOpenSystemStoreA(0, "ROOT")` 枚举，每张
+   证书经 `d2i_X509()` 后 `X509_STORE_add_cert()` 加进
+   `SSL_CTX_get_cert_store()` 返回的那一个 store。**不调用
+   `SSL_CTX_set_cert_store()`**——它是替换语义，会把第 1 步刚装载的锚点整个
+   丢掉（libtorrent fork 早年正是踩了这个坑）。受限账户下
+   `CertOpenSystemStoreA()` 返回 NULL（`GetLastError() == 5`），此时该步
+   静默跳过，不作致命错误。
+
+本机实测（OpenSSL 3.6.2 / Windows 10）：仅第 2 步导入 **59** 张系统根证书，
+`www.example.com` 与 `piston-meta.mojang.com` 的完整校验链均通过
+（`X509_V_OK`）。`HttpClient::get()` 对
+`https://piston-meta.mojang.com/...`、`https://www.example.com/`、
+`https://api.github.com/` 均返回 200。
+同时 `self-signed.badssl.com`、`expired.badssl.com`、`wrong.host.badssl.com`
+仍然被拒绝（`certificate verify failed`），说明放宽的只是锚点来源，不是
+校验本身。
+
+TLS 校验使用操作系统的信任库，没有需要配置的 bundle：SDK 不读
+`NODESTONE_CA_BUNDLE` / `CURL_CA_BUNDLE` / `SSL_CERT_FILE`，也不在
+DLL 所在目录或平台默认路径里搜索任何 CA 文件。
+
+`ErrorCode::CaBundleMissing`（C ABI 的 `NS_ERROR_CA_BUNDLE_MISSING`，值 **42**）
+的枚举值保留不动（C ABI / Java / .NET / Rust 都绑了这个数字），只是为了 ABI
+兼容：TLS 不再读任何 bundle，`Client::create()` 也不会因为它拒绝创建客户端。
+
+### B 段：libtorrent 的 HTTPS Web 种子
+
+这条链路走 fork 自己 `lt::session` 的 `m_ssl_ctx`，与 `HttpClient` 完全
+无关。
+
+信任锚的装载方式**曾经**是个缺口，现在已修在 fork 里：pin 的提交之前，
+`start_session()` 先 `set_default_verify_paths()` 再用
+`SSL_CTX_set_cert_store()` 装一个私有 store——那是替换而非合并语义，常规
+Windows 账户下 121 个锚点塌成 56 个，`CertOpenSystemStoreA` 本身失败时（受限
+或非交互账户，`GetLastError() == 5`）直接归零。现在改为往 context 已有的 store
+里导入，只有确实没有 store 时才自建。修复随 `cmake/libtorrent-ns.lock` 的 pin
+一起进来（`7e53019e7`），不再是一份 `cmake/fork-pending/` 补丁。
+
+发行包不再附带 `ca-bundle.crt`，SDK 的 `Client::create()` 也不再向环境发布任何
+bundle 路径：两段都只从操作系统信任库取信任锚，没有 bundle 可以配置。B 段的锚点
+合并修复已随 fork 的 pin 进入构建（`7e53019e7`），所以受限账户下也不再需要 bundle
+兜底；`native-release.yml` 与 `nodestone-sys/build.rs` 里不再有与 bundle 相关的
+打包或校验步骤。
+
+## 7. 代理（HTTP / SOCKS5）
+
+SDK 有两条完全独立的网络链路，两条都读同一套代理环境变量：`HttpClient`
+（清单、`.torrent`、raw_file、镜像探测）和 libtorrent 的 web 种子。前者按 curl
+的约定实现得比较完整（CONNECT、逐跳处理、重定向预算），后者只能利用
+libtorrent 的 `settings_pack::proxy_*`——它是 **session 级**的，没有 per-torrent
+覆盖，也没有 `no_proxy`，所以豁免是在 fork 里按每条 web 种子单独判定的。
+
+### 变量与优先级
+
+| 目标 | 依次尝试 | 说明 |
+| --- | --- | --- |
+| `http://` | `http_proxy` → `HTTP_PROXY` → `all_proxy` → `ALL_PROXY` | 小写优先 |
+| `https://` | `https_proxy` → `HTTPS_PROXY` → `all_proxy` → `ALL_PROXY` | 小写优先 |
+
+`HttpClient` 严格按目标 scheme 选；引擎只有一份设置，所以按
+`https_proxy` → `HTTPS_PROXY` → `http_proxy` → `HTTP_PROXY` → `all_proxy` →
+`ALL_PROXY` 的顺序取第一个，`https_proxy` 优先是因为它覆盖面更广（TLS 源）。
+两条链路的 `no_proxy` 语义完全一致。
+
+* **小写优先**：两个大小写形式都存在时用小的那个，这是 curl 的选择，也让
+  "全局设了 `HTTP_PROXY`、只想给这一个进程换掉"成为可能。
+* **空串等于未设置**：`http_proxy=` 不会把请求导向空地址，而是当作没配，
+  继续往下找。这样"临时清掉"不必 `unset`。
+* **`http://` 前缀可有可无**：`proxy.corp:3128` 与
+  `http://proxy.corp:3128` 等价；省略端口时按 http 默认的 80。
+* **支持的 scheme 只有三种**：`http://`（可省略）、`socks5://`、`socks5h://`。
+  省略端口时 SOCKS5 按 1080。值是 `socks4://`、`https://`（代理自身走 TLS，
+  本 SDK 不支持）或其他 scheme 时，请求**直接失败**并说明原因，不会退回直连
+  ——绕过运维设定的代理把流量发到外网，比失败更糟。
+* **`socks5://` 与 `socks5h://` 的差别在谁解析域名**：前者在本地解析、只把
+  IP 发给代理（代价是 DNS 泄漏到本机，但代理看不到你访问谁）；后者把域名交给
+  代理（`ATYP=0x03`），适合本机解析不到目标名、或本机 DNS 被污染的环境。这与
+  curl 的同名 scheme 语义一致。
+
+### `no_proxy`
+
+逗号分隔，大小写不敏感，命中就走直连：
+
+* `*` 匹配一切，等于关掉代理；
+* `example.com` 匹配 `example.com` 本身和它下面的所有子域（`cdn.example.com`），
+  但**不**匹配 `notexample.com`，也不匹配 `example.com.evil.net`——按标签边界
+  比对，不做裸后缀匹配；
+* 前导点 `.example.com` 与 `*.example.com` 都是同一意思，写不写都行；
+* `example.com:8080` 只在该端口命中，`example.com` 则任意端口都命中。
+
+`no_proxy` 的判定在解析代理值**之前**完成，所以一个写坏的代理变量不会连累
+被排除的内网主机——它照样直连。
+
+**`127.0.0.1` / `localhost` 不会被自动绕过。** 设了代理，连本地源也会走代理。
+这是 curl 的语义，不是缺陷：代理端口在 loopback 上是真实部署（SSH 隧道、本机
+sidecar 都这么用），自动豁免会让那类部署静默失效。要在本地开发时直连，显式写
+`no_proxy=127.0.0.1,localhost`。
+
+这一条对 SDK 自己的端到端测试同样成立，所以 `tests/e2e/e2e_test.cpp` 在启动
+本地源之前会清掉全部八个代理变量（`clear_proxy_environment()`）。否则开发者
+shell 里导出的代理会让整套用例全部报"连不上代理"，看起来像是代理功能坏了，
+实际只是环境被污染。清变量的是测试，不是客户端——客户端保持与 curl 一致。
+
+### 引擎侧的 `no_proxy`：一条种子一个判定
+
+libtorrent 的代理是 session 级设置，但一个 Nodestone torrent 按协议就带着
+**每个 host 一个 HTTP 源**：它的 origin，加上 `ns-mirrors` 里的每个前缀；同一个
+session 里还可能有来自不同 origin 的 torrent。所以"这个 host 走不走代理"只能在
+建每条 web 种子连接时判，不能交给引擎。
+
+fork 为此加了 `settings_pack::ns_no_proxy`（字符串，语法与本节的 `no_proxy`
+相同），在 `torrent_engine.cpp` 里由同一批环境变量填入。命中的种子会：
+TCP 直连目标、请求行用 origin-form、并且**不**带 `Proxy-Authorization`——
+最后一条是关键，否则代理凭据会被送给源站。
+
+对等体（peer）与 tracker 连接不受影响：`ns_no_proxy` 说的是 torrent 自己指定的
+HTTP 源，不是 swarm 连通性。
+
+一个引擎侧的副作用值得知道：一旦配了代理，libtorrent 会按
+`proxy_peer_connections` 改开一个代理用的 UDP 监听 socket，BT 的入站形态随之
+变化。对以 web 种子为主的 Nodestone 下载影响可接受，但如果同一进程既做种又
+要求 BT 入站可连，就把 `no_proxy` 写全、或干脆别在设了代理的 session 上做种。
+
+### 两种代理方式
+
+* **`http://` 目标**：请求行用绝对 URI 形式
+  （`GET http://host/path HTTP/1.1`），TCP 连到代理。
+* **`https://` 目标**：先发 `CONNECT host:443 HTTP/1.1` 建隧道，代理回 2xx
+  之后在同一条 TCP 流上做 TLS 握手。**SNI 和证书校验都针对目标主机，不是
+  代理**，所以中间人拿不到明文；隧道内的请求回到 origin-form，不再带代理
+  凭据。代理回非 2xx（例如 407）时错误信息里带上状态码。
+
+SOCKS5 则是另一种形态：它是一条**透明字节流**隧道，握手一次之后 TLS 握手、
+请求、响应体全部原样跑在同一条流上。所以 SOCKS5 对 `http://` 目标同样生效
+（不像 CONNECT 只用在 `https://` 上），也没有"绝对 URI 形式"这一说。
+
+### 代理认证
+
+`http://user:pass@proxy.corp:3128` 里的 userinfo 会生成
+`Proxy-Authorization: Basic <base64>`。凭据**只花在 CONNECT 上**，不进隧道
+内部，代理看不到它转发的请求内容。用户名和密码都支持百分号转义
+（`p%40ss` 之类）。
+
+`socks5://user:pass@proxy.example.com:1080` 则走 RFC 1929 用户名/密码子协商：
+客户端在方法协商里同时给出 `0x00`（无认证）与 `0x02`（用户名密码），代理选哪个
+就用哪个；代理两个都不接受时请求失败并说明原因，不会悄悄直连。密码在缓冲区里
+用完后立即清零，错误信息与诊断里都不出现。
+
+### SOCKS5 握手做了什么
+
+握手是**同步完成的**，与同一次请求里随后那个异步 exchange 相比，它多占的
+只有一次往返的时间：
+
+1. `VER=0x05`，方法表按"有无凭据"给出 `[0x02, 0x00]` 或 `[0x00]`；
+2. 代理选 `0x02` 时发 RFC 1929 子协商；
+3. `CONNECT` 请求：`socks5h://` 发域名（`ATYP=0x03`），`socks5://` 先本地解析
+   再发 `ATYP=0x01`/`0x04`；
+4. 回复按帧读：先 4 字节头，再按 `ATYP` 读剩下的 BND 地址与端口，**一个字节都
+   不多读**——否则 origin 的第一段响应会被吞进握手缓冲区，表现为请求超时。
+
+回复不是 `0x00` 时报错，并给出可读的原因（规则拒绝、主机不可达等）。握手之后
+的连接与直连等价，`connect_timeout` 覆盖整段握手。
+
+### 诊断
+
+`Client::diagnostics()` 会多两行：
+
+```
+  proxy:         socks5h://alice:***@proxy.corp:1080 (from all_proxy)
+  web seed proxy: proxy.corp:1080 (authenticated)
+```
+
+`proxy:` 写的是 `HttpClient` 认的 scheme（`http://`、`socks5://`、`socks5h://`），
+from 后面是命中的变量名。`web seed proxy:` 的作用是让引擎看到同样的配置：
+`ProxyKind::Socks5` 映射到 libtorrent 的 `proxy_type=socks5`/`socks5_pw`，
+`remote_dns` 映射到 `proxy_hostnames=true`；`no_proxy` 仍由 `ns_no_proxy`
+按种子判定。重点是引擎与客户端**认同一个值、不认两个不同的值**。
+
+### 诊断
+
+`Client::diagnostics()` 会多两行：
+
+```
+  proxy:         http://proxy.corp:3128 (from https_proxy)
+  web seed proxy: proxy.corp:3128
+```
+
+`proxy:` 是 `HttpClient` 认的值（from 后面是命中的变量名）。`web seed proxy:`
+是引擎实际生效的代理，只写 `host:port`，有用户名时追加
+`(authenticated)`，**从不含密码**；没配代理时是 `none`。引擎拿到的一个坏值
+不会被藏起来——那一行会写成 `none (configured proxy unused: <原因>)`，因为
+客户端仍能下载（走直连），静默降级才是真正的问题。
+
+密码永远打成 `***`，用户名保留——用户名不是秘密，而且能告诉支持人员是哪个
+账号被代理拒了。值是坏的 scheme 时，这一行直接写出原因，与请求失败的信息
+一致。
+
+### 既有契约在代理路径上同样成立
+
+* **CONNECT 的时间算在连接预算里**（`connect_timeout`），不是总预算。一个
+  接得住 TCP 却永不回应 CONNECT 的代理，算"连得慢"，不算"传得慢"。
+* **整条重定向链共用总预算**（`total_timeout`），代理路径不会让预算翻倍。
+* 512 B/s 低速中止、32 MiB 响应上限、最多 8 次重定向，全部不变。
+* 连不上代理时报的是"连不上代理 `host:port`"，不会误报目标源不可达。
+
+### 没做的事
+
+* **SOCKS4 / SOCKS4a**：SOCKS5 的部署面已经完全覆盖它，多一种 scheme 只是多
+  一条需要维护的握手路径；配了 `socks4://` 会明确报错，不会静默直连。
+* **`https://` 形式的代理**（HTTP/1.1 over TLS 到代理本身）：要额外一层 TLS
+  到代理，且真实部署极少；同样显式报错。
+* **PAC / WPAD 自动配置**：要嵌一个 JS 引擎，代价远超收益。
+* **WinINET / 系统"Internet 选项"里的代理**：那是 IE/Edge 的设置，读它需要
+  WinHTTP API，且会让 SDK 的行为随用户桌面配置漂移，对服务端部署不友好。
+  要代理就设环境变量，这是可复现的。
+
+## 8. HTTP 压缩（`Accept-Encoding`）
+
+`HttpClient` 发出的**每一个**请求都带 `Accept-Encoding: gzip, deflate`，解压在
+`src/inflate.cpp` 里，用的是 zlib 本身。
+
+为什么值得开：SDK 拉的东西重复度极高——NSCI 载荷大半是同样几个输入的派生
+产物，清单源发的 JSON 是文本、压缩比常常一个数量级——而镜像的吞吐才是会话里
+真正变化的部分。压缩省下的是那一段。
+
+### 解码在做什么
+
+* `gzip` / `x-gzip`：按 RFC 1952 解，zlib 校验 CRC32 与 ISIZE 尾部。
+* `deflate`：RFC 9110 说是 zlib 包装（RFC 1950），但线上相当一部分服务器发
+  裸 deflate（RFC 1951）。两者**按头两个字节区分**（CM=8、CINFO≤7、BE 字模
+  31），两种都收。这个嗅探是单向的：判成 zlib 就只按 zlib 解，判错时报错而
+  不是改口去试另一种——反过来的误判会静默产出垃圾字节。
+* 多重编码（`gzip, gzip`）按头部顺序**逆序**剥。
+* `identity` 与缺头部都表示"原样"。
+
+失败即失败，不留"看起来合理"的半成品：流截断（`ended before the stream
+did`）、CRC 不符（`cannot decode the gzip-encoded body`）、标签与内容不符、
+流结束后还有字节，全部让这次传输失败，而不是把短了的字节交给清单解析器或
+写进 piece 缓存。
+
+### 拒绝不是自己请求的编码
+
+收到 `br`、`zstd` 之类没在 `Accept-Encoding` 里出现过的编码时直接失败，而不是
+存下来。这类响应要么来自会自作主张改编码的中间层，要么来自配置错乱的源；两种
+情况下把字节当成载荷都是错的。
+
+### 解压炸弹
+
+解析器的 `body_limit`（`get` 默认 32 MiB）数的是 **socket 上的字节**，看不到
+解压后的体积，所以解码器另有一份计数：解出的字节数超过同一个上限即失败
+（`the decoded body is larger than the configured limit of N bytes`）。
+
+### 进度与 `Content-Length`
+
+`Content-Length` 是线上字节数，解压后对不上。响应一旦带编码，`on_total`
+回调拿到的就是 `-1`（长度未知），而不是一个会让进度条跑过 100% 的数字。
+低速中止用的仍然是线上字节数。
+
+### 与 `Range` 的关系
+
+SDK 的 HTTP 请求不设 `Range`（分片由 libtorrent 的 Web 种子那条腿做，不走
+`HttpClient`）。e2e 的本地源在收到 `Range` 时也不会压缩，因为字节区间寻址的是
+资源本身，编码之后偏移就没有意义了——那条规则写进了本地源，作为一项回归检查。
+
+### 构建期不变式
+
+zlib 是**硬依赖**：`find_package(ZLIB REQUIRED)`，缺了配置阶段直接失败。
+没有"悄悄不发 `Accept-Encoding`"这条退路——那样的构建看起来和正常的完全一样，
+代价要等到有人抱怨"CDN 慢"才显形。
+
+`NODESTONE_SELF_CONTAINED=ON` 还要求的是**静态库**：`ZLIB_USE_STATIC_LIBS` 只是
+"优先"，找不到 `libz.a` 时会退回导入库且不作声，于是"自包含"包里又冒出
+`zlib1.dll`。所以那种情况在配置阶段就被拒绝（见
+`CMakeLists.txt` 里的 import-library 守卫）。
+
+在 ELF 上还多一道：静态库里的**每个目标文件都必须是 `-fPIC` 编的**，否则
+`libnodestone.so` 链接时报
+
+```
+/usr/lib/x86_64-linux-gnu/libz.a(zutil.o): relocation R_X86_64_PC32 against
+symbol `z_errmsg' can not be used when making a shared object; recompile with -fPIC
+```
+
+`native-v0.3.0` 的 Linux job 正是死在这里。发行版的 `libz.a` 就是非 PIC 的，
+文件名和版本号都看不出这一点，所以 `CMakeLists.txt` 不猜而是**证**：拿这个归档
+编一个最小的 shared object 出来，编不过就报错并打印链接器原文。发版流程因此
+不走发行版归档，而是用 `scripts/fetch-zlib.sh` 从 pin 现编一份（无条件带
+`-fPIC`），再通过 `-DZLIB_LIBRARY` 传进去。
+
+```bash
+scripts/fetch-zlib.sh /c/build/zlib-ns
+# 输出 libzns.a + include/，并打印 zlib_library / zlib_include_dir
+cmake -S . -B build -DZLIB_LIBRARY=/c/build/zlib-ns/libzns.a \
+                     -DZLIB_INCLUDE_DIR=/c/build/zlib-ns/include
+```
+
+脚本的编译开关在 `cmake/zlib-ns.lock`，其中 `-D_LARGEFILE64_SOURCE=1` 是
+必需的：`gzguts.h` 只有经由 `zconf.h` 的这个分支才会包含 `<unistd.h>`，
+少了它 `gzread`/`gzwrite`/`gzlib` 会在没有声明的情况下调用 `read()`/`write()`/
+`lseek()`，编译器按 `int` 推断并截断 64 位偏移。SDK 自己不用 `gz*`，但这些
+目标文件在归档里，所以脚本要求**零警告**，有警告即失败。
+
+不用 OpenSSL 自带的 zlib：OpenSSL 3 的 `c_zlib` 是**运行期**通过 DSO 加载
+`zlib1.dll` 的，机器上没有那个 DLL 时 `BIO_f_zlib()` 返回 NULL 而链接照样
+成功——正是上面那条检查要防的形态。
+
+## 9. 停滞检测、取消与并发
+
+这三件事都落在"一次 `downloadFiles()` 怎么推进"上，放在一起说明。
+
+### 停滞窗口 `stall_timeout_seconds`
+
+判据是**载荷字节有没有进展**，与连了几个对等体无关：`total_wanted_done` 涨了
+就重置窗口，否则窗口走完即失败。这样才盖得住旧判据漏掉的形态——对等体连着、
+或者一条 web 种子的 TCP 连接明明活着，却一个字节都不来；从传输层看连接从没
+空闲过，任何 socket 级超时都不会触发。所以错误信息分成两条：`no connected
+peers` 与 `despite N connected peer(s)`，调用方一眼能看出该查网络还是该查源。
+默认 30 秒。C++ 侧填 `0` 关闭这项检查；C ABI 侧填**负数**关闭、填 `0` 是
+"用默认值"，因为 `0` 在那里已经被"取默认值"的约定占掉了（见
+[`c-api.md`](c-api.md)）。
+
+### 取消真的能打断 HTTP
+
+`HttpClient::get` / `download_to_file` 不再用裸 `ioc.run()` 跑到完成，而是每
+50 ms 让出一次并检查 token（`drive()`）。因此卡住的 DNS 解析、卡住的 TLS
+握手、正在拉取的 `latest.json` / `.minisig` / `.torrent` 都会在下一个 50 ms
+切片被打断，报 `NS_ERROR_CANCELLED`，而不是先把 `total_timeout` 走满。这里
+**没有**引入后台 io 线程：仍然是阻塞、驱动到完成，只是驱动改成了带截止的循环。
+
+### 并发下载：一个轮询器，多个种子
+
+`downloadFiles()` 先把整批的种子都 `add()` 进去（或对已在会话里的
+`prioritize()`），然后**一次** `wait_for_all()` 把最多 `max_parallel_torrents`
+个种子放在同一个线程上轮询；一个完成就补下一个。
+
+不能靠"多开几个线程各调 `wait_for()`"来并行：会话只有一条告警队列，每个线程
+`pop_alerts()` 都会抢走别人的告警，于是等待 `cache_flushed_alert` 的那段会空转
+满 60 秒预算。并发上限也不能只写在轮询器里——libtorrent 的 `active_limit`（40）
+和 `connections_limit`（200）是会话级的，`max_web_seed_connections` 是**每种子**
+的，所以把一整批种子提前全加进会话，就等于让它们全部同时传输。这也是为什么
+`add()`/`prioritize()` 被搬进了 `wait_for_all()`，由它按上限逐个放行。
+
+`Progress` 是整批聚合的：`bytes_done`/`files_done` 是已完成组的累计加上在飞
+组的实时值，`bytes_total`/`files_total` 是调用方已知的批次总量。
+`current_nsfid` 取第一个仍在等待的种子的 NSFID——结构体本身没动（它镜像在 C
+ABI 里），一个回调也带不了多个种子名。
 
 ## 故障排除
 

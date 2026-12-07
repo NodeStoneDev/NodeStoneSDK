@@ -169,6 +169,93 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// A minimal SOCKS5 proxy
+// ---------------------------------------------------------------------------
+
+/**
+ * A SOCKS5 (RFC 1928) proxy with optional username/password auth (RFC 1929),
+ * so the proxy path is exercised for real rather than assumed.
+ *
+ * It records every CONNECT it is asked for. A fetch that completes while
+ * leaving this log empty proves the client ignored the proxy, and a fetch that
+ * arrives with an unauthenticated greeting proves the credentials were not
+ * sent -- both are the failures a case needs to see.
+ *
+ * With `start_origin` it also plays the origin: a tunnel aimed back at the
+ * fixture's own port is answered in place from that directory, so a URL naming
+ * the proxy's own authority can only be satisfied through a real CONNECT.
+ */
+class Socks5Proxy {
+public:
+    Socks5Proxy();
+    ~Socks5Proxy();
+    Socks5Proxy(Socks5Proxy const&) = delete;
+    Socks5Proxy& operator=(Socks5Proxy const&) = delete;
+
+    /** Binds an ephemeral port and starts serving. Throws on failure. */
+    void start();
+    /**
+     * Also answers connections to this fixture's own port from `root`, so the
+     * listener is both the proxy and the origin behind it. Call before start().
+     */
+    void start_origin(std::string root);
+    void stop();
+
+    int port() const { return m_port; }
+    /** `socks5://127.0.0.1:<port>`, or the socks5h variant when asked for. */
+    std::string base(std::string const& scheme = "socks5h") const;
+
+    void set_auth(std::string user, std::string password);
+
+    /** How many CONNECT requests arrived and completed the handshake. */
+    int tunnels() const;
+    /** Host part of every CONNECT target, in arrival order. */
+    std::vector<std::string> targets() const;
+    /** How many CONNECTs named the origin by name rather than by address. */
+    int named_targets() const;
+    void clear_log();
+    /** Request paths served as the origin, in arrival order. */
+    std::vector<std::string> request_log() const;
+    bool saw_path(std::string const& path) const;
+    /** True when a served request asked for a path containing `fragment`. */
+    bool saw_url_containing(std::string const& fragment) const;
+
+private:
+    void accept_loop();
+    void handle_connection(std::uintptr_t socket_handle);
+    /** Answers one request head from `m_origin_root`. */
+    std::string serve_origin_request(std::string const& request);
+    /** The path of a request target, absolute-form or origin-form. */
+    static std::string target_path(std::string const& target);
+    /** Answers a plain, non-proxy connection with the origin's files. */
+    void serve_origin_plain(std::uintptr_t client, unsigned char first);
+    /**
+     * Runs a greeting whose version byte is already in `greeting` up to the
+     * CONNECT request, then relays between the client and the dialled target.
+     */
+    void serve_socks_tunnel(std::uintptr_t client, std::vector<unsigned char> const& greeting);
+    /** Same handshake, with this fixture answering as the origin itself. */
+    void serve_origin_through_socks(std::uintptr_t client, std::vector<unsigned char> const& greeting);
+    /** Consumes greeting, auth and CONNECT request; answers them, leaving the tunnel up. */
+    void accept_connect_request(
+        std::uintptr_t client, std::vector<unsigned char> const& greeting, std::string& target,
+        std::string& port);
+
+    int m_port = 0;
+    std::uintptr_t m_listener = static_cast<std::uintptr_t>(-1);
+    bool started_ = false;
+    std::thread m_thread;
+    std::string m_origin_root;
+    std::vector<std::string> m_paths;
+    std::vector<std::string> m_targets;
+    std::vector<bool> m_named;
+    int m_tunnels = 0;
+    mutable std::mutex m_mutex;
+    std::string m_user;
+    std::string m_password;
+};
+
+// ---------------------------------------------------------------------------
 // A tiny HTTP tracker
 // ---------------------------------------------------------------------------
 
