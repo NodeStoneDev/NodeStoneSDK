@@ -343,6 +343,37 @@ bool engine_proxy_settings(std::string& host, int& port, std::string& user,
 std::string engine_no_proxy();
 
 /**
+ * Where the TLS trust anchors came from.
+ *
+ * "certificate verify failed" cannot be diagnosed without knowing which sources
+ * were consulted: a machine whose profile could not be loaded has fewer anchors
+ * than one that merely carries an old store, and the two need different fixes.
+ */
+struct TrustAnchorCounts {
+    bool default_paths_ok = false;
+    int default_paths = 0;
+    bool machine_root_opened = false;
+    int machine_root = 0;
+    int machine_root_seen = 0;
+    unsigned long machine_root_error = 0;
+    bool user_root_opened = false;
+    int user_root = 0;
+    int user_root_seen = 0;
+    unsigned long user_root_error = 0;
+    int ca_bundle = 0;
+    int dll_bundle = 0;
+    int ssl_cert_file = 0;
+};
+
+/** The counts plus the paths that were actually consulted, for diagnostics. */
+struct TrustAnchorReport {
+    TrustAnchorCounts counts;
+    std::string ca_bundle_path;
+    std::string dll_bundle_path;
+    std::string ssl_cert_file_path;
+};
+
+/**
  * A minimal blocking HTTP client. Redirects are followed, the response is size
  * capped, and a non-2xx status is reported through `status` rather than an
  * exception so callers can distinguish "404 on one mirror" from "offline".
@@ -357,6 +388,13 @@ public:
     /** Sets the user agent and per-request timeouts. */
     void configure(std::string user_agent, int connect_timeout_seconds,
                    int total_timeout_seconds, std::int64_t max_body_bytes);
+
+    /**
+     * Builds the TLS context if it has not been built yet and reports where its
+     * trust anchors came from. For diagnostics: never throws, and a store that
+     * could not be opened shows up as zero counts with the platform error.
+     */
+    TrustAnchorReport trustAnchors();
 
     /**
      * Performs a GET. Throws Error(SourceUnreachable) on transport failure and

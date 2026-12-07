@@ -2368,6 +2368,64 @@ void Client::setLogCallback(LogCallback callback)
     m_impl->log = std::move(callback);
 }
 
+namespace {
+
+/**
+ * One line describing which trust sources contributed.
+ *
+ * A verify failure cannot be diagnosed without it: a profile that did not load
+ * and a store that merely holds fewer roots both look like "no anchors".
+ */
+std::string trust_anchor_summary(TrustAnchorReport const& report)
+{
+    TrustAnchorCounts const& c = report.counts;
+    std::string out = "system trust store, ";
+    out += std::to_string(c.default_paths + c.machine_root + c.user_root + c.ca_bundle +
+                          c.dll_bundle + c.ssl_cert_file);
+    out += " anchor(s): default paths ";
+    out += c.default_paths_ok ? "found" : "missing";
+    out += " (";
+    out += std::to_string(c.default_paths);
+    out += ")";
+#ifdef _WIN32
+    out += ", machine ROOT ";
+    if (c.machine_root_opened) {
+        out += std::to_string(c.machine_root);
+        out += " of ";
+        out += std::to_string(c.machine_root_seen);
+    } else {
+        out += "unavailable (error ";
+        out += std::to_string(c.machine_root_error);
+        out += ")";
+    }
+    out += ", user ROOT ";
+    if (c.user_root_opened) {
+        out += std::to_string(c.user_root);
+        out += " of ";
+        out += std::to_string(c.user_root_seen);
+    } else {
+        out += "unavailable (error ";
+        out += std::to_string(c.user_root_error);
+        out += ")";
+    }
+#endif
+    if (!report.ca_bundle_path.empty()) {
+        out += ", NODESTONE_CA_BUNDLE ";
+        out += report.ca_bundle_path;
+    }
+    if (!report.dll_bundle_path.empty()) {
+        out += ", module bundle ";
+        out += report.dll_bundle_path;
+    }
+    if (!report.ssl_cert_file_path.empty()) {
+        out += ", SSL_CERT_FILE ";
+        out += report.ssl_cert_file_path;
+    }
+    return out;
+}
+
+} // namespace
+
 std::string Client::diagnostics() const
 {
     Impl& d = *m_impl;
@@ -2380,9 +2438,11 @@ std::string Client::diagnostics() const
     out += NODESTONE_NCP_VERSION;
     out += "\n  libtorrent:    ";
     out += TorrentEngine::libtorrent_version();
-    // TLS trust comes from the operating system, so there is no bundle path to
-    // report any more; what a bug report needs is which trust store was used.
-    out += "\n  TLS:           system trust store";
+    // A verify failure cannot be diagnosed without knowing which sources were
+    // consulted: a profile that did not load and a store that merely holds fewer
+    // roots both look like "no anchors", and they need different fixes.
+    out += "\n  TLS:           ";
+    out += trust_anchor_summary(d.http.trustAnchors());
     out += "\n  proxy:         ";
     out += proxy_status_summary();
     // The engine (web seeds) reads the same variables but keeps its own
