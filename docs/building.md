@@ -245,7 +245,7 @@ cmake -S . -B build-arm64 -G Ninja \
 ctest --test-dir /c/build/nodestone-sdk --output-on-failure
 ```
 
-预期：61 个单元测试用例和 23 个端到端测试用例全部通过；用例矩阵、夹具与那次
+预期：102 个单元测试用例和 35 个端到端测试用例全部通过；用例矩阵、夹具与那次
 Boost.Asio ODR 崩溃的完整记录见 [`design/testing.md`](design/testing.md)。
 
 ### 在 Windows 上运行测试
