@@ -2087,6 +2087,78 @@ NSTEST_CASE(upload_policy, a_static_source_walks_the_link_from_metered_to_not)
 }
 
 // ---------------------------------------------------------------------------
+// manifest freshness policy
+// ---------------------------------------------------------------------------
+
+NSTEST_CASE(manifest_policy, a_positive_ttl_keeps_a_fresh_manifest_authoritative)
+{
+    // 3600s TTL, fetched now: the cached copy is the answer, so no lookup pays
+    // a network round trip for it.
+    NSTEST_CHECK(!manifest_is_stale(3600, true, 1000, 1000));
+    NSTEST_CHECK(!manifest_is_stale(3600, true, 1000, 4599));
+    // One second past the TTL is stale: the boundary is symmetric, so a test
+    // that waits exactly the TTL cannot pass by accident.
+    NSTEST_CHECK(manifest_is_stale(3600, true, 1000, 4600));
+}
+
+NSTEST_CASE(manifest_policy, a_missing_manifest_is_always_stale)
+{
+    // Nothing is cached, however generous the TTL: the first lookup must fetch.
+    NSTEST_CHECK(manifest_is_stale(3600, false, 0, 1000));
+    NSTEST_CHECK(manifest_is_stale(3600, false, 1000, 1000));
+    // A negative TTL is checked before the manifest is: it is an explicit
+    // opt-out, so the SDK never refreshes on its own, not even to obtain a
+    // first manifest. Such a client answers only from a manifest it was given.
+    NSTEST_CHECK(!manifest_is_stale(-1, false, 0, 1000));
+}
+
+NSTEST_CASE(manifest_policy, a_zero_ttl_makes_every_manifest_stale)
+{
+    // TTL 0 is "verify every time": the caller asked for it explicitly, so even
+    // a manifest fetched this very second is refreshed by the next lookup.
+    NSTEST_CHECK(manifest_is_stale(0, true, 1000, 1000));
+    NSTEST_CHECK(manifest_is_stale(0, true, 1000, 1001));
+}
+
+NSTEST_CASE(manifest_policy, a_negative_ttl_disables_implicit_refreshes)
+{
+    // TTL < 0 is the opt-out: only refreshManifest() (or the one-shot retry for
+    // an expired direct URL) reaches the network.
+    NSTEST_CHECK(!manifest_is_stale(-1, true, 1000, 1000));
+    NSTEST_CHECK(!manifest_is_stale(-1, true, 1000, 1'000'000));
+}
+
+NSTEST_CASE(manifest_policy, an_undated_manifest_cannot_be_trusted)
+{
+    // A manifest restored from a cache that lost its timestamp would otherwise
+    // be trusted forever, which is the worst possible answer.
+    NSTEST_CHECK(manifest_is_stale(3600, true, 0, 5000));
+    NSTEST_CHECK(manifest_is_stale(3600, true, -1, 5000));
+}
+
+NSTEST_CASE(manifest_policy, a_retry_delay_follows_the_ttl_between_floor_and_ceiling)
+{
+    // A fast-changing namespace retries quickly, but never faster than the
+    // floor: retrying a dead source every second would time out every lookup.
+    NSTEST_CHECK_EQ(manifest_retry_delay(10), kManifestRetryFloorSeconds);
+    // A TTL inside the window is used as is, so a five-minute namespace is not
+    // pinned to the floor either.
+    NSTEST_CHECK_EQ(manifest_retry_delay(300), std::int64_t(300));
+    // A TTL above the ceiling follows it no further, or one dead source would
+    // stay untried for hours.
+    NSTEST_CHECK_EQ(manifest_retry_delay(3600), kManifestRetryCeilingSeconds);
+    // A TTL measured in hours must not keep a source that came back silent
+    // until the client restarts.
+    NSTEST_CHECK_EQ(manifest_retry_delay(86400), kManifestRetryCeilingSeconds);
+    // 0 and negative are "always stale" and "never refresh"; both get the
+    // floor, because the delay only matters after a failed attempt.
+    NSTEST_CHECK_EQ(manifest_retry_delay(0), kManifestRetryFloorSeconds);
+    NSTEST_CHECK_EQ(manifest_retry_delay(-1), kManifestRetryFloorSeconds);
+    // The floor is smaller than the ceiling, or the two clamps would fight.
+    NSTEST_CHECK(kManifestRetryFloorSeconds < kManifestRetryCeilingSeconds);
+}
+
+// ---------------------------------------------------------------------------
 // entry point
 // ---------------------------------------------------------------------------
 

@@ -127,6 +127,63 @@ std::FILE* open_binary_for_write(std::string const& path);
 std::int64_t now_seconds();
 
 // ---------------------------------------------------------------------------
+// manifest freshness policy
+// ---------------------------------------------------------------------------
+
+/**
+ * Retry floor after a failed manifest refresh, in seconds.
+ *
+ * A source that just timed out is not retried on the very next lookup: a batch
+ * resolving hundreds of unknown URLs would otherwise pay a connect timeout for
+ * every one of them.
+ */
+constexpr std::int64_t kManifestRetryFloorSeconds = 60;
+
+/**
+ * Retry ceiling, in seconds.
+ *
+ * The delay follows the TTL, but a TTL measured in hours must not keep a
+ * source that has come back silent until the client restarts.
+ */
+constexpr std::int64_t kManifestRetryCeilingSeconds = 900;
+
+/**
+ * Wall-clock budget for one refresh pass over every provider, in seconds.
+ *
+ * A refresh tries the configured sources in order, so without a budget a dead
+ * network would cost the sum of every connect timeout before a single entry is
+ * answered.
+ */
+constexpr std::int64_t kManifestRefreshBudgetSeconds = 90;
+
+/**
+ * Whether a provider's manifest must be fetched again before it may be
+ * trusted to answer a lookup.
+ *
+ * `manifest_ttl_seconds` has three regimes, and conflating them is what makes
+ * a client answer from a stale cache forever:
+ *
+ *   > 0  the manifest is authoritative for that many seconds after it was
+ *        fetched. Past that it is refreshed on demand, and the cached copy
+ *        keeps answering when the refresh fails;
+ *   = 0  every entry is stale the moment it is written, so every lookup that
+ *        is allowed to reach the network refreshes first;
+ *   < 0  the SDK never refreshes on its own. Only an explicit
+ *        `refreshManifest()` call - or the one-shot retry that recovers an
+ *        expired direct-file URL - reaches the network.
+ *
+ * A provider with no manifest is always stale: there is nothing to trust.
+ */
+bool manifest_is_stale(int ttl_seconds, bool has_manifest, std::int64_t fetched_at,
+                       std::int64_t now);
+
+/**
+ * How long a failed refresh must wait before another attempt: the TTL, raised
+ * to the retry floor when it is shorter, and clamped to the ceiling.
+ */
+std::int64_t manifest_retry_delay(int ttl_seconds);
+
+// ---------------------------------------------------------------------------
 // url
 // ---------------------------------------------------------------------------
 
