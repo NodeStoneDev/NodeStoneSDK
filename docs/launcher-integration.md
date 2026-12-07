@@ -193,3 +193,7 @@ long long minecraft_rev = client->providerRevision("minecraft");  // 无缓存�
 - [ ] 做种前已调用 `setUploadLimits()`（或通过 `ClientOptions::upload_limits` 传入），并把 `uploadedToday()` / `remainingDailyUpload()` 直接显示给用户
 - [ ] 只有一个客户端实例：`Client::create(std::vector<Provider>)` 承载所有命名空间，不要为每个 Provider 各开一个客户端（那样每个实例都会启动一个小型 libtorrent 会话）
 第 1–3 项和第 6–9 项由 SDK 强制执行并由端到端测试覆盖（第 4 项是启动器最可能出错的地方，因此在你自己的集成测试中断言它）。第 7（上传额度）、11（多 Provider）和 12（重新做种）项的能力由 SDK 提供，开关在启动器手里：不调 `setUploadLimits()` 就没有上限，不用 `create(std::vector<Provider>)` 就没有多命名空间。
+
+---
+
+适用 SDK <SDK 版本> · 最后核对 2026-12-08

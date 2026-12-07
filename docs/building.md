@@ -515,22 +515,7 @@ SOCKS5 则是另一种形态：它是一条**透明字节流**隧道，握手一
 
 `Client::diagnostics()` 会多两行：
 
-```
-  proxy:         socks5h://alice:***@proxy.corp:1080 (from all_proxy)
-  web seed proxy: proxy.corp:1080 (authenticated)
-```
-
-`proxy:` 写的是 `HttpClient` 认的 scheme（`http://`、`socks5://`、`socks5h://`），
-from 后面是命中的变量名。`web seed proxy:` 的作用是让引擎看到同样的配置：
-`ProxyKind::Socks5` 映射到 libtorrent 的 `proxy_type=socks5`/`socks5_pw`，
-`remote_dns` 映射到 `proxy_hostnames=true`；`no_proxy` 仍由 `ns_no_proxy`
-按种子判定。重点是引擎与客户端**认同一个值、不认两个不同的值**。
-
-### 诊断
-
-`Client::diagnostics()` 会多两行：
-
-```
+```text
   proxy:         http://proxy.corp:3128 (from https_proxy)
   web seed proxy: proxy.corp:3128
 ```
@@ -626,7 +611,7 @@ zlib 是**硬依赖**：`find_package(ZLIB REQUIRED)`，缺了配置阶段直接
 在 ELF 上还多一道：静态库里的**每个目标文件都必须是 `-fPIC` 编的**，否则
 `libnodestone.so` 链接时报
 
-```
+```text
 /usr/lib/x86_64-linux-gnu/libz.a(zutil.o): relocation R_X86_64_PC32 against
 symbol `z_errmsg' can not be used when making a shared object; recompile with -fPIC
 ```
