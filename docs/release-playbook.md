@@ -84,8 +84,8 @@ cd <checkout>/NodeStoneSDK
 # 2) 把 CMakeLists.txt 里的 project(NodestoneSDK VERSION ...) 改成本次要发的版本号
 #    这是 SDK 版本唯一的写入点，tag 名只是它的镜像，两者必须一致
 # 3) 打带注释的签名 tag，版本号自增
-git tag -s native-v0.3.0 -m "native bundle v0.3.0: <一句话说明>"
-git push origin native-v0.3.0
+git tag -s native-v0.4.0 -m "native bundle v0.4.0: <一句话说明>"
+git push origin native-v0.4.0
 ```
 
 > 第 2 步不能忘。tag 只决定文件名和 `native.json` 里的 `sdk_version`，
@@ -115,6 +115,18 @@ tag 触发 `native-release.yml`：两个平台 job 并发编译打包，`gh rele
 > 编译、重新链接，**不能只换 DLL**。客户端仓库就是这样的调用方——切
 > `.github/native-tag` 之后要整包重编，替换单个 `.dll` 会在运行期读到调用方
 > 栈上并不存在的字段。
+
+> **0.3.0 → 0.4.0 的 C ABI 又变大了。** `NodestoneOptions` 从 144 涨到 200
+> （末尾追加 `metadata_verification`、`metadata_base_url`、
+> `metadata_timeout_seconds`、`version_metadata_ids` / `_count`、
+> `web_seed_stall_timeout_seconds`、`web_seed_stall_rate_bytes`、
+> `web_seed_dwell_seconds`、`web_seed_stall_limit`），`NodestoneBatchResult`
+> 从 40 涨到 48（追加 `files_verified` / `files_unverifiable`），并新增
+> `NodestoneSeedVersionResult`（88 字节）。新字段从偏移 144 起，0.3.0 那批
+> 偏移一个都没动。两个方向都不兼容：新库读 0.3.0 调用方那块 144 字节的结构体
+> 会越界；0.4.0 头文件编的调用方配 0.3.0 的库时，库只写前 144 字节，额外校验
+> 与切换成本四项被静默忽略——这种组合不崩，更难查。规则同上一轮：**重编，
+> 不要只换 `.dll`。** 发布包还要一并更新 `CHANGELOG.md` 的 `## 0.4.0` 一节。
 
 Windows 包里只有**一个** `bin/nodestone.dll`。libtorrent、OpenSSL、SQLite、
 zlib、libstdc++、libgcc、winpthread 全部静态链进它（`NODESTONE_SELF_CONTAINED=ON`），
@@ -155,7 +167,7 @@ runner 的 OpenSSL 与 Boost 版本和本机不同，链接进去的代码量跟
 
 ```json
 {
-  "sdk_version": "0.3.0",
+  "sdk_version": "0.4.0",
   "ncp_version": "v0.11",
   "libtorrent_version": "2.1.3.0",
   "libtorrent_commit": "<libtorrent-ns NS 分支上的 commit>",
@@ -172,7 +184,7 @@ runner 的 OpenSSL 与 Boost 版本和本机不同，链接进去的代码量跟
 
 ```bash
 cd <checkout>/NodeStoneClient
-printf 'native-v0.3.0\n' > .github/native-tag
+printf 'native-v0.4.0\n' > .github/native-tag
 ```
 
 `ci.yml` 与 `release.yml` 都从这个文件读 tag（它们的 `Fetch prebuilt native bundle` 步骤），所以两个工作流不可能再出现「CI 用一个版本、release 用另一个版本」的情况。不要往工作流里重新引入 `NATIVE_TAG` 环境变量。
@@ -183,10 +195,10 @@ printf 'native-v0.3.0\n' > .github/native-tag
 
 ```bash
 # Cargo.toml 的 [workspace.package] version 仍然手改
-git commit -S -m "chore: release 0.3.0"
-git tag -s v0.3.0 -m "NodeStoneClient 0.3.0: <一句话说明>（native-v0.3.0）"
+git commit -S -m "chore: release 0.4.0"
+git tag -s v0.4.0 -m "NodeStoneClient 0.4.0: <一句话说明>（native-v0.4.0）"
 git push origin main
-git push origin v0.3.0
+git push origin v0.4.0
 ```
 
 tag 的说明里写上配套的 `native-v*`，这是发布记录里唯一能把两者对起来的地方。资产是 `nodestone-<ver>-windows-x64.zip` 与 `nodestone-<ver>-linux-x64.tar.gz`，各带 `.sha256`。
@@ -199,7 +211,7 @@ SDK 版本只有一个写入点：
 
 ```cmake
 project(NodestoneSDK
-    VERSION 0.3.0          # <-- 唯一的真源
+    VERSION 0.4.0          # <-- 唯一的真源
     ...)
 ```
 
@@ -236,8 +248,8 @@ grep -n 'VERSION [0-9]' CMakeLists.txt    # 与 release tag 的 native-v<x.y.z> 
 
 | 位置 | 值 | 谁来改 |
 | --- | --- | --- |
-| `.github/native-tag`（客户端仓库） | `native-v0.3.0` | 切原生包时手改，客户端侧**唯一来源** |
-| `Cargo.toml` 的 `[workspace.package] version` | `0.3.0` | 发版时手改 |
+| `.github/native-tag`（客户端仓库） | `native-v0.4.0` | 切原生包时手改，客户端侧**唯一来源** |
+| `Cargo.toml` 的 `[workspace.package] version` | `0.4.0` | 发版时手改 |
 | `native.json` 的 `sdk_version` | 取自 tag 名 | 自动 |
 
 `nodestone --version` 打印的 `nodestone-cli` 来自 `CARGO_PKG_VERSION`，而 `sdk`
@@ -249,17 +261,17 @@ grep -n 'VERSION [0-9]' CMakeLists.txt    # 与 release tag 的 native-v<x.y.z> 
 
 ```bash
 # 原生包
-gh release view native-v0.3.0 --repo NodeStoneDev/NodeStoneSDK \
+gh release view native-v0.4.0 --repo NodeStoneDev/NodeStoneSDK \
   --json assets -q '.assets[] | "\(.name)\t\(.size)"'
 # 客户端包
-gh release view v0.3.0 --repo NodeStoneDev/NodeStoneClient \
+gh release view v0.4.0 --repo NodeStoneDev/NodeStoneClient \
   --json assets -q '.assets[] | "\(.name)\t\(.size)"'
 ```
 
 再拉一份 `native.json` 确认 `libtorrent_commit` 与 fork 上预期的 commit 一致：
 
 ```bash
-gh release download native-v0.3.0 --repo NodeStoneDev/NodeStoneSDK \
+gh release download native-v0.4.0 --repo NodeStoneDev/NodeStoneSDK \
   -p '*windows-x64.zip' -O /tmp/n.zip --clobber
 unzip -p /tmp/n.zip '*/native.json'
 ```
@@ -277,6 +289,7 @@ unzip -p /tmp/n.zip '*/native.json'
 | fork 的 `test_nodestone` 只在 Windows 上过 | 两个平台都跑同一份测试，差异通常是断言依赖了平台相关的路径/大小写 | 以 CI 为准，本地只跑一个平台不能算过 |
 | `nodestone.yml` 没被触发 | 上游继承的工作流不覆盖 `NS` 分支；确认 push 的是 `NS` 而不是别的分支 | `gh run list --repo NodeStoneDev/libtorrent-ns` 看是否有 `Nodestone` 记录 |
 | 启动器在建客户端时崩溃，或 `upload_limits` 读出垃圾值 | 启动器是用 0.2.x 的头文件编的（`NodestoneProvider` 40 字节、`NodestoneOptions` 112 字节），换上的 0.3.0 DLL 按 48 / 144 字节读 | 用 0.3.0 的头文件重编启动器再链接；只换 `.dll` 不行 |
+| 换了 0.4.0 的 DLL，界面上的额外校验与 `web_seed_stall_*` 设置全都不生效 | 启动器是用 0.3.0 的头文件编的（`NodestoneOptions` 144 字节），0.4.0 的库只写到偏移 144 就停手——不崩，但新字段永远是默认值 | 用 0.4.0 的头文件重编；`nodestone_client_options_json()` 会显示实际生效值，可用来确认 |
 
 ## 6. 约定
 

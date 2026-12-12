@@ -118,11 +118,14 @@ grep -c ns_schemes /path/to/libtorrent-ns/include/libtorrent/torrent_info.hpp   
 
 ```bash
 grep -c ns_source_filter /path/to/libtorrent-ns/include/libtorrent/settings_pack.hpp   # > 0
+grep -c ns_web_seed_stall_timeout /path/to/libtorrent-ns/include/libtorrent/settings_pack.hpp   # > 0
 ```
 
-这两行分别对应 CMake 的两步探测：「有没有 Nodestone 的 Web 种子元数据」与
-「是不是新到 SDK 要求的版本」。前者有、后者无，说明这棵树来自某个旧快照，
-`src/torrent_engine.cpp` 会编译不过。
+这三行分别对应 CMake 的三步探测：「有没有 Nodestone 的 Web 种子元数据」、
+「是不是新到 SDK 要求的版本」与「有没有 0.4.0 起必需的切换成本四个设置」。
+任何一步有、后一步无，都说明这棵树来自某个旧快照，`src/torrent_engine.cpp`
+会编译不过——所以配置阶段就停住，而不是编译到一半才报 `no member named
+'ns_web_seed_stall_timeout'`。
 
 ## 2. 配置并构建 SDK
 
@@ -162,15 +165,16 @@ CMake 自动找到了头文件和库，没有任何 `LIBRARY`/`INCLUDE_DIR` 参�
 ```
 -- libtorrent headers : .../libtorrent-ns/include
 -- libtorrent library : C:/build/lt-ns/libtorrent-rasterbar.dll.a
--- libtorrent         : Nodestone NCP extensions detected (ns-schemes/ns-mirrors, ns_source_filter)
+-- libtorrent         : Nodestone NCP extensions detected (ns-schemes/ns-mirrors, ns_source_filter, web-seed switch cost)
 ```
 
 **失败是硬失败，不是警告。** 头文件里缺 Nodestone 接口时配置会直接终止，
-并区分两种情况："原版 libtorrent"（四个访问器都没有）与"旧的打过补丁的树"
-（有访问器但没有 `ns_source_filter`）。两种都会给出 fork 的 clone 命令和锁文件
-位置。之所以不能降级成警告：`src/torrent_engine.cpp` 无条件使用这些接口，
-库不对就是编译不过，配置阶段说清楚比编译到一半报 `no member named
-'ns_file_paths'` 有用得多。
+并区分三种情况："原版 libtorrent"（四个访问器都没有）、"旧的打过补丁的树"
+（有访问器但没有 `ns_source_filter`），以及"只差切换成本的 fork 树"（有前两组、
+但没有 `ns_web_seed_stall_timeout` / `ns_web_seed_dwell`，即早于 `856f367c3`）。
+三种都会给出 fork 的 clone 命令和锁文件位置。之所以不能降级成警告：
+`src/torrent_engine.cpp` 无条件使用这些接口，库不对就是编译不过，配置阶段
+说清楚比编译到一半报 `no member named 'ns_file_paths'` 有用得多。
 
 ### 构建选项
 
@@ -184,7 +188,10 @@ CMake 自动找到了头文件和库，没有任何 `LIBRARY`/`INCLUDE_DIR` 参�
 ### 产物
 
 * `nodestone.dll`（+ 导入库）—— SDK。
-* `tests/nodestone_unit_tests.exe`、`tests/nodestone_e2e_tests.exe`。
+* `tests/nodestone_unit_tests.exe`、`tests/nodestone_e2e_tests.exe`、
+  `tests/nodestone_c_api_tests.exe`（后者链接真正的 `nodestone.dll`，只包含公开
+  头文件，专门验证 C ABI 自己的契约：`0` 字段的语义、命名常量的编号、
+  `set_options()` 拒绝哪些字段、结构体尺寸）。
 * `bindings/java/nodestone_jni.dll`，以及通过 `jar` 目标生成的 `nodestone-sdk.jar`。
 * `bindings/dotnet/Nodestone.Sdk/bin/.../Nodestone.Sdk.dll`，通过
   `nodestone_dotnet` 目标生成。程序集版本由 CMake 以
@@ -198,8 +205,9 @@ CMake 自动找到了头文件和库，没有任何 `LIBRARY`/`INCLUDE_DIR` 参�
 ctest --test-dir /c/build/nodestone-sdk --output-on-failure
 ```
 
-预期：61 个单元测试用例和 23 个端到端测试用例，全部通过。（下面的稳定性
-观察是在端到端套件还只有 17 个用例时做的，用例数量变了，但结论没变。）
+预期：83 个单元测试用例、32 个端到端测试用例和 6 个 C ABI 用例，全部通过。
+（下面的稳定性观察是在端到端套件还只有 17 个用例时做的，用例数量变了，但结论
+没变。）
 
 ### 关于端到端套件曾经的随机退出（已修复）
 
@@ -661,6 +669,7 @@ ABI 里），一个回调也带不了多个种子名。
 | `libtorrent headers not found` | 构建树把头文件留在源码目录，`ROOT` 下没有 `include/` | 传 `-DNODESTONE_LIBTORRENT_INCLUDE_DIR=<libtorrent 源码>/include`（只传 `ROOT` 时 CMake 会自动搜索，但搜不到源码目录） |
 | 配置时报 “do not carry the Nodestone NCP extensions” | 原版 libtorrent | 按第 1 节构建 fork，并让它成为 `NODESTONE_LIBTORRENT_INCLUDE_DIR` |
 | 配置时报 “carry the Nodestone web-seed metadata ... but not settings_pack::ns_source_filter” | 旧的打过补丁的树（含被删掉的那份 patch 打出来的） | 同上；这棵树缺 12 行 `settings_pack` 改动，编译一定会失败 |
+| 配置时报 “... but not the web-seed switch-cost settings (ns_web_seed_stall_timeout/ns_web_seed_dwell)” | 有前两组接口、但早于 `856f367c3` 的 fork 树（0.3.0 时代的 pin） | 把 `cmake/libtorrent-ns.lock` 里 pin 的提交取出来重建：0.4.0 无条件设置这四个设置，缺了就是编译失败（见 `docs/libtorrent-patch.md`「切换成本」） |
 | `error: compiling with TORRENT_USE_RTC requires ...` | 缺少 `TORRENT_USE_OPENSSL` 等 | 这些定义由 CMake 目标设置；不要在没有它们的情况下手动编译源码 |
 | 测试以 `-1073741515` 退出 | 找不到运行时 DLL | 将 `C:/msys64/ucrt64/bin` 添加到 `PATH` |
 | 创建客户端即抛 `CaBundleMissing`（42） | 旧版本（≤ v0.1.4）在缺 bundle 时拒绝启动 | 已不再抛出：TLS 默认用系统信任库，见第 6 节；升级 SDK 即可 |

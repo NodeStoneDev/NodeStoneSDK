@@ -58,6 +58,30 @@ namespace {
 
 namespace lt = libtorrent;
 
+/**
+ * Applies the Nodestone web-seed switch cost.
+ *
+ * A Nodestone torrent is pure HTTP and normally carries several URL seeds per
+ * file, so a source that stops delivering payload is worth abandoning rather
+ * than waiting out its request timeout: the seed is disconnected after
+ * `web_seed_stall_timeout_seconds` of no payload, held back for
+ * `web_seed_dwell_seconds` so the next source is tried first, and the whole
+ * torrent may do that at most `web_seed_stall_limit` times. `web_seed_stall_rate`
+ * is the byte/second floor that counts as progress.
+ *
+ * All four live in the patched libtorrent (see docs/libtorrent-patch.md); the
+ * configure step fails when the tree under `NODESTONE_LIBTORRENT_INCLUDE_DIR`
+ * predates them, so an old library cannot silently lose the behaviour.
+ */
+void apply_web_seed_switch_settings(lt::settings_pack& pack, ClientOptions const& options)
+{
+    pack.set_int(lt::settings_pack::ns_web_seed_stall_timeout,
+                 options.web_seed_stall_timeout_seconds);
+    pack.set_int(lt::settings_pack::ns_web_seed_stall_rate, options.web_seed_stall_rate_bytes);
+    pack.set_int(lt::settings_pack::ns_web_seed_dwell, options.web_seed_dwell_seconds);
+    pack.set_int(lt::settings_pack::ns_web_seed_stall_limit, options.web_seed_stall_limit);
+}
+
 /** The protocol's default when `info["ns-schemes"]` is absent. */
 char const* const kDefaultScheme = "https";
 
@@ -127,11 +151,24 @@ std::string nsfid_of(std::string const& orig_url)
  * destination against the current directory before handing it over keeps
  * `downloadFiles()` writing exactly where it reports it will.
  */
-std::string absolute_target(std::string const& path)
+/**
+ * Resolves a destination path against `base` when it is relative.
+ *
+ * A relative target is relative to the torrent's save path, never to the
+ * process's working directory: a launcher that seeds a Minecraft install hands
+ * the engine paths like `libraries/foo/bar.jar` and its working directory is
+ * wherever it happens to run from, which is not the game directory. Resolving
+ * against the cwd made seeding silently depend on being launched from inside
+ * the install -- the torrent stayed in `checking` forever when it was not.
+ */
+std::string absolute_target(std::string const& path, std::string const& base)
 {
+    std::filesystem::path target(path);
+    if (!target.is_absolute() && !base.empty())
+        target = std::filesystem::path(base) / target;
     std::error_code ec;
-    auto const resolved = std::filesystem::absolute(std::filesystem::path(path), ec);
-    if (ec) return path;
+    auto const resolved = std::filesystem::absolute(target, ec);
+    if (ec) return target.string();
     return resolved.string();
 }
 
@@ -421,6 +458,7 @@ void TorrentEngine::start(ClientOptions const& options, std::string const& state
                  options.max_web_seed_connections > 0
                      ? options.max_web_seed_connections
                      : 32);
+    apply_web_seed_switch_settings(pack, options);
     // Optional user-facing upload cap. 0 leaves libtorrent's default (no cap).
     // Applied at session level, so it covers every torrent the client loads.
     if (options.upload_limits.rate_limit > 0)
@@ -661,7 +699,7 @@ void TorrentEngine::add(std::string const& torrenthash, std::string const& torre
             // An absolute destination bypasses the torrent's own layout, so
             // the payload lands exactly where the launcher wants it (usually a
             // content-addressed cache path).
-            std::string const destination = absolute_target(file.target_path);
+            std::string const destination = absolute_target(file.target_path, save_path);
             atp.renamed_files[lt::file_index_t(file.file_index)] = destination;
             make_directories(parent_path(destination));
         }
@@ -708,7 +746,7 @@ void TorrentEngine::prioritize(std::string const& torrenthash,
             // torrent that is already in the session still needs its destination
             // set explicitly — otherwise libtorrent writes it under the torrent's
             // own layout instead of the requested path.
-            std::string const destination = absolute_target(file.target_path);
+            std::string const destination = absolute_target(file.target_path, std::string());
             make_directories(parent_path(destination));
             handle->rename_file(lt::file_index_t(file.file_index), destination);
         }
@@ -1360,7 +1398,7 @@ std::string TorrentEngine::seed(std::string const& torrent_file, std::string con
         {
             // `content_path` is the payload file itself.
             effective_save = parent_path(content_path);
-            atp.renamed_files[lt::file_index_t(0)] = absolute_target(content_path);
+            atp.renamed_files[lt::file_index_t(0)] = absolute_target(content_path, std::string());
         }
         else
         {
@@ -1382,7 +1420,7 @@ std::string TorrentEngine::seed(std::string const& torrent_file, std::string con
                     slash == std::string::npos ? rel : rel.substr(slash + 1);
                 std::string const target =
                     below.empty() ? content_path : content_path + "/" + below;
-                atp.renamed_files[i] = absolute_target(target);
+                atp.renamed_files[i] = absolute_target(target, std::string());
             }
         }
     }
@@ -1421,6 +1459,80 @@ std::string TorrentEngine::seed(std::string const& torrent_file, std::string con
     m_impl->torrents[torrenthash] = handle;
     // Verify what is on disk against the torrent's hashes so the handle reaches
     // the `seeding` state instead of claiming to have data it does not.
+    handle.force_recheck();
+    return torrenthash;
+}
+
+std::string TorrentEngine::seed_mapped(std::string const& torrent_file, std::string const& save_path,
+                                       std::vector<WantedFile> const& present,
+                                       std::vector<int> const& absent)
+{
+    if (!m_impl->running || !m_impl->session)
+        throw Error(ErrorCode::NotInitialised, "torrent engine is not running");
+
+    std::string const bytes = read_file(torrent_file);
+    lt::error_code ec;
+    lt::load_torrent_limits limits;
+    auto atp = lt::load_torrent_buffer(lt::span<char const>(bytes.data(), bytes.size()), ec, limits);
+    if (ec) throw Error(ErrorCode::TorrentInvalid, "cannot parse torrent " + torrent_file);
+    if (!atp.ti || !atp.ti->is_valid())
+        throw Error(ErrorCode::TorrentInvalid, "invalid torrent " + torrent_file);
+    if (!atp.ti->info_hashes().has_v2())
+        throw Error(ErrorCode::TorrentInvalid,
+                    "torrent " + torrent_file + " has no BitTorrent v2 info-hash");
+
+    std::string const torrenthash = to_hex(atp.ti->info_hashes().v2.to_string());
+    // Re-seeding the same version twice is a no-op: the handle already points at
+    // the caller's files, and re-adding would be rejected as a duplicate.
+    if (m_impl->torrents.count(torrenthash) != 0) return torrenthash;
+
+    lt::file_storage const& fs = atp.ti->layout();
+    int const num_files = fs.num_files();
+
+    if (present.empty())
+        throw Error(ErrorCode::InvalidArgument,
+                    "seed_mapped needs at least one file to seed in " + torrent_file);
+
+    atp.file_priorities.assign(std::size_t(num_files), lt::download_priority_t(lt::dont_download));
+    for (WantedFile const& want : present) {
+        if (want.file_index < 0 || want.file_index >= num_files)
+            throw Error(ErrorCode::InvalidArgument,
+                        "file_index " + std::to_string(want.file_index) + " is out of range");
+        if (want.target_path.empty())
+            throw Error(ErrorCode::InvalidArgument, "every seeded file needs a target_path");
+        atp.file_priorities[std::size_t(want.file_index)] =
+            lt::download_priority_t(lt::default_priority);
+        atp.renamed_files[lt::file_index_t(want.file_index)] =
+            absolute_target(want.target_path, save_path);
+    }
+    for (int const index : absent) {
+        if (index < 0 || index >= num_files) continue;
+        atp.file_priorities[std::size_t(index)] = lt::download_priority_t(lt::dont_download);
+    }
+
+    // `save_path` is only a base: every seeded file is renamed to an absolute
+    // path derived from it, so nothing is ever written below it.
+    std::string effective_save = save_path;
+    if (effective_save.empty())
+        effective_save = parent_path(absolute_target(present.front().target_path, std::string()));
+    make_directories(effective_save);
+    atp.save_path = effective_save;
+
+    atp.flags &= ~lt::torrent_flags::paused;
+    atp.flags &= ~lt::torrent_flags::auto_managed;
+
+    for (auto const& tracker : m_impl->extra_trackers) {
+        if (tracker.empty()) continue;
+        atp.trackers.push_back(tracker);
+        atp.tracker_tiers.push_back(0);
+    }
+
+    lt::torrent_handle handle = m_impl->session->add_torrent(std::move(atp), ec);
+    if (ec)
+        throw Error(ErrorCode::TorrentUnavailable,
+                    "cannot add torrent for seeding " + torrenthash + ": " + ec.message());
+
+    m_impl->torrents[torrenthash] = handle;
     handle.force_recheck();
     return torrenthash;
 }
@@ -1513,8 +1625,26 @@ void TorrentEngine::set_upload_limits(UploadLimits const& limits)
     m_impl->save_upload_usage(true);
 }
 
-UploadLimits TorrentEngine::upload_limits() const
+void TorrentEngine::apply_options(ClientOptions const& options)
 {
+    if (!m_impl->running || !m_impl->session) return;
+
+    m_impl->stall_timeout_seconds = options.stall_timeout_seconds;
+
+    lt::settings_pack pack;
+    pack.set_str(lt::settings_pack::user_agent, options.user_agent);
+    pack.set_bool(lt::settings_pack::enable_dht, options.enable_dht);
+    pack.set_bool(lt::settings_pack::enable_lsd, options.enable_lsd);
+    pack.set_int(lt::settings_pack::ns_source_filter,
+                 static_cast<int>(options.source_filter));
+    pack.set_int(lt::settings_pack::max_web_seed_connections,
+                 options.max_web_seed_connections > 0 ? options.max_web_seed_connections : 32);
+    apply_web_seed_switch_settings(pack, options);
+    m_impl->session->apply_settings(std::move(pack));
+    m_impl->apply_budget();
+}
+
+UploadLimits TorrentEngine::upload_limits() const{
     return m_impl->limits;
 }
 

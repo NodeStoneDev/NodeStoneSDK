@@ -39,7 +39,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(NodestoneSDK
-    VERSION 0.3.0
+    VERSION 0.4.0
     DESCRIPTION "Nodestone Compass Protocol (NCP) client SDK for Minecraft launchers"
     LANGUAGES CXX)
 
@@ -583,6 +583,16 @@ int main() {
     return filter < 0 ? 1 : 0;
 }
 ]] NODESTONE_LIBTORRENT_HAS_NS_SOURCE_FILTER)
+
+    # Since 0.4: the web-seed switch cost. Same trick, one enum value.
+    check_cxx_source_compiles([[
+#include <libtorrent/settings_pack.hpp>
+int main() {
+    int const timeout = int(libtorrent::settings_pack::ns_web_seed_stall_timeout);
+    int const dwell = int(libtorrent::settings_pack::ns_web_seed_dwell);
+    return (timeout < 0 || dwell < 0) ? 1 : 0;
+}
+]] NODESTONE_LIBTORRENT_HAS_NS_WEB_SEED_STALL)
 endif()
 
 unset(CMAKE_REQUIRED_INCLUDES)
@@ -591,7 +601,8 @@ unset(CMAKE_REQUIRED_LIBRARIES)
 
 # One combined flag for anything downstream that wants it; the error message
 # below distinguishes the cases.
-if(NODESTONE_LIBTORRENT_HAS_NS_METADATA AND NODESTONE_LIBTORRENT_HAS_NS_SOURCE_FILTER)
+if(NODESTONE_LIBTORRENT_HAS_NS_METADATA AND NODESTONE_LIBTORRENT_HAS_NS_SOURCE_FILTER
+   AND NODESTONE_LIBTORRENT_HAS_NS_WEB_SEED_STALL)
     set(NODESTONE_LIBTORRENT_IS_PATCHED TRUE)
 else()
     set(NODESTONE_LIBTORRENT_IS_PATCHED FALSE)
@@ -606,7 +617,10 @@ set(_ns_lt_fix
     " Build libtorrent from the NodeStoneDev/libtorrent-ns fork (branch NS) at the commit recorded in cmake/libtorrent-ns.lock, then configure and build it as described in docs/building.md section 1:\n  git clone --branch NS https://github.com/NodeStoneDev/libtorrent-ns\n  git -C libtorrent-ns checkout <commit from cmake/libtorrent-ns.lock>\nFinally point NODESTONE_LIBTORRENT_ROOT (plus NODESTONE_LIBTORRENT_INCLUDE_DIR when pointing at a build tree) at that result. Background: docs/libtorrent-patch.md.")
 
 if(NODESTONE_LIBTORRENT_IS_PATCHED)
-    message(STATUS "libtorrent         : Nodestone NCP extensions detected (ns-schemes/ns-mirrors, ns_source_filter)")
+    message(STATUS "libtorrent         : Nodestone NCP extensions detected (ns-schemes/ns-mirrors, ns_source_filter, web-seed switch cost)")
+elseif(NODESTONE_LIBTORRENT_HAS_NS_METADATA AND NODESTONE_LIBTORRENT_HAS_NS_SOURCE_FILTER)
+    message(FATAL_ERROR
+        "The libtorrent headers at ${NODESTONE_LIBTORRENT_INCLUDE_DIR} carry the NCP web-seed metadata and settings_pack::ns_source_filter but not the web-seed switch-cost settings (ns_web_seed_stall_timeout/ns_web_seed_dwell), so they predate this SDK version. src/torrent_engine.cpp sets those unconditionally, because abandoning a stalled source is what keeps one slow mirror from stalling a whole torrent.${_ns_lt_fix}")
 elseif(NODESTONE_LIBTORRENT_HAS_NS_METADATA)
     message(FATAL_ERROR
         "The libtorrent headers at ${NODESTONE_LIBTORRENT_INCLUDE_DIR} carry the Nodestone web-seed metadata (ns_schemes/ns_mirrors/ns_file_paths) but not settings_pack::ns_source_filter, so they predate the SDK's current requirement. src/torrent_engine.cpp sets that setting unconditionally and would not compile against them. A tree patched with the retired in-tree patch snapshot fails exactly this way.${_ns_lt_fix}")
@@ -626,6 +640,7 @@ set(NODESTONE_SOURCES
     src/http.cpp
     src/inflate.cpp
     src/manifest.cpp
+    src/minecraft_metadata.cpp
     src/store.cpp
     src/torrent_engine.cpp
     src/client.cpp
@@ -633,6 +648,7 @@ set(NODESTONE_SOURCES
 
 set(NODESTONE_PUBLIC_HEADERS
     include/nodestone/export.h
+    include/nodestone/defaults.h
     include/nodestone/types.h
     include/nodestone/client.h
     include/nodestone/c_api.h

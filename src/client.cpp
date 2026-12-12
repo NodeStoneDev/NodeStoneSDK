@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <set>
@@ -197,7 +198,7 @@ Provider Provider::minecraft()
 {
     Provider provider;
     provider.namespace_id = "minecraft";
-    provider.urls = {"https://compass.nodest.one"};
+    provider.urls = {defaults::kCompassSourceUrl};
     provider.minisign_keys = {"RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk"};
     return provider;
 }
@@ -434,6 +435,86 @@ struct Client::Impl {
 
     void expand_pending_torrents();
     void delete_dropped(std::vector<std::string> const& hashes);
+
+    // -- extra metadata verification (Mojang / BMCLAPI) --------------------
+
+    /**
+     * One parsed version document plus when it was read.
+     *
+     * Documents are shared rather than copied: a full vanilla library list
+     * runs to a few thousand entries and lives for the whole session, and the
+     * cache is consulted once per downloaded file.
+     */
+    struct MetadataSlot {
+        std::shared_ptr<VersionMetadata const> meta;
+        std::int64_t fetched_at = 0;
+    };
+
+    /** Parsed documents, keyed by "<base url>|<version id>". */
+    std::map<std::string, MetadataSlot> metadata_cache;
+    /** `<base url>` -> (version id -> that version's document URL). */
+    std::map<std::string, std::map<std::string, std::string>> metadata_manifest_index;
+
+    bool verification_enabled() const
+    {
+        return options.metadata_verification != MetadataVerification::Disabled;
+    }
+
+    /** The bases to try, in order, for the current mode. */
+    std::vector<std::string> metadata_bases() const;
+    /** `<store root>/metadata`, where fetched documents are cached. */
+    std::string metadata_cache_dir() const;
+    /**
+     * Rewrites an absolute Mojang URL onto `base`, keeping scheme and path.
+     *
+     * BMCLAPI serves the same tree as piston-data/resources under its own host,
+     * so a document fetched from the mirror still names Mojang hosts for the
+     * asset index and for every asset object; those follow-up requests have to
+     * be pointed back at whichever host actually answered.
+     */
+    static std::string mirror_url(std::string const& base, std::string const& url);
+    /** GETs a metadata URL; returns "" for any non-2xx answer. */
+    std::string metadata_get(std::string const& url, CancellationToken const& cancel);
+    /** Resolves a version id to its document URL through version_manifest_v2. */
+    std::string metadata_version_url(std::string const& base, std::string const& id,
+                                     CancellationToken const& cancel);
+    /**
+     * The metadata for `id`, from memory, from disk, or from the network.
+     *
+     * Throws Error(SourceUnreachable) when no base answers and nothing is
+     * cached; callers that treat verification as an add-on catch that.
+     */
+    std::shared_ptr<VersionMetadata const> metadata_for(std::string const& id,
+                                                        CancellationToken const& cancel);
+
+    enum class Verdict {
+        /** Verification is off, or no id was named: nothing was checked. */
+        Skipped,
+        /** The metadata is loaded but says nothing about this URL. */
+        Unknown,
+        Match,
+        Mismatch,
+    };
+
+    struct VerifyOutcome {
+        Verdict verdict = Verdict::Skipped;
+        std::string expected;
+        std::string actual;
+        /** The version id whose document answered, for the log line. */
+        std::string source;
+    };
+
+    /**
+     * Checks one file on disk against every named version's metadata.
+     *
+     * A file that no document mentions is `Unknown`, never a failure: version
+     * documents list exactly the files Mojang ships, and an optional mod file
+     * the launcher asked for has no SHA-1 there. The first document that does
+     * mention the URL decides.
+     */
+    VerifyOutcome verify_file(std::vector<std::string> const& ids,
+                              std::string const& orig_url, std::string const& path,
+                              CancellationToken const& cancel);
 
     std::string default_local_path(NsciRow const& row, std::string const& target_path) const
     {
@@ -1415,6 +1496,325 @@ long Client::Impl::probe_status(std::string const& url)
     }
 }
 
+// ---------------------------------------------------------------------------
+// Extra metadata verification (Mojang / BMCLAPI)
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+/** How long a fetched version document stays usable without a refetch. */
+constexpr std::int64_t kMetadataTtlSeconds = 24 * 60 * 60;
+
+/** A directory name that is safe to create for one metadata base URL. */
+std::string metadata_dir_name(std::string const& base)
+{
+    UrlParts parts;
+    if (!split_url(base, parts) || parts.host.empty()) return "custom";
+    std::string name = parts.host;
+    if (parts.port >= 0) name += "_" + std::to_string(parts.port);
+    return name;
+}
+
+/** Appends one path segment to a base URL that may or may not end in '/'. */
+std::string append_url_path(std::string base, std::string const& path)
+{
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    if (path.empty()) return base;
+    if (path.front() != '/') return base + "/" + path;
+    return base + path;
+}
+
+} // namespace
+
+std::vector<std::string> Client::Impl::metadata_bases() const
+{
+    std::vector<std::string> bases;
+    if (!options.metadata_base_url.empty()) {
+        // An explicit base is the whole answer: a launcher pointing the SDK at
+        // its own mirror does not want two more hosts contacted behind it.
+        bases.push_back(options.metadata_base_url);
+        return bases;
+    }
+    switch (options.metadata_verification) {
+    case MetadataVerification::Mojang:
+        bases.push_back(defaults::kMojangMetadataBaseUrl);
+        break;
+    case MetadataVerification::Bmclapi:
+        bases.push_back(defaults::kBmclapiMetadataBaseUrl);
+        break;
+    case MetadataVerification::Auto:
+        bases.push_back(defaults::kMojangMetadataBaseUrl);
+        bases.push_back(defaults::kBmclapiMetadataBaseUrl);
+        break;
+    case MetadataVerification::Disabled:
+    default:
+        break;
+    }
+    return bases;
+}
+
+std::string Client::Impl::metadata_cache_dir() const
+{
+    return join_path(store_root, "metadata");
+}
+
+std::string Client::Impl::mirror_url(std::string const& base, std::string const& url)
+{
+    UrlParts want;
+    UrlParts have;
+    if (!split_url(base, want) || !split_url(url, have)) return url;
+    if (ascii_lower(want.host) == ascii_lower(have.host)) return url;
+    std::string trimmed = base;
+    while (!trimmed.empty() && trimmed.back() == '/') trimmed.pop_back();
+    std::string const path = have.path.empty() ? std::string("/") : have.path;
+    return trimmed + path;
+}
+
+std::string Client::Impl::metadata_get(std::string const& url, CancellationToken const& cancel)
+{
+    // Metadata is a cross-check, not the payload: it gets its own, much shorter
+    // budget and never fails the caller's download, so a slow piston-meta
+    // cannot turn a working version install into a timeout.
+    struct Restore {
+        HttpClient& http;
+        int seconds;
+        ~Restore() { http.set_total_timeout_seconds(seconds); }
+    } restore{http, http.total_timeout_seconds()};
+    if (options.metadata_timeout_seconds > 0)
+        http.set_total_timeout_seconds(options.metadata_timeout_seconds);
+
+    try {
+        HttpResponse const response = http.get(url, cancel);
+        if (response.status < 200 || response.status >= 300) return {};
+        return response.body;
+    }
+    catch (Error const& error) {
+        if (error.code() == ErrorCode::Cancelled) throw;
+        return {};
+    }
+}
+
+std::string Client::Impl::metadata_version_url(std::string const& base, std::string const& id,
+                                               CancellationToken const& cancel)
+{
+    std::string const dir = join_path(metadata_cache_dir(), metadata_dir_name(base));
+    std::string const cached_path = join_path(dir, "version_manifest_v2.json");
+    auto& index = metadata_manifest_index[base];
+
+    if (!index.empty()) {
+        auto const hit = index.find(id);
+        if (hit != index.end()) return hit->second;
+    }
+
+    auto load_cached = [&]() {
+        try {
+            index = parse_version_manifest(read_file(cached_path));
+        }
+        catch (Error const&) {
+            index.clear();
+        }
+    };
+
+    if (path_exists(cached_path)) {
+        std::int64_t const age = file_age_seconds(cached_path);
+        if (age >= 0 && age < kMetadataTtlSeconds) load_cached();
+    }
+
+    std::string const url = append_url_path(base, "mc/game/version_manifest_v2.json");
+    if (index.empty()) {
+        std::string const body = metadata_get(url, cancel);
+        if (!body.empty()) {
+            try {
+                index = parse_version_manifest(body);
+                make_directories(dir);
+                write_file_atomic(cached_path, body);
+            }
+            catch (Error const&) {
+                // An unusable or unwritable cache is not fatal: the parsed
+                // index in memory is all this call needs.
+            }
+        }
+        else if (path_exists(cached_path)) {
+            load_cached();
+        }
+    }
+
+    auto const hit = index.find(id);
+    if (hit == index.end())
+        throw Error(ErrorCode::SourceUnreachable,
+                    "version metadata: " + base + " does not list version " + id, url);
+    return hit->second;
+}
+
+std::shared_ptr<VersionMetadata const> Client::Impl::metadata_for(std::string const& id,
+                                                                 CancellationToken const& cancel)
+{
+    std::string last_error;
+    std::string bases_joined;
+    for (auto const& base : metadata_bases()) {
+        if (!bases_joined.empty()) bases_joined += ", ";
+        bases_joined += base;
+    }
+
+    for (auto const& base : metadata_bases()) {
+        std::string const key = base + "|" + id;
+        auto const memory = metadata_cache.find(key);
+        if (memory != metadata_cache.end() &&
+            now_seconds() - memory->second.fetched_at < kMetadataTtlSeconds)
+            return memory->second.meta;
+
+        std::string const dir = join_path(metadata_cache_dir(), metadata_dir_name(base));
+        std::string const doc_path = join_path(dir, id + ".json");
+        std::string const assets_path = join_path(dir, id + ".assets.json");
+
+        auto fresh = [](std::string const& path) {
+            if (!path_exists(path)) return false;
+            std::int64_t const age = file_age_seconds(path);
+            return age >= 0 && age < kMetadataTtlSeconds;
+        };
+        auto try_read = [](std::string const& path) {
+            try {
+                return read_file(path);
+            }
+            catch (Error const&) {
+                return std::string();
+            }
+        };
+
+        std::string doc;
+        if (fresh(doc_path)) doc = try_read(doc_path);
+
+        if (doc.empty()) {
+            std::string document_url;
+            try {
+                document_url = metadata_version_url(base, id, cancel);
+            }
+            catch (Error const& error) {
+                if (error.code() == ErrorCode::Cancelled) throw;
+                last_error = error.what();
+            }
+            if (!document_url.empty()) {
+                std::string const body = metadata_get(mirror_url(base, document_url), cancel);
+                if (!body.empty()) {
+                    doc = body;
+                    try {
+                        make_directories(dir);
+                        write_file_atomic(doc_path, body);
+                    }
+                    catch (Error const&) {
+                    }
+                }
+            }
+            // A stale document beats no document: an offline launcher still
+            // gets verification for versions it has already installed once.
+            if (doc.empty() && path_exists(doc_path)) doc = try_read(doc_path);
+        }
+
+        if (doc.empty()) {
+            if (last_error.empty()) last_error = "no cached document for version " + id;
+            continue;
+        }
+
+        try {
+            auto meta = std::make_shared<VersionMetadata>(parse_version_document(doc));
+
+            std::string assets_json;
+            if (fresh(assets_path)) assets_json = try_read(assets_path);
+            if (assets_json.empty() && !meta->asset_index_url.empty()) {
+                std::string const body =
+                    metadata_get(mirror_url(base, meta->asset_index_url), cancel);
+                if (!body.empty()) {
+                    assets_json = body;
+                    try {
+                        make_directories(dir);
+                        write_file_atomic(assets_path, body);
+                    }
+                    catch (Error const&) {
+                    }
+                }
+                else if (path_exists(assets_path)) {
+                    assets_json = try_read(assets_path);
+                }
+            }
+            if (!assets_json.empty()) apply_asset_index(*meta, assets_json);
+
+            metadata_cache[key] = MetadataSlot{meta, now_seconds()};
+            return meta;
+        }
+        catch (Error const& error) {
+            if (error.code() == ErrorCode::Cancelled) throw;
+            last_error = error.what();
+        }
+    }
+
+    std::string message = "version metadata for " + id + " is unavailable";
+    if (!bases_joined.empty()) message += " (" + bases_joined + ")";
+    if (!last_error.empty()) message += ": " + last_error;
+    throw Error(ErrorCode::SourceUnreachable, std::move(message));
+}
+
+Client::Impl::VerifyOutcome Client::Impl::verify_file(std::vector<std::string> const& ids,
+                                                      std::string const& orig_url,
+                                                      std::string const& path,
+                                                      CancellationToken const& cancel)
+{
+    VerifyOutcome outcome;
+    if (!verification_enabled() || ids.empty()) {
+        outcome.verdict = Verdict::Skipped;
+        return outcome;
+    }
+
+    // Hashed on demand: the document decides which digest is compared, and a
+    // file that turns out to be SHA-256 checked should not also be read twice.
+    std::string sha1_hex;
+    std::string sha256_hex;
+    auto digest = [&](bool want_sha256) -> std::string const& {
+        if (want_sha256) {
+            if (sha256_hex.empty()) sha256_hex = file_sha256(path);
+            return sha256_hex;
+        }
+        if (sha1_hex.empty()) sha1_hex = sha1_file(path);
+        return sha1_hex;
+    };
+
+    std::string last_error;
+    for (auto const& id : ids) {
+        std::shared_ptr<VersionMetadata const> meta;
+        try {
+            meta = metadata_for(id, cancel);
+        }
+        catch (Error const& error) {
+            if (error.code() == ErrorCode::Cancelled) throw;
+            if (last_error.empty()) last_error = error.what();
+            continue;
+        }
+
+        auto const file = meta->find_by_url(orig_url);
+        if (!file) continue;
+        // SHA-256 first: a document that carries both is checked against the
+        // stronger digest. Vanilla's documents carry SHA-1 only.
+        bool const use_sha256 = !file->sha256.empty();
+        if (!use_sha256 && file->sha1.empty()) continue;
+
+        outcome.expected = ascii_lower(use_sha256 ? file->sha256 : file->sha1);
+        outcome.source = id;
+        outcome.actual = digest(use_sha256);
+        if (outcome.actual.empty()) {
+            outcome.verdict = Verdict::Unknown;
+            outcome.source = "the file could not be read";
+            return outcome;
+        }
+        outcome.verdict =
+            outcome.actual == outcome.expected ? Verdict::Match : Verdict::Mismatch;
+        return outcome;
+    }
+
+    outcome.verdict = Verdict::Unknown;
+    outcome.source =
+        last_error.empty() ? std::string("no metadata names this URL") : last_error;
+    return outcome;
+}
 Obtained Client::Impl::obtain_direct(std::size_t provider_index, Target const& target,
                                      std::string const& target_path,
                                      CancellationToken const& cancel)
@@ -1687,7 +2087,8 @@ BatchResult Client::getFiles(std::vector<std::string> const& orig_urls,
 
 BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
                                   ProgressCallback const& on_progress,
-                                  CancellationToken const& cancel)
+                                  CancellationToken const& cancel,
+                                  std::vector<std::string> const& version_metadata_ids)
 {
     Impl& d = *m_impl;
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
@@ -1702,6 +2103,48 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
         std::string target_path;
     };
     std::vector<Item> items;
+
+    // -- extra verification ------------------------------------------------
+    //
+    // The ids come from the options and from the call, in that order and
+    // deduplicated: a launcher that already set `version_metadata_ids` still
+    // passes the version it is installing, and checking the same document twice
+    // would spend a second SHA-1 pass per file for the same answer.
+    std::vector<std::string> metadata_ids = d.options.version_metadata_ids;
+    for (std::string const& id : version_metadata_ids)
+        if (std::find(metadata_ids.begin(), metadata_ids.end(), id) == metadata_ids.end())
+            metadata_ids.push_back(id);
+    bool const check_bytes = d.verification_enabled() && !metadata_ids.empty();
+    if (d.verification_enabled() && metadata_ids.empty())
+        d.emit(1, "extra verification is enabled but no version id was given; files are "
+                  "checked against the torrent only");
+
+    /**
+     * Applies the extra check to one finished file and keeps the counts.
+     * Returns false only when the file failed it; that file is already deleted
+     * here, so the caller must not hand its path to the launcher.
+     */
+    auto accept = [&](Item const& item, std::string const& path) {
+        if (!check_bytes) return true;
+        Impl::VerifyOutcome const outcome =
+            d.verify_file(metadata_ids, item.orig_url, path, cancel);
+        if (outcome.verdict == Impl::Verdict::Match)
+        {
+            ++result.files_verified;
+            return true;
+        }
+        if (outcome.verdict == Impl::Verdict::Mismatch)
+        {
+            d.emit(1, item.orig_url + " failed extra verification: " + outcome.source +
+                          " expects SHA-1 " + outcome.expected + ", the file has " +
+                          outcome.actual);
+            std::error_code ignored;
+            std::filesystem::remove(std::filesystem::path(path), ignored);
+            return false;
+        }
+        if (outcome.verdict == Impl::Verdict::Unknown) ++result.files_unverifiable;
+        return true;
+    };
 
     // -- 1. resolve --------------------------------------------------------
     for (FileRequest const& request : requests)
@@ -1812,14 +2255,28 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
 
         if (obtained.direct_file)
         {
+            // A direct_file payload is one whole file, so it is checked once
+            // even when several requests resolved to the same NSFID.
+            bool const direct_ok = accept(items[indexes.front()], obtained.local_path);
             for (std::size_t const index : indexes)
             {
+                if (!direct_ok)
+                {
+                    result.failures[items[index].nsfid] = ErrorCode::IntegrityFailure;
+                    ++files_done;
+                    continue;
+                }
                 FileResult file;
                 file.local_path = obtained.local_path;
                 file.orig_url = items[index].orig_url;
                 result.files[items[index].nsfid] = std::move(file);
                 ++files_done;
             }
+            if (!direct_ok && d.options.fail_fast)
+                throw Error(ErrorCode::IntegrityFailure,
+                            obtained.local_path + " failed extra verification",
+                            items[indexes.front()].orig_url, items[indexes.front()].nsfid,
+                            d.store->get_revision());
             report({});
             continue;
         }
@@ -1875,7 +2332,11 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
             }
 
             // Already on disk: the whole point of a content-addressed cache.
-            if (path_exists(destination))
+            // The extra check still runs — a file some other tool dropped in
+            // place is no evidence that its bytes are right — and a file that
+            // fails it has already been deleted, so the download below
+            // replaces it.
+            if (path_exists(destination) && accept(item, destination))
             {
                 FileResult file;
                 file.local_path = destination;
@@ -1987,6 +2448,18 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
                                     item.orig_url, item.nsfid, d.store->get_revision());
                     continue;
                 }
+                // The torrent proved the bytes are the ones its own metadata
+                // describes; this is the independent second opinion.
+                if (!accept(item, item.target_path))
+                {
+                    result.failures[item.nsfid] = ErrorCode::IntegrityFailure;
+                    ++files_done;
+                    if (d.options.fail_fast)
+                        throw Error(ErrorCode::IntegrityFailure,
+                                    item.target_path + " failed extra verification",
+                                    item.orig_url, item.nsfid, d.store->get_revision());
+                    continue;
+                }
                 FileResult file;
                 file.local_path = item.target_path;
                 file.orig_url = item.orig_url;
@@ -2005,7 +2478,8 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
 
 BatchResult Client::fetchFiles(std::vector<std::string> const& orig_urls,
                                ProgressCallback const& on_progress,
-                               CancellationToken const& cancel)
+                               CancellationToken const& cancel,
+                               std::vector<std::string> const& version_metadata_ids)
 {
     Impl& d = *m_impl;
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
@@ -2031,7 +2505,7 @@ BatchResult Client::fetchFiles(std::vector<std::string> const& orig_urls,
         requests.push_back(std::move(request));
     }
 
-    return downloadFiles(requests, on_progress, cancel);
+    return downloadFiles(requests, on_progress, cancel, version_metadata_ids);
 }
 
 // ---------------------------------------------------------------------------
@@ -2607,6 +3081,362 @@ std::unique_ptr<Client> Client::create(std::vector<Provider> const& providers,
     d.emit(0, "Nodestone SDK " NODESTONE_SDK_VERSION_STRING " ready (libtorrent " +
                   TorrentEngine::libtorrent_version() + ")");
     return client;
+}
+
+void Client::setOptions(ClientOptions const& options)
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    d.require_running();
+
+    auto immutable = [](auto const& next, auto const& current, char const* name) {
+        if (!(next == current))
+            throw Error(ErrorCode::InvalidArgument,
+                        std::string(name) + " is fixed when the client starts; it can only be "
+                                             "changed by creating the client again");
+    };
+    // Everything the session bound at start(): the listening sockets are open,
+    // the state directory is in use, and the trackers were already copied into
+    // `TorrentEngine`. Silently accepting new values here would leave a caller
+    // believing a change took effect.
+    immutable(options.session_state_path, d.options.session_state_path, "session_state_path");
+    immutable(options.listen_port_start, d.options.listen_port_start, "listen_port_start");
+    immutable(options.listen_port_end, d.options.listen_port_end, "listen_port_end");
+    immutable(options.extra_trackers, d.options.extra_trackers, "extra_trackers");
+
+    if (options.upload_limits.rate_limit < 0 || options.upload_limits.daily_limit < 0)
+        throw Error(ErrorCode::InvalidArgument, "upload limits cannot be negative");
+
+    d.options = options;
+
+    // The HTTP client keeps its own copy of the timeouts and the user agent, so
+    // the two have to be reconfigured together or a settings change would only
+    // reach half the traffic.
+    d.http.configure(options.user_agent, options.connect_timeout_seconds,
+                     options.request_timeout_seconds,
+                     std::max(options.max_manifest_bytes, options.max_torrent_bytes));
+    d.engine->apply_options(options);
+    // Deliberately not part of `apply_options`: the daily quota is re-derived in
+    // exactly one place, so a spent allowance cannot be re-enabled by accident.
+    d.engine->set_upload_limits(options.upload_limits);
+
+    d.emit(0, "options applied");
+}
+
+ClientOptions Client::options() const
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    return d.options;
+}
+
+SeedVersionResult Client::seedVersion(SeedVersionOptions const& options,
+                                      CancellationToken const& cancel)
+{
+    Impl& d = *m_impl;
+    std::lock_guard<std::recursive_mutex> guard(d.mutex);
+    d.require_running();
+
+    if (options.version_json.empty())
+        throw Error(ErrorCode::InvalidArgument,
+                    "version_json must name the version's JSON document");
+    if (!path_exists(options.version_json))
+        throw Error(ErrorCode::InvalidArgument,
+                    "version document not found: " + options.version_json, options.version_json);
+
+    std::string const document = read_file(options.version_json);
+    VersionMetadata metadata;
+    try {
+        metadata = parse_version_document(document);
+    }
+    catch (Error const& error) {
+        if (error.code() == ErrorCode::Cancelled) throw;
+        throw Error(ErrorCode::InvalidArgument,
+                    options.version_json + ": " + error.what(), options.version_json);
+    }
+
+    SeedVersionResult result;
+    result.version_id = metadata.id;
+
+    // -- where the version lives ------------------------------------------
+    //
+    // A launcher hands over `versions/<id>/<id>.json` and nothing else: the
+    // assets and libraries trees are siblings of `versions/`, so the default is
+    // the version directory plus the conventional neighbours. Anything the
+    // launcher overrides is used as given.
+    std::string const game_dir =
+        options.seed_dir.empty() ? parent_path(options.version_json) : options.seed_dir;
+
+    auto pick_dir = [](std::string const& explicit_path, std::string const& game,
+                       char const* name) {
+        if (!explicit_path.empty()) return explicit_path;
+        std::string const candidate = join_path(game, name);
+        if (is_directory(candidate)) return candidate;
+        std::string const sibling = join_path(parent_path(game), name);
+        if (is_directory(sibling)) return sibling;
+        return candidate;
+    };
+
+    std::string const assets_dir = pick_dir(options.assets_dir, game_dir, "assets");
+    std::string const libraries_dir = pick_dir(options.libraries_dir, game_dir, "libraries");
+
+    // -- asset index -------------------------------------------------------
+    //
+    // Asset objects are only known through `assets/indexes/<id>.json`; without
+    // it a vanilla install contributes no assets at all, which is most of the
+    // file count and most of the bytes.
+    std::string index_rel;
+    for (MetadataFile const& file : metadata.files) {
+        if (file.kind == "asset_index") {
+            index_rel = file.path;
+            break;
+        }
+    }
+    if (!index_rel.empty() && !assets_dir.empty()) {
+        std::string const rel = to_posix_path(index_rel);
+        std::string const below = starts_with(rel, "assets/") ? rel.substr(7) : rel;
+        std::string const local_index = join_path(assets_dir, below);
+        std::string index_text;
+        if (path_exists(local_index)) {
+            try {
+                index_text = read_file(local_index);
+            }
+            catch (Error const&) {
+                index_text.clear();
+            }
+        }
+        if (index_text.empty() && options.fetch_missing_metadata &&
+            !metadata.asset_index_url.empty()) {
+            try {
+                HttpResponse const response = d.http.get(metadata.asset_index_url, cancel);
+                if (response.status >= 200 && response.status < 300) index_text = response.body;
+            }
+            catch (Error const& error) {
+                if (error.code() == ErrorCode::Cancelled) throw;
+            }
+        }
+        if (!index_text.empty()) {
+            try {
+                apply_asset_index(metadata, index_text);
+            }
+            catch (Error const&) {
+                // A malformed index is a launcher problem, not a reason to stop
+                // seeding the files that are still identifiable.
+            }
+        }
+    }
+
+    // -- map every file onto the installed tree ----------------------------
+    struct Candidate {
+        std::string orig_url;
+        std::string local_path;
+        std::string torrenthash;
+        std::string rel_path;
+    };
+
+    auto url_rel_path = [](std::string const& url) {
+        UrlParts parts;
+        if (!split_url(url, parts)) return std::string();
+        std::string path = to_posix_path(parts.path);
+        while (!path.empty() && path.front() == '/') path.erase(path.begin());
+        if (path.empty()) return std::string();
+        std::string out = ascii_lower(parts.host);
+        if (parts.port >= 0) out += ":" + std::to_string(parts.port);
+        return out + "/" + path;
+    };
+
+    auto local_path_for = [&](MetadataFile const& file) -> std::string {
+        UrlParts parts;
+        std::string path;
+        if (split_url(file.url, parts)) {
+            path = to_posix_path(parts.path);
+            while (!path.empty() && path.front() == '/') path.erase(path.begin());
+        }
+        if (file.kind == "client") return join_path(game_dir, metadata.id + ".jar");
+        if (file.kind == "asset_index")
+            return assets_dir.empty() ? std::string()
+                                      : join_path(assets_dir, "indexes/" + file_name(file.path));
+        if (file.kind == "asset") {
+            if (assets_dir.empty() || path.empty()) return std::string();
+            return join_path(assets_dir, "objects/" + path);
+        }
+        // Libraries and natives both live under `libraries/`, and the URL path
+        // already is the Maven layout, so no classifier reconstruction is
+        // needed: take the path the document published.
+        if (libraries_dir.empty() || path.empty()) return std::string();
+        if (starts_with(path, "libraries/")) path = path.substr(10);
+        return join_path(libraries_dir, path);
+    };
+
+    std::vector<Candidate> candidates;
+    std::vector<std::string> unknown;
+    std::size_t unknown_total = 0;
+    std::size_t missing_total = 0;
+    std::size_t seeded_total = 0;
+    for (MetadataFile const& file : metadata.files) {
+        if (file.kind == "asset_index") continue;
+        if (file.url.empty()) {
+            ++unknown_total;
+            if (unknown.size() < 32) unknown.push_back(file.path);
+            continue;
+        }
+        std::string const local = local_path_for(file);
+        if (local.empty()) {
+            ++unknown_total;
+            if (unknown.size() < 32) unknown.push_back(file.path);
+            continue;
+        }
+
+        // The store is what ties a URL to a torrent: `nsci_cache` holds the
+        // provider-published NSFID -> (torrenthash, rel_path) mapping, and the
+        // URL is how the launcher's document names the file.
+        std::string nsfid;
+        try {
+            nsfid = Impl::nsfid_of(file.url);
+        }
+        catch (Error const&) {
+            ++unknown_total;
+            if (unknown.size() < 32) unknown.push_back(file.path);
+            continue;
+        }
+        std::optional<NsciRow> const row = d.store->lookup(nsfid);
+        if (!row || row->torrenthash.empty()) {
+            ++unknown_total;
+            if (unknown.size() < 32) unknown.push_back(file.path);
+            continue;
+        }
+
+        Candidate candidate;
+        candidate.orig_url = file.url;
+        candidate.local_path = local;
+        candidate.torrenthash = row->torrenthash;
+        candidate.rel_path = row->rel_path.empty() ? url_rel_path(file.url) : row->rel_path;
+        if (candidate.rel_path.empty()) {
+            ++unknown_total;
+            if (unknown.size() < 32) unknown.push_back(file.path);
+            continue;
+        }
+        candidates.push_back(std::move(candidate));
+    }
+
+    // -- one save path for all torrents ------------------------------------
+    //
+    // libtorrent concatenates `save_path` with each file's (possibly renamed)
+    // path, so a single tree is required per torrent even though the version's
+    // files are spread over `versions/`, `assets/` and `libraries/`. Their
+    // common ancestor is the launcher's game directory, and every file is
+    // renamed to its path below that ancestor.
+    std::vector<std::string> roots{game_dir};
+    if (!assets_dir.empty()) roots.push_back(assets_dir);
+    if (!libraries_dir.empty()) roots.push_back(libraries_dir);
+
+    std::string save_path = to_posix_path(roots.front());
+    for (std::size_t i = 1; i < roots.size(); ++i) {
+        std::string const other = to_posix_path(roots[i]);
+        std::size_t n = 0;
+        std::size_t const limit = std::min(save_path.size(), other.size());
+        while (n < limit && save_path[n] == other[n]) ++n;
+        save_path.resize(n);
+    }
+    if (auto const sep = save_path.find_last_of('/'); sep != std::string::npos)
+        save_path.resize(sep);
+    else
+        save_path.clear();
+    if (save_path.empty()) save_path = to_posix_path(game_dir);
+
+    auto relative_to_save = [&](std::string const& path) {
+        std::string const p = to_posix_path(path);
+        std::string const root = to_posix_path(save_path);
+        if (!starts_with(p, root)) return std::string();
+        std::size_t skip = root.size();
+        while (skip < p.size() && p[skip] == '/') ++skip;
+        return p.substr(skip);
+    };
+
+    // -- group by torrent and seed -----------------------------------------
+    std::map<std::string, std::vector<Candidate const*>> groups;
+    for (Candidate const& candidate : candidates) groups[candidate.torrenthash].push_back(&candidate);
+
+    for (auto const& [torrenthash, group] : groups) {
+        std::string const torrent_file = d.store->torrent_path(torrenthash);
+        if (!path_exists(torrent_file)) continue;
+
+        TorrentInspection inspection;
+        try {
+            inspection = d.engine->inspect(torrent_file);
+        }
+        catch (Error const& error) {
+            if (error.code() == ErrorCode::Cancelled) throw;
+            continue;
+        }
+
+        std::map<std::string, int> index_of_rel_path;
+        for (TorrentFileEntry const& entry : inspection.files)
+            index_of_rel_path.emplace(to_posix_path(entry.rel_path), entry.file_index);
+
+        std::vector<WantedFile> present;
+        std::vector<int> absent;
+        std::vector<std::string> rel_paths;
+        for (Candidate const* candidate : group) {
+            auto const index = index_of_rel_path.find(to_posix_path(candidate->rel_path));
+            if (index == index_of_rel_path.end()) continue;
+
+            if (path_exists(candidate->local_path)) {
+                WantedFile wanted;
+                wanted.file_index = index->second;
+                wanted.target_path = candidate->local_path;
+                present.push_back(std::move(wanted));
+                rel_paths.push_back(candidate->rel_path);
+            }
+            else {
+                absent.push_back(index->second);
+                ++missing_total;
+                if (result.missing.size() < 32) result.missing.push_back(candidate->rel_path);
+            }
+        }
+
+        if (present.empty()) continue;
+
+        // The engine wants paths below the save path, not absolute ones: its
+        // rename map is concatenated, never resolved.
+        for (WantedFile& wanted : present)
+            wanted.target_path = relative_to_save(wanted.target_path);
+
+        try {
+            std::string const hash = d.engine->seed_mapped(torrent_file, save_path, present, absent);
+            result.torrent_hashes.push_back(hash);
+            seeded_total += rel_paths.size();
+        }
+        catch (Error const& error) {
+            if (error.code() == ErrorCode::Cancelled) throw;
+            d.emit(1, "seeding " + torrenthash + " failed: " + error.what());
+        }
+    }
+
+    result.files_seeded = seeded_total;
+    result.files_missing = missing_total;
+    result.files_unknown = unknown_total;
+    result.unknown = std::move(unknown);
+    result.torrents_added = result.torrent_hashes.size();
+
+    // Nothing matched at all: the manifest does not publish this version. That
+    // is a different failure from "this install is complete", and a launcher
+    // needs to be able to tell them apart, so it is an error rather than a
+    // result full of zeros.
+    if (result.torrents_added == 0 && result.files_seeded == 0) {
+        throw Error(ErrorCode::MetadataUnavailable,
+                    "the manifest publishes none of the files of " + result.version_id +
+                        " (usually because the manifest covers a different Minecraft "
+                        "distribution, or because this version document inherits its "
+                        "files from a parent version)");
+    }
+
+    d.emit(1, "version " + result.version_id + ": seeding " +
+                  std::to_string(result.files_seeded) + " files in " +
+                  std::to_string(result.torrents_added) + " torrents, " +
+                  std::to_string(result.files_missing) + " missing, " +
+                  std::to_string(result.files_unknown) + " unknown");
+    return result;
 }
 
 void Client::addProvider(Provider const& provider)

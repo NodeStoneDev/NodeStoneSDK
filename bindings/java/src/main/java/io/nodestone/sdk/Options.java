@@ -13,13 +13,15 @@ import java.util.Objects;
 /**
  * Tuning knobs, mirroring {@code NodestoneOptions} from the C ABI.
  *
- * <p><b>The three-state convention matters.</b> The C struct treats {@code 0} as
- * "use the SDK default" for every numeric knob and {@code NULL} as "default" for
- * every string, but the three booleans ({@code enable_dht}, {@code enable_lsd},
- * {@code fail_fast}) are genuinely tri-state: {@code -1} means "default",
- * {@code 0} means "explicitly off" and {@code 1} means "explicitly on". Passing
- * a plain Java {@code boolean} would silently turn "default" into "off" for
- * DHT and fail-fast, so they are modelled as {@link TriState}.
+ * <p><b>Zero means "unset" everywhere.</b> The C struct reads {@code 0} as "use
+ * the SDK default" for every numeric knob and {@code NULL} as "unset" for every
+ * string; {@link NodestoneClient#setOptions(Options)} reads the same zeros as
+ * "keep the client's current value". The three booleans ({@code enable_dht},
+ * {@code enable_lsd}, {@code fail_fast}) therefore spell "off" as an explicit
+ * constant rather than as zero: {@code 0} leaves the decision to the SDK,
+ * {@code 1} is on and {@code 2} is off. Passing a plain Java {@code boolean}
+ * would silently turn "unset" into "off" for DHT and fail-fast, so they are
+ * modelled as {@link TriState}.
  *
  * <p>Fields here must stay in step with {@code NodestoneOptions} in
  * {@code include/nodestone/c_api.h}: the JNI layer names every field
@@ -37,12 +39,12 @@ public final class Options {
      * same thing to the C ABI.
      */
     public enum TriState {
-        /** Let the SDK choose; {@code -1} on the wire. */
-        DEFAULT(-1),
-        /** Explicitly disabled; {@code 0} on the wire. */
-        DISABLED(0),
-        /** Explicitly enabled; {@code 1} on the wire. */
-        ENABLED(1);
+        /** Let the SDK choose; {@code 0} on the wire. */
+        DEFAULT(0),
+        /** Explicitly enabled; {@code NODESTONE_ON} {@code (1)} on the wire. */
+        ENABLED(1),
+        /** Explicitly disabled; {@code NODESTONE_OFF} {@code (2)} on the wire. */
+        DISABLED(2);
 
         private final int wireValue;
 
@@ -78,6 +80,16 @@ public final class Options {
     private final String userAgent;
     private final String clientId;
     private final UploadLimits uploadLimits;
+    private final Integer metadataVerification;
+    private final String metadataBaseUrl;
+    private final Integer metadataTimeoutSeconds;
+    private final String[] versionMetadataIds;
+    private final Integer webSeedStallTimeoutSeconds;
+    private final Integer webSeedStallRateBytes;
+    private final Integer webSeedDwellSeconds;
+    private final Integer webSeedStallLimit;
+    private final Integer stallTimeoutSeconds;
+    private final Integer maxParallelTorrents;
 
     private Options(Builder builder) {
         this.manifestTtlSeconds = builder.manifestTtlSeconds;
@@ -98,6 +110,18 @@ public final class Options {
         this.userAgent = builder.userAgent;
         this.clientId = builder.clientId;
         this.uploadLimits = builder.uploadLimits;
+        this.metadataVerification = builder.metadataVerification;
+        this.metadataBaseUrl = builder.metadataBaseUrl;
+        this.metadataTimeoutSeconds = builder.metadataTimeoutSeconds;
+        this.versionMetadataIds = builder.versionMetadataIds == null
+                ? null
+                : builder.versionMetadataIds.clone();
+        this.webSeedStallTimeoutSeconds = builder.webSeedStallTimeoutSeconds;
+        this.webSeedStallRateBytes = builder.webSeedStallRateBytes;
+        this.webSeedDwellSeconds = builder.webSeedDwellSeconds;
+        this.webSeedStallLimit = builder.webSeedStallLimit;
+        this.stallTimeoutSeconds = builder.stallTimeoutSeconds;
+        this.maxParallelTorrents = builder.maxParallelTorrents;
     }
 
     /** Everything left at {@link TriState#DEFAULT} and zero, i.e. the SDK's own defaults. */
@@ -130,6 +154,14 @@ public final class Options {
         builder.userAgent = userAgent;
         builder.clientId = clientId;
         builder.uploadLimits = uploadLimits;
+        builder.metadataVerification = metadataVerification;
+        builder.metadataBaseUrl = metadataBaseUrl;
+        builder.metadataTimeoutSeconds = metadataTimeoutSeconds;
+        builder.versionMetadataIds = versionMetadataIds == null ? null : versionMetadataIds.clone();
+        builder.webSeedStallTimeoutSeconds = webSeedStallTimeoutSeconds;
+        builder.webSeedStallRateBytes = webSeedStallRateBytes;
+        builder.webSeedDwellSeconds = webSeedDwellSeconds;
+        builder.webSeedStallLimit = webSeedStallLimit;
         return builder;
     }
 
@@ -243,6 +275,123 @@ public final class Options {
         return uploadLimits;
     }
 
+    /**
+     * {@link #metadataVerification()} value: metadata verification is off;
+     * {@code NODESTONE_VERIFY_DISABLED} {@code (1)} on the wire.
+     */
+    public static final int VERIFY_DISABLED = 0;
+
+    /**
+     * {@link #metadataVerification()} value: verify against Mojang's own
+     * metadata; {@code NODESTONE_VERIFY_MOJANG} {@code (2)} on the wire.
+     */
+    public static final int VERIFY_MOJANG = 1;
+
+    /**
+     * {@link #metadataVerification()} value: verify against the BMCLAPI mirror;
+     * {@code NODESTONE_VERIFY_BMCLAPI} {@code (3)} on the wire.
+     */
+    public static final int VERIFY_BMCLAPI = 2;
+
+    /**
+     * {@link #metadataVerification()} value: let the SDK pick the endpoint;
+     * {@code NODESTONE_VERIFY_AUTO} {@code (4)} on the wire.
+     */
+    public static final int VERIFY_AUTO = 3;
+
+    /**
+     * How downloaded Minecraft metadata is verified, or null to leave it unset
+     * (the SDK default, off). Accepted values are the {@code VERIFY_*}
+     * constants — verification disabled is a real mode, so "unset" travels as
+     * {@code 0} and the modes start at {@code 1} on the wire; the SDK rejects
+     * anything else.
+     */
+    public Integer metadataVerification() {
+        return metadataVerification;
+    }
+
+    /**
+     * Root of the metadata endpoint, or null for the SDK default (whichever
+     * endpoint {@link #metadataVerification()} selects).
+     */
+    public String metadataBaseUrl() {
+        return metadataBaseUrl;
+    }
+
+    /** Metadata fetch timeout in seconds; null or 0 = SDK default (15). */
+    public Integer metadataTimeoutSeconds() {
+        return metadataTimeoutSeconds;
+    }
+
+    /**
+     * Restricts metadata work to these manifest version ids, or null to use
+     * every version. An empty array is not the same as null: it asks the SDK to
+     * drop whatever ids it holds.
+     */
+    public String[] versionMetadataIds() {
+        return versionMetadataIds == null ? null : versionMetadataIds.clone();
+    }
+
+    /**
+     * Seconds without progress after which a stalled web seed is dropped;
+     * null or 0 keeps the SDK default, and a negative value turns stall
+     * detection off for this client.
+     */
+    public Integer webSeedStallTimeoutSeconds() {
+        return webSeedStallTimeoutSeconds;
+    }
+
+    /** Rate below which a web seed counts as stalled, in bytes/s; null or 0 = default. */
+    public Integer webSeedStallRateBytes() {
+        return webSeedStallRateBytes;
+    }
+
+    /** Seconds a web seed must hold its rate before it counts as stalled; null or 0 = default. */
+    public Integer webSeedDwellSeconds() {
+        return webSeedDwellSeconds;
+    }
+
+    /** How many web seeds may stall before the torrent gives up on them; null or 0 = default. */
+    public Integer webSeedStallLimit() {
+        return webSeedStallLimit;
+    }
+
+    /**
+     * Seconds a downloading torrent may go without new payload bytes before it
+     * is treated as stalled; null or 0 keeps the SDK default (30), and a
+     * negative value turns the check off. Any byte of progress resets the
+     * window, so a peer that stays connected without transferring anything
+     * still counts as a stall.
+     */
+    public Integer stallTimeoutSeconds() {
+        return stallTimeoutSeconds;
+    }
+
+    /**
+     * How many torrents one batch call downloads at once; null or 0 keeps the
+     * SDK default (8), and a negative value means no limit.
+     */
+    public Integer maxParallelTorrents() {
+        return maxParallelTorrents;
+    }
+
+    /**
+     * A nullable knob on the wire, where 0 means "SDK default" at creation and
+     * "keep the current value" in {@link NodestoneClient#setOptions(Options)}.
+     */
+    static int wireValue(Integer value) {
+        return value == null ? 0 : value;
+    }
+
+    /**
+     * {@code metadata_verification} on the wire, where {@code 0} is "unset" and
+     * the modes are shifted up by one ({@code VERIFY_DISABLED} travels as
+     * {@code NODESTONE_VERIFY_DISABLED} {@code (1)}).
+     */
+    static int verificationWireValue(Integer value) {
+        return value == null ? 0 : value + 1;
+    }
+
     @Override
     public String toString() {
         return "Options[ttl=" + manifestTtlSeconds
@@ -250,7 +399,15 @@ public final class Options {
                 + ", dht=" + enableDht + ", lsd=" + enableLsd
                 + ", webSeeds=" + maxWebSeedConnections + ", sources=" + sourceFilter
                 + ", failFast=" + failFast
-                + ", trackers=" + extraTrackers.size() + ", upload=" + uploadLimits + "]";
+                + ", trackers=" + extraTrackers.size() + ", upload=" + uploadLimits
+                + ", metadataVerification=" + metadataVerification
+                + ", metadataBaseUrl=" + metadataBaseUrl
+                + ", metadataTimeout=" + metadataTimeoutSeconds
+                + ", versionMetadataIds=" + (versionMetadataIds == null ? "all" : versionMetadataIds.length)
+                + ", webSeedStall=" + webSeedStallTimeoutSeconds + "s/" + webSeedStallRateBytes + "B/s"
+                + ", webSeedDwell=" + webSeedDwellSeconds + ", webSeedStallLimit=" + webSeedStallLimit
+                + ", stallTimeout=" + stallTimeoutSeconds + "s"
+                + ", parallelTorrents=" + maxParallelTorrents + "]";
     }
 
     /** Mutable builder; every field left untouched means "SDK default". */
@@ -274,6 +431,16 @@ public final class Options {
         private String userAgent;
         private String clientId;
         private UploadLimits uploadLimits = UploadLimits.unlimited();
+        private Integer metadataVerification;
+        private String metadataBaseUrl;
+        private Integer metadataTimeoutSeconds;
+        private String[] versionMetadataIds;
+        private Integer webSeedStallTimeoutSeconds;
+        private Integer webSeedStallRateBytes;
+        private Integer webSeedDwellSeconds;
+        private Integer webSeedStallLimit;
+        private Integer stallTimeoutSeconds;
+        private Integer maxParallelTorrents;
 
         private Builder() {
         }
@@ -370,6 +537,78 @@ public final class Options {
          */
         public Builder uploadLimits(UploadLimits limits) {
             this.uploadLimits = limits == null ? UploadLimits.unlimited() : limits;
+            return this;
+        }
+
+        /** One of the {@code VERIFY_*} constants. */
+        public Builder metadataVerification(int mode) {
+            if (mode < VERIFY_DISABLED || mode > VERIFY_AUTO) {
+                throw new IllegalArgumentException("metadataVerification must be 0..3 (got " + mode + ")");
+            }
+            this.metadataVerification = mode;
+            return this;
+        }
+
+        /** Null keeps the endpoint the verification mode selects. */
+        public Builder metadataBaseUrl(String url) {
+            this.metadataBaseUrl = url;
+            return this;
+        }
+
+        /** 0 keeps the SDK default (15 s). */
+        public Builder metadataTimeoutSeconds(int seconds) {
+            this.metadataTimeoutSeconds = requireNonNegative(seconds, "metadataTimeoutSeconds");
+            return this;
+        }
+
+        /**
+         * Limits metadata work to these manifest version ids; no arguments means
+         * every version, and an empty array would mean "drop them all".
+         */
+        public Builder versionMetadataIds(String... ids) {
+            this.versionMetadataIds = ids == null ? new String[0] : ids.clone();
+            return this;
+        }
+
+        /**
+         * 0 keeps the SDK default; a negative value disables stall detection,
+         * which is what keeps slow-but-alive web seeds in the pool.
+         */
+        public Builder webSeedStallTimeoutSeconds(int seconds) {
+            this.webSeedStallTimeoutSeconds = seconds;
+            return this;
+        }
+
+        /** 0 keeps the SDK default. */
+        public Builder webSeedStallRateBytes(int bytesPerSecond) {
+            this.webSeedStallRateBytes = requireNonNegative(bytesPerSecond, "webSeedStallRateBytes");
+            return this;
+        }
+
+        /** 0 keeps the SDK default. */
+        public Builder webSeedDwellSeconds(int seconds) {
+            this.webSeedDwellSeconds = requireNonNegative(seconds, "webSeedDwellSeconds");
+            return this;
+        }
+
+        /** 0 keeps the SDK default. */
+        public Builder webSeedStallLimit(int count) {
+            this.webSeedStallLimit = requireNonNegative(count, "webSeedStallLimit");
+            return this;
+        }
+
+        /**
+         * 0 keeps the SDK default (30); a negative value disables the
+         * payload-progress check entirely.
+         */
+        public Builder stallTimeoutSeconds(int seconds) {
+            this.stallTimeoutSeconds = seconds;
+            return this;
+        }
+
+        /** 0 keeps the SDK default (8); a negative value means no limit. */
+        public Builder maxParallelTorrents(int torrents) {
+            this.maxParallelTorrents = torrents;
             return this;
         }
 

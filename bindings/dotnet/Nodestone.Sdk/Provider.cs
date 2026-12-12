@@ -91,11 +91,18 @@ namespace Nodestone
         /// The provider used for the official Minecraft namespace — the managed
         /// equivalent of the C++ <c>Provider::minecraft()</c>.
         /// </summary>
+        /// <remarks>
+        /// The URL comes from <see cref="NodestoneSdk.DefaultCompassUrl"/> rather
+        /// than a literal, so a build that points somewhere else cannot leave this
+        /// helper behind on the old endpoint. The minisign key is still spelled out:
+        /// it is a trust anchor, and a launcher should see it rather than inherit it
+        /// from a getter.
+        /// </remarks>
         public static Provider Minecraft()
         {
             return new Provider(
                 "minecraft",
-                new[] { "https://compass.nodest.one" },
+                new[] { NodestoneSdk.DefaultCompassUrl },
                 new[] { "RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk" });
         }
     }

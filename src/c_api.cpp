@@ -14,6 +14,7 @@
 #include "internal.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -183,11 +184,11 @@ extern "C" NS_C_API void nodestone_options_init(NodestoneOptions* options)
     options->listen_port_end = defaults.listen_port_end;
     options->extra_trackers = nullptr;
     options->extra_tracker_count = 0;
-    options->enable_dht = defaults.enable_dht ? 1 : 0;
-    options->enable_lsd = defaults.enable_lsd ? 1 : 0;
+    options->enable_dht = defaults.enable_dht ? NODESTONE_ON : NODESTONE_OFF;
+    options->enable_lsd = defaults.enable_lsd ? NODESTONE_ON : NODESTONE_OFF;
     options->max_web_seed_connections = defaults.max_web_seed_connections;
-    options->source_filter = int(defaults.source_filter);
-    options->fail_fast = defaults.fail_fast ? 1 : 0;
+    options->source_filter = 1 + int(defaults.source_filter);
+    options->fail_fast = defaults.fail_fast ? NODESTONE_ON : NODESTONE_OFF;
     options->user_agent = nullptr; /* derive from SDK version */
     options->client_id = nullptr;
     options->stall_timeout_seconds = defaults.stall_timeout_seconds;
@@ -195,20 +196,33 @@ extern "C" NS_C_API void nodestone_options_init(NodestoneOptions* options)
     options->upload_rate_limit = static_cast<int>(defaults.upload_limits.rate_limit);
     options->upload_limits.rate_limit = defaults.upload_limits.rate_limit;
     options->upload_limits.daily_limit = defaults.upload_limits.daily_limit;
+    options->metadata_verification = NODESTONE_VERIFY_DISABLED;
+    options->metadata_base_url = nullptr;
+    options->metadata_timeout_seconds = defaults.metadata_timeout_seconds;
+    options->version_metadata_ids = nullptr;
+    options->version_metadata_id_count = 0;
+    options->web_seed_stall_timeout_seconds = defaults.web_seed_stall_timeout_seconds;
+    options->web_seed_stall_rate_bytes = defaults.web_seed_stall_rate_bytes;
+    options->web_seed_dwell_seconds = defaults.web_seed_dwell_seconds;
+    options->web_seed_stall_limit = defaults.web_seed_stall_limit;
 }
 
 namespace {
 
 /**
- * Turns the C options struct into the C++ one.
+ * Turns the C options struct into the C++ one, starting from `base`.
  *
- * A zero numeric field means "use the default" so that a caller who merely
- * zero-initialised the struct still gets sane behaviour; `-1` is the explicit
- * "off" for the boolean tri-states.
+ * A zero numeric field means "leave it alone" so that a caller who merely
+ * zero-initialised the struct still gets sane behaviour: `create` starts from
+ * the documented defaults, and `set_options` starts from what the client is
+ * already running, which is what makes one knob changeable without restating
+ * the other twenty. The knobs whose natural "off" is 0 are spelled with the
+ * NODESTONE_ON / NODESTONE_OFF / NODESTONE_SOURCE_* / NODESTONE_VERIFY_*
+ * values instead, so the rule has no exceptions among them.
  */
-ClientOptions to_client_options(NodestoneOptions const* in)
+ClientOptions to_client_options(NodestoneOptions const* in, ClientOptions base = ClientOptions{})
 {
-    ClientOptions out;
+    ClientOptions out = std::move(base);
     if (in == nullptr) return out;
 
     if (in->manifest_ttl_seconds > 0) out.manifest_ttl_seconds = in->manifest_ttl_seconds;
@@ -222,13 +236,17 @@ ClientOptions to_client_options(NodestoneOptions const* in)
     if (in->session_state_path != nullptr) out.session_state_path = in->session_state_path;
     if (in->listen_port_start > 0) out.listen_port_start = in->listen_port_start;
     if (in->listen_port_end > 0) out.listen_port_end = in->listen_port_end;
-    if (in->enable_dht >= 0) out.enable_dht = in->enable_dht != 0;
-    if (in->enable_lsd >= 0) out.enable_lsd = in->enable_lsd != 0;
+    if (in->enable_dht == NODESTONE_ON) out.enable_dht = true;
+    else if (in->enable_dht == NODESTONE_OFF) out.enable_dht = false;
+    if (in->enable_lsd == NODESTONE_ON) out.enable_lsd = true;
+    else if (in->enable_lsd == NODESTONE_OFF) out.enable_lsd = false;
     if (in->max_web_seed_connections > 0)
         out.max_web_seed_connections = in->max_web_seed_connections;
-    if (in->source_filter >= 0 && in->source_filter <= 2)
-        out.source_filter = static_cast<ClientOptions::SourceFilter>(in->source_filter);
-    if (in->fail_fast >= 0) out.fail_fast = in->fail_fast != 0;
+    if (in->source_filter >= 1 && in->source_filter <= 3)
+        out.source_filter =
+            static_cast<ClientOptions::SourceFilter>(in->source_filter - 1);
+    if (in->fail_fast == NODESTONE_ON) out.fail_fast = true;
+    else if (in->fail_fast == NODESTONE_OFF) out.fail_fast = false;
     if (in->user_agent != nullptr) out.user_agent = in->user_agent;
     if (in->client_id != nullptr) out.client_id = in->client_id;
     // Both knobs need a value the C side can express that the "0 = default"
@@ -250,6 +268,35 @@ ClientOptions to_client_options(NodestoneOptions const* in)
         out.upload_limits.rate_limit = in->upload_rate_limit;
     if (in->upload_limits.daily_limit > 0)
         out.upload_limits.daily_limit = in->upload_limits.daily_limit;
+
+    if (in->metadata_verification >= NODESTONE_VERIFY_DISABLED &&
+        in->metadata_verification <= NODESTONE_VERIFY_AUTO)
+        out.metadata_verification =
+            static_cast<MetadataVerification>(in->metadata_verification - 1);
+    if (in->metadata_base_url != nullptr) out.metadata_base_url = in->metadata_base_url;
+    if (in->metadata_timeout_seconds > 0)
+        out.metadata_timeout_seconds = in->metadata_timeout_seconds;
+    // A non-null list replaces the ids; an empty list (non-null pointer, zero
+    // count) clears them, which a plain "0 = keep" rule could not express.
+    if (in->version_metadata_ids != nullptr)
+    {
+        out.version_metadata_ids.clear();
+        for (std::size_t i = 0; i < in->version_metadata_id_count; ++i)
+        {
+            char const* id = in->version_metadata_ids[i];
+            if (id == nullptr || id[0] == '\0') continue;
+            out.version_metadata_ids.push_back(id);
+        }
+    }
+    // Same "0 = default, negative = explicitly off" contract as the stall check.
+    if (in->web_seed_stall_timeout_seconds > 0)
+        out.web_seed_stall_timeout_seconds = in->web_seed_stall_timeout_seconds;
+    else if (in->web_seed_stall_timeout_seconds < 0)
+        out.web_seed_stall_timeout_seconds = 0;
+    if (in->web_seed_stall_rate_bytes > 0)
+        out.web_seed_stall_rate_bytes = in->web_seed_stall_rate_bytes;
+    if (in->web_seed_dwell_seconds > 0) out.web_seed_dwell_seconds = in->web_seed_dwell_seconds;
+    if (in->web_seed_stall_limit > 0) out.web_seed_stall_limit = in->web_seed_stall_limit;
 
     for (std::size_t i = 0; i < in->extra_tracker_count; ++i)
     {
@@ -424,6 +471,9 @@ int fill_batch(NodestoneBatchResult& out, BatchResult const& batch)
             ++index;
         }
     }
+
+    out.files_verified = batch.files_verified;
+    out.files_unverifiable = batch.files_unverifiable;
     return NS_OK;
 }
 
@@ -561,6 +611,128 @@ extern "C" NS_C_API int nodestone_client_add_provider(NodestoneClient* client,
     auto* handle = reinterpret_cast<ClientHandle*>(client);
     return guard(out_error, [&] {
         handle->client->addProvider(to_provider(provider));
+        return NS_OK;
+    });
+}
+
+extern "C" NS_C_API int nodestone_client_set_options(NodestoneClient* client,
+                                                      const NodestoneOptions* options,
+                                                      NodestoneError* out_error)
+{
+    if (client == nullptr || options == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and options are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        // Starting from the live options is what makes a zero field "leave it
+        // alone" rather than "reset it to the default" — the difference between
+        // a launcher changing one knob and clobbering the other twenty.
+        handle->client->setOptions(to_client_options(options, handle->client->options()));
+        return NS_OK;
+    });
+}
+
+/** Appends `text` as a JSON string literal, escaping what JSON requires. */
+void append_json_string(std::string& out, std::string const& text)
+{
+    out.push_back('"');
+    for (char const c : text)
+    {
+        switch (c)
+        {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (static_cast<unsigned char>(c) < 0x20)
+            {
+                char buffer[7];
+                std::snprintf(buffer, sizeof(buffer), "\\u%04x", static_cast<unsigned char>(c));
+                out += buffer;
+            }
+            else
+                out.push_back(c);
+        }
+    }
+    out.push_back('"');
+}
+
+extern "C" NS_C_API int nodestone_client_options_json(NodestoneClient* client, char** out_json,
+                                                      NodestoneError* out_error)
+{
+    if (client == nullptr || out_json == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and out_json are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    *out_json = nullptr;
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        ClientOptions const options = handle->client->options();
+        std::string json = "{";
+        json += "\"manifest_ttl_seconds\":" + std::to_string(options.manifest_ttl_seconds);
+        json += ",\"connect_timeout_seconds\":" + std::to_string(options.connect_timeout_seconds);
+        json += ",\"request_timeout_seconds\":" + std::to_string(options.request_timeout_seconds);
+        json += ",\"stall_timeout_seconds\":" + std::to_string(options.stall_timeout_seconds);
+        json += ",\"max_manifest_bytes\":" + std::to_string(options.max_manifest_bytes);
+        json += ",\"max_torrent_bytes\":" + std::to_string(options.max_torrent_bytes);
+        json += ",\"max_sources_to_try\":" + std::to_string(options.max_sources_to_try);
+        json += ",\"session_state_path\":";
+        append_json_string(json, options.session_state_path);
+        json += ",\"listen_port_start\":" + std::to_string(options.listen_port_start);
+        json += ",\"listen_port_end\":" + std::to_string(options.listen_port_end);
+        json += ",\"extra_trackers\":[";
+        for (std::size_t i = 0; i < options.extra_trackers.size(); ++i)
+        {
+            if (i != 0) json.push_back(',');
+            append_json_string(json, options.extra_trackers[i]);
+        }
+        json += "],\"enable_dht\":";
+        json += options.enable_dht ? "true" : "false";
+        json += ",\"enable_lsd\":";
+        json += options.enable_lsd ? "true" : "false";
+        json += ",\"max_web_seed_connections\":";
+        json += std::to_string(options.max_web_seed_connections);
+        json += ",\"web_seed_stall_timeout_seconds\":";
+        json += std::to_string(options.web_seed_stall_timeout_seconds);
+        json += ",\"web_seed_stall_rate_bytes\":";
+        json += std::to_string(options.web_seed_stall_rate_bytes);
+        json += ",\"web_seed_dwell_seconds\":" + std::to_string(options.web_seed_dwell_seconds);
+        json += ",\"web_seed_stall_limit\":" + std::to_string(options.web_seed_stall_limit);
+        // Emitted in the same numbering `set_options()` reads: a zero field
+        // means "unset" there, so reporting the raw C++ value would make a JSON
+        // round-trip silently change the meaning of `Both`/`Disabled`.
+        json += ",\"source_filter\":" + std::to_string(1 + int(options.source_filter));
+        json += ",\"max_parallel_torrents\":" + std::to_string(options.max_parallel_torrents);
+        json += ",\"upload_limits\":{\"rate_limit\":" +
+                std::to_string(options.upload_limits.rate_limit) + ",\"daily_limit\":" +
+                std::to_string(options.upload_limits.daily_limit) + "}";
+        json += ",\"metadata_verification\":";
+        json += std::to_string(1 + int(options.metadata_verification));
+        json += ",\"metadata_base_url\":";
+        append_json_string(json, options.metadata_base_url);
+        json += ",\"metadata_timeout_seconds\":";
+        json += std::to_string(options.metadata_timeout_seconds);
+        json += ",\"version_metadata_ids\":[";
+        for (std::size_t i = 0; i < options.version_metadata_ids.size(); ++i)
+        {
+            if (i != 0) json.push_back(',');
+            append_json_string(json, options.version_metadata_ids[i]);
+        }
+        json += "],\"fail_fast\":";
+        json += options.fail_fast ? "true" : "false";
+        json += ",\"user_agent\":";
+        append_json_string(json, options.user_agent);
+        json += ",\"client_id\":";
+        append_json_string(json, options.client_id);
+        json += "}";
+
+        *out_json = duplicate(json);
+        if (*out_json == nullptr) return NS_ERROR_INTERNAL;
         return NS_OK;
     });
 }
@@ -843,6 +1015,72 @@ extern "C" NS_C_API int nodestone_client_fetch_files(NodestoneClient* client,
 /* ------------------------------------------------------------------------- */
 /* Seeding                                                                    */
 /* ------------------------------------------------------------------------- */
+
+extern "C" NS_C_API void nodestone_seed_version_result_free(NodestoneSeedVersionResult* result)
+{
+    if (result == nullptr) return;
+    delete[] result->version_id;
+    for (std::size_t i = 0; i < result->torrent_hash_count; ++i)
+        delete[] result->torrent_hashes[i];
+    delete[] result->torrent_hashes;
+    for (std::size_t i = 0; i < result->missing_count; ++i) delete[] result->missing[i];
+    delete[] result->missing;
+    for (std::size_t i = 0; i < result->unknown_count; ++i) delete[] result->unknown[i];
+    delete[] result->unknown;
+    std::memset(result, 0, sizeof(*result));
+}
+
+extern "C" NS_C_API int nodestone_client_seed_version(NodestoneClient* client,
+                                                      const char* version_json,
+                                                      const char* seed_dir,
+                                                      int fetch_missing_metadata,
+                                                      NodestoneSeedVersionResult* out_result,
+                                                      NodestoneError* out_error)
+{
+    if (client == nullptr || version_json == nullptr || out_result == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT,
+                  "client, version_json and out_result are required");
+        return NS_ERROR_INVALID_ARGUMENT;
+    }
+    std::memset(out_result, 0, sizeof(*out_result));
+    auto* handle = reinterpret_cast<ClientHandle*>(client);
+    return guard(out_error, [&] {
+        SeedVersionOptions options;
+        options.version_json = version_json;
+        if (seed_dir != nullptr) options.seed_dir = seed_dir;
+        options.fetch_missing_metadata = fetch_missing_metadata != 0;
+
+        CancellationToken cancel;
+        SeedVersionResult const seeded = handle->client->seedVersion(options, cancel);
+
+        out_result->version_id = duplicate(seeded.version_id);
+        out_result->torrents_added = seeded.torrents_added;
+        out_result->files_seeded = seeded.files_seeded;
+        out_result->files_missing = seeded.files_missing;
+        out_result->files_unknown = seeded.files_unknown;
+
+        auto copy_list = [](std::vector<std::string> const& from, char**& to,
+                            std::size_t& count) {
+            if (from.empty()) return true;
+            to = new (std::nothrow) char*[from.size()];
+            if (to == nullptr) return false;
+            count = from.size();
+            for (std::size_t i = 0; i < from.size(); ++i)
+            {
+                to[i] = duplicate(from[i]);
+                if (to[i] == nullptr) return false;
+            }
+            return true;
+        };
+        if (!copy_list(seeded.torrent_hashes, out_result->torrent_hashes,
+                       out_result->torrent_hash_count) ||
+            !copy_list(seeded.missing, out_result->missing, out_result->missing_count) ||
+            !copy_list(seeded.unknown, out_result->unknown, out_result->unknown_count))
+            return NS_ERROR_INTERNAL;
+        return NS_OK;
+    });
+}
 
 extern "C" NS_C_API int nodestone_client_seed_torrent(NodestoneClient* client,
                                                       const char* torrent_file,
@@ -1211,6 +1449,16 @@ extern "C" NS_C_API int nodestone_nsfid_for_url(const char* orig_url, char** out
         *out_nsfid = duplicate("url:" + nodestone::detail::base64_encode(normalized));
         return NS_OK;
     });
+}
+
+extern "C" NS_C_API const char* nodestone_default_compass_url(void)
+{
+    return defaults::kCompassSourceUrl;
+}
+
+extern "C" NS_C_API const char* nodestone_default_metadata_base_url(void)
+{
+    return defaults::kMojangMetadataBaseUrl;
 }
 
 extern "C" NS_C_API void nodestone_string_free(char* text)

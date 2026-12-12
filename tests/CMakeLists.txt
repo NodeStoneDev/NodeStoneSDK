@@ -33,6 +33,7 @@ set(NODESTONE_TEST_CORE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/manifest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/store.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/torrent_engine.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/minecraft_metadata.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/client.cpp)
 
 add_library(nodestone_test_core STATIC ${NODESTONE_TEST_CORE_SOURCES})
@@ -131,3 +132,33 @@ endif()
 # The e2e test starts HTTP listeners and a libtorrent session; give it room but
 # not unbounded time, so a hang in CI fails instead of blocking forever.
 set_tests_properties(nodestone.e2e PROPERTIES TIMEOUT 600)
+
+# --- the C ABI -------------------------------------------------------------
+#
+# Everything above links a private copy of the core, because the installed
+# library hides it. This one is the exception: it links the real target and
+# includes only the public headers, so what it exercises is the ABI a launcher
+# sees — exported symbols, `NodestoneOptions` layout, and the meaning of a zero
+# field.
+
+add_executable(nodestone_c_api_tests c_api_tests.cpp)
+target_link_libraries(nodestone_c_api_tests PRIVATE
+    nodestone_test_framework Nodestone::SDK)
+add_test(NAME nodestone.c_api COMMAND nodestone_c_api_tests)
+
+# The library and libtorrent are DLLs on Windows; the test has to run against
+# exactly the build in this tree, not whatever an earlier install left behind.
+if(WIN32)
+    add_custom_command(TARGET nodestone_c_api_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:Nodestone::SDK>
+                $<TARGET_FILE_DIR:nodestone_c_api_tests>)
+    if(NODESTONE_LIBTORRENT_LIBRARY)
+        get_filename_component(_ns_lt_dir2 "${NODESTONE_LIBTORRENT_LIBRARY}" DIRECTORY)
+        file(GLOB _ns_lt_dlls2 "${_ns_lt_dir2}/*.dll")
+        if(_ns_lt_dlls2)
+            add_custom_command(TARGET nodestone_c_api_tests POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_ns_lt_dlls2}
+                        $<TARGET_FILE_DIR:nodestone_c_api_tests>)
+        endif()
+    endif()
+endif()

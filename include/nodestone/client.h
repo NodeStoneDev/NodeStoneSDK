@@ -37,6 +37,7 @@
 #ifndef NODESTONE_CLIENT_H
 #define NODESTONE_CLIENT_H
 
+#include "nodestone/defaults.h"
 #include "nodestone/export.h"
 #include "nodestone/types.h"
 
@@ -122,9 +123,46 @@ struct NS_API UploadLimits {
 // ---------------------------------------------------------------------------
 
 /**
+ * Whether downloaded files are cross-checked against the SHA-1 hashes in
+ * Minecraft's own version metadata.
+ *
+ * The manifest already proves what a file is *supposed* to be: every entry
+ * carries a torrent hash and a path, and the torrent's piece hashes are
+ * verified by the BitTorrent engine. This switch adds a second, independent
+ * witness, fetched from Mojang (or a mirror of it) rather than from the
+ * Nodestone source, which is what catches a manifest publisher that is
+ * authoritative but wrong, and a mirror serving truncated bytes.
+ *
+ * The check only covers URLs whose identity can be derived from the official
+ * metadata: library JARs (`kMojangLibrariesHost`), asset objects
+ * (`kMojangResourcesHost`), the client JAR, and the version's own
+ * `.json`/asset-index documents. Anything else is downloaded unverified and
+ * counted in `Client::diagnostics()`.
+ *
+ * `Disabled` is the default: enabling costs one small metadata fetch per
+ * version id and a SHA-1 pass over every downloaded byte.
+ */
+enum class MetadataVerification {
+    /** No extra verification. The manifest and the torrents are the only check. */
+    Disabled = 0,
+    /** Verify against `kMojangMetadataBaseUrl`. */
+    Mojang = 1,
+    /** Verify against `kBmclapiMetadataBaseUrl`. */
+    Bmclapi = 2,
+    /** Try Mojang first and fall back to BMCLAPI when it is unreachable. */
+    Auto = 3,
+};
+
+/**
  * Tuning knobs. The defaults are what a launcher should use; they exist so
  * that tests can shrink timeouts and so that a self-hosted deployment can be
  * tuned without forking the SDK.
+ *
+ * Every field here is re-appliable at runtime through `Client::setOptions()`
+ * except the ones the client's identity depends on (the providers, the cache
+ * directory and the manifest sources); `setOptions()` documents that split and
+ * rejects the immutable half with `Error(InvalidArgument)` instead of ignoring
+ * it.
  */
 struct NS_API ClientOptions {
     /** How long a fetched manifest stays authoritative, in seconds. */
@@ -190,6 +228,48 @@ struct NS_API ClientOptions {
     int max_web_seed_connections = 32;
 
     /**
+     * How long a web seed may hold a connection open without delivering one
+     * byte before it is treated as stalled, in seconds. 0 disables the check.
+     *
+     * This is the per-source counterpart of `stall_timeout_seconds`, which is
+     * per torrent and only ever fails a download. A stalled web seed is instead
+     * demoted: its connection is dropped immediately, the source that was
+     * waiting behind it takes the free slot, and the torrent keeps going. That
+     * asymmetry is deliberate — one slow mirror is normal, and failing the
+     * whole download over it is what `stall_timeout_seconds` used to do.
+     *
+     * The default is short on purpose. A healthy HTTP source delivers its
+     * first block within a second or two; waiting the full request timeout
+     * behind a black-holed host is what makes a download feel stuck.
+     */
+    int web_seed_stall_timeout_seconds = 15;
+
+    /**
+     * Payload bytes a web seed must deliver within one stall window to count
+     * as healthy. Defaults to 1: any progress at all keeps a seed alive.
+     *
+     * Raise it to demote seeds that trickle. Note that this is compared per
+     * `web_seed_stall_timeout_seconds` window, not per second: 10 with a
+     * 15-second window means "at least 10 bytes per 15 seconds".
+     */
+    int web_seed_stall_rate_bytes = 1;
+
+    /**
+     * Grace period after a web seed connects during which the stall policy does
+     * not apply, in seconds. Keeps a source that is merely slow to start
+     * (TLS handshake, cold CDN) from being demoted before it has had a chance.
+     */
+    int web_seed_dwell_seconds = 8;
+
+    /**
+     * How many times one web seed may be demoted before it is dropped for the
+     * rest of the session. Each demotion moves it behind every seed with a
+     * lower count, so a source that keeps stalling ends up last and eventually
+     * stops being tried at all.
+     */
+    int web_seed_stall_limit = 24;
+
+    /**
      * Maximum number of torrents downloaded at the same time within one
      * `downloadFiles()` call. 0 or less means no limit.
      *
@@ -226,6 +306,35 @@ struct NS_API ClientOptions {
     };
 
     SourceFilter source_filter = SourceFilter::Both;
+
+    /**
+     * Whether to cross-check downloaded files against Mojang's or BMCLAPI's
+     * SHA-1 hashes. See `MetadataVerification`; off by default.
+     */
+    MetadataVerification metadata_verification = MetadataVerification::Disabled;
+
+    /**
+     * Base URL the version metadata is fetched from. Empty means "the endpoint
+     * `metadata_verification` implies": `defaults::kMojangMetadataBaseUrl`,
+     * `defaults::kBmclapiMetadataBaseUrl`, or Mojang with BMCLAPI as the
+     * fallback for `Auto`. Point it at a local mirror to keep verification
+     * working on a network where neither is reachable.
+     */
+    std::string metadata_base_url;
+
+    /** Timeout for one metadata document fetch, in seconds. */
+    int metadata_timeout_seconds = 15;
+
+    /**
+     * Version ids whose metadata is loaded up front, e.g. {"1.20.4"}.
+     *
+     * Verification needs the version document, and the SDK cannot always infer
+     * the id from a URL. Listing ids here makes verification reach every file
+     * of those versions, including libraries whose URLs do not name a version.
+     * Ids are loaded lazily anyway when `downloadFiles()` or `seedVersion()`
+     * names them explicitly, so this is an optimization, not a requirement.
+     */
+    std::vector<std::string> version_metadata_ids;
 
     /**
      * When true, a failed file download fails the whole `downloadFiles()`
@@ -330,6 +439,92 @@ struct NS_API SeedStatus {
     int num_complete = 0;
 };
 
+// ---------------------------------------------------------------------------
+// Seeding a whole game version
+// ---------------------------------------------------------------------------
+
+/**
+ * Where a launcher keeps one Minecraft version, for `Client::seedVersion()`.
+ *
+ * The launcher knows the layout of its own directory; the SDK knows which of
+ * those files the manifest publishes. This struct is the handshake: the
+ * launcher names the version and the roots, the SDK works out the individual
+ * files, matches them against the manifest and seeds them where they lie.
+ *
+ * Nothing is copied, moved or hard-linked. The files stay the launcher's, and
+ * a version the user later deletes simply drops out of the swarm.
+ */
+struct NS_API SeedVersionOptions {
+    /**
+     * Path to the version's `<version_id>.json` (the document inside the
+     * version folder, not the global version manifest). Required: it is what
+     * names the client JAR, the libraries, the asset index and the natives.
+     */
+    std::string version_json;
+
+    /**
+     * The version directory: the one holding `<version_id>.jar`,
+     * `<version_id>.json` and typically `libraries/` and `natives/`. Empty
+     * means "the directory `version_json` is in", which is the layout every
+     * launcher in the ecosystem uses.
+     */
+    std::string seed_dir;
+
+    /**
+     * The assets root (the directory containing `indexes/` and `objects/`).
+     * Empty means `<seed_dir>/../assets` when that exists, else
+     * `<seed_dir>/assets`. The fallback matters because some launchers keep
+     * assets per version and some share one root for all versions.
+     */
+    std::string assets_dir;
+
+    /** The libraries root. Empty means `<seed_dir>/libraries`. */
+    std::string libraries_dir;
+
+    /**
+     * Fetch the version document and asset index from Mojang/BMCLAPI when the
+     * local copy does not name every file (for example a launcher that keeps
+     * only the URLs the manifest gave it). One small request per version, and
+     * never a game file. Turn it off on a fully offline machine.
+     */
+    bool fetch_missing_metadata = true;
+};
+
+/**
+ * What `Client::seedVersion()` managed to seed.
+ *
+ * Counts are per file, not per torrent: `files_seeded` is how many files of the
+ * version are now advertised, which is the number a launcher should show as
+ * "seeding N files". `missing`, `unknown` and the per-torrent `torrent_hashes`
+ * are diagnostics and are capped; they exist so a launcher can tell a user why
+ * a version contributes less than expected without parsing logs.
+ */
+struct NS_API SeedVersionResult {
+    /** The version id taken from the document, e.g. "1.20.4". */
+    std::string version_id;
+
+    /** How many torrents were added to the session. */
+    std::size_t torrents_added = 0;
+
+    /** How many files were matched to a manifest entry and exist on disk. */
+    std::size_t files_seeded = 0;
+
+    /** How many files the manifest covers but which are not on disk. */
+    std::size_t files_missing = 0;
+
+    /** How many files exist on disk but which no manifest entry covers. */
+    std::size_t files_unknown = 0;
+
+    /** v2 info-hashes of the torrents added, in the order they were added. */
+    std::vector<std::string> torrent_hashes;
+
+    /** Paths of up to 32 files that are covered by the manifest but absent. */
+    std::vector<std::string> missing;
+
+    /** Paths of up to 32 files that are present but not in the manifest. */
+    std::vector<std::string> unknown;
+};
+
 /**
  * One torrent the current manifest publishes.
  *
@@ -427,6 +622,28 @@ public:
     ~Client();
     Client(Client const&) = delete;
     Client& operator=(Client const&) = delete;
+
+    // -- configuration ----------------------------------------------------
+
+    /**
+     * Re-applies tuning knobs on a live client.
+     *
+     * Most of `ClientOptions` is safe to change while the client is running:
+     * timeouts, the upload budget, the web-seed stall policy, the metadata
+     * verification switch, the parallel-torrent cap, and so on. The settings
+     * the client's identity is built from are not — the
+     * provider list (use `addProvider()`), the cache directory, and the
+     * manifest source set. Passing a value that differs from the current one
+     * for any of those throws `Error(InvalidArgument)` naming the field, rather
+     * than silently keeping the old value.
+     *
+     * @throws Error(InvalidArgument) when an immutable field changed, or when a
+     *         mutable one is out of range.
+     */
+    void setOptions(ClientOptions const& options);
+
+    /** The options currently in force, including the ones set at construction. */
+    ClientOptions options() const;
 
     // -- providers --------------------------------------------------------
 
@@ -571,7 +788,8 @@ public:
      */
     BatchResult downloadFiles(std::vector<FileRequest> const& requests,
                               ProgressCallback const& on_progress = {},
-                              CancellationToken const& cancel = CancellationToken{});
+                              CancellationToken const& cancel = CancellationToken{},
+                              std::vector<std::string> const& version_metadata_ids = {});
 
     /**
      * Convenience wrapper: resolve and download every URL in one call.
@@ -581,7 +799,8 @@ public:
      */
     BatchResult fetchFiles(std::vector<std::string> const& orig_urls,
                            ProgressCallback const& on_progress = {},
-                           CancellationToken const& cancel = CancellationToken{});
+                           CancellationToken const& cancel = CancellationToken{},
+                           std::vector<std::string> const& version_metadata_ids = {});
 
     // -- seeding ----------------------------------------------------------
 
@@ -608,6 +827,33 @@ public:
      */
     std::string seedTorrent(std::string const& torrent_file, std::string const& save_path = {},
                             std::string const& content_path = {});
+
+    /**
+     * Seeds a whole installed Minecraft version, in one call.
+     *
+     * This is the launcher-facing form of `seedTorrent()`. Given the version's
+     * `.json` and the directory it lives in, the SDK reads the document,
+     * reconstructs the file list the version consists of (client JAR, asset
+     * index, asset objects, libraries, natives), resolves each of those files
+     * to its manifest entry, and adds every torrent it needs with the files
+     * mapped onto the paths they already occupy. Nothing is copied, nothing is
+     * hard-linked, and files the manifest covers but which are not installed
+     * are marked `dont_download`, so seeding never grows the disk.
+     *
+     * The call returns as soon as the torrents are added; hashing runs in the
+     * session, so `seedStatus()` reports "checking" first and "seeding" once a
+     * torrent's data has been verified. A launcher typically calls
+     * `seedVersion()` once after an install or on startup, then `serviceSeed()`
+     * from its worker loop.
+     *
+     * @throws Error(InvalidArgument) when `version_json` is empty, missing, or
+     *         not a version document this SDK can read.
+     * @throws Error(MetadataUnavailable) when the manifest covers none of the
+     *         version's files, which usually means the manifest is for a
+     *         different Minecraft distribution.
+     */
+    SeedVersionResult seedVersion(SeedVersionOptions const& options,
+                                  CancellationToken const& cancel = CancellationToken{});
 
     /** The live status of one torrent added via `seedTorrent()`. */
     SeedStatus seedStatus(std::string const& torrenthash);

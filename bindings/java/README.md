@@ -193,6 +193,24 @@ disk), `STATE_DOWNLOADING` (`"downloading"`, not complete yet), `STATE_SEEDING`
 complete but no peers right now), `STATE_STALLED` (`"stalled"`, no peers and no
 progress) or `STATE_ERROR` (`"error"`).
 
+### Seeding a whole manifest version
+
+`seedVersion(versionJson, seedDir, fetchMissingMetadata)` is the batch form —
+the C ABI's `nodestone_client_seed_version` — and returns a `SeedVersionResult`:
+
+```java
+SeedVersionResult result = client.seedVersion(versionJson, seedDir.toString(), true);
+System.out.println(result.versionId() + ": " + result.torrentsAdded() + " torrents joined, "
+        + result.filesSeeded() + " files seeded, " + result.filesMissing() + " missing, "
+        + result.filesUnknown() + " unknown");
+```
+
+`torrentHashes()` lists the v2 info-hashes that joined the session, while
+`missing()` and `unknown()` name the files that could not be seeded — absent from
+disk, or carrying a hash the metadata does not describe. With
+`fetchMissingMetadata` the SDK downloads the metadata the version needs before it
+seeds anything.
+
 ### Error codes worth knowing
 
 | Situation | `ErrorCode` |
@@ -237,6 +255,31 @@ OK
 > Both smoke tests call `toRealPath()` / `GetFullPath()` on their argument for
 > this reason.
 
+## Enumerating the manifest
+
+`client.listTorrents()` returns every torrent the manifest publishes, in the
+order it lists them:
+
+```java
+for (TorrentListing listing : client.listTorrents()) {
+    System.out.println(listing.torrentHash() + " " + listing.name()
+            + " " + listing.deliveryKind() + " " + listing.totalSize());
+}
+```
+
+Each entry carries the info-hash, the magnet display name, the delivery kind
+(`integrated`, `url`, `magnetic` or `raw_file`), the first `.torrent` URL and the
+magnet link. It is a listing, not a `TorrentMeta`: the file tree is never
+expanded, which is what makes enumerating the whole manifest cheap —
+`totalSize()` stays `-1` until `getTorrent(...)` expands that torrent. The list
+is derived from the signature-verified manifest (refreshing and verifying it
+first when the cache has none), so it names exactly what `getTorrent` can resolve
+right now.
+
+`Nodestone.defaultCompassUrl()` and `Nodestone.defaultMetadataBaseUrl()` report
+the endpoints the SDK falls back to when `Options` names none, so a launcher can
+log or display them instead of hard-coding a copy that may drift.
+
 ## Tuning: `Options`
 
 `NodestoneClient.create(provider, cacheDir, downloadDir, options)` takes an
@@ -257,16 +300,63 @@ Options options = Options.builder()
   seeds, so this is the single biggest lever on download throughput: libtorrent's
   stock default of 3 leaves most of a fast HTTP source idle.
 * `sourceFilter(SourceFilter)` — which HTTP sources may act as web seeds.
-  `ALL` (the default, `0` on the wire) lets the origin and every mirror compete;
-  `MIRRORS_ONLY` never contacts the origin host; `ORIGIN_ONLY` ignores mirrors.
+  `ALL` (the default, `NODESTONE_SOURCE_ORIGIN_AND_MIRRORS` = `1` on the wire)
+  lets the origin and every mirror compete; `MIRRORS_ONLY` (`2`) never contacts
+  the origin host; `ORIGIN_ONLY` (`3`) ignores mirrors.
 
-Unlike the tri-state booleans (`enableDht`, `enableLsd`, `failFast`, which
-distinguish "default" from "explicitly off"), `SourceFilter` has no separate
-default value: `0` *is* the default and it is itself a meaningful setting.
+Unlike the tri-state booleans (`enableDht`, `enableLsd`, `failFast`, which spell
+"unset" as `0` and "off" as `NODESTONE_OFF` = `2`), `SourceFilter` has no
+"unset" constant: `0` means "not carried" to the C ABI, so an `Options` instance
+always states the filter the client should use.
 
 `client.diagnostics()` prints both knobs — `web seeds: N connection(s) per
 torrent` and `source filter: ...` — which is what the smoke test asserts against
 to prove the marshalling round-trips.
+
+### Changing options after creation
+
+`client.setOptions(options)` applies the same `Options` object to a live client:
+`0` and `null` mean "keep the value the client already has", so the call is a
+partial update rather than a reset. Four fields are fixed at creation and are
+not settable afterwards: `sessionStatePath`, `listenPortStart`,
+`listenPortEnd` and `extraTrackers` are properties of the libtorrent session
+that is already running, so changing them raises `ErrorCode.INVALID_ARGUMENT`.
+
+`client.optionsJson()` returns the *effective* configuration (defaults resolved,
+last `setOptions` visible) as the SDK's own JSON, which is the right thing to
+attach to a bug report.
+
+### Metadata, verification and web-seed health
+
+```java
+Options.builder()
+        .metadataVerification(Options.VERIFY_BMCLAPI) // omit = unset (off)
+        .metadataBaseUrl("https://bmclapi2.bangbang93.com")
+        .metadataTimeoutSeconds(30)                   // 0 = SDK default (15)
+        .versionMetadataIds("1.21.4", "1.21.5")       // omit = every version
+        .webSeedStallTimeoutSeconds(45)               // 0 = default (15)
+        .webSeedStallRateBytes(2048)                  // 0 = default (1)
+        .webSeedDwellSeconds(20)                      // 0 = default (8)
+        .webSeedStallLimit(8)                         // 0 = default (24)
+        .stallTimeoutSeconds(45)                      // 0 = default (30), <0 = off
+        .maxParallelTorrents(4)                       // 0 = default (8), <0 = no limit
+        .build();
+```
+
+`metadataVerification` takes `VERIFY_DISABLED` (`0`, a real mode) through
+`VERIFY_AUTO` (`3`); the wire values are shifted up by one because `0` there
+means "unset". An empty `versionMetadataIds()` is not the same as omitting it:
+the SDK drops every id it holds. The stall knobs decide when a web seed that is
+connected but not delivering is dropped — a negative stall timeout turns that
+off, which is what keeps slow-but-alive seeds in the pool.
+
+`stallTimeoutSeconds` is a different check: it watches payload progress for the
+whole downloading torrent, so a peer that stays connected without transferring
+anything still trips it. Any byte of progress resets the window, and a negative
+value turns the check off. `maxParallelTorrents` caps how many torrents one
+batch call downloads at once — the default of 8 keeps the per-torrent
+connection budget from being divided too thin when a launcher hands over a whole
+version.
 
 ## Design notes
 

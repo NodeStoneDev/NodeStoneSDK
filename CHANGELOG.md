@@ -1,0 +1,44 @@
+# 变更记录
+
+## 0.4.0
+
+> **升级到 0.4.0 必须同步升级原生库（`NodestoneOptions` 结构体长度变化）。** 用 0.4.0 头文件编译的调用方不能配 0.3.0 的 `.dll`/`.so`，反过来也一样：旧库只写前 144 字节，额外校验与切换成本的设置会被静默忽略；新库读旧调用方那块 144 字节的结构体会越过内存边界。没有版本握手，只能重编。
+
+### Added
+
+- **额外校验（对照官方元数据）**：`ClientOptions::metadata_verification`（`Disabled` / `Mojang` / `Bmclapi` / `Auto`，默认关闭）、`metadata_base_url`、`metadata_timeout_seconds`、`version_metadata_ids`；`downloadFiles()` 与 `fetchFiles()` 增加第四个参数，可在单次调用上追加版本 id。哈希不符的文件被删除并报 `IntegrityFailure`，官方元数据未描述的文件计为"无法校验"而不是失败。C ABI 对应 `NodestoneOptions` 的五个新字段。
+- **`BatchResult::files_verified` / `files_unverifiable`**（C ABI：`NodestoneBatchResult` 两个新字段），用于区分"校验通过"与"没有元数据可核对"。
+- **`Client::seedVersion()`**：给一份 `versions/<id>/<id>.json`，SDK 推出这个版本的全部文件、用 NSFID 在清单里找到种子、按磁盘现状原地做种——不复制、不硬链接、不额外占盘。配套 `SeedVersionOptions` / `SeedVersionResult`，C ABI 为 `nodestone_client_seed_version()` / `NodestoneSeedVersionResult` / `nodestone_seed_version_result_free()`。
+- **Web 源切换成本**：`max_web_seed_connections` 之外新增四个旋钮 `web_seed_stall_timeout_seconds`（15）、`web_seed_stall_rate_bytes`（1）、`web_seed_dwell_seconds`（8）、`web_seed_stall_limit`（24）。一个源在窗口内没有交付到规定字节数就被降级、让位一段时间，累计降级到上限后不再连它。需要 libtorrent fork 的 `856f367c3`（配置期硬检查）。
+- **运行时改设置**：`Client::setOptions()` / `Client::options()`，C ABI 的 `nodestone_client_set_options()` / `nodestone_client_options_json()`。HTTP 超时、各种上限、`user_agent`、DHT/LSD、web 种子连接数与切换成本、并发种子数、额外校验、上传配额都能在线改；端口与会话目录不能。
+- **`NodestoneOptions` 的新约定**：数值字段 `0` = 未设置（`create()` 取默认值，`set_options()` 保持当前运行值），字符串 / 列表 `NULL` = 未设置，`nodestone_options_init()` 把默认值显式写满。于是“关闭值恰好是 0”的旋钮改用命名常量：`NODESTONE_ON` / `NODESTONE_OFF`（`enable_dht` / `enable_lsd` / `fail_fast`）、`NODESTONE_SOURCE_*`（`source_filter`，1–3）、`NODESTONE_VERIFY_*`（`metadata_verification`，1–4）。只有 `stall_timeout_seconds` / `max_parallel_torrents` / `web_seed_stall_timeout_seconds` 用负数表示关闭 / 不限。
+- **`nodestone_default_compass_url()` / `nodestone_default_metadata_base_url()`**：把 SDK 内置的清单源与元数据主机以静态字符串暴露给绑定层，省掉每种语言各抄一份字面量。
+- **`include/nodestone/defaults.h`**：把官方主机名收成一组 `inline constexpr` 常量，`Provider::minecraft()` 与元数据主机选择都从这里取值。
+- `NodestoneOptions::web_seed_stall_*` / `metadata_*` / `version_metadata_ids` 等字段（追加在末尾，见下方 ABI 一节）。
+- 文档：新增 `docs/client-guide.md`（C++ 头文件参考），`docs/c-api.md` 增「运行时配置」「额外校验」「按版本做种」三节并重写「结构体尺寸与 ABI」，`docs/launcher-integration.md` 增第 10–12 节与三条自检项，`docs/building.md` / `docs/libtorrent-patch.md` 补切换成本的配置探测与 fork 实现。
+
+### Changed
+
+- **上传配额改为结构化**：`ClientOptions::upload_limits`（`{rate_limit, daily_limit}`）成为唯一入口，`upload_rate_limit` 降级为兼容别名（`upload_limits.rate_limit` 优先）。计量按 UTC 日归零、跨重启保留（`<session_state_path>/upload-usage.txt`），额度用尽时上传速率降到 1 B/s——种子不暂停、不断连，只是不再出载荷。
+- **多 Provider 的解析顺序即优先级**：`Provider` 没有单独的优先级字段，`create()` 的传入顺序 / `addProvider()` 的追加顺序就是解析顺序。
+- **`seedVersion()` 的错误契约**：清单发布不了这个版本的任何文件（`torrents_added == 0 && files_seeded == 0`）现在抛 `Error(MetadataUnavailable)`（错误码 43），不再返回一份全 0 的结果——"清单覆盖不到这个版本"和"这份安装已经没有可做种的文件"是两件事，启动器必须能分开处理。`version_json` 为空 / 不存在 / 版本文档读不出来仍然是 `InvalidArgument`；这个接口**不抛** `ParseError`。`CaBundleMissing`（42）仍然只是保留值。
+- **`seedVersion()` 的路径解析**：交给引擎的每个文件目标都是**相对 `save_path`** 的路径（`save_path` 由 `seed_dir` / `assets_dir` / `libraries_dir` 的公共前缀算出），引擎按 `save_path` 拼接，不再与进程的当前工作目录（CWD）相关——从哪个目录启动都得到同一个结果。
+- **命名常量的编号口径**：`NODESTONE_SOURCE_*`（1–3）与 `NODESTONE_VERIFY_*`（1–4）在 C 层从 1 起，对应的 C++ 枚举从 0 起（进 C++ 时减 1）；Java 绑定的 `Options.VERIFY_*` 是 0..3、过 C ABI 时 +1，.NET 的 `NodestoneOptions.Verify*` 直接就是 1..4；`nodestone_client_options_json()` 读回的 `source_filter` / `metadata_verification` 与入参同一套编号（1..3 / 1..4），JSON 可以原样改完再写回。
+- `CMakeLists.txt` 版本 0.3.0 → 0.4.0；`NODESTONE_LIBTORRENT_IS_PATCHED` 现在同时要求 `NS_METADATA`、`NS_SOURCE_FILTER`、`NS_WEB_SEED_STALL` 三步探测，缺任何一步都是硬失败。
+- Java / .NET 绑定跟进：`Options` 增加 `metadataVerification` 与 `versionMetadataIds`，`BatchResult` 增加两个校验计数，新增 `SeedVersionResult` 与 `seedVersion()`，`SourceFilter` / `SourceFilterMode` 改用命名值（底层 1–3），`NodestoneOptions` 的开关类字段改用同样的命名常量。
+
+### Removed
+
+- `ClientOptions::upload_rate_limit` 的独立语义（仍可作为别名使用，但不再是文档化的入口）。
+- `SeedVersionOptions::natives_dir` 与 `SeedVersionOptions::include_logging`（0.4.0 开发期字段，从未进过任何发布）：原生库不需要单独目录——版本文档给它们的 URL 就是 Maven 布局，落在 `libraries_dir` 下，同一个 jar 既用于加载也用于做种；诊断输出统一走日志回调，不在选项里单开开关。`SeedVersionOptions` 最终只有 `version_json` / `seed_dir` / `assets_dir` / `libraries_dir` / `fetch_missing_metadata` 五个字段。
+- 文档里对 `ca-bundle.crt` 的残留说明（`CaBundleMissing` 枚举值保留，SDK 早已不再产生它）。
+
+### ABI
+
+| 结构体 | 0.3.0 | 0.4.0 | 追加的成员 |
+| --- | --- | --- | --- |
+| `NodestoneOptions` | 144 | 200 | `metadata_verification`、`metadata_base_url`、`metadata_timeout_seconds`、`version_metadata_ids`、`version_metadata_id_count`、`web_seed_stall_timeout_seconds`、`web_seed_stall_rate_bytes`、`web_seed_dwell_seconds`、`web_seed_stall_limit` |
+| `NodestoneBatchResult` | 40 | 48 | `files_verified`、`files_unverifiable` |
+| `NodestoneSeedVersionResult` | — | 88（新增） | 见 `docs/c-api.md` |
+
+x64 上新字段从偏移 144 开始；0.3.0 那批偏移（`client_id` 104、`stall_timeout_seconds` 112、`max_parallel_torrents` 116、`upload_rate_limit` 120、`upload_limits` 128）一个都没动。

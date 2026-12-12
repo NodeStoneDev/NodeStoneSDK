@@ -21,12 +21,17 @@ provider.minisign_keys = { "<key 1>", "<key 2>" };
 
 `urls` 是有序的：每个未能通过清单检查（见第 2 节）的源都会被放弃，转而尝试下一个。
 
+这三项连同后面所有的默认值都能被覆盖，覆盖入口汇总在第 12 节。
+
 ## 1. 创建客户端
 
 ```cpp
 auto client = Client::create(provider,
                              "/path/to/cache",     // .nodestone/ 存放于此
                              "/path/to/game");     // 解析后的文件落于此
+
+// 需要调默认值时，第四个参数是完整的 ClientOptions（第 12 节有逐项说明）：
+auto tuned = Client::create(provider, cache, game, options);
 ```
 
 `create()` 打开 `<cache>/.nodestone/cache/nsci.db` 下的 SQLite 缓存，创建 `<cache>/.nodestone/torrents/`，并启动 libtorrent 会话。它不访问网络。
@@ -93,6 +98,8 @@ SDK 依赖 BitTorrent 引擎原生的 Range 调度、Merkle 校验和对等节�
 2. 在构建 Web 种子请求时跳过 `info["name"]` 层级，将文件路径拆分为一级主机加子路径；
 3. 将源 URL 构建为 `<scheme><host>/<escaped subpath>`，并为每个镜像前缀构建一个附加 URL 为 `<mirror_prefix>/<escaped subpath>`。
 
+第四件事在 0.4.0 补上：**一个源不交付数据时换掉它**。libtorrent 的请求超时只作用于 BT 对等体，`web_peer_connection` 从不查它，所以一个接上 TCP 却不发字节的源会一直占着 `max_web_seed_connections` 的槽位。fork 现在按“逐源字节进展”判断：`web_seed_stall_timeout_seconds`（默认 15 秒）内没交付到 `web_seed_stall_rate_bytes`（默认 1 字节）就把这个源降到候选队列后面（`web_seed_dwell_seconds`，默认 8 秒内先试别的），降级累计到 `web_seed_stall_limit`（默认 24 次）才不再连它。判停滞只认载荷字节，所以慢但在出数据的源不会被动；被换掉的源也没有消失，下一轮仍会被试用。四个值都能在线改，语义见 [`c-api.md`](c-api.md)「Web 种子的切换成本」，fork 侧的实现见 [`libtorrent-patch.md`](libtorrent-patch.md)「切换成本」。
+
 从 `file tree` 计算 NSFID 仍然只使用 `info["ns-schemes"]` 来重建官方 URL；镜像仅影响下载路径。
 
 这里有两个互不相干的转义器，不要把它们的输出当成同一个东西。NSFID 一侧按 NCP-URL 规范化（v0.11 起的字面集合是 `A-Za-z0-9 - _ . ~ ! * ( )`，其余字节按**大写** `%HH` 编码），它只负责路径与文件名的规范化，不改变投递方式；fork 一侧在构建 Web 种子请求时用的是 libtorrent 自己的 `escape_path()`。同一份 URL 在两侧的字面结果因此不保证逐字节相同。
@@ -154,6 +161,8 @@ Compass 仓库中的客户端参考实现以 `nsGetTorrent`、`nsGetFile` 和 `n
 
 v0.11 之后 `raw_kv` 位于清单之外的独立文档里（`nsci` 指针所指），因此 `nsGetFile(aNSFID)` 在本 SDK 里的实际步骤是：先经 `raw_kv` 把 NSFID 映射到哈希，再看这个哈希落在 `assets.torrents` 还是 `assets.direct_file`——前者给 `Kind::Torrent`，后者给 `Kind::DirectFile`。同一个条目在跨修订版本时于两个容器之间搬家，启动器不需要改代码，只有拿到的 `DeliveryResult` 种类会跟着变。
 
+表里三行之外的能力都不属于协议参考 API，而是本 SDK 的扩展：配置（`setOptions` / `optionsJson`）、上传配额、多 Provider、额外校验、按版本做种。它们各自的签名与语义见 [`c-api.md`](c-api.md) 与 [`client-guide.md`](client-guide.md)。
+
 ## 9. 一个客户端，多个 Provider
 
 一个启动器常常要同时服务几个互不相关的命名空间（官方 `minecraft`、自建整合包源、第三方镜像）。不要为每个 Provider 各开一个 `Client`：每个实例都会启动自己的 libtorrent 会话、自己的数据库连接和自己的 DHT 状态。一个客户端可以承载任意多个 Provider：
@@ -182,7 +191,84 @@ long long minecraft_rev = client->providerRevision("minecraft");  // 无缓存�
 - 命名空间必须唯一，重复注册同一命名空间会抛 `Error(InvalidArgument)`。
 - 清理（`prune()` 与刷新后的自动清理）以**所有** Provider 的并集为准：只被 A 引用的种子不会因为 B 的清单不列它而被删。
 
-## 10. 自检清单
+## 10. 额外校验：对照官方元数据
+
+前九节的信任链止于“源码作者签过这份清单”。0.4.0 可以再加一道：把下载结果与 Mojang / BMCLAPI 发布的版本元数据里的 SHA-1 对照。它防的不是源站被攻破，而是**清单里混进了不该有的字节**——一个整合包源把某个 library JAR 换成了自己的版本，种子里的 Merkle 树完全正确，只有官方的 SHA-1 能发现。
+
+```cpp
+ClientOptions options;
+options.metadata_verification = MetadataVerification::Auto;   // 默认是 Disabled
+options.version_metadata_ids  = { "1.21.4" };                 // version 清单里的 id
+client->setOptions(options);                                  // 或建客户端时直接给
+
+BatchResult result = client->downloadFiles(requests, on_progress, cancel,
+                                           { "1.21.4" });     // 第四个参数：本次追加的 id
+printf("通过 %d，无法校验 %d，失败 %zu\n",
+       result.files_verified, result.files_unverifiable, result.failures.size());
+```
+
+- 三种模式：`Mojang`（只用官方元数据主机）、`Bmclapi`（只用 BMCLAPI，中国大陆更稳）、`Auto`（先 Mojang、失败再 BMCLAPI）。`metadata_base_url` 非空时**只**用它，其余隐含主机全部让位——自建镜像走这里。
+- **不额外下载任何文件。** 校验发生在字节落盘之后：取元数据里描述该 URL 的 SHA-1，与本地算出的 SHA-1 比较。磁盘上原有的文件同样会被校验，所以升级后第一次跑会把旧文件也过一遍。
+- **不符就删。** 哈希不符时删掉文件、记进 `failures`（`ErrorCode::IntegrityFailure`）；`fail_fast = true`（默认）直接抛 `Error(IntegrityFailure)`，设成 `false` 则整批跑完再一起报。
+- **元数据没描述的文件不算失败**，计进 `files_unverifiable` 并照常接受。官方元数据只描述与版本相关的东西，第三方文件本来就不在里面。
+- 开着校验却没给 id 时，SDK 只记一条警告（`extra verification is enabled but no version id was given; files are checked against the torrent only`）然后什么也不做——别指望“打开开关就自动挑版本”。
+- 代价是每个文件一次本地 SHA-1：一个完整版本是几万个文件、几 GB 的顺序读。默认关闭是有意的。
+
+## 11. 按版本做种
+
+启动器想把自己装好的版本贡献回去时，不需要自己遍历 `.torrent`：给 SDK 那份版本文档，它把整批种子加进会话，并在**原地**做种——不复制、不硬链接、不额外占磁盘。
+
+```cpp
+SeedVersionOptions options;
+options.version_json = "/data/mc/versions/1.21.4/1.21.4.json";
+options.seed_dir     = "";      // 空 = 用 version JSON 的父目录
+options.fetch_missing_metadata = true;   // 缺 assets/indexes/*.json 时允许取一次
+
+SeedVersionResult seeded = client->seedVersion(options);
+printf("%s：%zu 个种子、%zu 个文件做种，缺 %zu、未知 %zu\n",
+       seeded.version_id.c_str(), seeded.torrents_added, seeded.files_seeded,
+       seeded.files_missing, seeded.files_unknown);
+
+/* 之后按守护进程循环推进它们，一次一个也行，一次一批也行 */
+for (std::string const& hash : seeded.torrent_hashes) {
+    SeedStatus status = client->serviceSeed(hash, 1000);
+    if (status.state == "seeding") { /* 已被校验、正在对外供数据 */ }
+}
+```
+
+- `assets` / `libraries` 两个目录默认从版本目录推出来：先看版本目录下的同名子目录，再看版本目录旁边的同名目录（Minecraft 的标准布局里它们与 `versions/` 平级）。布局不标准就显式给 `assets_dir` / `libraries_dir`——`SeedVersionOptions` 只有 `version_json` / `seed_dir` / `assets_dir` / `libraries_dir` / `fetch_missing_metadata` 这五个字段。
+- 交给引擎的每个文件目标都是**相对 `save_path`** 的路径（`save_path` 由三个根目录的公共前缀算出），引擎按 `save_path` 解析、不看进程 CWD，所以从哪个工作目录调 `seedVersion()` 都不影响结果。
+- 只对**磁盘上确实存在**的文件做种：不在的标成 `dont_download` 并计入 `files_missing`，所以“装了一半的版本”也能立刻开始做种，缺的部分不会让校验失败，也不会去下载。
+- 原生库（natives）不需要单独指定目录：版本文档给它们的 URL 就是 Maven 布局，`libraries_dir` 下的同一个 jar 既用于加载也用于做种；解压出来的 DLL 不在清单里，SDK 不会去广告它们。
+- 单个种子加不进去只记日志，不影响其余；用 `torrents_added` 与 `torrent_hash_count` 判断“是不是都进去了”。
+- 错误契约：`version_json` 为空、文件不存在或版本文档读不出来，抛 `Error(InvalidArgument)`（**不会**抛 `ParseError`）；清单发布不了这个版本的任何文件时抛 `Error(MetadataUnavailable)`（43，`torrents_added == 0 && files_seeded == 0`）。后者不再表现为「返回一堆 0」——启动器要把它和「本来就装完了、没有可做种的文件」区分开：前者提示用户换源或换版本，后者是正常结果。
+- C ABI 对应的是 `nodestone_client_seed_version()`，它只暴露 `version_json` / `seed_dir` / `fetch_missing_metadata` 三个参数，其余取默认。
+
+## 12. 默认常量与覆盖方式
+
+SDK 里每一处“官方地址”都能被覆盖，区别只在覆盖的入口。启动器要换源、要自建镜像、要做灰度，都走这张表：
+
+| 常量 / 默认 | 值 | 怎么覆盖 |
+| --- | --- | --- |
+| 清单源 `https://compass.nodest.one` | 官方源（`defaults::kCompassSourceUrl`） | 构造自己的 `Provider`：`provider.urls = { "https://your-mirror" }`。`Provider::minecraft()` 读的是 `defaults.h` 的常量，那是编译期值——运行时要换成你自己的 `Provider` |
+| 命名空间 `minecraft` | 官方命名空间 | `Provider::namespace_id`；一个客户端可以同时挂多个命名空间 |
+| minisign 公钥 | 官方源那把 | `Provider::minisign_keys`（每个 Provider 各自一组，互不串用） |
+| 元数据主机 `https://piston-meta.mojang.com` | Mojang | `ClientOptions::metadata_base_url`（非空即独占）或 `metadata_verification = Bmclapi` 换到 `https://bmclapi2.bangbang93.com` |
+| Web 种子连接数 32 | 每种子 | `ClientOptions::max_web_seed_connections`（`0` = 用默认值）；C 侧 `NodestoneOptions::max_web_seed_connections` |
+| 切换成本 15 秒 / 1 字节 / 8 秒 / 24 次 | 见 [`c-api.md`](c-api.md)「Web 种子的切换成本」 | `web_seed_stall_timeout_seconds` / `web_seed_stall_rate_bytes` / `web_seed_dwell_seconds` / `web_seed_stall_limit`，四个都能在线改 |
+| 停滞窗口 30 秒、并发 8 个种子 | 批次行为 | `stall_timeout_seconds`（`0` = 关）、`max_parallel_torrents`（`<= 0` = 不限） |
+| 监听端口 6881–6891、会话目录 `<cache>/.nodestone/session` | 会话 | 只在创建时生效：`listen_port_start` / `listen_port_end` / `session_state_path`，运行中改会抛 `InvalidArgument` |
+| 上传配额（速率 / 每日） | 都无限 | `ClientOptions::upload_limits`、`setUploadLimits()`；见第 7 节 |
+| 用户代理 `NodestoneSDK/<版本>` | — | `ClientOptions::user_agent` |
+| 清单 TTL 60 秒、连接 10 秒 / 请求 60 秒、清单与种子 32 MiB | HTTP | `manifest_ttl_seconds`、`connect_timeout_seconds`、`request_timeout_seconds`、`max_manifest_bytes`、`max_torrent_bytes` |
+
+三件事顺带说明：
+
+- `include/nodestone/defaults.h` 里那些 `inline constexpr char[]` 是 SDK 自己的**唯一写入点**：`Provider::minecraft()` 的清单源、`metadata_base_url` 为空时选中的元数据主机都来自这里。你自己写的代码不要 include 这个头文件去取字面量——C ABI 提供了两个函数 `nodestone_default_compass_url()` / `nodestone_default_metadata_base_url()`（返回静态存储，**不要 free**），绑定层用它避免每种语言各抄一份字面量。要改运行时行为仍然走客户端选项，不要改头文件——那需要重编 SDK。
+- 在线改设置：`client->setOptions()` 接受完整的 `ClientOptions`，你没赋值的字段会取默认值而不是保持现值；只想动一个旋钮就先用 `options()` 取当前值。C ABI 的 `nodestone_client_set_options()` 是补丁式的（`0` / `NULL` = 不动），设置页用那个更方便。哪些字段能在线改、哪些不能，见 [`c-api.md`](c-api.md)「运行时配置」。
+- `nodestone_client_options_json()`（C ABI）能把当前生效的全部设置读成一串 JSON，适合直接塞进日志或错误报告；C++ 侧没有等价物。
+
+## 13. 自检清单
 
 - [ ] 至少一个源可达，且其签名和命名空间检查通过
 - [ ] 获取 `latest.json` 后，不在 `assets.torrents` 中的种子哈希被清理
@@ -195,5 +281,8 @@ long long minecraft_rev = client->providerRevision("minecraft");  // 无缓存�
 - [ ] 未命中路径有日志和错误码，且不静默回退
 - [ ] 做种前已调用 `setUploadLimits()`（或通过 `ClientOptions::upload_limits` 传入），并把 `uploadedToday()` / `remainingDailyUpload()` 直接显示给用户
 - [ ] 只有一个客户端实例：`Client::create(std::vector<Provider>)` 承载所有命名空间，不要为每个 Provider 各开一个客户端（那样每个实例都会启动一个小型 libtorrent 会话）
+- [ ] 需要对整合包做防篡改时，`metadata_verification` 与 `version_metadata_ids` 成对给出，并把 `files_verified` / `files_unverifiable` 显示出来（否则“校验通过”和“什么都没校验”在界面上长得一样）
+- [ ] 按版本做种用 `seedVersion()`，不自己遍历 `.torrent`；做种目录就是安装目录，先确认 `files_missing` 不是异常值
+- [ ] 设置页的每个旋钮都走 `setOptions()` / `nodestone_client_set_options()`，并且知道哪四个字段必须重建客户端（端口与会话目录相关的那些）
 
-第 1–3 项和第 6–9 项由 SDK 强制执行并由端到端测试覆盖；第 4–5 项是启动器的责任（第 4 项是启动器最可能出错的地方，因此在你自己的集成测试中断言它）。第 10–11 项的能力由 SDK 提供（额度执行、多 Provider），开关在启动器手里：不调 `setUploadLimits()` 就没有上限，不用 `create(std::vector<Provider>)` 就没有多命名空间。
+第 1–3 项和第 6–9 项由 SDK 强制执行并由端到端测试覆盖；第 4–5 项是启动器的责任（第 4 项是启动器最可能出错的地方，因此在你自己的集成测试中断言它）。第 10–11 项的能力由 SDK 提供（额度执行、多 Provider），开关在启动器手里：不调 `setUploadLimits()` 就没有上限，不用 `create(std::vector<Provider>)` 就没有多命名空间。第 12–14 项同样是开关式的：不开就什么都不发生，开了就要有地方显示结果。

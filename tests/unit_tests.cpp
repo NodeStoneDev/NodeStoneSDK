@@ -1740,6 +1740,201 @@ NSTEST_CASE(content_encoding, an_identity_body_passes_through_untouched)
 }
 
 // ---------------------------------------------------------------------------
+// Minecraft version metadata
+// ---------------------------------------------------------------------------
+//
+// `parse_version_document()` is what decides which files an installed version
+// contains, and that list is the yardstick the extra MOJANG/BMCLAPI check
+// measures a download against. A wrong `rules` decision therefore does not fail
+// loudly: it silently verifies the wrong set of files, or none at all. These
+// tests pin the parts a document actually varies.
+
+namespace {
+
+/** A version document shaped like the one a launcher writes, minus the noise. */
+std::string version_document(std::string const& libraries = "[]")
+{
+    return std::string(R"({
+        "id": "1.21.4",
+        "downloads": {
+            "client": {
+                "url": "https://piston-data.mojang.com/v1/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/client.jar",
+                "sha1": "0123456789abcdef0123456789abcdef01234567",
+                "size": 1024
+            },
+            "assetIndex": {
+                "id": "17",
+                "url": "https://piston-meta.mojang.com/v1/packages/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/17.json",
+                "sha1": "89abcdef0123456789abcdef0123456789abcdef",
+                "size": 512
+            }
+        },
+        "libraries": )") + libraries + R"(
+    })";
+}
+
+/**
+ * One library entry whose Maven path is `name`, optionally guarded by a
+ * single platform rule.
+ *
+ * Real documents spell the path out in `downloads.artifact.path`; using the
+ * coordinates as the path keeps the fixture readable and is what the parser
+ * falls back to when a document carries no `downloads` at all.
+ */
+std::string library_entry(std::string const& name, std::string const& rule)
+{
+    std::string entry = R"({"name":")" + name + R"(",)";
+    if (!rule.empty()) entry += R"("rules":[)" + rule + R"(],)";
+    entry += R"("downloads":{"artifact":{"path":")" + name + R"(.jar",)"
+             R"("url":"https://libraries.minecraft.net/)" + name + R"(.jar",)"
+             R"("sha1":"3333333333333333333333333333333333333333","size":10}}})";
+    return entry;
+}
+
+} // namespace
+
+NSTEST_CASE(metadata, names_the_client_jar_and_the_asset_index)
+{
+    VersionMetadata const metadata = parse_version_document(version_document());
+    NSTEST_CHECK_EQ(metadata.id, std::string("1.21.4"));
+    NSTEST_CHECK_EQ(metadata.files.size(), std::size_t(2));
+
+    NSTEST_CHECK_EQ(metadata.files[0].kind, std::string("client"));
+    NSTEST_CHECK_EQ(metadata.files[0].path, std::string("versions/1.21.4/1.21.4.jar"));
+    NSTEST_CHECK_EQ(metadata.files[0].size, std::int64_t(1024));
+    NSTEST_CHECK_EQ(metadata.files[0].sha1,
+                    std::string("0123456789abcdef0123456789abcdef01234567"));
+
+    // The index lives under its own id ("17"), not under the version id, and the
+    // document is what names it: this is the file `seedVersion` looks for before
+    // it can know about a single asset.
+    NSTEST_CHECK_EQ(metadata.files[1].kind, std::string("asset_index"));
+    NSTEST_CHECK_EQ(metadata.files[1].path, std::string("assets/indexes/17.json"));
+    NSTEST_CHECK_EQ(metadata.asset_index_url, metadata.files[1].url);
+}
+
+NSTEST_CASE(metadata, records_a_sha256_when_the_document_publishes_one)
+{
+    // Vanilla's and BMCLAPI's documents carry SHA-1 only. A mirror that also
+    // publishes SHA-256 gets the stronger digest checked, so the parser has to
+    // keep it next to the SHA-1 rather than pick one.
+    std::string const sha256_digest =
+        "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+    std::string document = version_document();
+    std::string const needle = R"("sha1": "0123456789abcdef0123456789abcdef01234567",)";
+    auto const at = document.find(needle);
+    NSTEST_CHECK(at != std::string::npos);
+    document.insert(at + needle.size(), "\n                \"sha256\": \"" + sha256_digest + "\",");
+
+    VersionMetadata const metadata = parse_version_document(document);
+    NSTEST_CHECK_EQ(metadata.files[0].sha256, sha256_digest);
+    NSTEST_CHECK_EQ(metadata.files[0].sha1,
+                    std::string("0123456789abcdef0123456789abcdef01234567"));
+
+    NSTEST_CHECK(is_hex_sha256(sha256_digest));
+    NSTEST_CHECK(!is_hex_sha256(std::string(64, 'A')));      // uppercase is not a digest
+    NSTEST_CHECK(!is_hex_sha256(std::string(40, 'a')));      // SHA-1 length
+}
+
+NSTEST_CASE(metadata, selects_only_the_libraries_whose_rules_allow_this_platform)
+{
+    std::string const foreign_os = host_os_name() == "windows" ? "linux" : "windows";
+    std::string const libraries = std::string("[") +
+        library_entry("com/example/any/1.0/any-1.0", "") + "," +
+        library_entry("com/example/foreign/1.0/foreign-1.0",
+                      std::string(R"({"action":"allow","os":{"name":")") + foreign_os + R"("}})") + "," +
+        library_entry("com/example/here/1.0/here-1.0",
+                      std::string(R"({"action":"allow","os":{"name":")") + host_os_name() + R"("}})") +
+        "]";
+
+    VersionMetadata const metadata = parse_version_document(version_document(libraries));
+
+    // Client jar, asset index, and exactly two of the three libraries.
+    NSTEST_CHECK_EQ(metadata.files.size(), std::size_t(4));
+    NSTEST_CHECK(metadata.find_by_path("libraries/com/example/any/1.0/any-1.0.jar").has_value());
+    NSTEST_CHECK(metadata.find_by_path("libraries/com/example/here/1.0/here-1.0.jar").has_value());
+    NSTEST_CHECK(!metadata.find_by_path("libraries/com/example/foreign/1.0/foreign-1.0.jar").has_value());
+}
+
+NSTEST_CASE(metadata, expands_an_asset_index_into_lowercase_object_paths)
+{
+    VersionMetadata metadata = parse_version_document(version_document());
+    apply_asset_index(metadata, R"({"objects":{
+        "minecraft/sounds/note.ogg":{
+            "hash":"AB0123456789ABCDEF0123456789ABCDEF012345","size":7},
+        "not-a-hash":{"hash":"nope","size":1}
+    }})");
+
+    // The malformed entry is skipped, not turned into a bogus target path.
+    NSTEST_CHECK_EQ(metadata.files.size(), std::size_t(3));
+
+    auto const file =
+        metadata.find_by_path("assets/objects/ab/ab0123456789abcdef0123456789abcdef012345");
+    NSTEST_CHECK(file.has_value());
+    NSTEST_CHECK_EQ(file->kind, std::string("asset"));
+    NSTEST_CHECK_EQ(file->sha1, std::string("ab0123456789abcdef0123456789abcdef012345"));
+    NSTEST_CHECK_EQ(file->size, std::int64_t(7));
+    // Assets always come from Mojang's object host, whatever host the index was
+    // fetched from: the hash names the object, not the mirror.
+    NSTEST_CHECK_EQ(file->url,
+                    std::string("https://resources.download.minecraft.net/ab/"
+                                "ab0123456789abcdef0123456789abcdef012345"));
+}
+
+NSTEST_CASE(metadata, matches_a_mirror_url_by_its_trailing_path)
+{
+    std::string const libraries = std::string("[") +
+        library_entry("com/example/any/1.0/any-1.0", "") + "]";
+    VersionMetadata const metadata = parse_version_document(version_document(libraries));
+
+    // A mirror serves the same object under its own host but keeps the path, and
+    // the extra check has to recognise it or every mirrored download reports
+    // "unknown" instead of "verified".
+    auto const mirrored = metadata.find_by_url(
+        "https://mirror.example.com/libraries/com/example/any/1.0/any-1.0.jar");
+    NSTEST_CHECK(mirrored.has_value());
+    NSTEST_CHECK_EQ(mirrored->path, std::string("libraries/com/example/any/1.0/any-1.0.jar"));
+
+    // A file this version does not describe stays unknown, which is what keeps a
+    // launcher's own extras from being deleted.
+    NSTEST_CHECK(!metadata
+                      .find_by_url("https://mirror.example.com/libraries/com/example/other/1.0/other-1.0.jar")
+                      .has_value());
+}
+
+NSTEST_CASE(metadata, rejects_a_version_document_without_an_id)
+{
+    NSTEST_CHECK_THROWS(parse_version_document("{}"), Error, "id");
+    NSTEST_CHECK_THROWS(parse_version_document("not json"), Error, "JSON");
+}
+
+NSTEST_CASE(metadata, parses_the_version_manifest_into_id_to_url)
+{
+    auto const versions = parse_version_manifest(R"({
+        "latest": {"release": "1.21.4"},
+        "versions": [
+            {"id": "1.21.4", "type": "release",
+             "url": "https://piston-meta.mojang.com/v1/packages/cccccccccccccccccccccccccccccccccccccccc/1.21.4.json"},
+            {"id": "1.21.4", "type": "snapshot",
+             "url": "https://piston-meta.mojang.com/v1/packages/dddddddddddddddddddddddddddddddddddddddd/1.21.4.json"},
+            {"id": "", "url": "https://piston-meta.mojang.com/v1/packages/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/x.json"}
+        ]
+    })");
+
+    // The duplicate id keeps the first entry and the id-less one is dropped.
+    NSTEST_CHECK_EQ(versions.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(versions.at("1.21.4"),
+                    std::string("https://piston-meta.mojang.com/v1/packages/"
+                                "cccccccccccccccccccccccccccccccccccccccc/1.21.4.json"));
+}
+
+NSTEST_CASE(metadata, rejects_a_version_manifest_that_is_not_usable)
+{
+    NSTEST_CHECK_THROWS(parse_version_manifest("[]"), Error, "JSON object");
+    NSTEST_CHECK_THROWS(parse_version_manifest(R"({"latest":{}})"), Error, "versions");
+}
+
+// ---------------------------------------------------------------------------
 // entry point
 // ---------------------------------------------------------------------------
 

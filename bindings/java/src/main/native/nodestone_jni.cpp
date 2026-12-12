@@ -288,11 +288,17 @@ struct JavaCache
     jclass torrent_meta_class = nullptr;
     jmethodID torrent_meta_from_native = nullptr;
 
+    jclass torrent_listing_class = nullptr;
+    jmethodID torrent_listing_ctor = nullptr;
+
     jclass batch_result_class = nullptr;
     jmethodID batch_result_from_native = nullptr;
 
     jclass seed_status_class = nullptr;
     jmethodID seed_status_from_native = nullptr;
+
+    jclass seed_version_result_class = nullptr;
+    jmethodID seed_version_result_from_native = nullptr;
 
     jclass progress_class = nullptr;
     jmethodID progress_ctor = nullptr;
@@ -330,14 +336,17 @@ bool ensure_cache(JNIEnv* env)
     g_cache.string_class = global("java/lang/String");
     g_cache.delivery_result_class = global("io/nodestone/sdk/DeliveryResult");
     g_cache.torrent_meta_class = global("io/nodestone/sdk/TorrentMeta");
+    g_cache.torrent_listing_class = global("io/nodestone/sdk/TorrentListing");
     g_cache.batch_result_class = global("io/nodestone/sdk/BatchResult");
     g_cache.progress_class = global("io/nodestone/sdk/Progress");
     g_cache.seed_status_class = global("io/nodestone/sdk/SeedStatus");
+    g_cache.seed_version_result_class = global("io/nodestone/sdk/SeedVersionResult");
 
     if (g_cache.exception_class == nullptr || g_cache.string_class == nullptr ||
         g_cache.delivery_result_class == nullptr || g_cache.torrent_meta_class == nullptr ||
+        g_cache.torrent_listing_class == nullptr ||
         g_cache.batch_result_class == nullptr || g_cache.progress_class == nullptr ||
-        g_cache.seed_status_class == nullptr)
+        g_cache.seed_status_class == nullptr || g_cache.seed_version_result_class == nullptr)
     {
         // FindClass has thrown; the caller returns to Java with it pending.
         g_cache.failure = "one or more io.nodestone.sdk classes were not found";
@@ -358,21 +367,31 @@ bool ensure_cache(JNIEnv* env)
         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IIJZ"
         "[I[J[Z[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)"
         "Lio/nodestone/sdk/TorrentMeta;");
+    g_cache.torrent_listing_ctor = env->GetMethodID(
+        g_cache.torrent_listing_class, "<init>",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
+        "Ljava/lang/String;J)V");
     g_cache.batch_result_from_native = env->GetStaticMethodID(
         g_cache.batch_result_class, "fromNative",
         "([Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;"
-        "[Ljava/lang/String;[I)Lio/nodestone/sdk/BatchResult;");
+        "[Ljava/lang/String;[III)Lio/nodestone/sdk/BatchResult;");
     g_cache.progress_ctor = env->GetMethodID(g_cache.progress_class, "<init>",
                                              "(IIJJLjava/lang/String;D)V");
     g_cache.seed_status_from_native = env->GetStaticMethodID(
         g_cache.seed_status_class, "fromNative",
         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;FJJJJDDIII)"
         "Lio/nodestone/sdk/SeedStatus;");
+    g_cache.seed_version_result_from_native = env->GetStaticMethodID(
+        g_cache.seed_version_result_class, "fromNative",
+        "(Ljava/lang/String;JJJJ[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)"
+        "Lio/nodestone/sdk/SeedVersionResult;");
 
     if (g_cache.exception_ctor == nullptr || g_cache.delivery_of_torrent == nullptr ||
         g_cache.delivery_of_file == nullptr || g_cache.torrent_meta_from_native == nullptr ||
         g_cache.batch_result_from_native == nullptr || g_cache.progress_ctor == nullptr ||
-        g_cache.seed_status_from_native == nullptr)
+        g_cache.torrent_listing_ctor == nullptr ||
+        g_cache.seed_status_from_native == nullptr ||
+        g_cache.seed_version_result_from_native == nullptr)
     {
         g_cache.failure = "a method of io.nodestone.sdk no longer matches the JNI glue";
         return false;
@@ -838,7 +857,9 @@ jobject make_batch_result(JNIEnv* env, NodestoneBatchResult const& batch)
     {
         result = env->CallStaticObjectMethod(g_cache.batch_result_class,
                                              g_cache.batch_result_from_native, nsfids, paths, urls,
-                                             hashes, failed, codes);
+                                             hashes, failed, codes,
+                                             static_cast<jint>(batch.files_verified),
+                                             static_cast<jint>(batch.files_unverifiable));
     }
 
     env->DeleteLocalRef(nsfids);
@@ -885,6 +906,162 @@ jobject make_seed_status(JNIEnv* env, NodestoneSeedStatus const& status)
     if (state != nullptr) env->DeleteLocalRef(state);
     return result;
 }
+
+/**
+ * Copies a C array of strings into a Java {@code String[]}.
+ *
+ * <p>A NULL entry becomes an empty string: every consumer of these arrays treats
+ * them as text, and a NULL element would only move the check somewhere less
+ * obvious.
+ */
+jobjectArray make_string_array(JNIEnv* env, char* const* values, std::size_t count)
+{
+    jobjectArray result =
+        env->NewObjectArray(static_cast<jsize>(count), g_cache.string_class, nullptr);
+    if (result == nullptr) return nullptr;
+
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        jstring element = make_jstring(env, values[i] == nullptr ? std::string() : values[i]);
+        if (element == nullptr) return nullptr;
+        env->SetObjectArrayElement(result, static_cast<jsize>(i), element);
+        env->DeleteLocalRef(element);
+    }
+    return result;
+}
+
+/**
+ * Builds an io.nodestone.sdk.SeedVersionResult from a filled-in C struct.
+ *
+ * <p>Called while the C struct is still owned by the caller, because every
+ * string here is copied out of the SDK's own allocations before
+ * {@code nodestone_seed_version_result_free} runs.
+ */
+jobject make_seed_version_result(JNIEnv* env, NodestoneSeedVersionResult const& seeded)
+{
+    if (!ensure_cache(env)) return nullptr;
+
+    jstring version_id = make_jstring(env, seeded.version_id == nullptr ? std::string()
+                                                                       : seeded.version_id);
+    jobjectArray hashes = make_string_array(env, seeded.torrent_hashes,
+                                            seeded.torrent_hash_count);
+    jobjectArray missing = make_string_array(env, seeded.missing, seeded.missing_count);
+    jobjectArray unknown = make_string_array(env, seeded.unknown, seeded.unknown_count);
+
+    jobject result = nullptr;
+    if (version_id != nullptr && hashes != nullptr && missing != nullptr && unknown != nullptr &&
+        !env->ExceptionCheck())
+    {
+        result = env->CallStaticObjectMethod(
+            g_cache.seed_version_result_class, g_cache.seed_version_result_from_native, version_id,
+            static_cast<jlong>(seeded.torrents_added), static_cast<jlong>(seeded.files_seeded),
+            static_cast<jlong>(seeded.files_missing), static_cast<jlong>(seeded.files_unknown),
+            hashes, missing, unknown);
+    }
+
+    if (version_id != nullptr) env->DeleteLocalRef(version_id);
+    if (hashes != nullptr) env->DeleteLocalRef(hashes);
+    if (missing != nullptr) env->DeleteLocalRef(missing);
+    if (unknown != nullptr) env->DeleteLocalRef(unknown);
+    return result;
+}
+
+/**
+ * The newest {@code NodestoneOptions} fields, held in one place.
+ *
+ * <p>These need storage that outlives the {@code NodestoneOptions} they are
+ * written into: the version ids become a {@code const char**} borrowed from a
+ * vector of strings. Keeping that here means the creation path and the
+ * {@code setOptions()} path share one lifetime rule instead of each spelling it
+ * out.
+ *
+ * <p>The Java side distinguishes "not specified" from "specified as empty" for
+ * the version ids, and the difference is real: a null array leaves the ids
+ * alone while an empty one clears them.
+ */
+class ExtendedOptions
+{
+public:
+    ExtendedOptions() = default;
+    ExtendedOptions(ExtendedOptions const&) = delete;
+    ExtendedOptions& operator=(ExtendedOptions const&) = delete;
+    ~ExtendedOptions() { delete m_version_id_pointers; }
+
+    /**
+     * Reads the Java-level knobs.
+     *
+     * @return false with a Java exception pending when a string cannot be read
+     */
+    bool read(JNIEnv* env, jint metadata_verification, jstring metadata_base_url,
+              jint metadata_timeout_seconds, jobjectArray version_metadata_ids,
+              jint web_seed_stall_timeout_seconds, jint web_seed_stall_rate_bytes,
+              jint web_seed_dwell_seconds, jint web_seed_stall_limit,
+              jint stall_timeout_seconds, jint max_parallel_torrents)
+    {
+        m_metadata_verification = metadata_verification;
+        m_metadata_timeout_seconds = metadata_timeout_seconds;
+        m_web_seed_stall_timeout_seconds = web_seed_stall_timeout_seconds;
+        m_web_seed_stall_rate_bytes = web_seed_stall_rate_bytes;
+        m_web_seed_dwell_seconds = web_seed_dwell_seconds;
+        m_web_seed_stall_limit = web_seed_stall_limit;
+        m_stall_timeout_seconds = stall_timeout_seconds;
+        m_max_parallel_torrents = max_parallel_torrents;
+
+        if (metadata_base_url != nullptr)
+        {
+            if (!to_utf8_optional(env, metadata_base_url, m_base_url)) return false;
+            m_has_base_url = true;
+        }
+
+        if (version_metadata_ids != nullptr)
+        {
+            m_version_ids = to_string_vector(env, version_metadata_ids);
+            if (env->ExceptionCheck()) return false;
+            m_version_id_pointers = new CStrArray(m_version_ids);
+            m_has_version_ids = true;
+        }
+
+        return !env->ExceptionCheck();
+    }
+
+    /** Writes what was read into a C options struct, leaving the rest alone. */
+    void apply(NodestoneOptions& options) const
+    {
+        // Zero stays zero on the wire: it is the struct's "unset" marker, which
+        // creation reads as "use the default" and set_options reads as "keep
+        // the client's current value".
+        options.metadata_verification = m_metadata_verification;
+        options.metadata_timeout_seconds = m_metadata_timeout_seconds;
+        options.web_seed_stall_timeout_seconds = m_web_seed_stall_timeout_seconds;
+        options.web_seed_stall_rate_bytes = m_web_seed_stall_rate_bytes;
+        options.web_seed_dwell_seconds = m_web_seed_dwell_seconds;
+        options.web_seed_stall_limit = m_web_seed_stall_limit;
+        options.stall_timeout_seconds = m_stall_timeout_seconds;
+        options.max_parallel_torrents = m_max_parallel_torrents;
+
+        if (m_has_base_url) options.metadata_base_url = m_base_url.c_str();
+        if (m_has_version_ids)
+        {
+            options.version_metadata_ids = m_version_id_pointers->data();
+            options.version_metadata_id_count = m_version_ids.size();
+        }
+    }
+
+private:
+    std::string m_base_url;
+    bool m_has_base_url = false;
+    std::vector<std::string> m_version_ids;
+    bool m_has_version_ids = false;
+    CStrArray* m_version_id_pointers = nullptr;
+    int m_metadata_verification = 0;
+    int m_metadata_timeout_seconds = 0;
+    int m_web_seed_stall_timeout_seconds = 0;
+    int m_web_seed_stall_rate_bytes = 0;
+    int m_web_seed_dwell_seconds = 0;
+    int m_web_seed_stall_limit = 0;
+    int m_stall_timeout_seconds = 0;
+    int m_max_parallel_torrents = 0;
+};
 
 /** Builds the C request array from two parallel Java arrays. */
 struct RequestArray
@@ -1019,10 +1196,24 @@ extern "C" JNIEXPORT jstring JNICALL Java_io_nodestone_sdk_Nodestone_nativeNcpVe
     return make_jstring(env, nodestone_ncp_version());
 }
 
-extern "C" JNIEXPORT jstring JNICALL Java_io_nodestone_sdk_Nodestone_nativeLibtorrentVersion(JNIEnv* env,
+extern "C" JNIEXPORT jstring JNICALL
+Java_io_nodestone_sdk_Nodestone_nativeLibtorrentVersion(JNIEnv* env,
                                                                                        jclass)
 {
     return make_jstring(env, nodestone_libtorrent_version());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_io_nodestone_sdk_Nodestone_nativeDefaultCompassUrl(JNIEnv* env, jclass)
+{
+    // Static storage owned by the SDK: nothing to free, and no failure path.
+    return make_jstring(env, nodestone_default_compass_url());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_io_nodestone_sdk_Nodestone_nativeDefaultMetadataBaseUrl(JNIEnv* env, jclass)
+{
+    return make_jstring(env, nodestone_default_metadata_base_url());
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_io_nodestone_sdk_Nodestone_nativeNsfidForUrl(JNIEnv* env,
@@ -1064,7 +1255,11 @@ extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeC
     jstring session_state_path, jint listen_port_start, jint listen_port_end,
     jobjectArray extra_trackers, jint enable_dht, jint enable_lsd,
     jint max_web_seed_connections, jint source_filter, jint fail_fast,
-    jstring user_agent, jstring client_id, jlong upload_rate_limit, jlong upload_daily_limit)
+    jstring user_agent, jstring client_id, jlong upload_rate_limit, jlong upload_daily_limit,
+    jint metadata_verification, jstring metadata_base_url, jint metadata_timeout_seconds,
+    jobjectArray version_metadata_ids, jint web_seed_stall_timeout_seconds,
+    jint web_seed_stall_rate_bytes, jint web_seed_dwell_seconds, jint web_seed_stall_limit,
+    jint stall_timeout_seconds, jint max_parallel_torrents)
 {
     if (!ensure_cache(env)) return 0;
 
@@ -1184,6 +1379,17 @@ extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeC
         options.client_id = client_id_text.c_str();
     if (env->ExceptionCheck()) return 0;
 
+    // The metadata and web-seed fields are overlaid here rather than above
+    // because they borrow storage from ExtendedOptions, which has to outlive
+    // the call to nodestone_client_create_multi().
+    ExtendedOptions extended;
+    if (!extended.read(env, metadata_verification, metadata_base_url, metadata_timeout_seconds,
+                       version_metadata_ids, web_seed_stall_timeout_seconds,
+                       web_seed_stall_rate_bytes, web_seed_dwell_seconds,
+                       web_seed_stall_limit, stall_timeout_seconds, max_parallel_torrents))
+        return 0;
+    extended.apply(options);
+
     NodestoneError error = fresh_error();
     NodestoneClient* client = nodestone_client_create_multi(
         providers.empty() ? nullptr : providers.data(), count, cache.c_str(), download.c_str(),
@@ -1211,6 +1417,104 @@ extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeC
     jlong const handle = to_handle(client);
     register_client(handle, context);
     return handle;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeSetOptions(
+    JNIEnv* env, jclass, jlong handle, jint manifest_ttl_seconds, jint connect_timeout_seconds,
+    jint request_timeout_seconds, jlong max_manifest_bytes, jlong max_torrent_bytes,
+    jint max_sources_to_try, jint enable_dht, jint enable_lsd, jint max_web_seed_connections,
+    jint source_filter, jint fail_fast, jstring user_agent, jstring client_id,
+    jlong upload_rate_limit, jlong upload_daily_limit, jint metadata_verification,
+    jstring metadata_base_url, jint metadata_timeout_seconds, jobjectArray version_metadata_ids,
+    jint web_seed_stall_timeout_seconds, jint web_seed_stall_rate_bytes,
+    jint web_seed_dwell_seconds, jint web_seed_stall_limit, jint stall_timeout_seconds,
+    jint max_parallel_torrents)
+{
+    // Everything stays zero unless Java supplied it: the C ABI reads zero and
+    // NULL as "keep the current value", so an unset Java field costs nothing.
+    NodestoneOptions options;
+    std::memset(&options, 0, sizeof(options));
+    options.manifest_ttl_seconds = manifest_ttl_seconds;
+    options.connect_timeout_seconds = connect_timeout_seconds;
+    options.request_timeout_seconds = request_timeout_seconds;
+    options.max_manifest_bytes = max_manifest_bytes;
+    options.max_torrent_bytes = max_torrent_bytes;
+    options.max_sources_to_try = max_sources_to_try;
+    options.enable_dht = enable_dht;
+    options.enable_lsd = enable_lsd;
+    options.max_web_seed_connections = max_web_seed_connections;
+    options.source_filter = source_filter;
+    options.fail_fast = fail_fast;
+    options.upload_limits.rate_limit = static_cast<std::int64_t>(upload_rate_limit);
+    options.upload_limits.daily_limit = static_cast<std::int64_t>(upload_daily_limit);
+
+    std::string agent;
+    if (to_utf8_optional(env, user_agent, agent)) options.user_agent = agent.c_str();
+    std::string client_id_text;
+    if (to_utf8_optional(env, client_id, client_id_text))
+        options.client_id = client_id_text.c_str();
+    if (env->ExceptionCheck()) return;
+
+    ExtendedOptions extended;
+    if (!extended.read(env, metadata_verification, metadata_base_url, metadata_timeout_seconds,
+                       version_metadata_ids, web_seed_stall_timeout_seconds,
+                       web_seed_stall_rate_bytes, web_seed_dwell_seconds,
+                       web_seed_stall_limit, stall_timeout_seconds, max_parallel_torrents))
+        return;
+    extended.apply(options);
+
+    NodestoneError error = fresh_error();
+    int const status = nodestone_client_set_options(to_client(handle), &options, &error);
+    if (status != NS_OK) throw_status(env, status, error);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeOptionsJson(JNIEnv* env, jclass, jlong handle)
+{
+    char* json = nullptr;
+    NodestoneError error = fresh_error();
+    int const status = nodestone_client_options_json(to_client(handle), &json, &error);
+    if (status != NS_OK)
+    {
+        throw_status(env, status, error);
+        return nullptr;
+    }
+
+    jstring const result = make_jstring(env, json);
+    nodestone_string_free(json);
+    return result;
+}
+
+extern "C" JNIEXPORT jobject JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeSeedVersion(
+    JNIEnv* env, jclass, jlong handle, jstring version_json, jstring seed_dir,
+    jboolean fetch_missing_metadata)
+{
+    std::string const version = to_utf8(env, version_json);
+    std::string seed_root;
+    to_utf8_optional(env, seed_dir, seed_root);
+    if (env->ExceptionCheck()) return nullptr;
+
+    NodestoneSeedVersionResult seeded;
+    std::memset(&seeded, 0, sizeof(seeded));
+
+    NodestoneError error = fresh_error();
+    int const status = nodestone_client_seed_version(
+        to_client(handle), version.c_str(),
+        seed_dir == nullptr ? nullptr : seed_root.c_str(),
+        fetch_missing_metadata != JNI_FALSE ? 1 : 0, &seeded, &error);
+
+    // Built before the free because every Java string is a copy out of the
+    // result's own allocations.
+    jobject const result =
+        status == NS_OK && !env->ExceptionCheck() ? make_seed_version_result(env, seeded) : nullptr;
+    nodestone_seed_version_result_free(&seeded);
+
+    if (status != NS_OK)
+    {
+        throw_status(env, status, error);
+        return nullptr;
+    }
+    return result;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeDestroy(JNIEnv* env,
@@ -1407,6 +1711,86 @@ extern "C" JNIEXPORT jobject JNICALL Java_io_nodestone_sdk_NodestoneClient_nativ
     jobject built = make_delivery_result(env, result);
     nodestone_delivery_result_free(&result);
     return built;
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeListTorrents(JNIEnv* env, jclass, jlong handle)
+{
+    if (!ensure_cache(env)) return nullptr;
+
+    NodestoneTorrentListingResult result;
+    std::memset(&result, 0, sizeof(result));
+    NodestoneError error = fresh_error();
+    int const status = nodestone_client_list_torrents(to_client(handle), &result, &error);
+    if (status != NS_OK)
+    {
+        nodestone_torrent_listing_free(&result);
+        throw_status(env, status, error);
+        return nullptr;
+    }
+
+    auto const count = static_cast<jsize>(result.count);
+    jobjectArray listings = env->NewObjectArray(count, g_cache.torrent_listing_class, nullptr);
+    if (listings == nullptr)
+    {
+        // OutOfMemoryError is pending; the C strings still have to go back.
+        nodestone_torrent_listing_free(&result);
+        return nullptr;
+    }
+
+    for (jsize i = 0; i < count; ++i)
+    {
+        NodestoneTorrentListing const& listing = result.torrents[i];
+
+        // Every string must be copied into Java before the listing array is
+        // freed: the C strings belong to the result, not to the JVM.
+        jstring hash = make_jstring(env, listing.torrenthash == nullptr
+                                                ? std::string()
+                                                : std::string(listing.torrenthash));
+        jstring name = make_jstring(env, listing.name == nullptr ? std::string()
+                                                                 : std::string(listing.name));
+        jstring kind = make_jstring(env, listing.delivery_kind == nullptr
+                                                ? std::string()
+                                                : std::string(listing.delivery_kind));
+        jstring url = make_jstring(env, listing.torrent_url == nullptr
+                                                ? std::string()
+                                                : std::string(listing.torrent_url));
+        jstring magnet = make_jstring(env, listing.magnet == nullptr
+                                                  ? std::string()
+                                                  : std::string(listing.magnet));
+
+        jobject entry = nullptr;
+        if (hash != nullptr && name != nullptr && kind != nullptr && url != nullptr &&
+            magnet != nullptr)
+        {
+            entry = env->NewObject(g_cache.torrent_listing_class, g_cache.torrent_listing_ctor,
+                                   hash, name, kind, url, magnet,
+                                   static_cast<jlong>(listing.total_size));
+        }
+
+        if (hash != nullptr) env->DeleteLocalRef(hash);
+        if (name != nullptr) env->DeleteLocalRef(name);
+        if (kind != nullptr) env->DeleteLocalRef(kind);
+        if (url != nullptr) env->DeleteLocalRef(url);
+        if (magnet != nullptr) env->DeleteLocalRef(magnet);
+
+        if (entry == nullptr)
+        {
+            nodestone_torrent_listing_free(&result);
+            return nullptr;
+        }
+
+        env->SetObjectArrayElement(listings, i, entry);
+        env->DeleteLocalRef(entry);
+        if (env->ExceptionCheck())
+        {
+            nodestone_torrent_listing_free(&result);
+            return nullptr;
+        }
+    }
+
+    nodestone_torrent_listing_free(&result);
+    return listings;
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeGetFile(

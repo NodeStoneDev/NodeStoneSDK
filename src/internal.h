@@ -63,6 +63,20 @@ private:
     std::unique_ptr<Impl> m_impl;
 };
 
+/**
+ * Lowercase hex SHA-1 of a byte range.
+ *
+ * SHA-1 is only used by the extra metadata verification: Mojang and BMCLAPI
+ * publish SHA-1 for every file they describe, and nothing in NCP itself does.
+ */
+std::string sha1(std::string_view bytes);
+/** Lowercase hex SHA-1 of a file; empty when the file cannot be read. */
+std::string sha1_file(std::string const& path);
+/** True when `text` is exactly 40 lowercase hex characters. */
+bool is_hex_sha1(std::string_view text);
+/** True for exactly 64 lowercase hex characters. */
+bool is_hex_sha256(std::string_view text);
+
 /** Lowercases ASCII in place. */
 std::string ascii_lower(std::string s);
 bool starts_with(std::string_view s, std::string_view prefix);
@@ -79,6 +93,8 @@ void make_directories(std::string const& path);
 bool path_exists(std::string const& path);
 bool is_directory(std::string const& path);
 std::int64_t file_size(std::string const& path);
+/** Seconds since a file was last written, or -1 when it does not exist. */
+std::int64_t file_age_seconds(std::string const& path);
 std::vector<std::string> list_directory(std::string const& path);
 
 /** Joins path fragments with the platform separator. */
@@ -359,6 +375,17 @@ public:
                    int total_timeout_seconds, std::int64_t max_body_bytes);
 
     /**
+     * The total per-request timeout in force, and a way to override it for the
+     * duration of one class of requests.
+     *
+     * The metadata fetches want a much shorter budget than a manifest or
+     * `.torrent` download, and they run under the client's lock, so the caller
+     * saves the configured value and restores it when the request returns.
+     */
+    int total_timeout_seconds() const;
+    void set_total_timeout_seconds(int seconds);
+
+    /**
      * Performs a GET. Throws Error(SourceUnreachable) on transport failure and
      * Error(Cancelled) when `cancel` trips mid-flight.
      *
@@ -587,6 +614,97 @@ private:
     std::unique_ptr<Impl> m_impl;
     std::string m_root;
 };
+
+// ---------------------------------------------------------------------------
+// Minecraft version metadata (extra verification, seedVersion)
+// ---------------------------------------------------------------------------
+
+/**
+ * One file a Minecraft version needs, as its own metadata describes it.
+ *
+ * `kind` names where the file belongs in a launcher's layout:
+ *   "client"      — `versions/<id>/<id>.jar`
+ *   "library"     — `libraries/<path>`
+ *   "native"      — an extracted native, kept for completeness, never seeded
+ *   "asset"       — `assets/objects/<ab>/<hash>`
+ *   "asset_index" — `assets/indexes/<id>.json`
+ */
+struct MetadataFile {
+    std::string kind;
+    /** Origin URL exactly as the metadata document spells it. */
+    std::string url;
+    /** Path below the game directory, '/' separated. */
+    std::string path;
+    /** Lowercase hex SHA-1; empty when the document publishes no hash. */
+    std::string sha1;
+    /**
+     * Lowercase hex SHA-256, when the document publishes one.
+     *
+     * Mojang's and BMCLAPI's documents normally carry SHA-1 only; a mirror that
+     * also publishes SHA-256 gets the stronger digest checked instead. Kept as
+     * its own field so that "the document has no hash" and "the document has a
+     * hash this SDK cannot check" stay distinguishable.
+     */
+    std::string sha256;
+    std::int64_t size = -1;
+};
+
+/**
+ * The verifiable part of one Minecraft version: its client jar, its asset
+ * index, the libraries and natives selected for this platform, and every asset
+ * object the index names.
+ *
+ * Parsing applies the version document's `rules` for the platform this SDK was
+ * built for, so a document written on Linux and read on Windows (or the other
+ * way round) selects the same libraries a launcher would.
+ */
+struct VersionMetadata {
+    std::string id;
+    /** URL of the version's asset index, as the version document named it. */
+    std::string asset_index_url;
+    std::vector<MetadataFile> files;
+
+    /** Index by lowercased URL and by lowercased basename; see `rebuild_index`. */
+    std::map<std::string, std::size_t> by_url;
+    std::map<std::string, std::vector<std::size_t>> by_basename;
+
+    /**
+     * The identity of the file a URL names, or nothing when this version does
+     * not describe it.
+     *
+     * The lookup is mirror tolerant: an exact URL hit wins, otherwise the URL's
+     * path is matched against the metadata paths by trailing segments. A file
+     * fetched from `bmclapi2.bangbang93.com/assets/ab/<hash>` therefore still
+     * verifies against a Mojang asset index, because both end in `ab/<hash>`.
+     */
+    std::optional<MetadataFile> find_by_url(std::string const& url) const;
+    /** Same, for a path below the game directory. */
+    std::optional<MetadataFile> find_by_path(std::string const& path) const;
+
+    /** Rebuilds the lookup indexes; call after adding files by hand. */
+    void rebuild_index();
+};
+
+/**
+ * Parses a launcher's `versions/<id>/<id>.json`, applying its `rules` for this
+ * platform. Throws Error(InvalidArgument) when the document is not usable.
+ */
+VersionMetadata parse_version_document(std::string const& json);
+/**
+ * Parses `mc/game/version_manifest_v2.json` into a version id -> document URL
+ * map. Throws Error(ManifestRejected) when the document is not usable.
+ */
+std::map<std::string, std::string> parse_version_manifest(std::string const& json);
+/**
+ * Adds the asset objects named by an asset index (`assets/indexes/<id>.json`).
+ * Throws Error(InvalidArgument) when the index is not usable.
+ */
+void apply_asset_index(VersionMetadata& metadata, std::string const& asset_index_json);
+
+/** The host platform as version documents spell it ("windows", "linux", "osx"). */
+std::string host_os_name();
+/** The host architecture as version documents spell it ("x86", "x86_64", "arm64"). */
+std::string host_os_arch();
 
 // ---------------------------------------------------------------------------
 // torrent engine (libtorrent)
@@ -838,6 +956,24 @@ public:
     std::string seed(std::string const& torrent_file, std::string const& save_path,
                      std::string const& content_path);
 
+    /**
+     * Adds `torrent_file` as a seed whose files live where the caller says.
+     *
+     * This is what `Client::seedVersion()` uses: a Minecraft version's files are
+     * spread over `versions/`, `libraries/` and `assets/objects/`, so each
+     * wanted file carries its own absolute `target_path` and the torrent's own
+     * layout is not used at all. Files whose index appears in `absent` are in
+     * the torrent but not on this machine; they are marked do-not-download, which
+     * keeps the torrent in the session (so it can still serve the pieces it has)
+     * without libtorrent creating empty placeholders for them.
+     *
+     * Nothing is copied or linked: the files stay where the launcher already
+     * put them, and the torrent only reads them.
+     */
+    std::string seed_mapped(std::string const& torrent_file, std::string const& save_path,
+                            std::vector<WantedFile> const& present,
+                            std::vector<int> const& absent);
+
     /** A status snapshot for one seeded torrent. Unknown hashes throw. */
     TorrentSeedState seed_status(std::string const& torrenthash);
 
@@ -863,6 +999,17 @@ public:
      * safe to call at any time, including while seeding.
      */
     void set_upload_limits(UploadLimits const& limits);
+
+    /**
+     * Applies the session-level half of `ClientOptions` to a running session.
+     *
+     * `Client::setOptions()` exists so a launcher's settings dialog can change
+     * these without recreating the client, which would drop every torrent. Only
+     * fields libtorrent can change at runtime belong here; the listening
+     * interface and the state directory are fixed at `start()` and are rejected
+     * by the caller instead.
+     */
+    void apply_options(ClientOptions const& options);
 
     UploadLimits upload_limits() const;
 
