@@ -106,6 +106,19 @@ std::string file_name(std::string const& path);
 /** Strips a leading "./" and normalizes separators to '/'. */
 std::string to_posix_path(std::string path);
 
+/**
+ * A filesystem path with '/' separators, keeping its root exactly as given.
+ *
+ * `to_posix_path()` is for URL-derived identifiers (NSFIDs), which are always
+ * relative: it strips every leading '/'. That is the wrong tool for a path that
+ * names a directory on disk -- on POSIX it turns `/home/x/game` into
+ * `home/x/game`, i.e. a relative path that libtorrent resolves against the
+ * process's working directory. Windows never noticed, because `C:/...` has no
+ * leading separator to strip; on Linux it made seeding look for the caller's
+ * files somewhere else entirely.
+ */
+std::string to_generic_path(std::string const& path);
+
 /** Current time as seconds since the Unix epoch. */
 std::int64_t now_seconds();
 

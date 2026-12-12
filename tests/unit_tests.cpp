@@ -1210,6 +1210,13 @@ NSTEST_CASE(util, path_helpers_behave_on_this_platform)
                     std::string("a/b"));
     nstest::TempDir temp("paths");
     std::string const nested = join_path(join_path(temp.path(), "x"), "y");
+
+    // `to_posix_path()` normalizes URL-derived identifiers, which are relative:
+    // it strips the root. A save path must keep it, or libtorrent resolves the
+    // caller's files against the process's working directory instead of the
+    // game directory the launcher named.
+    NSTEST_CHECK(std::filesystem::path(to_generic_path(nested)).is_absolute());
+    NSTEST_CHECK_EQ(to_generic_path(nested), to_generic_path(to_generic_path(nested)));
     make_directories(nested);
     NSTEST_CHECK(is_directory(nested));
     NSTEST_CHECK(!path_exists(join_path(nested, "nope")));

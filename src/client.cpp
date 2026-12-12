@@ -3330,9 +3330,9 @@ SeedVersionResult Client::seedVersion(SeedVersionOptions const& options,
     if (!assets_dir.empty()) roots.push_back(assets_dir);
     if (!libraries_dir.empty()) roots.push_back(libraries_dir);
 
-    std::string save_path = to_posix_path(roots.front());
+    std::string save_path = to_generic_path(roots.front());
     for (std::size_t i = 1; i < roots.size(); ++i) {
-        std::string const other = to_posix_path(roots[i]);
+        std::string const other = to_generic_path(roots[i]);
         std::size_t n = 0;
         std::size_t const limit = std::min(save_path.size(), other.size());
         while (n < limit && save_path[n] == other[n]) ++n;
@@ -3342,11 +3342,11 @@ SeedVersionResult Client::seedVersion(SeedVersionOptions const& options,
         save_path.resize(sep);
     else
         save_path.clear();
-    if (save_path.empty()) save_path = to_posix_path(game_dir);
+    if (save_path.empty()) save_path = to_generic_path(game_dir);
 
     auto relative_to_save = [&](std::string const& path) {
-        std::string const p = to_posix_path(path);
-        std::string const root = to_posix_path(save_path);
+        std::string const p = to_generic_path(path);
+        std::string const root = to_generic_path(save_path);
         if (!starts_with(p, root)) return std::string();
         std::size_t skip = root.size();
         while (skip < p.size() && p[skip] == '/') ++skip;

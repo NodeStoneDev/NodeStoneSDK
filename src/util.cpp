@@ -377,6 +377,14 @@ std::string to_posix_path(std::string path)
     return path;
 }
 
+std::string to_generic_path(std::string const& path)
+{
+    if (path.empty()) return path;
+    // `generic_string()` converts the platform separators to '/' and keeps the
+    // root, which is what a save path or a rename target has to carry.
+    return fs::path(path).generic_string();
+}
+
 std::int64_t now_seconds()
 {
     using namespace std::chrono;
