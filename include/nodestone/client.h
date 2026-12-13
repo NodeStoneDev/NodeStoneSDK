@@ -1127,8 +1127,27 @@ public:
      */
     void shutdown();
 
-    /** Installs a sink for human-readable diagnostics (level: 0=info, 1=warn, 2=error). */
+    /**
+     * Installs a sink for human-readable diagnostics (level: 0=info, 1=warn,
+     * 2=error).
+     *
+     * Callbacks run on a thread the SDK owns, not on the thread that produced
+     * the event: a launcher that repaints synchronously, or a binding whose
+     * delegate blocks, must not stall the engine's poller. Call `flushCallbacks()`
+     * to wait for what is queued.
+     */
     void setLogCallback(LogCallback callback);
+
+    /**
+     * Blocks until every queued progress and log callback has run.
+     *
+     * The delivery is asynchronous, so a caller that asserts on what it was told
+     * — a test, or a launcher writing its log to disk before exiting — needs a
+     * point at which everything raised so far is observable. Call it after a
+     * call returns, never from inside a callback: the callback runs on the
+     * thread that would have to wait for it.
+     */
+    void flushCallbacks();
 
     /** Diagnostic snapshot, suitable for a bug report. */
     std::string diagnostics() const;

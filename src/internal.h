@@ -254,6 +254,18 @@ bool decode_path_segment(std::string_view segment, std::string& out);
 bool is_portable_segment(std::string_view decoded);
 
 /**
+ * Rewrites a name that is not a portable path element into one that is.
+ *
+ * The counterpart to `is_portable_segment()`: a caller that has to write a name
+ * it did not choose — the last segment of a `direct_file` URL, say — has no
+ * option to reject it, so the forbidden bytes become `_`, a trailing space or
+ * dot is dropped, and a reserved device name gains a leading `_`. A name that
+ * is already portable is returned unchanged, and an input that sanitizes to
+ * nothing falls back to `download.bin` rather than producing an empty name.
+ */
+std::string make_portable_segment(std::string_view decoded);
+
+/**
  * Percent-encodes a single path element the way NCP-URL §3.4 requires:
  * the unreserved set plus the sub-delimiters `! * ( )` stay literal and every
  * other byte becomes an uppercase `%HH` triplet.

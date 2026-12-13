@@ -24,11 +24,15 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <thread>
 
 namespace nodestone {
 
@@ -259,6 +263,140 @@ struct ProviderState {
     ErrorCode last_error_code = ErrorCode::Ok;
 };
 
+/**
+ * Runs the caller's callbacks on a thread of the SDK's own.
+ *
+ * Two things go wrong when the sink is called from whichever thread produced
+ * the event. A slow sink — a launcher that repaints synchronously, or a .NET
+ * delegate that blocks on the UI thread — stalls the engine's poller, so the
+ * torrent loses time it cannot get back (the web-seed demotion timers keep
+ * running while nothing is serviced). And a sink that calls back into the
+ * client re-enters whatever lock the caller happened to hold.
+ *
+ * One thread per client, started on the first callback and joined on shutdown.
+ * Delivery stays ordered, `flush()` makes a public call's callbacks observable
+ * before it returns, and progress is coalesced by the caller so a fast download
+ * cannot queue more of it than the sink can consume.
+ */
+class CallbackDispatcher {
+public:
+    using Task = std::function<void()>;
+
+    CallbackDispatcher() = default;
+    CallbackDispatcher(CallbackDispatcher const&) = delete;
+    CallbackDispatcher& operator=(CallbackDispatcher const&) = delete;
+
+    ~CallbackDispatcher() { stop(); }
+
+    void post(Task task)
+    {
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            if (stopped_) return;
+            // The first callback creates the thread; nothing is spent on a
+            // client that never registers one.
+            if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+            if (std::this_thread::get_id() != thread_.get_id())
+            {
+                if (queue_.size() >= kMaxQueued) { ++dropped_; return; }
+                queue_.push_back(std::move(task));
+                wake_.notify_one();
+                return;
+            }
+        }
+        // Called by the dispatcher itself — a sink that re-enters the client.
+        // Running inline keeps the order and stops `flush()` waiting on itself.
+        run_inline(std::move(task));
+    }
+
+    /** Waits until every queued task has been delivered. */
+    void flush()
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!thread_.joinable() || stopped_) return;
+        if (std::this_thread::get_id() == thread_.get_id()) return;
+        idle_.wait(lock, [this] { return queue_.empty() && !busy_; });
+    }
+
+    void stop()
+    {
+        std::thread worker;
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            stopped_ = true;
+            if (!thread_.joinable()) return;
+            stopping_ = true;
+            worker = std::move(thread_);
+        }
+        wake_.notify_all();
+        if (worker.get_id() == std::this_thread::get_id()) return;
+        worker.join();
+        std::lock_guard<std::mutex> guard(mutex_);
+        queue_.clear();
+    }
+
+    /** How many callbacks were dropped because the queue was full. */
+    std::size_t dropped() const
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return dropped_;
+    }
+
+private:
+    /**
+     * Deep enough for a burst of log lines, bounded so a sink that never
+     * returns cannot turn into unbounded memory. Progress does not compete for
+     * these slots: the caller coalesces it before posting.
+     */
+    static constexpr std::size_t kMaxQueued = 4096;
+
+    void run()
+    {
+        for (;;)
+        {
+            Task task;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                wake_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+                if (queue_.empty())
+                {
+                    if (stopping_) return;
+                    continue;
+                }
+                task = std::move(queue_.front());
+                queue_.pop_front();
+                busy_ = true;
+            }
+            run_inline(std::move(task));
+            std::lock_guard<std::mutex> guard(mutex_);
+            busy_ = false;
+            if (queue_.empty()) idle_.notify_all();
+        }
+    }
+
+    static void run_inline(Task task)
+    {
+        try
+        {
+            task();
+        }
+        catch (...)
+        {
+            // A throwing callback must not take the dispatcher down.
+        }
+    }
+
+    mutable std::mutex mutex_;
+    std::condition_variable wake_;
+    std::condition_variable idle_;
+    std::deque<Task> queue_;
+    std::thread thread_;
+    std::size_t dropped_ = 0;
+    bool stopping_ = false;
+    bool busy_ = false;
+    bool stopped_ = false;
+};
+
 struct Client::Impl {
     /** Per-provider state, in resolution order. */
     std::vector<ProviderState> providers;
@@ -281,6 +419,29 @@ struct Client::Impl {
      * atomic, and a concurrent assignment is a rare access violation.
      */
     mutable std::mutex log_mutex;
+
+    /**
+     * Runs the launcher's callbacks, one thread per client.
+     *
+     * Mutable because `emit()` is const: reporting a line is not a state change
+     * of ours, and const methods are exactly where the engine thread reports
+     * from.
+     */
+    mutable CallbackDispatcher callbacks;
+
+    /**
+     * The newest progress value not yet handed to the caller.
+     *
+     * Progress is produced faster than a launcher repaints, so the queue keeps
+     * one slot rather than one entry per tick: a report replaces the pending
+     * value, and a task is posted only when none is in flight. Without this, a
+     * sink slower than the poller would turn a download into an ever-growing
+     * backlog of stale percentages.
+     */
+    std::mutex progress_mutex;
+    std::optional<Progress> pending_progress;
+    ProgressCallback pending_progress_sink;
+    bool progress_task_posted = false;
 
     /**
      * Recursive because `refreshManifest()` is called from inside the cache-miss
@@ -330,24 +491,70 @@ struct Client::Impl {
 
     void emit(int level, std::string const& message) const
     {
-        // Copied under the lock, called outside it: the sink belongs to the
-        // launcher, and holding a lock of ours across the call is how a
-        // re-entrant sink deadlocks (see the progress dispatcher note).
+        // Copied under the lock, then handed to the dispatcher: the sink
+        // belongs to the launcher, so it is neither read while another thread
+        // replaces it nor called while we hold anything of ours.
         LogCallback sink;
         {
             std::lock_guard<std::mutex> guard(log_mutex);
             sink = log;
         }
         if (!sink) return;
+        callbacks.post([sink = std::move(sink), level, message] {
+            try
+            {
+                sink(level, message);
+            }
+            catch (...)
+            {
+                // A throwing log sink must not break the SDK.
+            }
+        });
+    }
+
+    /** Coalesces one progress tick and posts it if nothing is in flight. */
+    void report_progress(Progress value, ProgressCallback const& sink)
+    {
+        {
+            std::lock_guard<std::mutex> guard(progress_mutex);
+            pending_progress = std::move(value);
+            pending_progress_sink = sink;
+            if (progress_task_posted) return;
+            progress_task_posted = true;
+        }
+        callbacks.post([this] { deliver_progress(); });
+    }
+
+    void deliver_progress()
+    {
+        Progress value;
+        ProgressCallback sink;
+        {
+            std::lock_guard<std::mutex> guard(progress_mutex);
+            if (!pending_progress)
+            {
+                progress_task_posted = false;
+                return;
+            }
+            value = std::move(*pending_progress);
+            pending_progress.reset();
+            sink = pending_progress_sink;
+            progress_task_posted = false;
+        }
+        if (!sink) return;
         try
         {
-            sink(level, message);
+            sink(value);
         }
         catch (...)
         {
-            // A throwing log sink must not break the SDK.
+            // Same rule as the log sink: the caller's callback is not our
+            // failure path.
         }
     }
+
+    /** Waits until every queued callback has been delivered. */
+    void flush_callbacks() const { callbacks.flush(); }
 
     void require_running() const
     {
@@ -2486,7 +2693,9 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
         progress.bytes_done = bytes_done;
         progress.bytes_total = bytes_total;
         progress.current_nsfid = current;
-        on_progress(progress);
+        // Delivered on the dispatcher thread: the poller must not wait for a
+        // launcher that repaints synchronously.
+        d.report_progress(std::move(progress), on_progress);
     };
 
     // -- 3. and 4. obtain every torrent and map entries to file indexes ----
@@ -3229,7 +3438,12 @@ void Client::shutdown()
     {
         // Shutting down must not throw; state flushing is best-effort.
     }
+    // After the engine, so nothing posts once the thread is gone. Queued lines
+    // are dropped rather than delivered: their owner is tearing down.
+    d.callbacks.stop();
 }
+
+void Client::flushCallbacks() { m_impl->flush_callbacks(); }
 
 void Client::setLogCallback(LogCallback callback)
 {
