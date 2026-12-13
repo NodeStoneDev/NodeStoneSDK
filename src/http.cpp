@@ -2353,6 +2353,18 @@ void HttpClient::configure(std::string user_agent, int connect_timeout_seconds,
     m_impl->settings.max_body_bytes = max_body_bytes;
 }
 
+int HttpClient::total_timeout_seconds() const
+{
+    return m_impl->settings.total_timeout;
+}
+
+void HttpClient::set_total_timeout_seconds(int seconds)
+{
+    // Zero and negatives keep the configured value: a budget of "no time" would
+    // turn every request into an immediate timeout.
+    if (seconds > 0) m_impl->settings.total_timeout = seconds;
+}
+
 HttpResponse HttpClient::get(std::string const& url, CancellationToken const& cancel)
 {
     std::string current = url;

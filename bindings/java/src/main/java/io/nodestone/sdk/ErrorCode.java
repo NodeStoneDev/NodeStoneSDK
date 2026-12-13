@@ -61,6 +61,10 @@ public enum ErrorCode {
     CA_BUNDLE_MISSING(42, "CaBundleMissing"),
     /** The upload policy forbids seeding on the current network. */
     UPLOAD_DISABLED(43, "UploadDisabled"),
+    /** The manifest publishes none of the files of the version being seeded,
+     *  which usually means the manifest covers a different Minecraft
+     *  distribution. */
+    METADATA_UNAVAILABLE(44, "MetadataUnavailable"),
 
     /** Anything not covered above. */
     INTERNAL(99, "InternalError"),

@@ -28,9 +28,16 @@ public final class BatchResult {
     private final List<FileResult> files;
     private final Map<String, ErrorCode> failures;
     private final Map<String, Integer> rawCodes;
+    private final int filesVerified;
+    private final int filesUnverifiable;
 
     public BatchResult(List<FileResult> files, Map<String, ErrorCode> failures,
                        Map<String, Integer> rawCodes) {
+        this(files, failures, rawCodes, 0, 0);
+    }
+
+    public BatchResult(List<FileResult> files, Map<String, ErrorCode> failures,
+                       Map<String, Integer> rawCodes, int filesVerified, int filesUnverifiable) {
         this.files = files == null
                 ? Collections.emptyList()
                 : Collections.unmodifiableList(new ArrayList<>(files));
@@ -44,6 +51,8 @@ public final class BatchResult {
             codes.putAll(rawCodes);
         }
         this.rawCodes = Collections.unmodifiableMap(codes);
+        this.filesVerified = filesVerified;
+        this.filesUnverifiable = filesUnverifiable;
     }
 
     /** An empty result, for the degenerate zero-request case. */
@@ -66,10 +75,13 @@ public final class BatchResult {
      * @param torrenthashes parallel to {@code nsfids}
      * @param failedNsfids  one per failed entry
      * @param failedCodes   parallel to {@code failedNsfids}
+     * @param filesVerified how many entries were checked against their content
+     * @param filesUnverifiable how many entries carried nothing to verify against
      */
     public static BatchResult fromNative(String[] nsfids, String[] localPaths, String[] origUrls,
                                          String[] torrenthashes, String[] failedNsfids,
-                                         int[] failedCodes) {
+                                         int[] failedCodes, int filesVerified,
+                                         int filesUnverifiable) {
         int fileCount = nsfids == null ? 0 : nsfids.length;
         List<FileResult> entries = new ArrayList<>(fileCount);
         for (int i = 0; i < fileCount; i++) {
@@ -85,7 +97,7 @@ public final class BatchResult {
             decoded.put(failedNsfids[i], ErrorCode.fromCode(raw));
             codes.put(failedNsfids[i], raw);
         }
-        return new BatchResult(entries, decoded, codes);
+        return new BatchResult(entries, decoded, codes, filesVerified, filesUnverifiable);
     }
 
     /** The entries that succeeded, in the order the SDK reported them. */
@@ -118,6 +130,27 @@ public final class BatchResult {
         return !files.isEmpty();
     }
 
+    /**
+     * How many of the successful entries were verified against their content.
+     *
+     * <p>Metadata verification is optional, so this count is 0 for the common
+     * case where the batch only downloaded files.
+     */
+    public int filesVerified() {
+        return filesVerified;
+    }
+
+    /**
+     * How many of the successful entries had nothing to verify against — a
+     * manifest entry without a hash, for instance.
+     *
+     * <p>These are neither failures nor verified successes; including them in
+     * {@link #files()} is deliberate, so a launcher still gets the file.
+     */
+    public int filesUnverifiable() {
+        return filesUnverifiable;
+    }
+
     /** Convenience lookup: the successful result for an NSFID, or null. */
     public FileResult file(String nsfid) {
         for (FileResult candidate : files) {
@@ -130,6 +163,7 @@ public final class BatchResult {
 
     @Override
     public String toString() {
-        return "BatchResult[" + files.size() + " files, " + failures.size() + " failures]";
+        return "BatchResult[" + files.size() + " files, " + failures.size() + " failures"
+                + ", verified=" + filesVerified + ", unverifiable=" + filesUnverifiable + "]";
     }
 }

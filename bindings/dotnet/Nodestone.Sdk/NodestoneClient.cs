@@ -6,6 +6,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
 
 namespace Nodestone
@@ -30,9 +31,9 @@ namespace Nodestone
     /// <b>Ownership.</b> Every resource the SDK hands out is released on every
     /// path: managed strings are copied out of native memory before
     /// <c>nodestone_string_free</c> / <c>nodestone_torrent_meta_free</c> /
-    /// <c>nodestone_delivery_result_free</c> / <c>nodestone_batch_result_free</c>
-    /// runs, and each of those frees sits in a <c>finally</c> so a decoding
-    /// exception cannot leak it.
+    /// <c>nodestone_delivery_result_free</c> / <c>nodestone_batch_result_free</c> /
+    /// <c>nodestone_seed_version_result_free</c> runs, and each of those frees sits
+    /// in a <c>finally</c> so a decoding exception cannot leak it.
     /// </para>
     /// </remarks>
     public sealed class NodestoneClient : IDisposable
@@ -317,6 +318,150 @@ namespace Nodestone
         /// Does not throw and does not report errors.
         /// </summary>
         public long LocalRevision => NativeMethods.nodestone_client_local_revision(Handle);
+
+        /// <summary>
+        /// Lists every torrent the current manifest publishes.
+        /// </summary>
+        /// <returns>
+        /// One entry per torrent, in the order the manifest carries them.
+        /// </returns>
+        /// <exception cref="NodestoneException">
+        /// The manifest could not be fetched or verified
+        /// (<see cref="ErrorCode.NoUsableSource"/>, <see cref="ErrorCode.ManifestRejected"/>,
+        /// <see cref="ErrorCode.RevisionRollback"/>), or the SDK ran out of memory
+        /// building the listing (<see cref="ErrorCode.Internal"/>).
+        /// </exception>
+        /// <remarks>
+        /// <para>
+        /// The listing is derived from the signature-verified manifest, so this
+        /// fetches and verifies <c>latest.json</c> first if the cache is cold — the
+        /// same work <see cref="RefreshManifest"/> does, but without changing
+        /// anything the caller can observe. There is no network cost once the
+        /// manifest is cached.
+        /// </para>
+        /// <para>
+        /// Everything is copied out before <c>nodestone_torrent_listing_free()</c>
+        /// runs, and that free happens in a <c>finally</c>, so a decode that throws
+        /// cannot leak the native array. The entries are plain managed objects and
+        /// nothing has to be released afterwards.
+        /// </para>
+        /// </remarks>
+        public IReadOnlyList<TorrentListing> ListTorrents()
+        {
+            IntPtr handle = Handle;
+            NativeMethods.NodestoneError error = NativeMethods.NewError();
+            NativeMethods.NodestoneTorrentListingResult native = default;
+
+            try
+            {
+                int status = NativeMethods.nodestone_client_list_torrents(handle, ref native,
+                                                                          ref error);
+                if (status != (int)ErrorCode.Ok) throw NativeMethods.DecodeError(error);
+
+                return ReadTorrentListings(ref native);
+            }
+            finally
+            {
+                // Safe on the zeroed struct a failed call leaves behind, which is
+                // why the default-initialised value needs no special case here.
+                NativeMethods.nodestone_torrent_listing_free(ref native);
+            }
+        }
+
+        // =====================================================================
+        // Options
+        // =====================================================================
+
+        /// <summary>
+        /// Applies <paramref name="options"/> to the live client.
+        /// </summary>
+        /// <param name="options">The knobs to change.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="options"/> is null.</exception>
+        /// <exception cref="NodestoneException">
+        /// <see cref="ErrorCode.InvalidArgument"/> when the call tries to change a
+        /// knob that is fixed once the client exists (the session state path, the
+        /// listen port range, the extra trackers), or when a value is out of range.
+        /// </exception>
+        /// <remarks>
+        /// <para>
+        /// This is a knob change, not a reset: a property left null is marshalled
+        /// as the ABI's "leave this alone" value — 0 for every numeric field,
+        /// <c>NULL</c> for every string and list — so the client keeps whatever it
+        /// is running with, including values a previous call or the create call
+        /// installed. Only the properties that are set move.
+        /// </para>
+        /// <para>
+        /// The knobs that can change at runtime take effect immediately — HTTP
+        /// timeouts, the tracker and DHT/LSD switches, the web-seed limits and
+        /// switch cost, the parallel-torrent cap, metadata verification and the
+        /// upload budget.
+        /// </para>
+        /// <para>
+        /// It is deliberately <em>not</em> a restart: the libtorrent session is not
+        /// torn down, so a knob the session consumed at construction keeps its old
+        /// value until the client is recreated. Use
+        /// <see cref="OptionsJson"/> to see what is actually in force rather than
+        /// assuming the call took.
+        /// </para>
+        /// </remarks>
+        public void SetOptions(NodestoneOptions options)
+        {
+            if (options == null) throw new ArgumentNullException(nameof(options));
+
+            IntPtr handle = Handle;
+            NativeMethods.NodestoneError error = NativeMethods.NewError();
+            using (NodestoneOptions.Marshalled marshalled =
+                NodestoneOptions.Marshalled.Create(options))
+            {
+                NativeMethods.NativeOptions native = marshalled.Native;
+                int status = NativeMethods.nodestone_client_set_options(
+                    handle, ref native, ref error);
+                if (status != (int)ErrorCode.Ok) throw NativeMethods.DecodeError(error);
+            }
+        }
+
+        /// <summary>
+        /// The options the client is actually running with, as a JSON object.
+        /// </summary>
+        /// <exception cref="NodestoneException">The SDK could not build the document.</exception>
+        /// <remarks>
+        /// <para>
+        /// JSON rather than a struct because the option strings would each need a
+        /// documented owner. The counterpart to <see cref="SetOptions"/>: a
+        /// launcher persists this to tell the user what is in force, and it is what
+        /// makes "the knob was accepted but the session already consumed the old
+        /// value" visible instead of silent.
+        /// </para>
+        /// <para>
+        /// The document is the SDK's own serialisation, not a re-encoding by this
+        /// binding, but it uses the same numbering that
+        /// <see cref="SetOptions"/> accepts: <c>source_filter</c> appears as
+        /// 1..3 and <c>metadata_verification</c> as 1..4, the ABI values rather
+        /// than the C++ enum's 0-based ones, so the document round-trips through
+        /// <see cref="NodestoneOptions.SourceFilter"/> and
+        /// <see cref="NodestoneOptions.MetadataVerification"/> unchanged.
+        /// Booleans are reported as JSON <c>true</c> / <c>false</c>.
+        /// </para>
+        /// </remarks>
+        public string OptionsJson()
+        {
+            IntPtr handle = Handle;
+            NativeMethods.NodestoneError error = NativeMethods.NewError();
+            IntPtr outJson = IntPtr.Zero;
+            try
+            {
+                int status = NativeMethods.nodestone_client_options_json(
+                    handle, out outJson, ref error);
+                if (status != (int)ErrorCode.Ok) throw NativeMethods.DecodeError(error);
+                return NativeMethods.ReadUtf8(outJson);
+            }
+            finally
+            {
+                // "The text is owned by the caller; release it with
+                // nodestone_string_free()."
+                if (outJson != IntPtr.Zero) NativeMethods.nodestone_string_free(outJson);
+            }
+        }
 
         // =====================================================================
         // Providers
@@ -975,6 +1120,77 @@ namespace Nodestone
             }
         }
 
+        /// <summary>
+        /// Seeds every file of one installed Minecraft version, in place.
+        /// </summary>
+        /// <param name="versionJson">
+        /// Path to the version's JSON — <c>.minecraft/versions/&lt;id&gt;/&lt;id&gt;.json</c>.
+        /// </param>
+        /// <param name="seedDir">
+        /// The game directory <c>libraries/</c> and <c>assets/</c> are resolved
+        /// against, or null to use the version JSON's own directory.
+        /// </param>
+        /// <param name="fetchMissingMetadata">
+        /// When true, download the asset index if the launcher has not written it
+        /// yet, so an installation whose assets were never indexed can still be
+        /// seeded.
+        /// </param>
+        /// <returns>A detached snapshot; the native result is released here.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="versionJson"/> is null.</exception>
+        /// <exception cref="NodestoneException">
+        /// <see cref="ErrorCode.InvalidArgument"/> when the JSON path is unusable or
+        /// the document does not parse; <see cref="ErrorCode.StorageFailure"/> on
+        /// I/O failure while locating files.
+        /// </exception>
+        /// <remarks>
+        /// <para>
+        /// Nothing is copied: the client finds each file where the launcher already
+        /// keeps it and seeds it in place, so the cache only gains torrent metadata.
+        /// That is what makes seeding a whole version affordable for a launcher
+        /// that would never duplicate several gigabytes.
+        /// </para>
+        /// <para>
+        /// Seeding a version the launcher has not finished installing is not an
+        /// error: the files that are not on disk come back in
+        /// <see cref="SeedVersionResult.FilesMissing"/> and
+        /// <see cref="SeedVersionResult.Missing"/>, and the files no torrent covers
+        /// come back in <see cref="SeedVersionResult.FilesUnknown"/> and
+        /// <see cref="SeedVersionResult.Unknown"/>. Call it again after an install
+        /// completes rather than treating the first result as final.
+        /// </para>
+        /// </remarks>
+        public SeedVersionResult SeedVersion(
+            string versionJson, string? seedDir = null, bool fetchMissingMetadata = false)
+        {
+            if (versionJson == null) throw new ArgumentNullException(nameof(versionJson));
+
+            IntPtr handle = Handle;
+            // AllocString yields IntPtr.Zero for null, which is the C ABI's
+            // "derive the game directory from the version JSON" signal.
+            List<IntPtr> owned = new List<IntPtr>();
+            NativeMethods.NodestoneSeedVersionResult native = default;
+            try
+            {
+                IntPtr json = AllocUtf8(owned, versionJson);
+                IntPtr dir = AllocUtf8(owned, seedDir);
+                NativeMethods.NodestoneError error = NativeMethods.NewError();
+                int status = NativeMethods.nodestone_client_seed_version(
+                    handle, json, dir, fetchMissingMetadata ? 1 : 0, ref native, ref error);
+                if (status != (int)ErrorCode.Ok) throw NativeMethods.DecodeError(error);
+                return ReadSeedVersionResult(ref native);
+            }
+            finally
+            {
+                // Safe on a zeroed struct, which is what a failed call leaves
+                // behind, so this runs even when the status check above threw.
+                NativeMethods.nodestone_seed_version_result_free(ref native);
+                foreach (IntPtr allocation in owned)
+                {
+                    if (allocation != IntPtr.Zero) Marshal.FreeHGlobal(allocation);
+                }
+            }
+        }
+
         // =====================================================================
         // Housekeeping
         // =====================================================================
@@ -1393,7 +1609,68 @@ namespace Nodestone
                 }
             }
 
-            return new BatchResult(files, failures);
+            return new BatchResult(
+                files, failures, native.FilesVerified, native.FilesUnverifiable);
+        }
+
+        /// <summary>
+        /// Copies a native manifest listing out. Must be called before
+        /// <c>nodestone_torrent_listing_free()</c>: every string in the array
+        /// belongs to the listing, not to the caller.
+        /// </summary>
+        /// <remarks>
+        /// The array is one allocation of fixed-size records, so the stride is
+        /// <c>Marshal.SizeOf</c> rather than a pointer table; walking it means the
+        /// managed objects exist before the free runs, which is the whole point of
+        /// copying first.
+        /// </remarks>
+        private static IReadOnlyList<TorrentListing> ReadTorrentListings(
+            ref NativeMethods.NodestoneTorrentListingResult native)
+        {
+            int count = ToInt(native.Count);
+            List<TorrentListing> torrents = new List<TorrentListing>(count);
+
+            if (native.Torrents == IntPtr.Zero || count == 0) return torrents.AsReadOnly();
+
+            int elementSize = Marshal.SizeOf<NativeMethods.NodestoneTorrentListing>();
+            for (int i = 0; i < count; ++i)
+            {
+                NativeMethods.NodestoneTorrentListing entry =
+                    Marshal.PtrToStructure<NativeMethods.NodestoneTorrentListing>(
+                        native.Torrents + (i * elementSize));
+
+                torrents.Add(new TorrentListing(
+                    NativeMethods.ReadUtf8(entry.TorrentHash),
+                    NativeMethods.ReadUtf8(entry.Name),
+                    NativeMethods.ReadUtf8(entry.DeliveryKind),
+                    NativeMethods.ReadUtf8(entry.TorrentUrl),
+                    NativeMethods.ReadUtf8(entry.Magnet),
+                    entry.TotalSize));
+            }
+
+            return torrents.AsReadOnly();
+        }
+
+        /// <summary>
+        /// Copies a native seed-version result out. Must be called before
+        /// <c>nodestone_seed_version_result_free()</c>: the strings belong to the
+        /// result, not to the caller.
+        /// </summary>
+        private static SeedVersionResult ReadSeedVersionResult(
+            ref NativeMethods.NodestoneSeedVersionResult native)
+        {
+            // The counts are the authoritative sizes; the lists are only samples
+            // capped at 32 entries, so the managed arrays are expected to be
+            // shorter than the counters and that is not a truncation to report.
+            return new SeedVersionResult(
+                NativeMethods.ReadUtf8(native.VersionId),
+                ToInt(native.TorrentsAdded),
+                ToInt(native.FilesSeeded),
+                ToInt(native.FilesMissing),
+                ToInt(native.FilesUnknown),
+                ReadStringArray(native.TorrentHashes, native.TorrentHashCount).ToArray(),
+                ReadStringArray(native.Missing, native.MissingCount).ToArray(),
+                ReadStringArray(native.Unknown, native.UnknownCount).ToArray());
         }
 
         // =====================================================================

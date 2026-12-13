@@ -37,8 +37,8 @@ CMake 会探测头文件里是否存在这些接口，不存在就直接 `FATAL_
 
 ### fork 相对上游到底改了什么
 
-`git -C <libtorrent-ns> diff --stat ed67c9f96..HEAD`（2026-12-04，pin 在
-`f61b2fbf0`）：
+`git -C <libtorrent-ns> diff --stat ed67c9f96..HEAD`（实测于 2026-12-04，当时的
+pin 是 `f61b2fbf0`）：
 
 ```text
  .github/workflows/nodestone.yml                 |  139 ++++
@@ -60,6 +60,15 @@ CMake 会探测头文件里是否存在这些接口，不存在就直接 `FATAL_
  16 files changed, 1883 insertions(+), 34 deletions(-)
 ```
 
+> **这张表是 `f61b2fbf0` 时的快照，不是当前 pin 的。** 0.4.0 把 pin 推到了
+> `856f367c3`（"feat(web_seed): switch away from a source that stops
+> delivering"）。那一个提交**没有引入新文件**——它只在已经列在下表中的三个
+> 文件里加东西：`settings_pack.hpp` / `src/settings_pack.cpp`（四个
+> `ns_web_seed_stall_*` 枚举项与默认值）、`aux_/torrent.hpp`（`web_seed_t` 的
+> 逐源停滞状态）、`src/torrent.cpp`（`check_web_seed_stalls()` 的扫描与降级
+> 辅助函数）。所以上表的**文件清单仍然准确，行数是下界**；要精确数字就在
+> `856f367c3` 上重跑这条命令。
+
 其中 **12 个是 `include/` 和 `src/` 下的源码文件，合计 690 行插入、34 行删除**
 （下面「变基触点清单」说的就是这 12 个）；另外四处是 fork 自己的构建接线与
 回归网——`CMakeLists.txt`（+22）、`Jamfile`（+11）、
@@ -68,10 +77,11 @@ CMake 会探测头文件里是否存在这些接口，不存在就直接 `FATAL_
 
 * 五个负责 Web 种子路径拼接（`aux_/torrent.hpp`、`torrent_info.hpp`、
   `src/torrent.cpp`、`src/torrent_info.cpp`、`src/web_peer_connection.cpp`），
-  其中 `have_files` 掩码那条修复（`f61b2fbf0`）在 `src/torrent.cpp`；
-* 四个实现 `ns_source_filter` 与 `ns_no_proxy` 两个 session 设置
-  （`settings_pack.hpp`、`src/settings_pack.cpp`，以及 `ns_no_proxy` 的匹配器
-  所在的 `aux_/parse_url.hpp`、`src/parse_url.cpp`）；
+  其中 `have_files` 掩码那条修复（`f61b2fbf0`）与 0.4.0 的停滞扫描
+  （`856f367c3`）都在 `src/torrent.cpp`；
+* 四个实现 `ns_source_filter`、`ns_no_proxy` 与 `ns_web_seed_stall_*` 三组
+  session 设置（`settings_pack.hpp`、`src/settings_pack.cpp`，以及 `ns_no_proxy`
+  的匹配器所在的 `aux_/parse_url.hpp`、`src/parse_url.cpp`）；
 * 两个把代理判定接到 web 种子连接上（`aux_/web_connection_base.hpp`、
   `src/web_connection_base.cpp`）；
 * `src/session_impl.cpp`（+30/−4）是 Windows 上的 TLS 证书库语义修正。
@@ -142,6 +152,44 @@ SET(ns_source_filter, 0, nullptr)
 这一项是**被删掉的 patch 里完全没有的**，也是"probe 通过但编译失败"的来源：
 旧探测只检查 `torrent_info` 上的四个访问器，而这一项在 `settings_pack` 里。
 
+#### 切换成本：`ns_web_seed_stall_*` 四项（`856f367c3`）
+
+libtorrent 的 `settings_pack::request_timeout` 只作用于 BitTorrent 对等体：
+`web_peer_connection` 从来不查它。于是一个接上 TCP、然后一个字节都不发的
+HTTP 源（黑洞主机、中间盒、过载的镜像）会一直占着 `max_web_seed_connections`
+里的一个槽位，直到整个种子看起来停滞为止——在一个纯 HTTP、每个文件挂好几个
+镜像的 Nodestone 种子里，这意味着一个慢镜像能把整颗种子拖住。
+
+fork 为此加了四个设置，把"什么时候放弃一个源"变成逐源的字节进展判断，而不是
+等请求超时：
+
+```cpp
+// settings_pack.hpp
+// 一个已连接的 web 种子在这么多秒内没有交付载荷就被判为停滞并断开。
+// 0 关闭这项判断。
+ns_web_seed_stall_timeout,     // 默认 15
+// 停滞窗口内至少要交付这么多字节才算有进展（按"字节/窗口"，不是"字节/秒"）。
+ns_web_seed_stall_rate,        // 默认 1
+// 被降级的源在这么多秒内排到后面，先把槽位让给还没被判过的源。
+ns_web_seed_dwell,             // 默认 8
+// 同一个源被降级这么多次之后就不再连它（0 = 不限次数）。
+ns_web_seed_stall_limit,       // 默认 24
+```
+
+四个值分别从 `ClientOptions::web_seed_stall_timeout_seconds` /
+`web_seed_stall_rate_bytes` / `web_seed_dwell_seconds` / `web_seed_stall_limit`
+下发（`src/torrent_engine.cpp:76` 的 `apply_web_seed_switch_settings()`，在会话
+启动与 `apply_options()` 两处调用），并且是**无条件设置**的——这就是
+CMakeLists 多出第三个探测、把头文件早于这个提交的树判成配置错误的原因。
+
+四项的语义要连起来读：`timeout` 只数"当前这次连接"，连接建立时清零；被判停滞
+的源不是被永久踢掉，而是降级——它排到候选队列后面（`dwell` 秒内先试别的源），
+再被判一次就再降一级，到 `limit` 次才彻底不连。因此一个只是**慢**的源仍然会
+被反复试用，而一个**死**的源在十几秒内就让出槽位。这一层在
+`torrent::check_web_seed_stalls()` 里，挂在种子的 `second_tick` 上，所以它推进
+的前提是种子的会话还在转；纯下载、没有 `service_seed()` 的启动器，靠的仍然是
+`downloadFiles()` 的进度轮询。
+
 ### `ns_no_proxy`：web 种子的逐条代理豁免（`5bf5eafb4`）
 
 第二个新增的字符串设置，解决一个结构性问题：libtorrent 的代理是 **session
@@ -191,6 +239,7 @@ URI 并带上代理凭据。所以 `web_connection_base` 保存了自己的一�
 * 四个辅助函数规范化种子的元数据：`ns_normalize_scheme`（修剪、去掉尾部 `:`/`/`、转小写、回退到 `https`）、`ns_normalize_prefix`（修剪、去掉尾部 `/`）、`ns_normalize_host`（修剪 + 转小写）和 `ns_escape_subpath`（跳过主机段，然后对每个剩余段执行 `escape_path()` 并用 `/` 连接）。
 * `torrent::add_ns_web_seeds()` 读取 `ns_source_filter` 决定要不要注入源站、要不要注入镜像，然后遍历每个真实（非 pad）文件，为每个不同的 `(host, scheme)` 和 `(host, mirror-prefix)` 对添加一个**临时** Web 种子，其基础 URL 为 `<scheme>://<host>/` 或 `<prefix>/`。它记录 `web->ns_paths[file] = <escaped subpath>`，以便请求构建器知道确切路径，并设置 `web->have_files`，使该种子只被请求它能提供的文件。pad 被跳过，密集的 `ns_file_paths` 向量用其自己的游标遍历，而不是按 `file_index_t` 索引（pad 会使两者错位）。
 * `torrent::init()` 在元数据完成后调用 `add_ns_web_seeds()`。这涵盖了"种子文件预先提供"和"元数据从 swarm 到达"（磁力链接）两条路径，因为 `set_metadata()` 会重新运行 `init()`。
+* `torrent::check_web_seed_stalls()`（`856f367c3`）在种子的 `second_tick` 上跑一遍已连接的 web 种子：某个源在当前这次连接里既没交付到 `ns_web_seed_stall_rate` 字节、又已经空了 `ns_web_seed_stall_timeout` 秒，就断开它并降级——`ns_web_seed_demote()` 抬高它的排序罚分（让 `maybe_connect_web_seeds()` 先连别的源）、把 `dwell` 记在这次连接上，累计降级次数到 `ns_web_seed_stall_limit` 才把它标成不再尝试。判停滞只认**载荷字节**，不认"连接还活着"。
 
 ### `src/web_peer_connection.cpp`
 
@@ -269,23 +318,26 @@ libtorrent 在 `session_impl::start_session()` 里做两件事来决定 HTTPS We
 并打印以下之一：
 
 ```text
--- libtorrent         : Nodestone NCP extensions detected (ns-schemes/ns-mirrors, ns_source_filter)
+-- libtorrent         : Nodestone NCP extensions detected (ns-schemes/ns-mirrors, ns_source_filter, web-seed switch cost)
 ```
 
 或一条 `FATAL_ERROR`，说明头文件里缺哪一组接口，以及去哪拿正确的构建。
 
-探测分两步，因为 SDK 需要的两组接口是分两批进来的：
+探测分三步，因为 SDK 需要的三组接口是分三批进来的：
 
 | 探测 | 内容 | 缺失时的含义 |
 | --- | --- | --- |
 | `NODESTONE_LIBTORRENT_HAS_NS_METADATA` | `torrent_info::ns_schemes()` / `ns_mirrors()` / `ns_file_paths()` / `has_ns_metadata()` | 原版 libtorrent |
 | `NODESTONE_LIBTORRENT_HAS_NS_SOURCE_FILTER` | `settings_pack::ns_source_filter` 枚举项 | 比 SDK 要求更旧的打过补丁的树（例如用被删掉的那份 patch 打出来的） |
+| `NODESTONE_LIBTORRENT_HAS_NS_WEB_SEED_STALL` | `settings_pack::ns_web_seed_stall_timeout` / `ns_web_seed_dwell` | 早于 `856f367c3` 的 fork 树：有前两组、可编译旧代码，但没有"放弃不发数据的源"这层行为 |
 
-两项都通过才算就绪。**探测失败是 `FATAL_ERROR`，不是 `WARNING`**，因为 SDK
-真的编译不过：`src/torrent_engine.cpp:354` 调 `ns_file_paths()`、`:357` 调
-`ns_schemes()`、`:236` 设 `ns_source_filter`，三处都没有条件编译保护。旧版这里
-发的是警告并说"SDK 仍会构建，只是用不上 Web 种子"——那是 patch 还很小的年代
-留下的说法，早就不成立了。
+三项都通过才算就绪（`NODESTONE_LIBTORRENT_IS_PATCHED` 是三项的与）。**探测失败
+是 `FATAL_ERROR`，不是 `WARNING`**，因为 SDK 真的编译不过：
+`src/torrent_engine.cpp:596` 调 `ns_file_paths()`、`:599` 调 `ns_schemes()`、
+`:443`/`:1623` 设 `ns_source_filter`、`:448`/`:1627` 经
+`apply_web_seed_switch_settings()` 设四个 `ns_web_seed_stall_*`，全都没有条件
+编译保护。旧版这里发的是警告并说"SDK 仍会构建，只是用不上 Web 种子"——那是
+patch 还很小的年代留下的说法，早就不成立了。
 
 端到端测试 `downloads_through_the_mirror_web_seeds` 更进一步：它断言源站和镜像
 循环各自收到对其自身文件的请求，并且没有任何请求路径包含种子名称
@@ -604,7 +656,10 @@ replacing it"）就是这一条：`SSL_CTX_get_cert_store()` 就地追加、只�
 文件。`ns_no_proxy` 那三处（`parse_url` 的匹配器、`web_connection_base` 的
 代理副本、`torrent.cpp` 的四个调用点）是彼此耦合的：只搬其中一处会让"请求行
 用绝对 URI"与"带不带 `Proxy-Authorization`"重新各自推导，也就是回到本补丁要
-避免的那个凭据泄露形态。唯一脆弱的编辑是 `aux_/torrent.hpp` 中 `_GLIBCXX_DEBUG` 下的手写移动
+避免的那个凭据泄露形态。`ns_web_seed_stall_*` 同理：`settings_pack` 里的四个
+枚举项与 `src/torrent.cpp` 里读它们的扫描是一体的，只搬设置就等于交出一组没人
+读的旋钮——客户端会以为自己配了"15 秒放弃死源"，实际什么也没发生。唯一脆弱的
+编辑是 `aux_/torrent.hpp` 中 `_GLIBCXX_DEBUG` 下的手写移动
 赋值——它必须与 `web_seed_t` 的字段列表保持同步，而该字段列表只在一个
 `#if` 分支里出现，普通编译（release、CI）根本不会检查它。
 

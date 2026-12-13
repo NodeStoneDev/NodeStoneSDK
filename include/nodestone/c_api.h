@@ -75,6 +75,8 @@ enum NodestoneErrorCode {
     NS_ERROR_CA_BUNDLE_MISSING = 42,
     /* Seeding was refused because the current network is metered. */
     NS_ERROR_UPLOAD_DISABLED = 43,
+    /* The version metadata a call needed could not be obtained. */
+    NS_ERROR_METADATA_UNAVAILABLE = 44,
 
     NS_ERROR_INTERNAL = 99
 };
@@ -204,10 +206,19 @@ typedef struct NodestoneUploadPolicy {
 } NodestoneUploadPolicy;
 
 /**
- * Tuning. Always initialise with `nodestone_options_init()` and then override
- * individual fields; that keeps this struct forward-compatible, because a zero
- * field means "use the default" for every numeric knob and NULL means "use the
- * default" for every string.
+ * Tuning.
+ *
+ * One rule covers the whole struct, so that a caller who merely zero-initialised
+ * it never gets a surprise: **0 means "not set"** for every numeric field and
+ * NULL means "not set" for every string or list. On `create()` "not set" takes
+ * the documented default; on `nodestone_client_set_options()` it leaves the
+ * running value alone, which is what makes one knob changeable without
+ * restating the other twenty.
+ *
+ * The knobs whose natural "off" would be 0 therefore use named values instead of
+ * 0/1 — see the `NODESTONE_ON` / `NODESTONE_OFF` / `NODESTONE_SOURCE_*` /
+ * `NODESTONE_VERIFY_*` constants. `nodestone_options_init()` fills in the
+ * defaults; calling it is the shortest way to "everything explicit".
  */
 typedef struct NodestoneOptions {
     /* 0 = default (60). */
@@ -228,7 +239,7 @@ typedef struct NodestoneOptions {
     /* NULL-terminated list of extra trackers, or NULL for none. */
     const char** extra_trackers;
     size_t extra_tracker_count;
-    /* -1 = default. 0 = disabled, 1 = enabled. */
+    /* NODESTONE_ON / NODESTONE_OFF, or 0 to keep the default. */
     int enable_dht;
     int enable_lsd;
     /*
@@ -237,12 +248,9 @@ typedef struct NodestoneOptions {
      * is the main lever on download throughput.
      */
     int max_web_seed_connections;
-    /*
-     * Which HTTP sources torrents may use as web seeds.
-     * 0 = origin and mirrors (default), 1 = mirrors only, 2 = origin only.
-     */
+    /* NODESTONE_SOURCE_*, or 0 to keep the default (origin and mirrors). */
     int source_filter;
-    /* -1 = default (enabled). */
+    /* NODESTONE_ON / NODESTONE_OFF, or 0 to keep the default (enabled). */
     int fail_fast;
     /* NULL = default ("NodestoneSDK/<version>"). */
     const char* user_agent;
@@ -284,7 +292,54 @@ typedef struct NodestoneOptions {
      */
     NodestoneUploadLimits upload_limits;
 
+    /*
+     * Extra verification against a Minecraft version metadata document:
+     * NODESTONE_VERIFY_*, or 0 to keep the default (disabled). The torrent's
+     * own verification always runs; this catches a manifest that is internally
+     * consistent but publishes the wrong bytes.
+     */
+    int metadata_verification;
+    /* NULL = default per backend (`metadata_base_url` on the C++ side). */
+    const char* metadata_base_url;
+    /* 0 = default (15). */
+    int metadata_timeout_seconds;
+    /* Version ids whose metadata documents describe the files being fetched. */
+    const char** version_metadata_ids;
+    size_t version_metadata_id_count;
+
+    /*
+     * Web-seed switch cost. A seed that delivers no payload bytes for
+     * `web_seed_stall_timeout_seconds` is dropped and its file is handed to the
+     * next source, so a slow seed costs a second instead of the whole timeout.
+     * 0 = default (15 / 1 / 8 / 24); a negative timeout disables the switch.
+     */
+    int web_seed_stall_timeout_seconds;
+    int web_seed_stall_rate_bytes;
+    int web_seed_dwell_seconds;
+    int web_seed_stall_limit;
+
 } NodestoneOptions;
+
+/** `enable_dht`, `enable_lsd`, `fail_fast`: on. */
+#define NODESTONE_ON 1
+/** `enable_dht`, `enable_lsd`, `fail_fast`: off. */
+#define NODESTONE_OFF 2
+
+/** `source_filter`: use the origin and its mirrors (the default). */
+#define NODESTONE_SOURCE_ORIGIN_AND_MIRRORS 1
+/** `source_filter`: use mirrors only. */
+#define NODESTONE_SOURCE_MIRRORS_ONLY 2
+/** `source_filter`: use the origin only. */
+#define NODESTONE_SOURCE_ORIGIN_ONLY 3
+
+/** `metadata_verification`: off (the default). */
+#define NODESTONE_VERIFY_DISABLED 1
+/** `metadata_verification`: check against Mojang's metadata. */
+#define NODESTONE_VERIFY_MOJANG 2
+/** `metadata_verification`: check against BMCLAPI's metadata. */
+#define NODESTONE_VERIFY_BMCLAPI 3
+/** `metadata_verification`: Mojang first, BMCLAPI when Mojang has no document. */
+#define NODESTONE_VERIFY_AUTO 4
 
 /** Fills `options` with the documented defaults. */
 NS_C_API void nodestone_options_init(NodestoneOptions* options);
@@ -384,6 +439,15 @@ typedef struct NodestoneBatchResult {
     const char** failed_nsfids;
     int* failed_codes;
     size_t failure_count;
+
+    /*
+     * How the extra metadata check went, for callers that report it. Files
+     * whose bytes matched a metadata document; files no document described
+     * (which is not a failure, and is expected for anything the version does
+     * not publish — most notably assets that only the published index names).
+     */
+    int files_verified;
+    int files_unverifiable;
 } NodestoneBatchResult;
 
 /** Releases a batch result. Safe on a zeroed struct. */
@@ -474,6 +538,35 @@ NS_C_API NodestoneClient* nodestone_client_create_multi(const NodestoneProvider*
 
 /** Stops the BitTorrent session and releases the handle. NULL is a no-op. */
 NS_C_API void nodestone_client_destroy(NodestoneClient* client);
+
+/**
+ * Applies new options to a live client.
+ *
+ * Everything that can change at runtime takes effect immediately: HTTP
+ * timeouts, tracker and DHT/LSD switches, web-seed limits and switch cost,
+ * the parallel-torrent cap, metadata verification and the upload budget.
+ * The fields that configure the session's sockets or its on-disk state
+ * (`session_state_path`, `listen_port_start`, `listen_port_end`,
+ * `extra_trackers`) are fixed once the client exists; changing one fails with
+ * `NS_ERROR_INVALID_ARGUMENT` instead of silently doing nothing.
+ *
+ * Fields left at zero / NULL keep the client's current value, so a caller can
+ * change one knob without restating the rest. Use
+ * `nodestone_client_options_json()` when you need the current values.
+ */
+NS_C_API int nodestone_client_set_options(NodestoneClient* client,
+                                          const NodestoneOptions* options,
+                                          NodestoneError* out_error);
+
+/**
+ * The options the client is running with, as a JSON object.
+ *
+ * JSON rather than a struct because the strings in `NodestoneOptions` would
+ * each need a documented owner. The text is owned by the caller; release it
+ * with `nodestone_string_free()`.
+ */
+NS_C_API int nodestone_client_options_json(NodestoneClient* client, char** out_json,
+                                           NodestoneError* out_error);
 
 /** Fetches and verifies `latest.json`. On success `out_revision` gets the new revision. */
 NS_C_API int nodestone_client_refresh_manifest(NodestoneClient* client, long long* out_revision,
@@ -588,6 +681,51 @@ NS_C_API int nodestone_client_fetch_files(NodestoneClient* client, const char** 
 /* ------------------------------------------------------------------------- */
 /* Seeding                                                                    */
 /* ------------------------------------------------------------------------- */
+
+/**
+ * What `nodestone_client_seed_version()` did.
+ *
+ * `missing` files are ones the version document names, that this client has a
+ * torrent for, but that are not on disk; `unknown` files are ones no known
+ * torrent covers. Both lists are capped at 32 entries (the counts are not), so
+ * a launcher can tell the user which files matter without copying megabytes of
+ * paths.
+ */
+typedef struct NodestoneSeedVersionResult {
+    /* The version id this result describes; owned by the caller. */
+    char* version_id;
+    size_t torrents_added;
+    size_t files_seeded;
+    size_t files_missing;
+    size_t files_unknown;
+    char** torrent_hashes;
+    size_t torrent_hash_count;
+    char** missing;
+    size_t missing_count;
+    char** unknown;
+    size_t unknown_count;
+} NodestoneSeedVersionResult;
+
+/** Releases a seed-version result. Safe on a zeroed struct. */
+NS_C_API void nodestone_seed_version_result_free(NodestoneSeedVersionResult* result);
+
+/**
+ * Seeds every file of one installed Minecraft version that this client has a
+ * torrent for, without copying anything.
+ *
+ * `version_json` is the path to the version's JSON (`.minecraft/versions/<id>/
+ * <id>.json`); `seed_dir` is the game directory to resolve `libraries/` and
+ * `assets/` against, or NULL to use the version JSON's own directory. The
+ * client locates each file where the launcher already keeps it and seeds it in
+ * place, so no second copy is made and the cache only holds torrent metadata.
+ *
+ * When `fetch_missing_metadata` is non-zero, the asset index is downloaded if
+ * the launcher has not written it yet.
+ */
+NS_C_API int nodestone_client_seed_version(NodestoneClient* client, const char* version_json,
+                                            const char* seed_dir, int fetch_missing_metadata,
+                                            NodestoneSeedVersionResult* out_result,
+                                            NodestoneError* out_error);
 
 /**
  * The live state of one seeded torrent. Mirrors `nodestone::SeedStatus`.
@@ -852,6 +990,17 @@ NS_C_API const char* nodestone_ncp_version(void);
 
 /** The libtorrent version this SDK was built against. Static storage. */
 NS_C_API const char* nodestone_libtorrent_version(void);
+
+/**
+ * The built-in endpoints this build would use by default, so a binding can
+ * report them without restating the literal (and drifting from it).
+ *
+ * Both return static storage that must not be freed. `metadata_base_url` is
+ * Mojang's host; a deployment that mirrors metadata passes its own value
+ * through `NodestoneOptions::metadata_base_url` instead of reading this.
+ */
+NS_C_API const char* nodestone_default_compass_url(void);
+NS_C_API const char* nodestone_default_metadata_base_url(void);
 
 /**
  * Computes the NSFID for an origin URL: `url:<Base64(normalize_url(url))>`.

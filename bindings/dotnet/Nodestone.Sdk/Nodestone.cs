@@ -13,8 +13,10 @@ namespace Nodestone
     /// </summary>
     /// <remarks>
     /// These are the managed counterparts of <c>nodestone_sdk_version()</c>,
-    /// <c>nodestone_ncp_version()</c> and <c>nodestone_libtorrent_version()</c>.
-    /// All three return pointers to static storage owned by the SDK, so nothing
+    /// <c>nodestone_ncp_version()</c>, <c>nodestone_libtorrent_version()</c>,
+    /// <c>nodestone_default_compass_url()</c> and
+    /// <c>nodestone_default_metadata_base_url()</c>.
+    /// All of them return pointers to static storage owned by the SDK, so nothing
     /// is freed here.
     /// <para>
     /// This type is named <c>NodestoneSdk</c>, not <c>Nodestone</c>, on purpose.
@@ -41,6 +43,33 @@ namespace Nodestone
         /// <summary>The libtorrent version this SDK was built against.</summary>
         public static string LibtorrentVersion { get; } =
             ReadStatic(NativeMethods.nodestone_libtorrent_version);
+
+        /// <summary>
+        /// The Compass (manifest) endpoint this build uses when the caller configures
+        /// none, e.g. <c>https://compass.nodest.one</c>.
+        /// </summary>
+        /// <remarks>
+        /// Read from the native library rather than restated here, so a binding can
+        /// show a launcher what it is about to talk to without duplicating a literal
+        /// that would drift from the SDK's own default. The endpoint is per provider,
+        /// not per client: <see cref="Provider.Minecraft"/> builds the official
+        /// provider from this value, and a launcher that adds its own provider lists
+        /// its own URLs instead.
+        /// </remarks>
+        public static string DefaultCompassUrl { get; } =
+            ReadStatic(NativeMethods.nodestone_default_compass_url);
+
+        /// <summary>
+        /// The version-metadata host this build reads Mojang metadata from when the
+        /// caller configures none — Mojang's own host.
+        /// </summary>
+        /// <remarks>
+        /// A deployment that mirrors metadata passes its own value through
+        /// <see cref="NodestoneOptions.MetadataBaseUrl"/> instead of overriding this;
+        /// the built-in value is only a default, never a policy.
+        /// </remarks>
+        public static string DefaultMetadataBaseUrl { get; } =
+            ReadStatic(NativeMethods.nodestone_default_metadata_base_url);
 
         /// <summary>
         /// Computes the NSFID for an origin URL: <c>url:&lt;Base64(normalize_url(url))&gt;</c>.

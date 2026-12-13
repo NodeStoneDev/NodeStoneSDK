@@ -68,6 +68,9 @@ try (NodestoneClient client = NodestoneClient.create(provider, cacheDir, downloa
 | `getFiles(urls)` / `downloadFiles(requests, listener?)` / `fetchFiles(requests, listener?)` | 批量下载三态入口。 |
 | `getTorrentForUrl(url)` / `getTorrent(hash, targetPath?)` | 返回 `DeliveryResult`；`isTorrent()` 区分种子与直接文件。 |
 | `seedTorrent` / `seedStatus` / `serviceSeed` / `pauseSeed` / `resumeSeed` / `stopSeed` | 做种，见第 6 节。 |
+| `seedVersion(versionJson, seedDir, fetchMetadata?)` | 按版本批量做种，返回 `SeedVersionResult`，见第 6.1 节。 |
+| `listTorrents()` | 按清单顺序列出可解析的种子（不展开文件树），见第 7 节。 |
+| `setOptions(options)` / `optionsJson()` | 运行时改配置；读当前生效的配置。见第 8 节。 |
 | `diagnostics()` / `prune()` / `cacheSize()` | 诊断快照、清理缓存、缓存字节数。 |
 | `setUploadLimits(limits)` / `uploadLimits()` / `uploadedToday()` | 上传限速、每日额度与当日用量。 |
 | `close()` / `isClosed()` | 关闭会话（幂等）。 |
@@ -90,6 +93,7 @@ try (NodestoneClient client = NodestoneClient.create(provider, cacheDir, downloa
 | `TORRENT_INVALID` | 31 | `.torrent` 解析失败，或不含 v2 info-hash |
 | `CANCELLED` | 33 | 监听器返回 `false`，或传输被取消 |
 | `STORAGE_FAILURE` | 40 | 缓存/目标目录不可写 |
+| `METADATA_UNAVAILABLE` | 44 | 清单里没有该版本的任何文件（`seedVersion`）；通常意味着清单覆盖的是另一套发行版 |
 | `INTERNAL` | 99 | 未归类的内部错误 |
 
 `ErrorCode.fromCode(int)` 从不抛异常：不认识的数字返回 `UNKNOWN(-1)`，这是 Java 独有的常量。完整表见 [C API 文档](../../docs/c-api.md)。
@@ -111,7 +115,73 @@ try (NodestoneClient client = NodestoneClient.create(provider, cacheDir, downloa
 
 载荷与种子不匹配不抛异常：种子正常加入，`state()` 停在 `downloading` 去补缺失分片。详见 [做种文档](../../docs/seeding.md)。
 
-## 7. 与 C++ 的差异与坑
+### 按版本批量做种
+
+`seedVersion(versionJson, seedDir, fetchMissingMetadata)` 是整版做种的批形态（C ABI 的 `nodestone_client_seed_version`），返回 `SeedVersionResult`：
+
+```java
+SeedVersionResult result = client.seedVersion(versionJson, seedDir.toString(), true);
+System.out.println(result.versionId() + "：" + result.torrentsAdded() + " 个种子、"
+        + result.filesSeeded() + " 个文件已进入会话，" + result.filesMissing() + " 个缺失");
+
+result.torrentHashes();  // 进会话的 v2 info-hash
+result.missing();        // 磁盘上没有、因此做不了种的文件
+result.unknown();        // 元数据里查不到哈希、无法判断的文件
+```
+
+`fetchMissingMetadata = true` 时先补齐该版本需要的元数据再做种。清单里一个该版本的文件都没有时抛 `METADATA_UNAVAILABLE`（44）——通常说明这份清单覆盖的是另一套 Minecraft 发行版，或这个版本文档从父版本继承文件；它和“安装完整、只是没有可做种的文件”是两件事，所以是异常而不是一份全零的结果。
+
+## 7. 枚举清单与默认地址
+
+`listTorrents()` 按清单顺序列出当前可解析的全部种子：
+
+```java
+for (TorrentListing listing : client.listTorrents()) {
+    System.out.println(listing.torrentHash() + " " + listing.name() + " "
+            + listing.deliveryKind() + " " + listing.totalSize());
+}
+```
+
+每条给出 info-hash、磁力显示名、投递方式（`integrated` / `url` / `magnetic` / `raw_file`）、第一个 `.torrent` 地址与磁力链接。它是“清单”，不是 `TorrentMeta`：**不展开文件树**，所以枚举整份清单很便宜；`totalSize()` 在 `getTorrent(...)` 展开该种子之前一直是 `-1`。数据来自已验签的清单（缓存里没有时先刷新并验签），因此列出来的东西此刻都能被 `getTorrent()` 解析。
+
+`Nodestone.defaultCompassUrl()` 与 `Nodestone.defaultMetadataBaseUrl()` 报告 `Options` 没指定时 SDK 回退到的地址，用来在设置页或日志里显示，而不是自己抄一份会漂移的字面量。
+
+## 8. 调参：`Options`
+
+`Options.builder()` 覆盖全部可调项，逐项语义见 [C API 文档](../../docs/c-api.md)「运行时配置」。对下载/做种影响最大的几项：
+
+```java
+Options options = Options.builder()
+        .maxWebSeedConnections(32)                     // 0 = 默认（32）
+        .sourceFilter(SourceFilter.ALL)                // ALL / MIRRORS_ONLY / ORIGIN_ONLY
+        .metadataVerification(Options.VERIFY_BMCLAPI)  // 省略 = 不启用
+        .metadataBaseUrl("https://bmclapi2.bangbang93.com")
+        .metadataTimeoutSeconds(30)                    // 0 = 默认（15）
+        .versionMetadataIds("1.21.4", "1.21.5")        // 省略 = 覆盖全部版本
+        .webSeedStallTimeoutSeconds(45)                // 0 = 默认（15）
+        .webSeedStallRateBytes(2048)                   // 0 = 默认（1）
+        .webSeedDwellSeconds(20)                       // 0 = 默认（8）
+        .webSeedStallLimit(8)                          // 0 = 默认（24）
+        .stallTimeoutSeconds(45)                       // 0 = 默认（30），<0 = 关闭
+        .maxParallelTorrents(4)                        // 0 = 默认（8），<0 = 不限
+        .build();
+```
+
+* `maxWebSeedConnections` 是吞吐的第一杠杆：Nodestone 的种子是纯 HTTP、暴露大量 URL 种子，libtorrent 原生的 3 条会把快源闲置。
+* `sourceFilter` 没有“未设置”值（`0` 在 C ABI 里表示“不携带”），`ALL` 本身就是默认。
+* 四个 `webSeedStall*` 决定“连着但不出数据的源”什么时候被换到候选队列后面；只认载荷字节，慢但在出数据的源不会被动。
+* `metadataVerification` 取 `VERIFY_DISABLED`(0) / `VERIFY_MOJANG`(1) / `VERIFY_BMCLAPI`(2) / `VERIFY_AUTO`(3)；空的 `versionMetadataIds()` 与省略不同——前者会把 SDK 手里的 id 清空。
+
+创建之后还能改：
+
+```java
+client.setOptions(options);   // 0 / null 表示“保持现值”，是局部更新而不是重置
+client.optionsJson();         // 当前生效的完整配置（JSON），适合贴进错误报告
+```
+
+`sessionStatePath`、`listenPorts`、`extraTrackers` 只在创建时生效，运行中改会抛 `INVALID_ARGUMENT`。`diagnostics()` 会打印每种子连接数与当前源过滤器，冒烟测试就靠这两行证明编组往返正确。
+
+## 9. 与 C++ 的差异与坑
 
 * **入口在哪。** 没有 `NodestoneClient.builder(...)` 这种写法，用 `NodestoneClient.create(...)`；`Nodestone` 静态类只放版本串和 `NsfidForUrl`。
 * **未知错误码。** `ErrorCode.fromCode(int)` 永不抛，未知数字返回 `UNKNOWN(-1)`；这个常量不会送到 native 层。
@@ -122,7 +192,7 @@ try (NodestoneClient client = NodestoneClient.create(provider, cacheDir, downloa
 * **取消的边界。** 只能靠监听器返回 `false` 取消；`close()` 不会强杀在飞调用，只是不再接新调用。
 * **Windows 运行时。** MinGW 产物依赖 `libstdc++-6.dll`、`libgcc_s_seh-1.dll` 与 `libwinpthread-1.dll`，JVM 不会去 MinGW 的 `bin` 目录找；必须把该目录放进 `PATH`，或把 DLL 复制到 `nodestone_jni.dll` 旁边。
 
-## 8. 平台与架构
+## 10. 平台与架构
 
 * JDK 11+；`nodestone_jni` 的位数必须与 JVM 一致（x64 JVM 配 x64 DLL）。
 * Windows 产物是 `nodestone_jni.dll`，Linux 是 `libnodestone_jni.so`，macOS 是 `libnodestone_jni.dylib`。
@@ -132,4 +202,4 @@ try (NodestoneClient client = NodestoneClient.create(provider, cacheDir, downloa
 
 ---
 
-适用 SDK <SDK 版本> · 最后核对 2026-12-07
+适用 SDK <SDK 版本> · 最后核对 2026-12-13

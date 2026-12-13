@@ -44,9 +44,34 @@ namespace Nodestone
         /// <param name="files">The delivered files.</param>
         /// <param name="failures">The failed NSFIDs and their error codes.</param>
         public BatchResult(IList<FileResult> files, IDictionary<string, ErrorCode> failures)
+            : this(files, failures, 0, 0)
+        {
+        }
+
+        /// <summary>Creates a batch result, including the metadata-check tallies.</summary>
+        /// <param name="files">The delivered files.</param>
+        /// <param name="failures">The failed NSFIDs and their error codes.</param>
+        /// <param name="filesVerified">
+        /// How many delivered files a metadata document confirmed.
+        /// </param>
+        /// <param name="filesUnverifiable">
+        /// How many delivered files the metadata check could not decide either way
+        /// — no document covers them, or the document does not name them.
+        /// </param>
+        /// <remarks>
+        /// The tally is an outcome, not a verdict: the SDK only counts files while
+        /// metadata verification is enabled, so both stay zero when it is off. A
+        /// launcher that wants to show "verified" therefore has to know whether it
+        /// asked for the check, rather than inferring it from these two numbers.
+        /// </remarks>
+        public BatchResult(IList<FileResult> files, IDictionary<string, ErrorCode> failures,
+            int filesVerified, int filesUnverifiable)
         {
             if (files == null) throw new ArgumentNullException(nameof(files));
             if (failures == null) throw new ArgumentNullException(nameof(failures));
+            if (filesVerified < 0) throw new ArgumentOutOfRangeException(nameof(filesVerified));
+            if (filesUnverifiable < 0)
+                throw new ArgumentOutOfRangeException(nameof(filesUnverifiable));
 
             List<FileResult> list = new List<FileResult>(files);
             Dictionary<string, ErrorCode> map = new Dictionary<string, ErrorCode>();
@@ -55,6 +80,8 @@ namespace Nodestone
 
             Files = list.AsReadOnly();
             Failures = map;
+            FilesVerified = filesVerified;
+            FilesUnverifiable = filesUnverifiable;
         }
 
         /// <summary>The files that were delivered, in the order the SDK reported them.</summary>
@@ -62,6 +89,28 @@ namespace Nodestone
 
         /// <summary>The NSFIDs that failed and why. Empty when everything succeeded.</summary>
         public IReadOnlyDictionary<string, ErrorCode> Failures { get; }
+
+        /// <summary>
+        /// How many delivered files a version metadata document confirmed.
+        /// </summary>
+        /// <remarks>
+        /// Zero when metadata verification is disabled — the counter is only
+        /// maintained by the verifier. A file whose bytes match the document is
+        /// counted here; one whose document says something else never reaches the
+        /// caller at all, because the SDK discards it and reports a failure.
+        /// </remarks>
+        public int FilesVerified { get; }
+
+        /// <summary>
+        /// How many delivered files the metadata check could not decide: either no
+        /// metadata document covers them, or the document does not name them.
+        /// </summary>
+        /// <remarks>
+        /// These files were delivered and their torrent piece hashes matched;
+        /// "unverifiable" only means the extra check had nothing to compare with.
+        /// Zero when metadata verification is disabled.
+        /// </remarks>
+        public int FilesUnverifiable { get; }
 
         /// <summary>True when at least one file failed.</summary>
         public bool HasFailures => Failures.Count > 0;

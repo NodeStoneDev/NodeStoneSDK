@@ -88,6 +88,21 @@ enum class ErrorCode : int {
      */
     UploadDisabled = 43,
 
+    /**
+     * The Minecraft version metadata a call needed is not available.
+     *
+     * `Client::seedVersion()` raises this when it could not read the version's
+     * `versions/<id>/<id>.json`, could not reach the configured metadata source,
+     * or reached it and got a document that does not describe any file the
+     * manifest publishes — in every case there is nothing to seed, and guessing
+     * would seed the wrong bytes.
+     *
+     * Numbered after UploadDisabled because both arrived in 0.4.0: the seeding
+     * side of the tree took 43 first, and a published code cannot move once a
+     * caller has compared against it.
+     */
+    MetadataUnavailable = 44,
+
     /** Anything not covered above. */
     InternalError = 99,
 };
@@ -211,6 +226,14 @@ struct NS_API FileResult {
 struct NS_API BatchResult {
     std::map<std::string, FileResult> files;
     std::map<std::string, ErrorCode> failures;
+    /**
+     * How the extra metadata check went, when `MetadataVerification` is on.
+     * `files_verified` counts files whose bytes matched a metadata document;
+     * `files_unverifiable` counts files no document described, which is not a
+     * failure — most assets are only named by the published asset index.
+     */
+    int files_verified = 0;
+    int files_unverifiable = 0;
 };
 
 } // namespace nodestone

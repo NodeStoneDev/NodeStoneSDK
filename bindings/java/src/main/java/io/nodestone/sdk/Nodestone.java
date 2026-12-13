@@ -6,7 +6,8 @@
 package io.nodestone.sdk;
 
 /**
- * Static entry points: version strings and NSFID computation.
+ * Static entry points: version strings, the default endpoints and NSFID
+ * computation.
  *
  * <p>Also owns loading of the {@code nodestone_jni} native library, so that
  * every other class can rely on it being loaded first.
@@ -177,4 +178,28 @@ public final class Nodestone {
     }
 
     private static native String nativeNsfidForUrl(String origUrl);
+
+    /**
+     * The Compass URL the SDK uses when {@code Options} names none.
+     *
+     * <p>Exposed so a launcher can show, or log, the endpoint it is really
+     * talking to instead of hard-coding a copy that may drift from the SDK.
+     */
+    public static String defaultCompassUrl() {
+        ensureLoaded();
+        return nativeDefaultCompassUrl();
+    }
+
+    private static native String nativeDefaultCompassUrl();
+
+    /**
+     * The metadata (asset-verification manifest) base URL the SDK uses when
+     * {@code Options} names none; this is the official Mojang host.
+     */
+    public static String defaultMetadataBaseUrl() {
+        ensureLoaded();
+        return nativeDefaultMetadataBaseUrl();
+    }
+
+    private static native String nativeDefaultMetadataBaseUrl();
 }

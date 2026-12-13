@@ -1646,6 +1646,69 @@ NSTEST_CASE(e2e, seeds_bytes_to_a_second_client_over_a_tracker)
 // and to pick the newest one. It must reflect the signature-verified manifest —
 // every published torrent, delivered by URL or inline, with the display name
 // pulled from the magnet link — and must not require resolving any of them.
+NSTEST_CASE(e2e, set_options_reconfigures_a_running_client)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(1, {}, {});
+    std::string const base = w.publish("set-options", manifest, w.trusted_comment(1));
+    Sandbox sandbox("set-options", base);
+
+    // Every knob a launcher's settings screen touches, changed in one call. If
+    // `setOptions()` only stored the struct, the engine and the HTTP client
+    // would still run the old values and the accessor would lie.
+    ClientOptions next = sandbox.client->options();
+    next.upload_limits.rate_limit = 262144;
+    next.upload_limits.daily_limit = std::int64_t(3) << 30;
+    next.connect_timeout_seconds = 11;
+    next.request_timeout_seconds = 44;
+    next.stall_timeout_seconds = 7;
+    next.max_parallel_torrents = 2;
+    next.web_seed_stall_timeout_seconds = 5;
+    next.web_seed_dwell_seconds = 2;
+    next.metadata_verification = MetadataVerification::Mojang;
+    next.source_filter = ClientOptions::SourceFilter::MirrorOnly;
+    sandbox.client->setOptions(next);
+
+    ClientOptions const after = sandbox.client->options();
+    NSTEST_CHECK_EQ(after.upload_limits.rate_limit, 262144LL);
+    NSTEST_CHECK_EQ(after.upload_limits.daily_limit, std::int64_t(3) << 30);
+    NSTEST_CHECK_EQ(after.connect_timeout_seconds, 11);
+    NSTEST_CHECK_EQ(after.request_timeout_seconds, 44);
+    NSTEST_CHECK_EQ(after.stall_timeout_seconds, 7);
+    NSTEST_CHECK_EQ(after.max_parallel_torrents, 2);
+    NSTEST_CHECK_EQ(after.web_seed_stall_timeout_seconds, 5);
+    NSTEST_CHECK_EQ(after.metadata_verification, MetadataVerification::Mojang);
+
+    // The quota is re-derived in the engine, not just remembered here.
+    NSTEST_CHECK_EQ(sandbox.client->uploadLimits().rate_limit, 262144LL);
+    NSTEST_CHECK_EQ(sandbox.client->uploadLimits().daily_limit, std::int64_t(3) << 30);
+    NSTEST_CHECK_EQ(sandbox.client->remainingDailyUpload(), std::int64_t(3) << 30);
+
+    // A setting the session was built from is refused, not silently accepted:
+    // the sockets are already open, so "it worked" would be a lie.
+    {
+        ClientOptions bad = sandbox.client->options();
+        bad.session_state_path = bad.session_state_path + "-elsewhere";
+        bool threw = false;
+        try { sandbox.client->setOptions(bad); }
+        catch (Error const& error) {
+            threw = true;
+            NSTEST_CHECK(error.code() == ErrorCode::InvalidArgument);
+            NSTEST_CHECK(std::string(error.what()).find("session_state_path") != std::string::npos);
+        }
+        NSTEST_CHECK(threw);
+    }
+    // And so is a negative quota.
+    {
+        ClientOptions bad = sandbox.client->options();
+        bad.upload_limits.rate_limit = -1;
+        NSTEST_CHECK_THROWS(sandbox.client->setOptions(bad), Error, "negative");
+    }
+
+    // A refused call must leave the previous values in place.
+    NSTEST_CHECK_EQ(sandbox.client->options().upload_limits.rate_limit, 262144LL);
+}
+
 NSTEST_CASE(e2e, lists_every_published_torrent_from_the_verified_manifest)
 {
     World& w = world();
@@ -2211,6 +2274,393 @@ NSTEST_CASE(e2e, seeds_from_a_chinese_content_path)
     NSTEST_CHECK_EQ(state, std::string("seeding"));
     NSTEST_CHECK(status.progress >= 1.0f);
     NSTEST_CHECK_EQ(status.total_done, status.total_size);
+}
+
+// ---------------------------------------------------------------------------
+// Seeding an installed version in place
+// ---------------------------------------------------------------------------
+//
+// `seedVersion()` is the launcher-facing half of the seeding API: it takes the
+// `versions/<id>/<id>.json` a launcher already has on disk and turns the
+// installed tree into a seeder. What makes that claim testable rather than
+// merely plausible:
+//
+//   * the fixture installs the three kinds of file a version really consists of
+//     (client JAR, Maven library, asset object named only by the asset index) at
+//     the paths a launcher uses, and the torrent's file tree spells the
+//     Mojang-original URLs of exactly those files. A correct run therefore means
+//     the URL -> NSFID -> torrent mapping the client computed agreed with the one
+//     the publisher computed;
+//   * nothing tells the SDK which files to seed: the version document is the
+//     only input, so every file that gets advertised was re-derived from it;
+//   * the install is asserted to be untouched afterwards (same SHA-1s, same
+//     sizes, and no byte-identical second copy anywhere in the cache), because
+//     "nothing is copied, nothing is hard-linked" is part of what the call
+//     promises.
+//
+// The client hands the engine per-file targets relative to the shared save path,
+// and the engine resolves them against that save path -- so the cases below say
+// nothing about the process working directory and pass from any directory.
+namespace {
+
+/** Sum of the sizes of every regular file below `dir`, recursively. */
+std::int64_t bytes_under(std::string const& dir)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) return 0;
+    std::int64_t total = 0;
+    for (auto const& entry : std::filesystem::recursive_directory_iterator(dir, ec))
+    {
+        if (!entry.is_regular_file(ec)) continue;
+        total += static_cast<std::int64_t>(entry.file_size(ec));
+    }
+    return total;
+}
+
+/**
+ * True when some regular file below `dir` holds exactly `content`.
+ *
+ * This is how "seeding copies nothing" is proven: a growth bound alone would not
+ * distinguish a stray payload copy from SQLite's own write-ahead log.
+ */
+bool holds_a_copy_of(std::string const& dir, std::string const& content)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) return false;
+    for (auto const& entry : std::filesystem::recursive_directory_iterator(dir, ec))
+    {
+        if (!entry.is_regular_file(ec)) continue;
+        if (static_cast<std::int64_t>(entry.file_size(ec)) !=
+            static_cast<std::int64_t>(content.size()))
+            continue;
+        try {
+            if (nodestone_test::read_file(entry.path().string()) == content) return true;
+        }
+        catch (std::exception const&) {
+            continue;
+        }
+    }
+    return false;
+}
+
+/**
+ * Services `torrenthash` until it reports `wanted_state`, or fails after 60 s.
+ *
+ * The states come from libtorrent and both mean "the payload on disk has been
+ * verified": a torrent whose every piece is wanted reports "seeding", one whose
+ * pieces are partly filtered out (`dont_download`) reports "finished". Neither is
+ * an error; being stuck in "downloading" is, because nothing here has a peer or
+ * a web seed to fetch the missing pieces from.
+ */
+SeedStatus service_until(Client& client, std::string const& torrenthash,
+                         std::string const& wanted_state)
+{
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    SeedStatus status;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        status = client.serviceSeed(torrenthash, 100);
+        if (status.state == wanted_state) return status;
+        if (status.state == "error") break;
+    }
+    if (status.state != wanted_state)
+        NSTEST_FAIL("torrent " + torrenthash + " never reported \"" + wanted_state +
+                    "\" within 60 s (last state: " + status.state + ")");
+    return status;
+}
+
+/**
+ * A launcher-shaped install of one version, plus the torrent that carries it.
+ *
+ * Layout (what every launcher in the ecosystem produces):
+ *
+ *   <root>/versions/1.21.4/1.21.4.json   the version document
+ *   <root>/versions/1.21.4/1.21.4.jar    downloads.client
+ *   <root>/libraries/com/example/lib/1.0/lib-1.0.jar
+ *   <root>/assets/indexes/1.21.json      downloads.assetIndex
+ *   <root>/assets/objects/<ab>/<sha1>    the one object that index names
+ */
+struct SeedVersionFixture {
+    nstest::TempDir temp;
+
+    std::string root;
+    std::string version_id;
+    std::string version_json;
+    std::string jar_path;
+    std::string library_path;
+    std::string asset_path;
+    std::string asset_index_path;
+
+    /**
+     * The version directory (`<root>/versions/1.21.4`): `SeedVersionOptions::
+     * seed_dir` names this one, not the game root, and the client JAR is
+     * resolved as `<seed_dir>/<id>.jar` from it.
+     */
+    std::string version_dir;
+    /** The shared roots that live next to `versions/` in a launcher install. */
+    std::string assets_root;
+    std::string libraries_root;
+
+    /** The Mojang-original URLs the version document publishes. */
+    std::string jar_url;
+    std::string library_url;
+    std::string asset_url;
+
+    /** The same files as the torrent spells them: origin host + URL path. */
+    std::string jar_rel_path;
+    std::string library_rel_path;
+    std::string asset_rel_path;
+
+    /** Byte content and SHA-1 of the installed payload, for later comparison. */
+    std::string jar_body;
+    std::string library_body;
+    std::string asset_body;
+    std::string jar_sha1;
+
+    BuiltTorrent torrent;
+
+    /** The size `seedVersion()` should advertise: every installed file. */
+    std::int64_t installed_size = 0;
+
+    explicit SeedVersionFixture(std::string const& label) : temp(label), version_id("1.21.4")
+    {
+        root = temp.sub("game");
+        assets_root = join(root, "assets");
+        libraries_root = join(root, "libraries");
+
+        version_dir = join(root, "versions/" + version_id);
+        version_json = join(version_dir, version_id + ".json");
+        jar_path = join(version_dir, version_id + ".jar");
+        library_path = join(libraries_root, "com/example/lib/1.0/lib-1.0.jar");
+        asset_index_path = join(assets_root, "indexes/1.21.json");
+
+        // The JAR is deliberately several pieces long: the seeder has to verify
+        // real data, not one tiny Merkle leaf.
+        jar_body = nodestone_test::make_blob(0x1D2C3B4A, 40 * 1024 + 123);
+        library_body = "a maven artifact\n";
+        asset_body = "an asset object, named only by its sha1\n";
+        jar_sha1 = nodestone::detail::sha1(jar_body);
+
+        // An asset object is only knowable through the asset index: its name *is*
+        // the digest of its bytes, and the index is the only document that lists
+        // it, so the object cannot be discovered any other way.
+        std::string const asset_hash = nodestone::detail::sha1(asset_body);
+        std::string const asset_below = asset_hash.substr(0, 2) + "/" + asset_hash;
+        asset_path = join(assets_root, "objects/" + asset_below);
+
+        nlohmann::json index;
+        index["objects"] = nlohmann::json::object();
+        index["objects"]["minecraft/sounds/step.ogg"] = {
+            {"hash", asset_hash}, {"size", static_cast<std::int64_t>(asset_body.size())}};
+        std::string const asset_index = index.dump();
+
+        nodestone_test::make_dirs(version_dir);
+        nodestone_test::make_dirs(dirname_of(library_path));
+        nodestone_test::make_dirs(dirname_of(asset_path));
+        nodestone_test::make_dirs(dirname_of(asset_index_path));
+        nodestone_test::write_file(jar_path, jar_body);
+        nodestone_test::write_file(library_path, library_body);
+        nodestone_test::write_file(asset_path, asset_body);
+        nodestone_test::write_file(asset_index_path, asset_index);
+
+        jar_url = "https://127.0.0.1/versions/" + version_id + "/" + version_id + ".jar";
+        library_url = "https://127.0.0.1/libraries/com/example/lib/1.0/lib-1.0.jar";
+        // The SDK builds asset URLs against the resources host itself, so the
+        // fixture has to use the same spelling for the object to be resolvable.
+        asset_url = "https://resources.download.minecraft.net/" + asset_below;
+
+        jar_rel_path = "127.0.0.1/versions/" + version_id + "/" + version_id + ".jar";
+        library_rel_path = "127.0.0.1/libraries/com/example/lib/1.0/lib-1.0.jar";
+        asset_rel_path = "resources.download.minecraft.net/" + asset_below;
+
+        nlohmann::json document;
+        document["id"] = version_id;
+        document["type"] = "release";
+        document["assets"] = "1.21";
+        document["downloads"] = {
+            {"client",
+             {{"url", jar_url},
+              {"sha1", jar_sha1},
+              {"size", static_cast<std::int64_t>(jar_body.size())}}},
+            {"assetIndex",
+             {{"id", "1.21"},
+              // Never fetched: the local copy of the index is what a real
+              // install has, and the SDK prefers it.
+              {"url", "https://127.0.0.1/v1/packages/" + std::string(40, 'c') + "/1.21.json"},
+              {"sha1", nodestone::detail::sha1(asset_index)},
+              {"size", static_cast<std::int64_t>(asset_index.size())}}},
+        };
+        document["libraries"] = nlohmann::json::array(
+            {{{"name", "com.example:lib:1.0"},
+              {"downloads",
+               {{"artifact",
+                 {{"path", "com/example/lib/1.0/lib-1.0.jar"},
+                  {"url", library_url},
+                  {"sha1", nodestone::detail::sha1(library_body)},
+                  {"size", static_cast<std::int64_t>(library_body.size())}}}}}}});
+        nodestone_test::write_file(version_json, document.dump(2));
+
+        // `mirrors` stays empty: seeding never downloads, so the torrent does not
+        // have to say where its payload could be fetched from.
+        torrent = build_torrent(temp.sub("build"),
+                                "minecraft-" + version_id + "-seedversion",
+                                {{jar_rel_path, jar_body},
+                                 {library_rel_path, library_body},
+                                 {asset_rel_path, asset_body}},
+                                {"https"}, {});
+
+        installed_size = static_cast<std::int64_t>(jar_body.size() + library_body.size() +
+                                                   asset_body.size());
+    }
+};
+
+/** The manifest that publishes `fixture`'s torrent under its three NSFIDs. */
+std::string seed_version_manifest(SeedVersionFixture const& fixture, long long revision)
+{
+    std::map<std::string, std::string> raw_kv;
+    for (std::string const& url : {fixture.jar_url, fixture.library_url, fixture.asset_url})
+        raw_kv["url:" + nodestone_test::base64_encode(url)] = fixture.torrent.torrenthash;
+
+    return make_manifest(
+        revision,
+        {{fixture.torrent.torrenthash, integrated_torrent_delivery(fixture.torrent.bytes)}},
+        raw_kv);
+}
+
+} // namespace
+
+NSTEST_CASE(e2e, seed_version_advertises_the_installed_files_in_place)
+{
+    World& w = world();
+    SeedVersionFixture fixture("seed-version");
+
+    Sandbox sandbox("seed-version",
+                    w.publish("seed-version", seed_version_manifest(fixture, 1),
+                              w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    // `seedVersion()` seeds what the manifest already published, so the torrent
+    // has to be in the store first -- which is exactly the state a launcher is in
+    // right after it installed the version through this SDK.
+    DeliveryResult const obtained = sandbox.client->getTorrentForUrl(fixture.jar_url);
+    NSTEST_CHECK_EQ(int(obtained.kind()), int(DeliveryResult::Kind::Torrent));
+    NSTEST_CHECK_EQ(obtained.torrent().torrenthash, fixture.torrent.torrenthash);
+    NSTEST_CHECK_EQ(obtained.torrent().real_file_count, 3);
+
+    std::int64_t const cache_before = bytes_under(sandbox.cache_dir);
+
+    // `seed_dir` names the version directory; the asset and library roots are
+    // siblings of `versions/`, which the document cannot express, so a launcher
+    // passes them.
+    SeedVersionOptions options;
+    options.version_json = fixture.version_json;
+    options.seed_dir = fixture.version_dir;
+    options.assets_dir = fixture.assets_root;
+    options.libraries_dir = fixture.libraries_root;
+
+    SeedVersionResult const result = sandbox.client->seedVersion(options);
+
+    // The document's own id, not something inferred from the file names.
+    NSTEST_CHECK_EQ(result.version_id, fixture.version_id);
+    NSTEST_CHECK_EQ(result.torrents_added, std::size_t(1));
+    NSTEST_CHECK_EQ(result.torrent_hashes.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(result.torrent_hashes.front(), fixture.torrent.torrenthash);
+
+    // The client JAR, the library and the asset object: every file the version is
+    // made of, and nothing else (the asset index is metadata, not payload).
+    NSTEST_CHECK_EQ(result.files_seeded, std::size_t(3));
+    NSTEST_CHECK_EQ(result.files_missing, std::size_t(0));
+    NSTEST_CHECK_EQ(result.files_unknown, std::size_t(0));
+    NSTEST_CHECK(result.missing.empty());
+    NSTEST_CHECK(result.unknown.empty());
+
+    // Nothing was copied: the install is byte-identical, and no second copy of
+    // the payload appeared in the store or the download directory.
+    NSTEST_CHECK_EQ(nodestone::detail::sha1(nodestone_test::read_file(fixture.jar_path)),
+                    fixture.jar_sha1);
+    NSTEST_CHECK_EQ(nodestone_test::read_file(fixture.library_path), fixture.library_body);
+    NSTEST_CHECK_EQ(nodestone_test::read_file(fixture.asset_path), fixture.asset_body);
+    NSTEST_CHECK(!holds_a_copy_of(sandbox.cache_dir, fixture.jar_body));
+    NSTEST_CHECK(!holds_a_copy_of(sandbox.download_dir, fixture.jar_body));
+    // The store legitimately grows (a .torrent, SQLite pages, resume data), but
+    // not by the size of a payload.
+    NSTEST_CHECK(bytes_under(sandbox.cache_dir) - cache_before < fixture.installed_size);
+
+    // Seeding starts as a recheck of what is already on disk and ends as a swarm
+    // member: every wanted piece verified, nothing downloaded.
+    SeedStatus const status = service_until(*sandbox.client, fixture.torrent.torrenthash,
+                                            "seeding");
+    NSTEST_CHECK_EQ(status.torrenthash, fixture.torrent.torrenthash);
+    NSTEST_CHECK(status.progress >= 1.0f);
+    NSTEST_CHECK_EQ(status.total_size, fixture.installed_size);
+    NSTEST_CHECK_EQ(status.total_done, fixture.installed_size);
+    NSTEST_CHECK_EQ(status.total_download, std::int64_t(0));
+    NSTEST_CHECK_EQ(status.total_upload, std::int64_t(0));
+
+    // The status surface a daemon polls agrees with what the call returned.
+    NSTEST_CHECK_EQ(sandbox.client->seedStatus(fixture.torrent.torrenthash).torrenthash,
+                    fixture.torrent.torrenthash);
+
+    sandbox.client->stopSeed(fixture.torrent.torrenthash);
+    NSTEST_CHECK_THROWS(sandbox.client->seedStatus(fixture.torrent.torrenthash), Error,
+                        "not in the session");
+}
+
+NSTEST_CASE(e2e, seed_version_reports_installed_files_that_are_missing)
+{
+    World& w = world();
+    SeedVersionFixture fixture("seed-version-missing");
+
+    // A half-installed version: the library was never unpacked, or a cleaner
+    // removed it. Everything else is present.
+    std::error_code ec;
+    NSTEST_CHECK(std::filesystem::remove(fixture.library_path, ec));
+    NSTEST_CHECK(!nodestone_test::file_exists(fixture.library_path));
+
+    Sandbox sandbox("seed-version-missing",
+                    w.publish("seed-version-missing", seed_version_manifest(fixture, 1),
+                              w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+    sandbox.client->getTorrentForUrl(fixture.jar_url);
+
+    SeedVersionOptions options;
+    options.version_json = fixture.version_json;
+    options.seed_dir = fixture.version_dir;
+    options.assets_dir = fixture.assets_root;
+    options.libraries_dir = fixture.libraries_root;
+
+    SeedVersionResult const result = sandbox.client->seedVersion(options);
+
+    // One absent file does not stop the version from being seeded, but it is
+    // reported: a launcher shows it as "N files missing" instead of silently
+    // claiming the whole version is being served.
+    NSTEST_CHECK_EQ(result.torrents_added, std::size_t(1));
+    NSTEST_CHECK_EQ(result.files_seeded, std::size_t(2));
+    NSTEST_CHECK_EQ(result.files_missing, std::size_t(1));
+    NSTEST_CHECK_EQ(result.files_unknown, std::size_t(0));
+    NSTEST_CHECK_EQ(result.missing.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(result.missing.front(), fixture.library_rel_path);
+
+    // The absent file is marked `dont_download`, so the swarm only ever
+    // advertises what is actually on disk -- and libtorrent reports that filtered
+    // torrent as "finished" rather than "seeding", which is the honest state for
+    // "complete for the wanted subset".
+    std::int64_t const wanted =
+        fixture.installed_size - static_cast<std::int64_t>(fixture.library_body.size());
+    SeedStatus const status =
+        service_until(*sandbox.client, fixture.torrent.torrenthash, "finished");
+    NSTEST_CHECK_EQ(status.total_size, wanted);
+    NSTEST_CHECK_EQ(status.total_done, wanted);
+    NSTEST_CHECK_EQ(status.total_download, std::int64_t(0));
+
+    // The present files are still exactly where they were, and the missing one
+    // was not re-created.
+    NSTEST_CHECK_EQ(nodestone::detail::sha1(nodestone_test::read_file(fixture.jar_path)),
+                    fixture.jar_sha1);
+    NSTEST_CHECK_EQ(nodestone_test::read_file(fixture.asset_path), fixture.asset_body);
+    NSTEST_CHECK(!nodestone_test::file_exists(fixture.library_path));
+
+    sandbox.client->stopSeed(fixture.torrent.torrenthash);
 }
 
 // ---------------------------------------------------------------------------

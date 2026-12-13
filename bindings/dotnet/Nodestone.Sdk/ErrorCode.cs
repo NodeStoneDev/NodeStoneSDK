@@ -71,6 +71,9 @@ namespace Nodestone
         /// <summary>The upload policy forbids seeding on the current network.</summary>
         UploadDisabled = 43,
 
+        /// <summary>The manifest publishes none of the files of the version being seeded.</summary>
+        MetadataUnavailable = 44,
+
         /// <summary>Anything not covered above.</summary>
         Internal = 99,
     }

@@ -161,7 +161,17 @@ public final class NodestoneClient implements AutoCloseable {
                 effective.userAgent(),
                 effective.clientId(),
                 limits.rateLimit(),
-                limits.dailyLimit());
+                limits.dailyLimit(),
+                Options.verificationWireValue(effective.metadataVerification()),
+                effective.metadataBaseUrl(),
+                Options.wireValue(effective.metadataTimeoutSeconds()),
+                effective.versionMetadataIds(),
+                Options.wireValue(effective.webSeedStallTimeoutSeconds()),
+                Options.wireValue(effective.webSeedStallRateBytes()),
+                Options.wireValue(effective.webSeedDwellSeconds()),
+                Options.wireValue(effective.webSeedStallLimit()),
+                Options.wireValue(effective.stallTimeoutSeconds()),
+                Options.wireValue(effective.maxParallelTorrents()));
         return new NodestoneClient(handle);
     }
 
@@ -295,6 +305,29 @@ public final class NodestoneClient implements AutoCloseable {
     /** {@link #getTorrent(String, String)} with the SDK-chosen destination. */
     public DeliveryResult getTorrent(String torrenthash) {
         return getTorrent(torrenthash, null);
+    }
+
+    /**
+     * Every torrent the manifest publishes, in the order it lists them.
+     *
+     * <p>Derived from the signature-verified manifest, refreshing and verifying
+     * it first when the cache has none, so the list is exactly what
+     * {@link #getTorrent(String)} could resolve right now. The entries are
+     * listings rather than {@link TorrentMeta}s: nothing is expanded, which
+     * keeps the call cheap and leaves {@link TorrentListing#totalSize()} at
+     * {@code -1} until a torrent is fetched.
+     *
+     * @return an immutable list, empty when the manifest publishes no torrents
+     * @throws NodestoneException when the manifest cannot be fetched or fails
+     *         verification
+     */
+    public List<TorrentListing> listTorrents() {
+        long h = acquire();
+        try {
+            return List.of(nativeListTorrents(h));
+        } finally {
+            release();
+        }
     }
 
     /**
@@ -554,6 +587,44 @@ public final class NodestoneClient implements AutoCloseable {
         }
     }
 
+    /**
+     * Seeds every file of one manifest version out of a local payload.
+     *
+     * <p>The version's torrents are added to the session and served from
+     * {@code seedDir}, so a launcher that already has the game files can share
+     * them without downloading anything. Coverage is reported rather than
+     * insisted on: a version whose payload is half downloaded still seeds the
+     * half it has, and the rest shows up in
+     * {@link SeedVersionResult#filesMissing()}.
+     *
+     * @param versionJson          path to the version's JSON as the manifest
+     *                             published it
+     * @param seedDir              directory holding the version's files, or null
+     *                             to use the directory of {@code versionJson}
+     * @param fetchMissingMetadata when true the SDK fetches metadata for files it
+     *                             cannot classify instead of reporting them as
+     *                             unknown
+     * @return what became seedable, plus a capped sample of what did not
+     * @throws IllegalArgumentException when {@code versionJson} is null
+     * @throws NodestoneException when the version cannot be read or no torrent
+     *         could be added at all
+     */
+    public SeedVersionResult seedVersion(String versionJson, String seedDir,
+                                         boolean fetchMissingMetadata) {
+        Objects.requireNonNull(versionJson, "versionJson");
+        long h = acquire();
+        try {
+            return nativeSeedVersion(h, versionJson, seedDir, fetchMissingMetadata);
+        } finally {
+            release();
+        }
+    }
+
+    /** {@link #seedVersion(String, String, boolean)} without metadata fetching. */
+    public SeedVersionResult seedVersion(String versionJson, String seedDir) {
+        return seedVersion(versionJson, seedDir, false);
+    }
+
     // -- housekeeping -----------------------------------------------------
 
     /**
@@ -747,6 +818,78 @@ public final class NodestoneClient implements AutoCloseable {
         }
     }
 
+    // -- options ----------------------------------------------------------
+
+    /**
+     * Reconfigures the running client from an {@link Options}.
+     *
+     * <p>Only what this {@code Options} actually carries is applied: a knob left
+     * at 0 or null keeps the value the client already has, which is how the C
+     * ABI's partial update is defined. Passing the same options twice is
+     * therefore harmless.
+     *
+     * <p>Four settings are fixed once the session exists and are never sent: the
+     * session-state path, the two listen ports and the extra trackers. They are
+     * properties of the libtorrent session that is already running.
+     *
+     * @param options the settings to apply; null changes nothing
+     * @throws NodestoneException with {@link ErrorCode#INVALID_ARGUMENT} when a
+     *         value is out of range or the client has no running session
+     */
+    public void setOptions(Options options) {
+        if (options == null) {
+            return;
+        }
+        UploadLimits limits = options.uploadLimits();
+        long h = acquire();
+        try {
+            nativeSetOptions(h,
+                    options.manifestTtlSeconds(),
+                    options.connectTimeoutSeconds(),
+                    options.requestTimeoutSeconds(),
+                    options.maxManifestBytes(),
+                    options.maxTorrentBytes(),
+                    options.maxSourcesToTry(),
+                    options.enableDht().wireValue(),
+                    options.enableLsd().wireValue(),
+                    options.maxWebSeedConnections(),
+                    options.sourceFilter().wireValue(),
+                    options.failFast().wireValue(),
+                    options.userAgent(),
+                    options.clientId(),
+                    limits.rateLimit(),
+                    limits.dailyLimit(),
+                    Options.verificationWireValue(options.metadataVerification()),
+                    options.metadataBaseUrl(),
+                    Options.wireValue(options.metadataTimeoutSeconds()),
+                    options.versionMetadataIds(),
+                    Options.wireValue(options.webSeedStallTimeoutSeconds()),
+                    Options.wireValue(options.webSeedStallRateBytes()),
+                    Options.wireValue(options.webSeedDwellSeconds()),
+                    Options.wireValue(options.webSeedStallLimit()),
+                    Options.wireValue(options.stallTimeoutSeconds()),
+                    Options.wireValue(options.maxParallelTorrents()));
+        } finally {
+            release();
+        }
+    }
+
+    /**
+     * The client's settings as JSON, as the SDK itself sees them.
+     *
+     * <p>This is the effective configuration, not the one that was requested, so
+     * it is the right thing to attach to a bug report: defaults are resolved and
+     * an update through {@link #setOptions(Options)} shows up here immediately.
+     */
+    public String optionsJson() {
+        long h = acquire();
+        try {
+            return nativeOptionsJson(h);
+        } finally {
+            release();
+        }
+    }
+
     // -- native -----------------------------------------------------------
 
     /*
@@ -776,9 +919,37 @@ public final class NodestoneClient implements AutoCloseable {
                                                  int maxWebSeedConnections, int sourceFilter,
                                                  int failFast,
                                                  String userAgent, String clientId,
-                                                 long uploadRateLimit, long uploadDailyLimit);
+                                                 long uploadRateLimit, long uploadDailyLimit,
+                                                 int metadataVerification, String metadataBaseUrl,
+                                                 int metadataTimeoutSeconds,
+                                                 String[] versionMetadataIds,
+                                                 int webSeedStallTimeoutSeconds,
+                                                 int webSeedStallRateBytes,
+                                                 int webSeedDwellSeconds, int webSeedStallLimit,
+                                                 int stallTimeoutSeconds,
+                                                 int maxParallelTorrents);
 
     private static native void nativeDestroy(long handle);
+
+    private static native void nativeSetOptions(long handle,
+                                                int manifestTtlSeconds,
+                                                int connectTimeoutSeconds,
+                                                int requestTimeoutSeconds,
+                                                long maxManifestBytes, long maxTorrentBytes,
+                                                int maxSourcesToTry, int enableDht, int enableLsd,
+                                                int maxWebSeedConnections, int sourceFilter,
+                                                int failFast, String userAgent, String clientId,
+                                                long uploadRateLimit, long uploadDailyLimit,
+                                                int metadataVerification, String metadataBaseUrl,
+                                                int metadataTimeoutSeconds,
+                                                String[] versionMetadataIds,
+                                                int webSeedStallTimeoutSeconds,
+                                                int webSeedStallRateBytes,
+                                                int webSeedDwellSeconds, int webSeedStallLimit,
+                                                int stallTimeoutSeconds,
+                                                int maxParallelTorrents);
+
+    private static native String nativeOptionsJson(long handle);
 
     private static native long nativeRefreshManifest(long handle);
 
@@ -788,6 +959,8 @@ public final class NodestoneClient implements AutoCloseable {
 
     private static native DeliveryResult nativeGetTorrent(long handle, String torrenthash,
                                                           String targetPath);
+
+    private static native TorrentListing[] nativeListTorrents(long handle);
 
     private static native String nativeGetFile(long handle, String origUrl, String targetPath);
 
@@ -813,6 +986,10 @@ public final class NodestoneClient implements AutoCloseable {
                                                        int runForMs);
 
     private static native void nativeStopSeed(long handle, String torrenthash);
+
+    private static native SeedVersionResult nativeSeedVersion(long handle, String versionJson,
+                                                              String seedDir,
+                                                              boolean fetchMissingMetadata);
 
     private static native void nativePrune(long handle);
 

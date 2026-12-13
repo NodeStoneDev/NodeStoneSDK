@@ -20,6 +20,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -29,6 +30,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -69,6 +71,7 @@ char const* error_code_name(ErrorCode code) noexcept
     case ErrorCode::SignatureFailure: return "SignatureFailure";
     case ErrorCode::CaBundleMissing: return "CaBundleMissing";
     case ErrorCode::UploadDisabled: return "UploadDisabled";
+    case ErrorCode::MetadataUnavailable: return "MetadataUnavailable";
     case ErrorCode::InternalError: return "InternalError";
     }
     return "Unknown";
@@ -569,6 +572,18 @@ std::int64_t file_size(std::string const& path)
     return static_cast<std::int64_t>(size);
 }
 
+std::int64_t file_age_seconds(std::string const& path)
+{
+    // `file_time_type`'s epoch is unspecified, so age is measured against the
+    // filesystem clock's own "now" instead of pretending it is Unix time.
+    std::error_code ec;
+    auto const written = fs::last_write_time(fs::path(path), ec);
+    if (ec) return -1;
+    auto const age = fs::file_time_type::clock::now() - written;
+    return static_cast<std::int64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(age).count());
+}
+
 std::vector<std::string> list_directory(std::string const& path)
 {
     std::vector<std::string> out;
@@ -629,6 +644,14 @@ std::string to_posix_path(std::string path)
     return path;
 }
 
+std::string to_generic_path(std::string const& path)
+{
+    if (path.empty()) return path;
+    // `generic_string()` converts the platform separators to '/' and keeps the
+    // root, which is what a save path or a rename target has to carry.
+    return fs::path(path).generic_string();
+}
+
 std::int64_t now_seconds()
 {
     using namespace std::chrono;
@@ -646,6 +669,63 @@ std::string sha256(std::string_view bytes)
     if (EVP_Digest(bytes.data(), bytes.size(), digest, &length, EVP_sha256(), nullptr) != 1)
         throw Error(ErrorCode::InternalError, "SHA-256 computation failed");
     return std::string(reinterpret_cast<char const*>(digest), length);
+}
+
+// ---------------------------------------------------------------------------
+// SHA-1
+//
+// Only the extra-metadata verification uses SHA-1 (Mojang and BMCLAPI both
+// publish SHA-1 for every file they describe), so it lives here beside SHA-256
+// rather than growing a second hashing translation unit.
+// ---------------------------------------------------------------------------
+
+std::string sha1(std::string_view bytes)
+{
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int length = 0;
+    if (EVP_Digest(bytes.data(), bytes.size(), digest, &length, EVP_sha1(), nullptr) != 1)
+        throw Error(ErrorCode::InternalError, "SHA-1 computation failed");
+    return to_hex(digest, length);
+}
+
+bool is_hex_sha1(std::string_view text)
+{
+    if (text.size() != 40) return false;
+    for (char const c : text) {
+        if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+        if (std::isupper(static_cast<unsigned char>(c))) return false;
+    }
+    return true;
+}
+
+bool is_hex_sha256(std::string_view text)
+{
+    if (text.size() != 64) return false;
+    for (char const c : text) {
+        if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+        if (std::isupper(static_cast<unsigned char>(c))) return false;
+    }
+    return true;
+}
+
+std::string sha1_file(std::string const& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    std::unique_ptr<EVP_MD_CTX, void (*)(EVP_MD_CTX*)> ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha1(), nullptr) != 1) return {};
+    std::array<char, 64 * 1024> buffer{};
+    while (in) {
+        in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        std::streamsize const got = in.gcount();
+        if (got > 0 && EVP_DigestUpdate(ctx.get(), buffer.data(), static_cast<std::size_t>(got)) != 1)
+            return {};
+    }
+    if (in.bad()) return {};
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int length = 0;
+    if (EVP_DigestFinal_ex(ctx.get(), digest, &length) != 1) return {};
+    return to_hex(digest, length);
 }
 
 struct Sha256Stream::Impl {

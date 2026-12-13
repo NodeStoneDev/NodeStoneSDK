@@ -107,18 +107,20 @@ namespace Nodestone
 
         /// <summary>
         /// Mirror of <c>NodestoneOptions</c>. See NodestoneOptions.cs for the
-        /// "0 / NULL means default, -1 means explicitly off" convention.
+        /// "0 / NULL means leave alone" convention and for the named values the
+        /// boolean and enum fields use instead of zero.
         /// </summary>
         /// <remarks>
-        /// <b>Field order is load-bearing.</b> <c>nodestone_options_init()</c>
-        /// writes the whole struct through a native pointer, so a struct that is
-        /// one field short does not merely read the wrong value — the write runs
-        /// past the managed buffer and corrupts whatever the GC happened to place
-        /// after it. That is exactly how <c>max_web_seed_connections</c> and
-        /// <c>source_filter</c> going missing showed up: not as a wrong port or
+        /// <b>Field order is load-bearing.</b> The managed struct is passed by
+        /// reference and read field by field in declaration order, so a field
+        /// missing here shifts every later field: <c>source_filter</c> would be
+        /// read from <c>fail_fast</c>'s slot, and a struct that is longer than the
+        /// header's would have its tail silently ignored. Both failure modes are
+        /// invisible to the compiler — that is exactly how a missing
+        /// <c>max_web_seed_connections</c> once showed up, not as a wrong port or
         /// timeout, but as a NullReferenceException several frames away.
-        /// The CTest smoke tests are the regression guard; keep this in step with
-        /// <c>include/nodestone/c_api.h</c> field for field.
+        /// The smoke program and the CTest suite are the regression guard; keep
+        /// this in step with <c>include/nodestone/c_api.h</c> field for field.
         /// </remarks>
         [StructLayout(LayoutKind.Sequential)]
         internal struct NativeOptions
@@ -134,11 +136,11 @@ namespace Nodestone
             internal int ListenPortEnd;
             internal IntPtr ExtraTrackers;      // const char**
             internal UIntPtr ExtraTrackerCount; // size_t
-            internal int EnableDht;
-            internal int EnableLsd;
+            internal int EnableDht;             // NODESTONE_ON / NODESTONE_OFF, 0 = leave
+            internal int EnableLsd;             // NODESTONE_ON / NODESTONE_OFF, 0 = leave
             internal int MaxWebSeedConnections;
-            internal int SourceFilter;
-            internal int FailFast;
+            internal int SourceFilter;          // NODESTONE_SOURCE_* (1..3), 0 = leave
+            internal int FailFast;              // NODESTONE_ON / NODESTONE_OFF, 0 = leave
             internal IntPtr UserAgent;          // const char*
             internal IntPtr ClientId;           // const char*
             internal int StallTimeoutSeconds;
@@ -146,6 +148,22 @@ namespace Nodestone
             internal int UploadRateLimit;       // bytes/s, 0 = unlimited;
                                                 // deprecated alias for UploadLimits.RateLimit
             internal NodestoneUploadLimits UploadLimits;
+            // Appended after every original field, so the offsets above stay put.
+            // Every "unset" here is plain zero / NULL, as in the fields above; the
+            // only special case is the id list, where a non-NULL pointer with a
+            // zero count clears the ids instead of keeping them.
+            internal int MetadataVerification;  // NODESTONE_VERIFY_* (1..4);
+                                                // 0 = leave the current value
+            internal IntPtr MetadataBaseUrl;    // const char*, NULL = leave,
+                                                // "" = back to the built-in bases
+            internal int MetadataTimeoutSeconds;
+            internal IntPtr VersionMetadataIds; // const char**, NULL = leave,
+                                                // non-NULL + count 0 = clear
+            internal UIntPtr VersionMetadataIdCount; // size_t
+            internal int WebSeedStallTimeoutSeconds;
+            internal int WebSeedStallRateBytes;
+            internal int WebSeedDwellSeconds;
+            internal int WebSeedStallLimit;
         }
 
         /// <summary>
@@ -245,6 +263,75 @@ namespace Nodestone
             internal IntPtr FailedNsfids;  // const char**
             internal IntPtr FailedCodes;   // int*
             internal UIntPtr FailureCount; // size_t
+            // Appended after the original fields: how many of the delivered
+            // files the metadata check actually confirmed, and how many it could
+            // not decide (no metadata document, unknown file). A launcher that
+            // shows "verified" needs both numbers; see BatchResult.
+            internal int FilesVerified;
+            internal int FilesUnverifiable;
+        }
+
+        /// <summary>
+        /// Mirror of <c>NodestoneSeedVersionResult</c>: what
+        /// <c>nodestone_client_seed_version()</c> did.
+        /// </summary>
+        /// <remarks>
+        /// Every pointer inside belongs to the result and is released as a whole
+        /// by <c>nodestone_seed_version_result_free()</c> — the lists must not be
+        /// freed one string at a time. Like every other result struct in this
+        /// file it is copied out by <see cref="NodestoneClient"/> before the free
+        /// runs, so no managed object ever points into native memory.
+        /// </remarks>
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct NodestoneSeedVersionResult
+        {
+            internal IntPtr VersionId;       // char*, owned by the result
+            internal UIntPtr TorrentsAdded;  // size_t
+            internal UIntPtr FilesSeeded;
+            internal UIntPtr FilesMissing;
+            internal UIntPtr FilesUnknown;
+            internal IntPtr TorrentHashes;   // char**
+            internal UIntPtr TorrentHashCount;
+            internal IntPtr Missing;         // char**, capped at 32 entries
+            internal UIntPtr MissingCount;
+            internal IntPtr Unknown;         // char**, capped at 32 entries
+            internal UIntPtr UnknownCount;
+        }
+
+        /// <summary>
+        /// Mirror of <c>NodestoneTorrentListing</c>: one torrent the manifest
+        /// publishes.
+        /// </summary>
+        /// <remarks>
+        /// The C struct spells its info-hash field <c>torrenthash</c>, without an
+        /// underscore, because it copies the C++ member name; the managed side
+        /// normalises it to <see cref="TorrentHash"/> like every other hash it
+        /// exposes. Every string belongs to the enclosing listing and is released
+        /// as a whole by <c>nodestone_torrent_listing_free()</c>.
+        /// </remarks>
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct NodestoneTorrentListing
+        {
+            internal IntPtr TorrentHash;     // const char*, 64 lowercase hex
+            internal IntPtr Name;            // const char*, magnet `dn`, or ""
+            internal IntPtr DeliveryKind;    // const char*, "integrated" | "url" | "magnetic" | "raw_file"
+            internal IntPtr TorrentUrl;      // const char*, first .torrent URL, or ""
+            internal IntPtr Magnet;          // const char*, magnet link, or ""
+            internal long TotalSize;         // payload bytes, -1 when not expanded yet
+        }
+
+        /// <summary>Mirror of <c>NodestoneTorrentListingResult</c>.</summary>
+        /// <remarks>
+        /// The array is a single native allocation of
+        /// <see cref="NodestoneTorrentListing"/> records, so the managed copy walks
+        /// it by <c>Marshal.SizeOf</c> steps and reads every string before the free
+        /// runs — the strings die with the array.
+        /// </remarks>
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct NodestoneTorrentListingResult
+        {
+            internal IntPtr Torrents;     // NodestoneTorrentListing*
+            internal UIntPtr Count;       // size_t
         }
 
         /// <summary>Mirror of <c>NodestoneProgress</c>.</summary>
@@ -322,8 +409,36 @@ namespace Nodestone
         // Options
         // =====================================================================
 
+        /// <summary>
+        /// Fills the struct with the SDK's documented defaults.
+        /// </summary>
+        /// <remarks>
+        /// Deliberately not called by <see cref="NodestoneOptions"/>: it writes
+        /// explicit values (including <c>NODESTONE_ON</c> / <c>NODESTONE_OFF</c> and
+        /// <c>NODESTONE_SOURCE_ORIGIN_AND_MIRRORS</c>) where the marshaller must
+        /// leave zeroes so that "property not set" stays "leave the running value
+        /// alone". It stays bound for callers that want a defaults-shaped struct to
+        /// inspect.
+        /// </remarks>
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern void nodestone_options_init(ref NativeOptions options);
+
+        /// <summary>
+        /// Applies options to a live client. Fields left at their "unset" value
+        /// (0, or NULL) keep what the client is already running, so this is a knob
+        /// change and not a reset.
+        /// </summary>
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int nodestone_client_set_options(
+            IntPtr client, ref NativeOptions options, ref NodestoneError outError);
+
+        /// <summary>
+        /// The live options as a caller-owned JSON object; release it with
+        /// <c>nodestone_string_free</c>.
+        /// </summary>
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int nodestone_client_options_json(
+            IntPtr client, out IntPtr outJson, ref NodestoneError outError);
 
         // =====================================================================
         // Result-type destructors
@@ -337,6 +452,19 @@ namespace Nodestone
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern void nodestone_batch_result_free(ref NodestoneBatchResult result);
+
+        /// <summary>Safe on a zeroed struct, which is what a failed call leaves behind.</summary>
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern void nodestone_seed_version_result_free(
+            ref NodestoneSeedVersionResult result);
+
+        /// <summary>
+        /// Releases every string and the array inside a manifest listing. Also safe
+        /// on a zeroed struct, which is what a failed call leaves behind.
+        /// </summary>
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern void nodestone_torrent_listing_free(
+            ref NodestoneTorrentListingResult result);
 
         // =====================================================================
         // Client
@@ -412,6 +540,16 @@ namespace Nodestone
             IntPtr client, IntPtr torrentHash, IntPtr targetPath,
             ref NodestoneDeliveryResult outResult, ref NodestoneError outError);
 
+        /// <summary>
+        /// Enumerates every torrent the manifest publishes, fetching and verifying
+        /// the manifest first if the cache is cold. The result is released with
+        /// <c>nodestone_torrent_listing_free()</c>, strings included.
+        /// </summary>
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int nodestone_client_list_torrents(
+            IntPtr client, ref NodestoneTorrentListingResult outResult,
+            ref NodestoneError outError);
+
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern int nodestone_client_get_file(
             IntPtr client, IntPtr origUrl, IntPtr targetPath, out IntPtr outLocalPath,
@@ -473,6 +611,16 @@ namespace Nodestone
         internal static extern int nodestone_client_stop_seed(
             IntPtr client, IntPtr torrenthash, ref NodestoneError outError);
 
+        /// <summary>
+        /// Seeds one installed Minecraft version in place. <paramref name="seedDir"/>
+        /// may be NULL, which tells the SDK to resolve the game directory from the
+        /// version JSON's own location.
+        /// </summary>
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int nodestone_client_seed_version(
+            IntPtr client, IntPtr versionJson, IntPtr seedDir, int fetchMissingMetadata,
+            ref NodestoneSeedVersionResult outResult, ref NodestoneError outError);
+
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern long nodestone_client_cache_size(IntPtr client);
 
@@ -517,6 +665,20 @@ namespace Nodestone
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern IntPtr nodestone_libtorrent_version();
+
+        /// <summary>
+        /// The built-in Compass endpoint this build uses by default. Static storage
+        /// owned by the SDK: decode it, do not free it.
+        /// </summary>
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern IntPtr nodestone_default_compass_url();
+
+        /// <summary>
+        /// The built-in version-metadata host this build uses by default (Mojang's).
+        /// Static storage owned by the SDK: decode it, do not free it.
+        /// </summary>
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern IntPtr nodestone_default_metadata_base_url();
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern int nodestone_nsfid_for_url(
