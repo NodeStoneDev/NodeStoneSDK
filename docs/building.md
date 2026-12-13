@@ -98,6 +98,12 @@ cmake --build /c/build/lt-ns
 * `-Dwebtorrent=OFF` 是必需的：WebTorrent 会拉入 `deps/libdatachannel`，
   一个 SDK 不需要的子模块。
 * `OPENSSL_ROOT_DIR` 必须是 **Windows 风格**路径（`C:/msys64/ucrt64`）。
+* 配置 SDK 自身时同样要用盘符路径（`cmake -S C:/.../Client -B C:/.../Client/build`）。
+  在 MSYS 里 `cd` 到 `/c/...` 再 `cmake -S . -B build`，CMake 会把 `/c/...` 记进
+  构建树，所有生成路径都带这个前缀：`ctest` 里 Java 的 `System.load()` 直接拒绝
+  这种形式，.NET 报 `0x8007007E`，四支绑定测试全红而代码其实没问题。配置期检测到
+  这种路径会给出警告，但只有重新配置才能修好。
+
   MSYS 风格的 `/c/...` 路径无法被识别，OpenSSL 会显示为 `NOTFOUND`。
 * 只有 `deps/try_signal` 需要初始化。`deps/asio-gnutls` 只在 GnuTLS 后端下被
   引用（`CMakeLists.txt:809-821` 的 `if(GNUTLS_FOUND)` 分支），而这里用

@@ -17,6 +17,22 @@
 # machine that only has some of the toolchains, configures cleanly.
 #
 
+# --- build-tree path shape -------------------------------------------------
+#
+# The test commands below hand the loader absolute paths. Configured from an
+# MSYS2 shell with a POSIX build directory, CMake records `/c/Users/...` and
+# every generated path inherits it: `System.load()` rejects that form outright
+# and the .NET host fails with 0x8007007E, so four green tests look like a
+# broken binding. Nothing in the build can repair the recorded root, so say
+# what happened instead of leaving it to be rediscovered.
+if(WIN32 AND CMAKE_CURRENT_BINARY_DIR MATCHES "^/[A-Za-z]/")
+    message(WARNING
+        "This build tree was configured with a POSIX path "
+        "(${CMAKE_CURRENT_BINARY_DIR}). The Java and .NET test entries pass "
+        "absolute paths to the loader and will fail; reconfigure from a "
+        "drive-letter path (cmake -S C:/... -B C:/.../build) to run them.")
+endif()
+
 # --- Java (JNI) ------------------------------------------------------------
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/java/CMakeLists.txt")
     find_package(JNI QUIET)
