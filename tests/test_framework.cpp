@@ -28,6 +28,62 @@
 namespace nstest {
 
 namespace fs = std::filesystem;
+
+namespace {
+
+// The framework links against whichever library variant the build produced. A
+// shared build exports only the C ABI, so the SDK's own path helpers are not
+// reachable from here; these three do the same job in test-only code.
+
+#if defined(_WIN32)
+std::wstring wide_from_utf8(std::string const& utf8)
+{
+    if (utf8.empty()) return std::wstring();
+    int const size = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+                                           static_cast<int>(utf8.size()), nullptr, 0);
+    if (size <= 0) return std::wstring();
+    std::wstring wide(static_cast<std::size_t>(size), L'\0');
+    ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+                          static_cast<int>(utf8.size()), wide.data(), size);
+    return wide;
+}
+
+std::string utf8_from_wide(std::wstring const& wide)
+{
+    if (wide.empty()) return std::string();
+    int const size = ::WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                                           nullptr, 0, nullptr, nullptr);
+    if (size <= 0) return std::string();
+    std::string utf8(static_cast<std::size_t>(size), '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(),
+                          size, nullptr, nullptr);
+    return utf8;
+}
+
+// Win32's long path form. The paths handed here are already absolute and free
+// of `..`, so nothing needs normalizing before the prefix goes on.
+std::wstring path_native(std::string const& utf8)
+{
+    std::wstring text = wide_from_utf8(utf8);
+    for (wchar_t& c : text)
+        if (c == L'/') c = L'\\';
+    if (text.size() >= 4 && text.compare(0, 4, L"\\\\?\\") == 0) return text;
+    if (text.size() >= 2 && text[0] == L'\\' && text[1] == L'\\')
+        return L"\\\\?\\UNC\\" + text.substr(2);
+    return L"\\\\?\\" + text;
+}
+
+std::string path_text(fs::path const& path) { return utf8_from_wide(path.wstring()); }
+
+fs::path path_from_text(std::string const& text) { return fs::path(wide_from_utf8(text)); }
+#else
+std::string path_text(fs::path const& path) { return path.string(); }
+
+fs::path path_from_text(std::string const& text) { return fs::path(text); }
+#endif
+
+} // namespace
+
 namespace detail = nodestone::detail;
 
 std::vector<TestCase>& registry()
@@ -121,7 +177,7 @@ void remove_tree(std::string const& path)
 {
 #if defined(_WIN32)
     std::vector<std::wstring> pending;
-    pending.push_back(detail::native(detail::to_path(path)).native());
+    pending.push_back(path_native(path));
     std::vector<std::wstring> directories;
     while (!pending.empty())
     {
@@ -160,10 +216,14 @@ TempDir::TempDir(std::string const& label)
     auto const stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     std::random_device device;
     std::uint32_t const salt = device();
-    m_path = detail::to_utf8(fs::temp_directory_path(ec) /
-                             ("nodestone-test-" + label + "-" + std::to_string(stamp) + "-" +
-                              std::to_string(salt)));
-    fs::create_directories(detail::native(detail::to_path(m_path)), ec);
+    m_path = path_text(fs::temp_directory_path(ec) /
+                       ("nodestone-test-" + label + "-" + std::to_string(stamp) + "-" +
+                        std::to_string(salt)));
+#if defined(_WIN32)
+    fs::create_directories(fs::path(path_native(m_path)), ec);
+#else
+    fs::create_directories(fs::path(m_path), ec);
+#endif
 }
 
 TempDir::~TempDir()
@@ -175,14 +235,14 @@ TempDir::~TempDir()
 
 std::string TempDir::sub(std::string const& name) const
 {
-    return detail::to_utf8(detail::to_path(m_path) / detail::to_path(name));
+    return path_text(path_from_text(m_path) / path_from_text(name));
 }
 
 std::string TempDir::deep(std::size_t min_length) const
 {
     std::string path = m_path;
     for (unsigned i = 1; path.size() < min_length; ++i)
-        path = detail::join_path(path, "segment-" + std::to_string(i));
+        path = path_text(path_from_text(path) / ("segment-" + std::to_string(i)));
     return path;
 }
 

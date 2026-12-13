@@ -75,7 +75,7 @@ enum NodestoneErrorCode {
     NS_ERROR_CA_BUNDLE_MISSING = 42,
     /* Seeding was refused because the current network is metered. */
     NS_ERROR_UPLOAD_DISABLED = 43,
-    /* The version metadata a call needed could not be obtained. */
+    /* The manifest publishes none of the files of the version being seeded. */
     NS_ERROR_METADATA_UNAVAILABLE = 44,
 
     NS_ERROR_INTERNAL = 99

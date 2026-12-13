@@ -2,3 +2,7 @@
 /build/
 __pycache__/
 *.pyc
+
+# Local verification logs
+The verification logs and build scratch live here; the audit record is docs/ .
+_verify/

@@ -160,7 +160,7 @@ std::string nsfid_of(std::string const& orig_url)
  * destination against the current directory before handing it over keeps
  * `downloadFiles()` writing exactly where it reports it will.
  */
-std::string absolute_target(std::string const& path, std::string const& base)
+std::string absolute_target(std::string const& path, std::string const& base = std::string())
 {
     // What goes over the ABI is UTF-8 with ordinary separators and no
     // long-path prefix of our own: libtorrent adds that prefix itself when it
