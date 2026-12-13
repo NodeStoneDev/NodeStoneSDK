@@ -216,6 +216,7 @@ namespace Nodestone
         /// </summary>
         public void Dispose()
         {
+            GC.SuppressFinalize(this);
             lock (m_gate)
             {
                 if (m_handle == IntPtr.Zero) return;
@@ -263,6 +264,17 @@ namespace Nodestone
                 }
             }
         }
+
+        /// <summary>
+        /// Releases the native handle if the caller forgot to.
+        ///
+        /// A client owns a libtorrent session, its threads and a cache directory;
+        /// leaving that to process exit means a launcher that drops its last
+        /// reference leaks the session and never flushes its state. The finalizer
+        /// runs the same path Dispose does, which is safe because everything it
+        /// touches is native state the handle owns.
+        /// </summary>
+        ~NodestoneClient() { Dispose(); }
 
         /// <summary>
         /// Stops the libtorrent session and flushes resume data, without releasing

@@ -6,6 +6,7 @@
 
 using System;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace Nodestone
 {
@@ -33,14 +34,37 @@ namespace Nodestone
     /// </remarks>
     public sealed class CancellationFlag : IDisposable
     {
+        /// <summary>The block the SDK reads; zero once disposed.</summary>
         private IntPtr m_pointer;
-        private bool m_disposed;
+
+        /// <summary>
+         /// The same allocation, kept separately so the finalizer can still free
+         /// it after <see cref="Dispose"/> has hidden the pointer.
+         /// </summary>
+        private IntPtr m_allocation;
 
         /// <summary>Allocates a fresh, not-yet-cancelled flag.</summary>
         public CancellationFlag()
         {
-            m_pointer = Marshal.AllocHGlobal(sizeof(int));
-            Marshal.WriteInt32(m_pointer, 0);
+            m_allocation = Marshal.AllocHGlobal(sizeof(int));
+            Marshal.WriteInt32(m_allocation, 0);
+            m_pointer = m_allocation;
+        }
+
+        /// <summary>
+        /// Frees the block if the caller never did.
+        ///
+        /// The allocation outlives <see cref="Dispose"/> on purpose: a download
+        /// thread may still be reading the flag when the launcher disposes it, and
+        /// freeing four bytes eagerly turns that into a use-after-free in native
+        /// code. The finalizer runs only once no managed reference is left, which
+        /// is the first moment at which that cannot happen.
+        /// </summary>
+        ~CancellationFlag()
+        {
+            IntPtr allocation = m_allocation;
+            m_allocation = IntPtr.Zero;
+            if (allocation != IntPtr.Zero) Marshal.FreeHGlobal(allocation);
         }
 
         /// <summary>
@@ -51,7 +75,7 @@ namespace Nodestone
         {
             get
             {
-                IntPtr pointer = m_pointer;
+                IntPtr pointer = Volatile.Read(ref m_pointer);
                 if (pointer == IntPtr.Zero)
                     throw new ObjectDisposedException(nameof(CancellationFlag));
                 return pointer;
@@ -62,7 +86,16 @@ namespace Nodestone
         /// True once <see cref="Cancel"/> has been called and the flag has been
         /// released.
         /// </summary>
-        public bool IsCancellationRequested => m_pointer != IntPtr.Zero && Read() != 0;
+        public bool IsCancellationRequested
+        {
+            get
+            {
+                // A disposed flag has been released, and a caller polling it is
+                // asking "should I stop?" — the honest answer is yes.
+                IntPtr pointer = Volatile.Read(ref m_pointer);
+                return pointer == IntPtr.Zero || Marshal.ReadInt32(pointer) != 0;
+            }
+        }
 
         /// <summary>Asks the SDK to stop the download.</summary>
         /// <remarks>
@@ -81,26 +114,18 @@ namespace Nodestone
             Write(0);
         }
 
-        /// <summary>Releases the unmanaged flag. Idempotent.</summary>
+        /// <summary>Releases the flag. Idempotent and safe from any thread.</summary>
         public void Dispose()
         {
-            if (m_disposed) return;
-            m_disposed = true;
-
-            IntPtr pointer = m_pointer;
-            m_pointer = IntPtr.Zero;
-            if (pointer != IntPtr.Zero) Marshal.FreeHGlobal(pointer);
-        }
-
-        private int Read()
-        {
-            IntPtr pointer = m_pointer;
-            return pointer == IntPtr.Zero ? 0 : Marshal.ReadInt32(pointer);
+            // Interlocked, so two threads racing here cannot both free the block:
+            // the loser sees zero and does nothing.
+            Interlocked.Exchange(ref m_pointer, IntPtr.Zero);
+            GC.SuppressFinalize(this);
         }
 
         private void Write(int value)
         {
-            IntPtr pointer = m_pointer;
+            IntPtr pointer = Volatile.Read(ref m_pointer);
             if (pointer == IntPtr.Zero) return;
             Marshal.WriteInt32(pointer, value);
         }
