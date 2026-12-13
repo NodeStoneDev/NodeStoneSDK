@@ -248,6 +248,18 @@ elseif(NOT SQLite3_INCLUDE_DIR)
 endif()
 message(STATUS "sqlite             : ${SQLite3_LIBRARY} (${SQLite3_VERSION})")
 
+# The explicit path above skips FindSQLite3, and that module is what normally
+# creates the imported target the link lines below name. A tree that already
+# carried a -DSQLite3_LIBRARY therefore configured once and then failed to
+# regenerate with "Target nodestone links to SQLite3::SQLite3, but the target
+# was not found". Both routes end in the same target here.
+if(NOT TARGET SQLite3::SQLite3)
+    add_library(SQLite3::SQLite3 UNKNOWN IMPORTED)
+    set_target_properties(SQLite3::SQLite3 PROPERTIES
+        IMPORTED_LOCATION             "${SQLite3_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${SQLite3_INCLUDE_DIR}")
+endif()
+
 # zlib: gzip/deflate response decoding (src/inflate.cpp).
 #
 # The SDK advertises `Accept-Encoding: gzip, deflate` unconditionally, so the
