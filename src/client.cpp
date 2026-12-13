@@ -2632,6 +2632,27 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
         return true;
     };
 
+    /**
+     * Whether a file already on disk is the wrong length, and removes it.
+     *
+     * The name is the cache key, so a file that is present was assumed correct.
+     * One stat is enough to catch the cases that actually happen — a truncated
+     * download, a half-copied file, a different revision that reused the name —
+     * and it costs nothing per entry. Proving the bytes still needs the extra
+     * verification above; this only refuses the ones that are provably wrong.
+     */
+    auto wrong_size = [&](Item const& item, std::string const& path, std::int64_t expected) {
+        if (expected <= 0) return false;
+        std::int64_t const actual = file_size(path);
+        if (actual < 0 || actual == expected) return false;
+        d.emit(1, item.orig_url + " is " + std::to_string(actual)
+                      + " bytes on disk but the manifest says " + std::to_string(expected)
+                      + "; fetching it again");
+        std::error_code ignored;
+        std::filesystem::remove(std::filesystem::path(path), ignored);
+        return true;
+    };
+
     // -- 1. resolve --------------------------------------------------------
     // One freshness decision for the whole batch; see `getFiles()`.
     ErrorCode const ensure_code = d.ensure_manifests_for_entries(cancel);
@@ -2830,6 +2851,13 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
             // place is no evidence that its bytes are right — and a file that
             // fails it has already been deleted, so the download below
             // replaces it.
+            if (path_exists(destination) && wrong_size(item, destination, found->second->size))
+            {
+                // Deleted here; the download below fetches it again. Without
+                // this, a truncated file from an interrupted run stayed "done"
+                // for every later call, because the cache trusted the name.
+                continue;
+            }
             if (path_exists(destination) && accept(item, destination))
             {
                 FileResult file;
