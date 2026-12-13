@@ -67,7 +67,11 @@ std::string url_file_name(std::string const& url)
     if (cut != std::string::npos) path.erase(cut);
     auto const slash = path.find_last_of('/');
     if (slash != std::string::npos) path.erase(0, slash + 1);
-    return path.empty() ? std::string("download.bin") : path;
+    if (path.empty()) return std::string("download.bin");
+    // The provider chose this segment, not the caller: `.../con` or `.../a:b`
+    // is a fine URL and an impossible file name on Windows, and a direct file
+    // has no other name to fall back to.
+    return make_portable_segment(path);
 }
 
 /**

@@ -282,6 +282,29 @@ NSTEST_CASE(url, is_portable_segment_flags_what_windows_cannot_store)
     NSTEST_CHECK(!is_portable_segment(""));
 }
 
+NSTEST_CASE(url, make_portable_segment_rewrites_what_windows_cannot_store)
+{
+    // A direct_file URL's last segment is the provider's choice, so it cannot be
+    // rejected the way an identifier can — it has to be made storable.
+    NSTEST_CHECK_EQ(make_portable_segment("logging-1.1.1.jar"),
+                    std::string("logging-1.1.1.jar"));
+    NSTEST_CHECK_EQ(make_portable_segment("caf\xC3\xA9"), std::string("caf\xC3\xA9"));
+    NSTEST_CHECK_EQ(make_portable_segment("a:b"), std::string("a_b"));
+    NSTEST_CHECK_EQ(make_portable_segment("a\\b"), std::string("a_b"));
+    NSTEST_CHECK_EQ(make_portable_segment("con"), std::string("_con"));
+    NSTEST_CHECK_EQ(make_portable_segment("CON.txt"), std::string("_CON.txt"));
+    NSTEST_CHECK_EQ(make_portable_segment("Lpt9.log"), std::string("_Lpt9.log"));
+    NSTEST_CHECK_EQ(make_portable_segment("trailing."), std::string("trailing"));
+    NSTEST_CHECK_EQ(make_portable_segment("trailing "), std::string("trailing"));
+    // Nothing storable is left, and an empty file name cannot be created at all.
+    NSTEST_CHECK_EQ(make_portable_segment(".."), std::string("download.bin"));
+    NSTEST_CHECK_EQ(make_portable_segment(""), std::string("download.bin"));
+
+    // Whatever comes out is by construction something the writer can store.
+    NSTEST_CHECK(is_portable_segment(make_portable_segment("lpt9:a")));
+    NSTEST_CHECK(is_portable_segment(make_portable_segment("a?b*c|d")));
+}
+
 NSTEST_CASE(url, split_url_extracts_components)
 {
     UrlParts parts;

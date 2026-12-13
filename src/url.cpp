@@ -287,6 +287,52 @@ bool is_portable_segment(std::string_view decoded)
     return true;
 }
 
+std::string make_portable_segment(std::string_view decoded)
+{
+    if (is_portable_segment(decoded)) return std::string(decoded);
+
+    std::string out;
+    out.reserve(decoded.size() + 1);
+    for (unsigned char const c : decoded)
+    {
+        switch (c)
+        {
+        case '\\':
+        case '/':
+        case ':':
+        case '*':
+        case '?':
+        case '"':
+        case '<':
+        case '>':
+        case '|':
+            out.push_back('_');
+            break;
+        default:
+            out.push_back(is_control_byte(c) ? '_' : static_cast<char>(c));
+            break;
+        }
+    }
+
+    // Windows strips these silently, which is how two names end up on one file.
+    while (!out.empty() && (out.back() == ' ' || out.back() == '.')) out.pop_back();
+    if (out.empty()) return "download.bin";
+
+    // A reserved device name is unusable with or without an extension, so the
+    // underscore goes in front of the whole name: "con.txt" -> "_con.txt".
+    std::size_t base_end = out.find('.');
+    if (base_end == std::string::npos) base_end = out.size();
+    while (base_end > 0 && out[base_end - 1] == ' ') --base_end;
+    std::string_view const base(out.data(), base_end);
+    bool const reserved = equals_ascii_ci(base, "con") || equals_ascii_ci(base, "prn")
+        || equals_ascii_ci(base, "aux") || equals_ascii_ci(base, "nul")
+        || (base.size() == 4 && base[3] >= '1' && base[3] <= '9'
+            && (equals_ascii_ci(base.substr(0, 3), "com")
+                || equals_ascii_ci(base.substr(0, 3), "lpt")));
+    if (reserved) out.insert(out.begin(), '_');
+    return out;
+}
+
 /**
  * Normalizes a URL to its NCP-URL §3.4 identifier form.
  *
