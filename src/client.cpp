@@ -268,6 +268,15 @@ struct Client::Impl {
     HttpClient http;
 
     LogCallback log;
+    /**
+     * Guards `log` alone.
+     *
+     * The log sink is replaced from whichever thread the launcher uses to switch
+     * panels while downloads run, so the `std::function` must never be read and
+     * assigned at the same time: `std::function`'s small-object buffer is not
+     * atomic, and a concurrent assignment is a rare access violation.
+     */
+    mutable std::mutex log_mutex;
 
     /**
      * Recursive because `refreshManifest()` is called from inside the cache-miss
@@ -317,10 +326,18 @@ struct Client::Impl {
 
     void emit(int level, std::string const& message) const
     {
-        if (!log) return;
+        // Copied under the lock, called outside it: the sink belongs to the
+        // launcher, and holding a lock of ours across the call is how a
+        // re-entrant sink deadlocks (see the progress dispatcher note).
+        LogCallback sink;
+        {
+            std::lock_guard<std::mutex> guard(log_mutex);
+            sink = log;
+        }
+        if (!sink) return;
         try
         {
-            log(level, message);
+            sink(level, message);
         }
         catch (...)
         {
@@ -570,7 +587,14 @@ struct Client::Impl {
         if (!target_path.empty()) return target_path;
         if (row.rel_path.empty())
             return join_path(download_dir, url_file_name(row.orig_url));
-        return join_path(download_dir, row.rel_path);
+        // `rel_path` is published by the provider, so it is fenced: a `..`
+        // there must not place a download outside the caller's download_dir.
+        try {
+            return join_under(download_dir, row.rel_path);
+        }
+        catch (Error const&) {
+            return join_path(download_dir, url_file_name(row.orig_url));
+        }
     }
 };
 
@@ -796,6 +820,9 @@ long long Client::Impl::refresh_provider(ProviderState& state, CancellationToken
 
         try
         {
+            // The token goes into the fetch as well: a manifest source that
+            // accepts the connection and then stalls would otherwise hold the
+            // whole refresh past the caller's deadline.
             HttpResponse const response = http.get(url, cancel);
             if (response.status != 200)
             {
@@ -1613,7 +1640,16 @@ std::string Client::Impl::direct_target_path(Target const& target,
     // `nsci_cache.rel_path` is only filled in by a torrent expansion, so this
     // covers the case where the entry index put the file below a directory the
     // URL alone cannot describe.
-    if (!target.rel_path.empty()) return join_path(download_dir, target.rel_path);
+    if (!target.rel_path.empty()) {
+        try {
+            return join_under(download_dir, target.rel_path);
+        }
+        catch (Error const&) {
+            // A published rel_path that climbs out of download_dir is treated
+            // as no hint at all rather than an error: the digest still decides
+            // what the file must be, and the URL still names it.
+        }
+    }
 
     // Last resort: the file name the origin URL implies.
     return join_path(download_dir, url_file_name(target.orig_url));
@@ -1843,8 +1879,18 @@ std::shared_ptr<VersionMetadata const> Client::Impl::metadata_for(std::string co
             return memory->second.meta;
 
         std::string const dir = join_path(metadata_cache_dir(), metadata_dir_name(base));
-        std::string const doc_path = join_path(dir, id + ".json");
-        std::string const assets_path = join_path(dir, id + ".assets.json");
+        // `id` reaches us from the caller or from a fetched document, so it is
+        // fenced like any other remote name: `..` must not choose the file.
+        std::string doc_path;
+        std::string assets_path;
+        try {
+            doc_path = join_under(dir, id + ".json");
+            assets_path = join_under(dir, id + ".assets.json");
+        }
+        catch (Error const&) {
+            last_error = "metadata id " + id + " is not a plain file name";
+            continue;
+        }
 
         auto fresh = [](std::string const& path) {
             if (!path_exists(path)) return false;
@@ -2297,7 +2343,14 @@ BatchResult Client::getFiles(std::vector<std::string> const& orig_urls,
             if (!nsfid.empty())
                 result.failures[nsfid] = code;
             else
+            {
+                // A URL that is not even an NSFID has no identifier of its own,
+                // so it is reported under the text the caller passed: dropping
+                // it silently would leave the launcher unable to tell a typo
+                // from a file the provider stopped publishing.
+                result.failures[url] = error.code();
                 d.emit(1, "cannot resolve " + url + ": " + error.what());
+            }
         }
     }
     return result;
@@ -3176,6 +3229,7 @@ void Client::shutdown()
 
 void Client::setLogCallback(LogCallback callback)
 {
+    std::lock_guard<std::mutex> guard(m_impl->log_mutex);
     m_impl->log = std::move(callback);
 }
 
@@ -3677,7 +3731,13 @@ SeedVersionResult Client::seedVersion(SeedVersionOptions const& options,
     if (!index_rel.empty() && !assets_dir.empty()) {
         std::string const rel = to_posix_path(index_rel);
         std::string const below = starts_with(rel, "assets/") ? rel.substr(7) : rel;
-        std::string const local_index = join_path(assets_dir, below);
+        std::string local_index;
+        try {
+            local_index = join_under(assets_dir, below);
+        }
+        catch (Error const&) {
+            local_index.clear();
+        }
         std::string index_text;
         if (path_exists(local_index)) {
             try {
@@ -3734,20 +3794,29 @@ SeedVersionResult Client::seedVersion(SeedVersionOptions const& options,
             path = to_posix_path(parts.path);
             while (!path.empty() && path.front() == '/') path.erase(path.begin());
         }
-        if (file.kind == "client") return join_path(game_dir, metadata.id + ".jar");
-        if (file.kind == "asset_index")
-            return assets_dir.empty() ? std::string()
-                                      : join_path(assets_dir, "indexes/" + file_name(file.path));
-        if (file.kind == "asset") {
-            if (assets_dir.empty() || path.empty()) return std::string();
-            return join_path(assets_dir, "objects/" + path);
+        // Every join below is fenced: the document naming these files comes from
+        // a mirror, so a `..` segment would otherwise point the seeder at a file
+        // outside the directories the caller chose to share.
+        try {
+            if (file.kind == "client") return join_under(game_dir, metadata.id + ".jar");
+            if (file.kind == "asset_index")
+                return assets_dir.empty()
+                           ? std::string()
+                           : join_under(assets_dir, "indexes/" + file_name(file.path));
+            if (file.kind == "asset") {
+                if (assets_dir.empty() || path.empty()) return std::string();
+                return join_under(assets_dir, "objects/" + path);
+            }
+            // Libraries and natives both live under `libraries/`, and the URL path
+            // already is the Maven layout, so no classifier reconstruction is
+            // needed: take the path the document published.
+            if (libraries_dir.empty() || path.empty()) return std::string();
+            if (starts_with(path, "libraries/")) path = path.substr(10);
+            return join_under(libraries_dir, path);
         }
-        // Libraries and natives both live under `libraries/`, and the URL path
-        // already is the Maven layout, so no classifier reconstruction is
-        // needed: take the path the document published.
-        if (libraries_dir.empty() || path.empty()) return std::string();
-        if (starts_with(path, "libraries/")) path = path.substr(10);
-        return join_path(libraries_dir, path);
+        catch (Error const&) {
+            return std::string();
+        }
     };
 
     std::vector<Candidate> candidates;
