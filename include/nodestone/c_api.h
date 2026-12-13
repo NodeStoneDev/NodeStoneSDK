@@ -344,6 +344,27 @@ typedef struct NodestoneOptions {
 /** Fills `options` with the documented defaults. */
 NS_C_API void nodestone_options_init(NodestoneOptions* options);
 
+/**
+ * The size of the options struct this library was built with.
+ *
+ * The struct has grown between releases, so its size is part of the ABI. The
+ * `_ex` entry points take the size the caller's own header declares and touch
+ * no byte beyond it, which is how a caller compiled against an older header
+ * keeps working: the fields it does not have keep their defaults. Compare this
+ * value with `sizeof(NodestoneOptions)` to detect a mismatch.
+ */
+NS_C_API size_t nodestone_options_size(void);
+
+/**
+ * Fills the first `struct_size` bytes of `options` with the documented
+ * defaults.
+ *
+ * Pass `sizeof(NodestoneOptions)` from the header you compiled against; pass
+ * the size of an older struct when that is what you have, and the fields it
+ * lacks are left untouched rather than overrun. `0` means this header's size.
+ */
+NS_C_API void nodestone_options_init_ex(NodestoneOptions* options, size_t struct_size);
+
 /* ------------------------------------------------------------------------- */
 /* Result types                                                               */
 /* ------------------------------------------------------------------------- */
@@ -511,6 +532,21 @@ NS_C_API NodestoneClient* nodestone_client_create(const NodestoneProvider* provi
                                                   NodestoneError* out_error);
 
 /**
+ * Creates a client from an options struct of a caller-declared size.
+ *
+ * Identical to `nodestone_client_create()` except that only `options_size`
+ * bytes of `options` are read, so a struct from an older header is safe to
+ * pass: the fields it does not have keep their defaults. `0` means this
+ * header's size.
+ */
+NS_C_API NodestoneClient* nodestone_client_create_ex(const NodestoneProvider* provider,
+                                                     const char* cache_dir,
+                                                     const char* download_dir,
+                                                     const NodestoneOptions* options,
+                                                     size_t options_size,
+                                                     NodestoneError* out_error);
+
+/**
  * Creates a client that serves several providers at once.
  *
  * Providers are consulted in the order given: a URL published by an earlier
@@ -536,6 +572,15 @@ NS_C_API NodestoneClient* nodestone_client_create_multi(const NodestoneProvider*
                                                        const NodestoneOptions* options,
                                                        NodestoneError* out_error);
 
+/**
+ * `nodestone_client_create_multi()` with a caller-declared options size; see
+ * `nodestone_client_create_ex()`.
+ */
+NS_C_API NodestoneClient* nodestone_client_create_multi_ex(
+    const NodestoneProvider* providers, size_t provider_count, const char* cache_dir,
+    const char* download_dir, const NodestoneOptions* options, size_t options_size,
+    NodestoneError* out_error);
+
 /** Stops the BitTorrent session and releases the handle. NULL is a no-op. */
 NS_C_API void nodestone_client_destroy(NodestoneClient* client);
 
@@ -557,6 +602,15 @@ NS_C_API void nodestone_client_destroy(NodestoneClient* client);
 NS_C_API int nodestone_client_set_options(NodestoneClient* client,
                                           const NodestoneOptions* options,
                                           NodestoneError* out_error);
+
+/**
+ * `nodestone_client_set_options()` with a caller-declared options size; see
+ * `nodestone_client_create_ex()`.
+ */
+NS_C_API int nodestone_client_set_options_ex(NodestoneClient* client,
+                                             const NodestoneOptions* options,
+                                             size_t options_size,
+                                             NodestoneError* out_error);
 
 /**
  * The options the client is running with, as a JSON object.

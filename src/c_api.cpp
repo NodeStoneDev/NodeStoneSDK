@@ -119,6 +119,41 @@ struct ClientHandle {
     std::string seed_name_text;
 };
 
+/**
+ * Installs a progress callback for the duration of one call and restores the
+ * previous pair on every exit path.
+ *
+ * Restoring by hand after `guard(...)` misses the throwing path, and the
+ * consequence is not a leaked pointer but a call through one: bindings release
+ * their delegate as soon as the call returns (a .NET
+ * `Marshal.GetFunctionPointerForDelegate` target, a JNI global ref), so a
+ * callback left installed here fires into freed memory on the next progress
+ * tick.
+ */
+struct ProgressScope {
+    ClientHandle* handle;
+    NodestoneProgressCallback previous_callback;
+    void* previous_user;
+
+    ProgressScope(ClientHandle* h, NodestoneProgressCallback callback, void* user)
+        : handle(h)
+        , previous_callback(h->progress_callback)
+        , previous_user(h->progress_user)
+    {
+        handle->progress_callback = callback;
+        handle->progress_user = user;
+    }
+
+    ~ProgressScope()
+    {
+        handle->progress_callback = previous_callback;
+        handle->progress_user = previous_user;
+    }
+
+    ProgressScope(ProgressScope const&) = delete;
+    ProgressScope& operator=(ProgressScope const&) = delete;
+};
+
 /** Maps a state string to a static literal, so the C struct can point at it. */
 char const* seed_state_literal(std::string const& state)
 {
@@ -166,45 +201,93 @@ extern "C" NS_C_API const char* nodestone_error_code_name(int code)
 /* Options                                                                    */
 /* ------------------------------------------------------------------------- */
 
-extern "C" NS_C_API void nodestone_options_init(NodestoneOptions* options)
+namespace {
+
+/*
+ * The options struct has grown between releases, so its size is part of the
+ * ABI: a caller compiled against an older header passes a smaller struct, and
+ * touching a byte past what it declared would corrupt its stack or heap. Every
+ * entry point that takes options therefore works from a size the caller states
+ * (the `_ex` variants) or from this header's size (the plain ones), and never
+ * reads or writes beyond it. Fields the caller's struct does not have keep
+ * their documented defaults, which is exactly what a zeroed field means.
+ */
+std::size_t bounded_options_size(std::size_t declared)
+{
+    if (declared == 0) return sizeof(NodestoneOptions);
+    return declared < sizeof(NodestoneOptions) ? declared : sizeof(NodestoneOptions);
+}
+
+/** Copies the caller's declared prefix into a zeroed full-size struct. */
+NodestoneOptions read_options(NodestoneOptions const* in, std::size_t declared)
+{
+    NodestoneOptions copy{};
+    if (in == nullptr) return copy;
+    std::size_t const size = bounded_options_size(declared);
+    std::memcpy(&copy, in, size < sizeof copy ? size : sizeof copy);
+    return copy;
+}
+
+/** The documented defaults, in a struct the caller may only copy a prefix of. */
+NodestoneOptions default_options()
+{
+    ClientOptions const defaults;
+    NodestoneOptions out{};
+
+    out.manifest_ttl_seconds = defaults.manifest_ttl_seconds;
+    out.connect_timeout_seconds = defaults.connect_timeout_seconds;
+    out.request_timeout_seconds = defaults.request_timeout_seconds;
+    out.max_manifest_bytes = defaults.max_manifest_bytes;
+    out.max_torrent_bytes = defaults.max_torrent_bytes;
+    out.max_sources_to_try = defaults.max_sources_to_try;
+    out.session_state_path = nullptr; /* derive from cache_dir */
+    out.listen_port_start = defaults.listen_port_start;
+    out.listen_port_end = defaults.listen_port_end;
+    out.extra_trackers = nullptr;
+    out.extra_tracker_count = 0;
+    out.enable_dht = defaults.enable_dht ? NODESTONE_ON : NODESTONE_OFF;
+    out.enable_lsd = defaults.enable_lsd ? NODESTONE_ON : NODESTONE_OFF;
+    out.max_web_seed_connections = defaults.max_web_seed_connections;
+    out.source_filter = 1 + int(defaults.source_filter);
+    out.fail_fast = defaults.fail_fast ? NODESTONE_ON : NODESTONE_OFF;
+    out.user_agent = nullptr; /* derive from SDK version */
+    out.client_id = nullptr;
+    out.stall_timeout_seconds = defaults.stall_timeout_seconds;
+    out.max_parallel_torrents = defaults.max_parallel_torrents;
+    out.upload_rate_limit = static_cast<int>(defaults.upload_limits.rate_limit);
+    out.upload_limits.rate_limit = defaults.upload_limits.rate_limit;
+    out.upload_limits.daily_limit = defaults.upload_limits.daily_limit;
+    out.metadata_verification = NODESTONE_VERIFY_DISABLED;
+    out.metadata_base_url = nullptr;
+    out.metadata_timeout_seconds = defaults.metadata_timeout_seconds;
+    out.version_metadata_ids = nullptr;
+    out.version_metadata_id_count = 0;
+    out.web_seed_stall_timeout_seconds = defaults.web_seed_stall_timeout_seconds;
+    out.web_seed_stall_rate_bytes = defaults.web_seed_stall_rate_bytes;
+    out.web_seed_dwell_seconds = defaults.web_seed_dwell_seconds;
+    out.web_seed_stall_limit = defaults.web_seed_stall_limit;
+    return out;
+}
+
+} // namespace
+
+extern "C" NS_C_API std::size_t nodestone_options_size(void)
+{
+    return sizeof(NodestoneOptions);
+}
+
+extern "C" NS_C_API void nodestone_options_init_ex(NodestoneOptions* options,
+                                                   std::size_t struct_size)
 {
     if (options == nullptr) return;
-    std::memset(options, 0, sizeof(*options));
+    NodestoneOptions const defaults = default_options();
+    std::size_t const size = bounded_options_size(struct_size);
+    std::memcpy(options, &defaults, size < sizeof defaults ? size : sizeof defaults);
+}
 
-    ClientOptions const defaults;
-
-    options->manifest_ttl_seconds = defaults.manifest_ttl_seconds;
-    options->connect_timeout_seconds = defaults.connect_timeout_seconds;
-    options->request_timeout_seconds = defaults.request_timeout_seconds;
-    options->max_manifest_bytes = defaults.max_manifest_bytes;
-    options->max_torrent_bytes = defaults.max_torrent_bytes;
-    options->max_sources_to_try = defaults.max_sources_to_try;
-    options->session_state_path = nullptr; /* derive from cache_dir */
-    options->listen_port_start = defaults.listen_port_start;
-    options->listen_port_end = defaults.listen_port_end;
-    options->extra_trackers = nullptr;
-    options->extra_tracker_count = 0;
-    options->enable_dht = defaults.enable_dht ? NODESTONE_ON : NODESTONE_OFF;
-    options->enable_lsd = defaults.enable_lsd ? NODESTONE_ON : NODESTONE_OFF;
-    options->max_web_seed_connections = defaults.max_web_seed_connections;
-    options->source_filter = 1 + int(defaults.source_filter);
-    options->fail_fast = defaults.fail_fast ? NODESTONE_ON : NODESTONE_OFF;
-    options->user_agent = nullptr; /* derive from SDK version */
-    options->client_id = nullptr;
-    options->stall_timeout_seconds = defaults.stall_timeout_seconds;
-    options->max_parallel_torrents = defaults.max_parallel_torrents;
-    options->upload_rate_limit = static_cast<int>(defaults.upload_limits.rate_limit);
-    options->upload_limits.rate_limit = defaults.upload_limits.rate_limit;
-    options->upload_limits.daily_limit = defaults.upload_limits.daily_limit;
-    options->metadata_verification = NODESTONE_VERIFY_DISABLED;
-    options->metadata_base_url = nullptr;
-    options->metadata_timeout_seconds = defaults.metadata_timeout_seconds;
-    options->version_metadata_ids = nullptr;
-    options->version_metadata_id_count = 0;
-    options->web_seed_stall_timeout_seconds = defaults.web_seed_stall_timeout_seconds;
-    options->web_seed_stall_rate_bytes = defaults.web_seed_stall_rate_bytes;
-    options->web_seed_dwell_seconds = defaults.web_seed_dwell_seconds;
-    options->web_seed_stall_limit = defaults.web_seed_stall_limit;
+extern "C" NS_C_API void nodestone_options_init(NodestoneOptions* options)
+{
+    nodestone_options_init_ex(options, sizeof(NodestoneOptions));
 }
 
 namespace {
@@ -288,15 +371,23 @@ ClientOptions to_client_options(NodestoneOptions const* in, ClientOptions base =
             out.version_metadata_ids.push_back(id);
         }
     }
-    // Same "0 = default, negative = explicitly off" contract as the stall check.
+    // Same "0 = default, negative = explicitly off" contract as the stall check,
+    // with the upper bounds below applied first: these values go straight into
+    // libtorrent's settings_pack, and a launcher that passes a stray
+    // milliseconds figure would otherwise disable the guard entirely (a stall
+    // timeout of 15000 seconds is indistinguishable from "never").
     if (in->web_seed_stall_timeout_seconds > 0)
-        out.web_seed_stall_timeout_seconds = in->web_seed_stall_timeout_seconds;
+        out.web_seed_stall_timeout_seconds =
+            std::min<std::int32_t>(in->web_seed_stall_timeout_seconds, 3600);
     else if (in->web_seed_stall_timeout_seconds < 0)
         out.web_seed_stall_timeout_seconds = 0;
     if (in->web_seed_stall_rate_bytes > 0)
-        out.web_seed_stall_rate_bytes = in->web_seed_stall_rate_bytes;
-    if (in->web_seed_dwell_seconds > 0) out.web_seed_dwell_seconds = in->web_seed_dwell_seconds;
-    if (in->web_seed_stall_limit > 0) out.web_seed_stall_limit = in->web_seed_stall_limit;
+        out.web_seed_stall_rate_bytes =
+            std::min<std::int32_t>(in->web_seed_stall_rate_bytes, 1024 * 1024);
+    if (in->web_seed_dwell_seconds > 0)
+        out.web_seed_dwell_seconds = std::min<std::int32_t>(in->web_seed_dwell_seconds, 3600);
+    if (in->web_seed_stall_limit > 0)
+        out.web_seed_stall_limit = std::min<std::int32_t>(in->web_seed_stall_limit, 256);
 
     for (std::size_t i = 0; i < in->extra_tracker_count; ++i)
     {
@@ -532,6 +623,28 @@ extern "C" NS_C_API NodestoneClient* nodestone_client_create_multi(
     const NodestoneProvider* providers, size_t provider_count, const char* cache_dir,
     const char* download_dir, const NodestoneOptions* options, NodestoneError* out_error)
 {
+    return nodestone_client_create_multi_ex(providers, provider_count, cache_dir, download_dir,
+                                            options, sizeof(NodestoneOptions), out_error);
+}
+
+extern "C" NS_C_API NodestoneClient* nodestone_client_create_ex(
+    const NodestoneProvider* provider, const char* cache_dir, const char* download_dir,
+    const NodestoneOptions* options, std::size_t options_size, NodestoneError* out_error)
+{
+    if (provider == nullptr)
+    {
+        set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "provider must not be null");
+        return nullptr;
+    }
+    return nodestone_client_create_multi_ex(provider, 1, cache_dir, download_dir, options,
+                                            options_size, out_error);
+}
+
+extern "C" NS_C_API NodestoneClient* nodestone_client_create_multi_ex(
+    const NodestoneProvider* providers, size_t provider_count, const char* cache_dir,
+    const char* download_dir, const NodestoneOptions* options, std::size_t options_size,
+    NodestoneError* out_error)
+{
     clear_error(out_error);
     try
     {
@@ -548,7 +661,10 @@ extern "C" NS_C_API NodestoneClient* nodestone_client_create_multi(
         for (std::size_t i = 0; i < provider_count; ++i)
             cpp_providers.push_back(to_provider(&providers[i]));
 
-        ClientOptions const cpp_options = to_client_options(options);
+        // Read only the bytes the caller declared; a struct from an older
+        // header simply leaves the newer knobs at their defaults.
+        NodestoneOptions const declared = read_options(options, options_size);
+        ClientOptions const cpp_options = to_client_options(&declared);
 
         std::unique_ptr<ClientHandle> handle(new ClientHandle());
         handle->client = Client::create(cpp_providers, cache_dir, download_dir, cpp_options);
@@ -619,6 +735,14 @@ extern "C" NS_C_API int nodestone_client_set_options(NodestoneClient* client,
                                                       const NodestoneOptions* options,
                                                       NodestoneError* out_error)
 {
+    return nodestone_client_set_options_ex(client, options, sizeof(NodestoneOptions), out_error);
+}
+
+extern "C" NS_C_API int nodestone_client_set_options_ex(NodestoneClient* client,
+                                                         const NodestoneOptions* options,
+                                                         std::size_t options_size,
+                                                         NodestoneError* out_error)
+{
     if (client == nullptr || options == nullptr)
     {
         set_error(out_error, NS_ERROR_INVALID_ARGUMENT, "client and options are required");
@@ -629,7 +753,8 @@ extern "C" NS_C_API int nodestone_client_set_options(NodestoneClient* client,
         // Starting from the live options is what makes a zero field "leave it
         // alone" rather than "reset it to the default" — the difference between
         // a launcher changing one knob and clobbering the other twenty.
-        handle->client->setOptions(to_client_options(options, handle->client->options()));
+        NodestoneOptions const declared = read_options(options, options_size);
+        handle->client->setOptions(to_client_options(&declared, handle->client->options()));
         return NS_OK;
     });
 }
@@ -946,8 +1071,7 @@ extern "C" NS_C_API int nodestone_client_download_files(NodestoneClient* client,
     std::memset(out_result, 0, sizeof(*out_result));
     auto* handle = reinterpret_cast<ClientHandle*>(client);
 
-    handle->progress_callback = on_progress;
-    handle->progress_user = progress_user;
+    ProgressScope progress_scope(handle, on_progress, progress_user);
 
     return guard(out_error, [&] {
         std::vector<FileRequest> converted;
@@ -965,8 +1089,6 @@ extern "C" NS_C_API int nodestone_client_download_files(NodestoneClient* client,
         ProgressCallback const progress = make_progress_callback(*handle, cancel, cancel_flag);
         BatchResult const batch = handle->client->downloadFiles(converted, progress, cancel);
 
-        handle->progress_callback = nullptr;
-        handle->progress_user = nullptr;
 
         // `fail_fast` throws on the first failure; a partial batch still has to
         // be reported, so the callback is only cleared after the call returns.
@@ -989,8 +1111,7 @@ extern "C" NS_C_API int nodestone_client_fetch_files(NodestoneClient* client,
     std::memset(out_result, 0, sizeof(*out_result));
     auto* handle = reinterpret_cast<ClientHandle*>(client);
 
-    handle->progress_callback = on_progress;
-    handle->progress_user = progress_user;
+    ProgressScope progress_scope(handle, on_progress, progress_user);
 
     return guard(out_error, [&] {
         std::vector<std::string> urls;
@@ -1005,8 +1126,6 @@ extern "C" NS_C_API int nodestone_client_fetch_files(NodestoneClient* client,
         ProgressCallback const progress = make_progress_callback(*handle, cancel, cancel_flag);
         BatchResult const batch = handle->client->fetchFiles(urls, progress, cancel);
 
-        handle->progress_callback = nullptr;
-        handle->progress_user = nullptr;
 
         return fill_batch(*out_result, batch);
     });
