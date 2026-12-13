@@ -623,6 +623,42 @@ std::string join_path(std::string const& a, std::string const& b)
     return to_utf8(to_path(a) / to_path(b));
 }
 
+std::string join_under(std::string const& root, std::string const& relative)
+{
+    if (root.empty()) return relative;
+    if (relative.empty()) return root;
+
+    fs::path const rel = to_path(relative);
+    // An absolute path or a drive-relative one would replace the root instead
+    // of extending it, which is the whole attack this guards against.
+    if (rel.is_absolute() || rel.has_root_name() || rel.has_root_directory())
+        throw Error(ErrorCode::InvalidArgument,
+                    "expected a path relative to " + root + ", got " + relative);
+
+    fs::path const base = to_path(root).lexically_normal();
+    fs::path const normal = rel.lexically_normal();
+    fs::path const full = (base / normal).lexically_normal();
+
+    // Compare component by component: a textual prefix test would accept
+    // `seed_dir_evil` as living under `seed_dir`, and `..` has already been
+    // folded away by lexically_normal().
+    auto base_it = base.begin();
+    auto full_it = full.begin();
+    for (; base_it != base.end(); ++base_it, ++full_it)
+        if (full_it == full.end() || *full_it != *base_it)
+            throw Error(ErrorCode::InvalidArgument, relative + " escapes " + root);
+    // The caller sees a path in the same shape join_path() would have produced,
+    // so logging and comparison with a URL tail keep working: the relative part
+    // keeps '/' separators rather than taking the platform's from to_utf8().
+    std::string tail;
+    for (auto const& part : normal)
+    {
+        if (!tail.empty()) tail.push_back('/');
+        tail += to_utf8(part);
+    }
+    return tail.empty() ? root : join_path(root, tail);
+}
+
 std::string parent_path(std::string const& path)
 {
     auto const p = to_path(path).parent_path();

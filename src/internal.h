@@ -102,6 +102,16 @@ std::vector<std::string> list_directory(std::string const& path);
 
 /** Joins path fragments with the platform separator. */
 std::string join_path(std::string const& a, std::string const& b);
+/**
+ * Joins `relative` below `root`, refusing anything that would escape it.
+ *
+ * Throws Error(InvalidArgument) when `relative` is absolute, names a drive, or
+ * climbs out with `..`. Every path built from a remote document (a mirror's
+ * metadata, a URL's path component) goes through here: those documents decide
+ * what the client writes, and a torrent built over a file outside the seed
+ * directory would upload something the user never agreed to share.
+ */
+std::string join_under(std::string const& root, std::string const& relative);
 /** Returns the parent directory of a path, or "" if there is none. */
 std::string parent_path(std::string const& path);
 /** Returns the final component of a path. */
