@@ -715,6 +715,16 @@ constexpr std::int64_t kLowSpeedLimit = 512;
 /** Curl's CURLOPT_MAXREDIRS: eight hops, then the request fails. */
 constexpr int kMaxRedirects = 8;
 
+/**
+ * Ceiling for a file body that arrives without a usable length.
+ *
+ * A file download has no `max_body_bytes` guard -- the caller expects whole
+ * jars, not documents -- so without a ceiling a server that never stops writing
+ * fills the disk. Sixty-four GiB is above anything a Minecraft asset or library
+ * reaches and below "the process dies of a full volume".
+ */
+constexpr std::int64_t kMaxFileBytes = 64LL * 1024 * 1024 * 1024;
+
 /** One TLS stream type serves both schemes: plain HTTP simply never handshakes. */
 using TlsStream = ssl::stream<beast::tcp_stream>;
 
@@ -2430,6 +2440,9 @@ bool HttpClient::download_to_file(
         // A failing fwrite is a storage problem, not a cancellation; curl
         // reported it as a transport error and so does this.
         bool write_failed = false;
+        // The body outran the length it announced, or the ceiling above: a
+        // broken or hostile server, not a short read.
+        bool oversized = false;
     } state;
     state.file = file;
     state.on_progress = &on_progress;
@@ -2442,6 +2455,14 @@ bool HttpClient::download_to_file(
             return false;
         }
         state.written += static_cast<std::int64_t>(size);
+        if (state.total > 0 && state.written > state.total) {
+            state.oversized = true;
+            return false;
+        }
+        if (state.written > kMaxFileBytes) {
+            state.oversized = true;
+            return false;
+        }
         if (state.on_progress && *state.on_progress) {
             if (!(*state.on_progress)(state.written, state.total)) {
                 state.cancelled = true;
@@ -2478,6 +2499,15 @@ bool HttpClient::download_to_file(
 
     std::fclose(file);
 
+    if (state.oversized) {
+        std::error_code ec;
+        std::filesystem::remove(partial, ec);
+        throw Error(ErrorCode::SourceUnreachable,
+                    "GET " + url + " sent more than the " +
+                        (state.total > 0 ? "announced length" : "accepted maximum") +
+                        "; stopped at " + std::to_string(state.written) + " bytes");
+    }
+
     if (hop.failed || hop.cancelled) {
         std::error_code ec;
         std::filesystem::remove(native(to_path(partial)), ec);
@@ -2496,6 +2526,17 @@ bool HttpClient::download_to_file(
         std::error_code ec;
         std::filesystem::remove(native(to_path(partial)), ec);
         return false;
+    }
+
+    // A body shorter than its Content-Length is a truncated transfer; the caller
+    // would otherwise hash the fragment and report an integrity failure with no
+    // hint that the connection ended early.
+    if (state.total > 0 && state.written != state.total) {
+        std::error_code short_ec;
+        std::filesystem::remove(partial, short_ec);
+        throw Error(ErrorCode::SourceUnreachable,
+                    "GET " + url + " ended after " + std::to_string(state.written) + " of " +
+                        std::to_string(state.total) + " bytes");
     }
 
     std::error_code ec;
