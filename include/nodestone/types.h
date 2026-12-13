@@ -225,6 +225,11 @@ struct NS_API FileResult {
  */
 struct NS_API BatchResult {
     std::map<std::string, FileResult> files;
+    /**
+     * Per-request failures, keyed by NSFID. A request whose text could not be
+     * turned into an NSFID at all is keyed by the text that was passed in, so
+     * every input the caller supplied is accounted for exactly once.
+     */
     std::map<std::string, ErrorCode> failures;
     /**
      * How the extra metadata check went, when `MetadataVerification` is on.

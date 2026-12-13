@@ -256,7 +256,15 @@ struct NS_API ClientOptions {
     /** How many manifest sources to try before giving up. */
     int max_sources_to_try = 4;
 
-    /** Directory holding the libtorrent session's own state (resume data). */
+    /**
+     * Directory holding the libtorrent session's own state.
+     *
+     * What is stored is the session's settings and DHT state, not per-torrent
+     * resume data: a restarted client starts with an empty torrent list and
+     * re-checks whatever it downloads again. Callers that want a seed to
+     * survive a restart must re-add it (`seedTorrent()`) after constructing the
+     * client.
+     */
     std::string session_state_path;
 
     /** TCP port for the BitTorrent peer listener; 0 picks an ephemeral one. */
@@ -888,9 +896,13 @@ public:
      * Looks up which local file a Mojang-original URL maps to.
      *
      * Returns the path the file will occupy — the file is not necessarily
-     * downloaded yet; use `downloadFiles()` for that. This is the cheap call a
-     * launcher makes for every entry of an asset index to decide whether the
-     * file already exists.
+     * downloaded yet; use `downloadFiles()` for that.
+     *
+     * This is for one-off lookups. A launcher walking an asset index should use
+     * the batch form `getFiles()` instead: each call here takes the client lock
+     * and runs its own manifest query, so a few thousand entries turn into a few
+     * thousand round trips. `getFiles()` resolves the same set in one pass and
+     * reports the misses in a `BatchResult` instead of throwing per entry.
      *
      * @throws Error(NotFound) when the URL is not in the manifest. The error
      *         carries `orig_url`, `nsfid` and `local_revision`; the protocol
