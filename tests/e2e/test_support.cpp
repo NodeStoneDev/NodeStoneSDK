@@ -29,6 +29,7 @@
 #  define NS_SOCK SOCKET
 #  define NS_INVALID INVALID_SOCKET
 #  define NS_CLOSE closesocket
+#  define NS_SHUT_BOTH SD_BOTH
 #else
 #  include <arpa/inet.h>
 #  include <netdb.h>
@@ -39,6 +40,7 @@
 #  define NS_SOCK int
 #  define NS_INVALID (-1)
 #  define NS_CLOSE ::close
+#  define NS_SHUT_BOTH SHUT_RDWR
 #endif
 
 namespace nodestone_test {
@@ -1327,7 +1329,7 @@ void Socks5Proxy::stop()
     // the failure and returns, so the join below cannot hang.
     NS_SOCK listener = static_cast<NS_SOCK>(m_listener);
     m_listener = static_cast<std::uintptr_t>(-1);
-    if (listener != NS_INVALID) shutdown(listener, SD_BOTH), NS_CLOSE(listener);
+    if (listener != NS_INVALID) shutdown(listener, NS_SHUT_BOTH), NS_CLOSE(listener);
     if (m_thread.joinable()) m_thread.join();
 }
 
