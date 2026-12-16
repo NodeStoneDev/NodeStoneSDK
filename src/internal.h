@@ -606,6 +606,13 @@ public:
                           std::function<bool(std::int64_t, std::int64_t)> const& on_progress,
                           CancellationToken const& cancel = CancellationToken{});
 
+    /**
+     * Makes every request observe a client-wide shutdown flag in addition to
+     * its cancellation token, so blocking calls return promptly on shutdown.
+     * The pointer must outlive this object.
+     */
+    void set_stop_flag(std::atomic<bool> const* stop);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;
@@ -1302,6 +1309,9 @@ public:
      * by the caller instead.
      */
     void apply_options(ClientOptions const& options);
+
+    /** Makes blocking waits observe a client-wide shutdown flag as well. */
+    void set_stop_flag(std::atomic<bool> const* stop);
 
     UploadLimits upload_limits() const;
 

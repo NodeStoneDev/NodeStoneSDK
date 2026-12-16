@@ -39,6 +39,7 @@
 
 #include "test_framework.h"
 #include "test_support.h"
+#include <atomic>
 #include <chrono>
 #include <thread>
 
@@ -1428,6 +1429,85 @@ NSTEST_CASE(e2e, cancelling_a_direct_download_interrupts_the_transfer)
 
     NSTEST_CHECK(cancelled);
     NSTEST_CHECK(elapsed.count() < 2500);
+}
+
+NSTEST_CASE(e2e, shutdown_cancels_an_in_flight_direct_download_and_returns_promptly)
+{
+    World& w = world();
+
+    // Long enough that shutdown has to interrupt the body transfer instead of
+    // merely outlasting it.
+    std::string const body = nodestone_test::make_blob(0x5D07, 320 * 1024 + 9);
+    std::string const rel = "slow/shutdown.bin";
+    nodestone_test::make_dirs(join(w.origin_root, "slow"));
+    nodestone_test::write_file(join(w.origin_root, rel), body);
+    w.origin.set_chunked_response("/" + rel, 8 * 1024, std::chrono::milliseconds(100));
+
+    std::string const url =
+        "http://127.0.0.1:" + std::to_string(w.origin.port()) + "/" + rel;
+    std::string const hash =
+        nodestone::detail::to_hex(nodestone::detail::sha256(body));
+    std::string const nsfid = "url:" + nodestone_test::base64_encode(url);
+    std::string const manifest =
+        make_manifest(1, {}, {{nsfid, hash}}, {{hash, url_delivery({url})}});
+    std::string const source =
+        w.publish("shutdown-direct", manifest, w.trusted_comment(1));
+
+    std::unique_ptr<Client> const client =
+        direct_client_with_timeout(source, "shutdown-direct", 30);
+    NSTEST_CHECK_EQ(client->refreshManifest(), 1LL);
+
+    std::atomic<std::int64_t> bytes_seen{0};
+    std::atomic<bool> finished{false};
+    ErrorCode worker_code = ErrorCode::Ok;
+    std::thread worker([&] {
+        try
+        {
+            client->fetchFiles({url}, [&](Progress const& p) {
+                bytes_seen.store(p.bytes_done, std::memory_order_relaxed);
+            });
+        }
+        catch (Error const& error)
+        {
+            worker_code = error.code();
+        }
+        catch (...)
+        {
+            worker_code = ErrorCode::StorageFailure;
+        }
+        finished.store(true, std::memory_order_release);
+    });
+
+    auto const wait_started = std::chrono::steady_clock::now();
+    while (!finished.load(std::memory_order_acquire) &&
+           bytes_seen.load(std::memory_order_relaxed) == 0 &&
+           std::chrono::steady_clock::now() - wait_started < std::chrono::seconds(5))
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    NSTEST_CHECK(bytes_seen.load(std::memory_order_relaxed) > 0);
+    NSTEST_CHECK(!finished.load(std::memory_order_acquire));
+
+    auto const started = std::chrono::steady_clock::now();
+    client->shutdown();
+    auto const shutdown_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started);
+    worker.join();
+
+    NSTEST_CHECK(finished.load(std::memory_order_acquire));
+    NSTEST_CHECK_EQ(worker_code, ErrorCode::Cancelled);
+    NSTEST_CHECK(shutdown_elapsed.count() < 2500);
+
+    bool rejected = false;
+    try
+    {
+        (void)client->refreshManifest();
+    }
+    catch (Error const& error)
+    {
+        rejected = error.code() == ErrorCode::NotInitialised;
+    }
+    NSTEST_CHECK(rejected);
 }
 
 // ---------------------------------------------------------------------------

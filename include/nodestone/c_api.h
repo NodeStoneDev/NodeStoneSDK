@@ -1020,7 +1020,7 @@ NS_C_API int nodestone_client_prune(NodestoneClient* client, NodestoneError* out
 /** Bytes currently occupied by the SDK's state directory. */
 NS_C_API long long nodestone_client_cache_size(NodestoneClient* client);
 
-/** Stops the session. The handle stays valid for `_destroy()`. */
+/** Stops the session and cancels in-flight operations. The handle stays valid for `_destroy()`. */
 NS_C_API void nodestone_client_shutdown(NodestoneClient* client);
 
 /** Installs a diagnostic sink, or removes it with NULL. */

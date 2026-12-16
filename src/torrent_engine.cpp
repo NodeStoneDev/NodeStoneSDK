@@ -194,6 +194,13 @@ struct TorrentEngine::Impl {
      */
     int listen_port = 0;
     bool running = false;
+    /** Client-wide shutdown flag; blocking waits observe it alongside cancel. */
+    std::atomic<bool> const* stop = nullptr;
+
+    bool stop_requested() const noexcept
+    {
+        return stop != nullptr && stop->load(std::memory_order_relaxed);
+    }
 
     /**
      * Trackers every added torrent inherits. A Nodestone torrent is normally
@@ -929,7 +936,7 @@ std::string TorrentEngine::fetch_torrent_from_magnet(std::string const& magnet,
     // Phase 1: wait for the info-dictionary to arrive over ut_metadata (BEP 9).
     for (;;)
     {
-        if (cancel.cancelled())
+        if (cancel.cancelled() || m_impl->stop_requested())
         {
             m_impl->session->remove_torrent(handle);
             throw Error(ErrorCode::Cancelled, "magnet metadata fetch cancelled");
@@ -964,6 +971,11 @@ std::string TorrentEngine::fetch_torrent_from_magnet(std::string const& magnet,
     auto const save_deadline = clock::now() + std::chrono::seconds(30);
     while (!saved)
     {
+        if (cancel.cancelled() || m_impl->stop_requested())
+        {
+            m_impl->session->remove_torrent(handle);
+            throw Error(ErrorCode::Cancelled, "magnet metadata fetch cancelled");
+        }
         if (clock::now() > save_deadline)
         {
             m_impl->session->remove_torrent(handle);
@@ -1087,7 +1099,7 @@ std::vector<WaitOutcome> TorrentEngine::wait_for_all(
 
     for (;;)
     {
-        if (cancel.cancelled())
+        if (cancel.cancelled() || m_impl->stop_requested())
         {
             // Reported per group rather than thrown: the caller has per-file
             // bookkeeping to do for every group, including the ones that never
@@ -1772,7 +1784,7 @@ TorrentSeedState TorrentEngine::seed_service(std::string const& torrenthash, int
     {
         using clock = std::chrono::steady_clock;
         auto const deadline = clock::now() + std::chrono::milliseconds(run_for_ms);
-        while (clock::now() < deadline)
+        while (clock::now() < deadline && !m_impl->stop_requested())
         {
             lt::torrent_status const st = found->status();
             if (st.is_seeding || st.errc) break;
@@ -1816,6 +1828,11 @@ void TorrentEngine::apply_options(ClientOptions const& options)
     apply_web_seed_switch_settings(pack, options);
     m_impl->session->apply_settings(std::move(pack));
     m_impl->apply_budget();
+}
+
+void TorrentEngine::set_stop_flag(std::atomic<bool> const* stop)
+{
+    m_impl->stop = stop;
 }
 
 UploadLimits TorrentEngine::upload_limits() const{

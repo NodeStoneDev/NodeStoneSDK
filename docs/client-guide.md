@@ -294,5 +294,5 @@ BatchResult done = client->fetchFiles(missing, on_progress, cancel);
 
 - `Client` 的方法内部串行化，但**不要**在两个线程里同时推进两批下载：一个轮询器推进所有种子是设计前提。
 - 可以从别的线程调 `CancellationToken::cancel()`，那是唯一被文档化的跨线程写操作。
-- 回调（进度、日志）在调用线程上执行；不要在回调里再调 `Client` 的方法（会撞锁）。
-- `shutdown()` 之后句柄仍可析构，但任何操作抛 `NotInitialised`。
+- 回调（进度、日志）在 SDK 自己的回调线程上执行；不要在回调里再调 `Client` 的方法（会阻塞在该操作持有的锁上），但 `shutdown()` 例外，可用来中断当前操作。
+- `shutdown()` 会取消正在进行的操作并等待它们退出；之后句柄仍可析构，但任何操作抛 `NotInitialised`。

@@ -489,6 +489,22 @@ namespace ssl = net::ssl;
 using system_error_code = boost::system::error_code;
 
 /**
+ * Cancellation as seen by one request: the caller's token plus the client's
+ * shutdown flag. A separate type keeps the public CancellationToken ABI
+ * untouched while still letting every polling loop stop promptly on shutdown.
+ */
+struct CancelGate {
+    CancellationToken const& token;
+    std::atomic<bool> const* stop = nullptr;
+
+    bool cancelled() const noexcept
+    {
+        return token.cancelled() ||
+               (stop != nullptr && stop->load(std::memory_order_relaxed));
+    }
+};
+
+/**
  * Number of objects (certificates and CRLs) currently held by `store`.
  *
  * Every source below reports how many anchors it contributed by measuring this
@@ -1589,7 +1605,7 @@ struct Step {
  * queued behind this loop and never runs.
  */
 template <typename StepFn, typename CancelFn>
-Step await_step(net::io_context& ioc, CancellationToken const& cancel, TimePoint until,
+Step await_step(net::io_context& ioc, CancelGate const& cancel, TimePoint until,
                 StepFn&& step, CancelFn&& on_cancel)
 {
     // Shared with the handler: the operation may still complete after this
@@ -1622,7 +1638,7 @@ Step await_step(net::io_context& ioc, CancellationToken const& cancel, TimePoint
     }
 }
 
-bool drive(net::io_context& ioc, CancellationToken const& cancel)
+bool drive(net::io_context& ioc, CancelGate const& cancel)
 {
     while (!ioc.stopped()) {
         if (cancel.cancelled()) {
@@ -1662,7 +1678,7 @@ bool drive(net::io_context& ioc, CancellationToken const& cancel)
 class Socks5Handshake {
 public:
     Socks5Handshake(beast::tcp_stream& socket, Deadlines deadlines, ProxyEndpoint proxy,
-                    std::string origin_host, int origin_port, CancellationToken const& cancel,
+                    std::string origin_host, int origin_port, CancelGate cancel,
                     net::io_context& ioc)
         : m_socket(socket)
         , m_deadlines(deadlines)
@@ -2073,7 +2089,7 @@ private:
     std::string const m_origin_host;
     int const m_origin_port;
     std::string const m_label;
-    CancellationToken const& m_cancel;
+    CancelGate m_cancel;
     net::io_context& m_ioc;
     tcp::resolver m_resolver;
     net::ip::address m_address;
@@ -2091,7 +2107,7 @@ private:
 
 void open_tunnel(net::io_context& ioc, Settings const& settings, Deadlines deadlines,
                  ProxyEndpoint const& proxy, AbsoluteUrl const& absolute,
-                 beast::tcp_stream& socket, HopResult& hop, CancellationToken const& cancel)
+                 beast::tcp_stream& socket, HopResult& hop, CancelGate const& cancel)
 {
     std::string const proxy_label = "the proxy at " + proxy.host + ":" +
         std::to_string(proxy.port);
@@ -2139,7 +2155,7 @@ bool parse_absolute_url(std::string const& url, AbsoluteUrl& out, std::string& d
  */
 void run_hop(Settings const& settings, Deadlines deadlines, std::string const& url,
              std::int64_t body_limit, BodySink const& sink, HopResult& hop,
-             CancellationToken const& cancel, bool idle_body_timeout)
+             CancelGate const& cancel, bool idle_body_timeout)
 {
     // A token that has already tripped must not cost a DNS lookup, a TCP
     // handshake or a request; the caller asked to stop before anything started.
@@ -2304,6 +2320,7 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
 struct HttpClient::Impl {
     Settings settings;
     std::unique_ptr<ssl::context> tls;
+    std::atomic<bool> const* stop = nullptr;
 
     /** Filled in when the context is built; read by trustAnchors(). */
     TrustAnchorReport anchors;
@@ -2328,7 +2345,7 @@ struct HttpClient::Impl {
 
     /** Performs one hop with the client's settings, TLS context included. */
     void perform(std::string const& url, Deadlines const& deadlines, std::int64_t body_limit,
-                 BodySink const& sink, HopResult& hop, CancellationToken const& cancel,
+                 BodySink const& sink, HopResult& hop, CancelGate const& cancel,
                  bool idle_body_timeout)
     {
         Settings local = settings;
@@ -2352,6 +2369,11 @@ struct HttpClient::Impl {
 HttpClient::HttpClient() : m_impl(new Impl) {}
 
 HttpClient::~HttpClient() = default;
+
+void HttpClient::set_stop_flag(std::atomic<bool> const* stop)
+{
+    m_impl->stop = stop;
+}
 
 TrustAnchorReport HttpClient::trustAnchors()
 {
@@ -2389,6 +2411,7 @@ void HttpClient::set_total_timeout_seconds(int seconds)
 
 HttpResponse HttpClient::get(std::string const& url, CancellationToken const& cancel)
 {
+    CancelGate const gate{cancel, m_impl->stop};
     std::string current = url;
     // One budget for the whole call: curl's CURLOPT_TIMEOUT also spanned the
     // redirect chain, not each hop.
@@ -2403,7 +2426,7 @@ HttpResponse HttpClient::get(std::string const& url, CancellationToken const& ca
         };
 
         HopResult hop;
-        m_impl->perform(current, deadlines, m_impl->settings.max_body_bytes, sink, hop, cancel,
+        m_impl->perform(current, deadlines, m_impl->settings.max_body_bytes, sink, hop, gate,
                         false);
 
         // Either the sink refused the bytes or the token tripped mid-hop; both
@@ -2434,6 +2457,7 @@ bool HttpClient::download_to_file(
     std::function<bool(std::int64_t, std::int64_t)> const& on_progress,
     CancellationToken const& cancel)
 {
+    CancelGate const gate{cancel, m_impl->stop};
     auto const directory = parent_path(target_path);
     if (!directory.empty()) make_directories(directory);
 
@@ -2497,7 +2521,7 @@ bool HttpClient::download_to_file(
         }
 
         hop = HopResult{};
-        m_impl->perform(current, deadlines, -1, sink, hop, cancel, true);
+        m_impl->perform(current, deadlines, -1, sink, hop, gate, true);
 
         if (hop.failed || hop.cancelled) break;
         if (!hop.redirect) break;

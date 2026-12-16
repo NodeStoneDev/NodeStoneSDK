@@ -1122,8 +1122,10 @@ public:
     /**
      * Stops the libtorrent session and flushes resume data.
      *
-     * After this call the client is unusable; the destructor calls it if
-     * needed.
+     * In-flight operations observe the shutdown and are cancelled, and this
+     * call waits for them to leave the client before returning. It may be
+     * called more than once and is also called by the destructor; after the
+     * first call the client is unusable.
      */
     void shutdown();
 

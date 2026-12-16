@@ -465,7 +465,7 @@ long long rev = nodestone_client_provider_revision(client, "minecraft");  /* 无
 | --- | --- |
 | `nodestone_client_prune` | 删除当前清单不再列出的缓存种子 |
 | `nodestone_client_cache_size` | `.nodestone/` 占用的字节数 |
-| `nodestone_client_shutdown` | 停止会话并刷新续传数据；句柄在 `_destroy` 前仍有效 |
+| `nodestone_client_shutdown` | 停止会话、取消进行中的操作并等待其退出；可重复调用，句柄在 `_destroy` 前仍有效 |
 | `nodestone_client_diagnostics` | 用于错误报告的多行快照（拥有的字符串） |
 | `nodestone_client_set_log_callback` | 安装/移除 `(level, message, user)` 接收器 |
 | `nodestone_client_set_options` | 在线套用一份配置补丁（见「运行时配置」） |

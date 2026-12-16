@@ -326,13 +326,28 @@ public:
             stopped_ = true;
             if (!thread_.joinable()) return;
             stopping_ = true;
+            if (thread_.get_id() == std::this_thread::get_id())
+            {
+                // Called from a callback on the dispatcher itself: let this
+                // task finish and the loop exit, but keep `thread_` so a later
+                // stop() (or the destructor) on another thread can join it.
+                wake_.notify_all();
+                return;
+            }
             worker = std::move(thread_);
         }
         wake_.notify_all();
-        if (worker.get_id() == std::this_thread::get_id()) return;
         worker.join();
         std::lock_guard<std::mutex> guard(mutex_);
         queue_.clear();
+    }
+
+    /** True while running on the callback dispatcher's own thread. */
+    bool on_thread() const
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return dispatcher_id_ != std::thread::id() &&
+               dispatcher_id_ == std::this_thread::get_id();
     }
 
     /** How many callbacks were dropped because the queue was full. */
@@ -352,15 +367,19 @@ private:
 
     void run()
     {
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            dispatcher_id_ = std::this_thread::get_id();
+        }
         for (;;)
         {
             Task task;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 wake_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+                if (stopping_) return;
                 if (queue_.empty())
                 {
-                    if (stopping_) return;
                     continue;
                 }
                 task = std::move(queue_.front());
@@ -391,6 +410,7 @@ private:
     std::condition_variable idle_;
     std::deque<Task> queue_;
     std::thread thread_;
+    std::thread::id dispatcher_id_;
     std::size_t dropped_ = 0;
     bool stopping_ = false;
     bool busy_ = false;
@@ -402,6 +422,16 @@ struct Client::Impl {
     std::vector<ProviderState> providers;
 
     ClientOptions options;
+    /**
+     * Set before shutdown waits for `mutex`. Blocking loops hold `mutex` for
+     * their whole call, so they cannot observe `shut_down` (which needs that
+     * lock); this atomic flag is what makes them return and release it.
+     */
+    std::atomic<bool> shutting_down{false};
+    /** Completion gate for concurrent or re-entrant shutdown callers. */
+    std::atomic<bool> shutdown_done{false};
+    std::mutex shutdown_mutex;
+    std::condition_variable shutdown_cv;
     std::string store_root;
     std::string download_dir;
 
@@ -489,6 +519,11 @@ struct Client::Impl {
 
     bool shut_down = false;
 
+    bool stop_requested(CancellationToken const& cancel) const noexcept
+    {
+        return shutting_down.load(std::memory_order_acquire) || cancel.cancelled();
+    }
+
     void emit(int level, std::string const& message) const
     {
         // Copied under the lock, then handed to the dispatcher: the sink
@@ -558,7 +593,7 @@ struct Client::Impl {
 
     void require_running() const
     {
-        if (shut_down)
+        if (shut_down || shutting_down.load(std::memory_order_acquire))
             throw Error(ErrorCode::NotInitialised, "the client has been shut down");
     }
 
@@ -853,7 +888,7 @@ Client::Impl::RefreshReport Client::Impl::refresh_manifests(CancellationToken co
     for (std::size_t i = 0; i < providers.size(); ++i)
     {
         ProviderState& state = providers[i];
-        if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
+        if (stop_requested(cancel)) throw Error(ErrorCode::Cancelled, "download cancelled");
         try
         {
             refresh_provider(state, cancel, deadline);
@@ -1025,7 +1060,7 @@ long long Client::Impl::refresh_provider(ProviderState& state, CancellationToken
 
         // A cancelled batch must not spend its remaining budget walking the
         // source list, so the token is observed before every fetch.
-        if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
+        if (stop_requested(cancel)) throw Error(ErrorCode::Cancelled, "download cancelled");
 
         std::string const url = manifest_url(base, provider.namespace_id);
         std::string manifest_body;
@@ -2526,7 +2561,7 @@ BatchResult Client::getFiles(std::vector<std::string> const& orig_urls,
 
     for (std::string const& url : orig_urls)
     {
-        if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
+        if (d.stop_requested(cancel)) throw Error(ErrorCode::Cancelled, "download cancelled");
         std::string nsfid;
         try
         {
@@ -2686,7 +2721,7 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
     ErrorCode const ensure_code = d.ensure_manifests_for_entries(cancel);
     for (FileRequest const& request : requests)
     {
-        if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
+        if (d.stop_requested(cancel)) throw Error(ErrorCode::Cancelled, "download cancelled");
         std::string nsfid;
         try
         {
@@ -2771,7 +2806,7 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
         std::string const& hash = group.first;
         std::vector<std::size_t> const& indexes = group.second;
 
-        if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
+        if (d.stop_requested(cancel)) throw Error(ErrorCode::Cancelled, "download cancelled");
 
         std::int64_t const bytes_done_base = bytes_done;
         std::int64_t const bytes_total_base = bytes_total;
@@ -3532,24 +3567,54 @@ std::int64_t Client::cacheSize() const
 void Client::shutdown()
 {
     Impl& d = *m_impl;
-    std::lock_guard<std::recursive_mutex> guard(d.mutex);
-    if (d.shut_down) return;
-    d.shut_down = true;
-    d.added.clear();
-    // Client::create can fail before the engine exists and the destructor then
-    // unwinds through here, so the engine has to be checked rather than assumed.
-    if (!d.engine) return;
-    try
+    bool const first = !d.shutting_down.exchange(true, std::memory_order_acq_rel);
+    if (first)
     {
-        d.engine->stop();
+        {
+            // In-flight calls hold this lock for their whole blocking loop.
+            // They see `shutting_down` through their cancellation polling and
+            // release it; waiting here is what guarantees none is still using
+            // the engine or callbacks when the lock finally returns.
+            std::unique_lock<std::recursive_mutex> guard(d.mutex);
+            if (!d.shut_down)
+            {
+                d.shut_down = true;
+                d.added.clear();
+                // Client::create can fail before the engine exists and the
+                // destructor then unwinds through here, so check it.
+                if (d.engine)
+                {
+                    try
+                    {
+                        d.engine->stop();
+                    }
+                    catch (...)
+                    {
+                        // Shutting down must not throw; state flushing is
+                        // best-effort.
+                    }
+                }
+            }
+        }
+        // Join callbacks without holding `mutex`: a callback that calls back
+        // into the client can then acquire the lock, observe `shutting_down`
+        // and fail fast instead of deadlocking the join.
+        d.callbacks.stop();
+        {
+            std::lock_guard<std::mutex> lock(d.shutdown_mutex);
+            d.shutdown_done.store(true, std::memory_order_release);
+        }
+        d.shutdown_cv.notify_all();
+        return;
     }
-    catch (...)
-    {
-        // Shutting down must not throw; state flushing is best-effort.
-    }
-    // After the engine, so nothing posts once the thread is gone. Queued lines
-    // are dropped rather than delivered: their owner is tearing down.
-    d.callbacks.stop();
+
+    // A callback running on the dispatcher cannot wait for its own thread to
+    // be joined by the shutdown it is observing.
+    if (d.callbacks.on_thread()) return;
+    std::unique_lock<std::mutex> lock(d.shutdown_mutex);
+    d.shutdown_cv.wait(lock, [&d] {
+        return d.shutdown_done.load(std::memory_order_acquire);
+    });
 }
 
 void Client::flushCallbacks() { m_impl->flush_callbacks(); }
@@ -3917,6 +3982,8 @@ std::unique_ptr<Client> Client::create(std::vector<Provider> const& providers,
 
     d.store.reset(new Store(d.store_root));
     d.engine.reset(new TorrentEngine());
+    d.http.set_stop_flag(&d.shutting_down);
+    d.engine->set_stop_flag(&d.shutting_down);
 
     d.http.configure(options.user_agent, options.connect_timeout_seconds,
                      options.request_timeout_seconds,
