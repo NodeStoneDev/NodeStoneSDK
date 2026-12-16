@@ -910,7 +910,7 @@ void TorrentEngine::add(std::string const& torrenthash, std::string const& torre
     m_impl->torrents[torrenthash] = handle;
 }
 
-void TorrentEngine::prioritize(std::string const& torrenthash,
+void TorrentEngine::prioritize(std::string const& torrenthash, std::string const& save_path,
                                std::vector<WantedFile> const& wanted)
 {
     lt::torrent_handle const* handle = m_impl->find(torrenthash);
@@ -933,7 +933,7 @@ void TorrentEngine::prioritize(std::string const& torrenthash,
             // torrent that is already in the session still needs its destination
             // set explicitly — otherwise libtorrent writes it under the torrent's
             // own layout instead of the requested path.
-            std::string const destination = absolute_target(file.target_path, std::string());
+            std::string const destination = absolute_target(file.target_path, save_path);
             make_directories(parent_path(destination));
             handle->rename_file(lt::file_index_t(file.file_index), destination);
         }
@@ -1165,7 +1165,7 @@ std::vector<WaitOutcome> TorrentEngine::wait_for_all(
                 }
                 else
                 {
-                    prioritize(group.torrenthash, group.wanted);
+                    prioritize(group.torrenthash, group.save_path, group.wanted);
                     if (!group.wanted.empty())
                     {
                         // The caller only adds a wanted entry for a file that

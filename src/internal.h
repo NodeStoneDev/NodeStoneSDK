@@ -1183,7 +1183,8 @@ public:
              std::string const& save_path, std::vector<WantedFile> const& wanted);
 
     /** Adjusts which files of an already-added torrent are wanted. */
-    void prioritize(std::string const& torrenthash, std::vector<WantedFile> const& wanted);
+    void prioritize(std::string const& torrenthash, std::string const& save_path,
+                    std::vector<WantedFile> const& wanted);
 
     /**
      * Blocks until every wanted file of `torrenthash` is complete.

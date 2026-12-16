@@ -847,17 +847,36 @@ struct Client::Impl {
 
     std::string default_local_path(NsciRow const& row, std::string const& target_path) const
     {
-        if (!target_path.empty()) return target_path;
-        if (row.rel_path.empty())
-            return join_path(download_dir, url_file_name(row.orig_url));
-        // `rel_path` is published by the provider, so it is fenced: a `..`
-        // there must not place a download outside the caller's download_dir.
-        try {
-            return join_under(download_dir, row.rel_path);
+        std::string path;
+        if (!target_path.empty()) {
+            // An explicit relative destination belongs to the configured
+            // download directory, just like a derived one. Absolute paths are
+            // returned verbatim so callers keep their own spelling.
+            path = to_path(target_path).is_relative() ? join_path(download_dir, target_path)
+                                                      : target_path;
+        } else if (row.rel_path.empty()) {
+            path = join_path(download_dir, url_file_name(row.orig_url));
+        } else {
+            // `rel_path` is published by the provider, so it is fenced: a `..`
+            // there must not place a download outside the caller's download_dir.
+            try {
+                path = join_under(download_dir, row.rel_path);
+            }
+            catch (Error const&) {
+                path = join_path(download_dir, url_file_name(row.orig_url));
+            }
         }
-        catch (Error const&) {
-            return join_path(download_dir, url_file_name(row.orig_url));
+        // The engine resolves relative wanted-file destinations against its
+        // session save path, and the completion checks below use the returned
+        // path. Make a relative result absolute once, against the process's
+        // working directory, so every layer agrees on the same file.
+        if (to_path(path).is_relative()) {
+            std::error_code ec;
+            std::filesystem::path const absolute =
+                std::filesystem::absolute(to_path(path), ec);
+            if (!ec) return to_utf8(absolute.lexically_normal());
         }
+        return path;
     }
 };
 

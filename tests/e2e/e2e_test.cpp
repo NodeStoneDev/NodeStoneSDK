@@ -1329,6 +1329,41 @@ NSTEST_CASE(e2e, download_files_honours_an_explicit_target_path)
     }
 }
 
+NSTEST_CASE(e2e, prioritize_resolves_relative_targets_against_the_save_path)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}},
+        {{w.nsfid_by_url[w.client_json_url], w.torrent.torrenthash},
+         {w.nsfid_by_url[w.jar_url], w.torrent.torrenthash}});
+    Sandbox sandbox("prioritize-path",
+                    w.publish("prioritize-path", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    // First call adds the torrent with one file; the second call reaches the
+    // already-added path and reprioritises it with a relative destination.
+    BatchResult const first = sandbox.client->downloadFiles(
+        {FileRequest{w.client_json_url, {}}});
+    NSTEST_CHECK(first.failures.empty());
+
+    std::string const relative_target = "prioritized-second-file.jar";
+    std::string const expected = join(sandbox.download_dir, relative_target);
+    std::error_code ignored;
+    std::filesystem::remove(std::filesystem::path(relative_target), ignored);
+
+    BatchResult const second = sandbox.client->downloadFiles(
+        {FileRequest{w.jar_url, relative_target}});
+    NSTEST_CHECK(second.failures.empty());
+    NSTEST_CHECK(second.files.count(w.nsfid_by_url[w.jar_url]) == 1);
+    NSTEST_CHECK_EQ(second.files.at(w.nsfid_by_url[w.jar_url]).local_path, expected);
+    NSTEST_CHECK(nodestone_test::file_exists(expected));
+    NSTEST_CHECK_EQ(nodestone_test::read_file(expected),
+                    nodestone_test::read_file(join(w.origin_root,
+                        "v1/packages/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/"
+                        "logging/1.1.1/logging-1.1.1.jar")));
+    NSTEST_CHECK(!nodestone_test::file_exists(relative_target));
+}
+
 NSTEST_CASE(e2e, download_files_accepts_an_nsfid_as_well_as_a_url)
 {
     World& w = world();
