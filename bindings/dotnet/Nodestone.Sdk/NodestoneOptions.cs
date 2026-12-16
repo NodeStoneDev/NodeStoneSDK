@@ -86,7 +86,19 @@ namespace Nodestone
         public int? MaxSourcesToTry { get; set; }
 
         /// <summary>
-        /// Directory holding the libtorrent session's own state (resume data).
+        /// Payload-byte-progress window for torrents, in seconds. Null or 0 = SDK
+        /// default (30); a negative value disables the check.
+        /// </summary>
+        public int? StallTimeoutSeconds { get; set; }
+
+        /// <summary>
+        /// Max torrents downloaded at once within one batch call. Null or 0 = SDK
+        /// default (8); a negative value means no limit.
+        /// </summary>
+        public int? MaxParallelTorrents { get; set; }
+
+        /// <summary>
+        /// Directory holding the libtorrent session's own state and upload counters.
         /// Null = SDK default, <c>&lt;cache_dir&gt;/.nodestone/session</c>.
         /// </summary>
         public string? SessionStatePath { get; set; }
@@ -94,7 +106,10 @@ namespace Nodestone
         /// <summary>First TCP port for the BitTorrent peer listener. Null or 0 = SDK default (6881).</summary>
         public int? ListenPortStart { get; set; }
 
-        /// <summary>Last TCP port for the BitTorrent peer listener. Null or 0 = SDK default (6891).</summary>
+        /// <summary>
+        /// Last TCP port for the BitTorrent peer listener. Null or 0 = SDK default
+        /// (6891); a value below the start means only the start port is used.
+        /// </summary>
         public int? ListenPortEnd { get; set; }
 
         /// <summary>
@@ -354,6 +369,10 @@ namespace Nodestone
                         native.MaxTorrentBytes = options.MaxTorrentBytes.Value;
                     if (options.MaxSourcesToTry.HasValue)
                         native.MaxSourcesToTry = options.MaxSourcesToTry.Value;
+                    if (options.StallTimeoutSeconds.HasValue)
+                        native.StallTimeoutSeconds = options.StallTimeoutSeconds.Value;
+                    if (options.MaxParallelTorrents.HasValue)
+                        native.MaxParallelTorrents = options.MaxParallelTorrents.Value;
                     if (options.ListenPortStart.HasValue)
                         native.ListenPortStart = options.ListenPortStart.Value;
                     if (options.ListenPortEnd.HasValue)

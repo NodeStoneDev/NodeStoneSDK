@@ -113,7 +113,7 @@ public final class SeedingSmokeTest {
 
         // The `contentPath` form: the payload is re-seeded from a directory laid
         // out independently of the torrent's own info["name"].
-        String hash = client.seedTorrent(torrentFile.toString(), payload.toString());
+        String hash = client.seedTorrent(torrentFile.toString(), null, payload.toString());
 
         if (Files.isRegularFile(expectedHashFile)) {
             String expected = new String(Files.readAllBytes(expectedHashFile), "UTF-8").trim();

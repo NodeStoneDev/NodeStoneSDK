@@ -74,6 +74,9 @@ namespace Nodestone
         /// <summary>The manifest publishes none of the files of the version being seeded.</summary>
         MetadataUnavailable = 44,
 
+        /// <summary>The filesystem ran out of space or the pre-download free-space check failed.</summary>
+        DiskFull = 45,
+
         /// <summary>Anything not covered above.</summary>
         Internal = 99,
     }

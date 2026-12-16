@@ -87,13 +87,14 @@ foreach (var kv in batch.Failures)
 | `TorrentInvalid` | 31 | `.torrent` 解析失败，或不含 v2 info-hash |
 | `Cancelled` | 33 | 进度回调返回 `false`，或 `CancellationFlag` 被置位 |
 | `StorageFailure` | 40 | 缓存/目标目录不可写，或 `.torrent` 文件读不了 |
+| `DiskFull` | 45 | 目标盘空间不足（下载前预检或写入时遇到磁盘已满） |
 | `Internal` | 99 | 未归类的内部错误 |
 
 注意 `99` 在 .NET 枚举里叫 `Internal`，C++ 枚举里叫 `InternalError`。完整表见 [C API 文档](../../docs/c-api.md)。
 
 ## 5. 线程与生命周期
 
-* 进度与日志回调在 SDK 的工作线程上触发，不在调用线程；碰 UI 要自己 marshal 回 UI 线程。
+* 进度与日志回调在 SDK 自己的回调线程上触发，不在调用线程；碰 UI 要自己 marshal 回 UI 线程。
 * 进度回调返回 `false`（或把 `e.Cancel` 置为 `true`）会中止传输，并以 `Cancelled` 收尾。
 * 绑定把 `ProgressCallback` / `LogCallback` 委托保存在客户端的私有字段里；自行保存裸函数指针时必须由调用方 root 住委托，否则 GC 回收后回调会崩。
 * `Dispose()` 幂等：先把 native 句柄置零再销毁，重复调用直接返回；`Dispose()` 之后再调用成员抛 `ObjectDisposedException`。
@@ -104,7 +105,7 @@ foreach (var kv in batch.Failures)
 
 `NodestoneClient` 也能作为 BitTorrent v2 种子。六个方法与 C ABI 一一对应：
 
-`SeedTorrent(torrentFile, savePath?, contentPath?)` 加入种子并重新哈希磁盘上已有的数据，返回 v2 info-hash；`ServiceSeed(hash, runForMs)` 推进它并返回快照（不调用就一直停在 `checking`）；`SeedStatus(hash)` 只读；`PauseSeed` / `ResumeSeed` 立即生效、不重新校验；`StopSeed` 把种子移出会话，文件留在磁盘。
+`SeedTorrent(torrentFile, savePath?, contentPath?)` 加入种子并返回 v2 info-hash；首次加入或文件指纹失效时会重新哈希磁盘上已有的数据，客户端正常关闭后若文件大小/mtime 未变则复用 `<session_state_path>/fastresume/` 中的 resume 状态跳过校验。`ServiceSeed(hash, runForMs)` 推进它并返回快照（不调用就一直停在 `checking`）；`SeedStatus(hash)` 只读；`PauseSeed` / `ResumeSeed` 立即生效、不重新校验；`StopSeed` 把种子移出会话并删除它的 fastresume 缓存，文件留在磁盘。
 
 `content_path` 指向**载荷本身**：多文件种子给文件树的根目录，单文件种子给那个文件的绝对路径；重新做种自己下载过的数据时传 `downloadDir` 即可。路径必须是规范化的绝对路径——含 `..` 时 libtorrent 根本不会解析，表现为种子加入成功、`Progress` 一直为 `0`。
 
