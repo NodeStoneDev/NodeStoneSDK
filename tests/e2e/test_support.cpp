@@ -657,6 +657,37 @@ void HttpServer::handle_connection(std::uintptr_t socket_handle)
 
     record(target);
 
+    bool scripted = false;
+    unsigned scripted_status = 0;
+    std::string scripted_retry_after;
+    {
+        std::lock_guard<std::mutex> guard(m_mutex);
+        if (m_transient_remaining > 0 && !m_transient_prefix.empty() &&
+            target.compare(0, m_transient_prefix.size(), m_transient_prefix) == 0)
+        {
+            --m_transient_remaining;
+            scripted = true;
+            scripted_status = m_transient_status;
+            scripted_retry_after = m_transient_retry_after;
+        }
+    }
+    if (scripted)
+    {
+        std::string reason = scripted_status == 429 ? "Too Many Requests"
+                           : scripted_status == 502 ? "Bad Gateway"
+                           : scripted_status == 503 ? "Service Unavailable"
+                           : scripted_status == 504 ? "Gateway Timeout"
+                           : scripted_status == 404 ? "Not Found"
+                                                     : "Error";
+        std::string head = "HTTP/1.1 " + std::to_string(scripted_status) + " " + reason + "\r\n";
+        if (!scripted_retry_after.empty())
+            head += "Retry-After: " + scripted_retry_after + "\r\n";
+        head += "Content-Length: 0\r\nConnection: close\r\n\r\n";
+        respond(head, {});
+        NS_CLOSE(client);
+        return;
+    }
+
     std::string relative;
     if (!decode_target(target, relative))
     {
@@ -782,6 +813,16 @@ void HttpServer::set_chunked_response(std::string prefix, std::size_t chunk_byte
     m_chunk_prefix = std::move(prefix);
     m_chunk_bytes = chunk_bytes;
     m_chunk_delay = delay;
+}
+
+void HttpServer::set_transient_status(std::string prefix, int failures, unsigned status,
+                                      std::string retry_after)
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    m_transient_prefix = std::move(prefix);
+    m_transient_remaining = failures;
+    m_transient_status = status;
+    m_transient_retry_after = std::move(retry_after);
 }
 
 void HttpServer::record(std::string const& path)

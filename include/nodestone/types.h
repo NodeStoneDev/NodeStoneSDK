@@ -103,6 +103,12 @@ enum class ErrorCode : int {
      */
     MetadataUnavailable = 44,
 
+    /**
+     * The filesystem ran out of space, or a pre-download free-space check
+     * showed too little room for the requested files.
+     */
+    DiskFull = 45,
+
     /** Anything not covered above. */
     InternalError = 99,
 };

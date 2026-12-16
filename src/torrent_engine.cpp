@@ -28,6 +28,7 @@
 #include <libtorrent/info_hash.hpp>
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
+#include <libtorrent/read_resume_data.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/session_params.hpp>
 #include <libtorrent/settings_pack.hpp>
@@ -40,7 +41,10 @@
 #include <libtorrent/version.hpp>
 #include <libtorrent/write_resume_data.hpp>
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -58,6 +62,16 @@ namespace detail {
 namespace {
 
 namespace lt = libtorrent;
+
+int connection_limit_for(ClientOptions const& options)
+{
+    int const web_seeds =
+        options.max_web_seed_connections > 0 ? options.max_web_seed_connections : 32;
+    int const parallel = options.max_parallel_torrents > 0 ? options.max_parallel_torrents : 32;
+    long long const desired =
+        static_cast<long long>(web_seeds) * static_cast<long long>(parallel) + 128;
+    return static_cast<int>(std::max<long long>(512, std::min<long long>(4096, desired)));
+}
 
 /**
  * Applies the Nodestone web-seed switch cost.
@@ -175,6 +189,161 @@ std::string absolute_target(std::string const& path, std::string const& base = s
     auto const resolved = std::filesystem::absolute(target, ec);
     if (ec) return to_utf8(target.lexically_normal());
     return to_utf8(resolved.lexically_normal());
+}
+
+constexpr std::int64_t kMaxResumeBytes = 64LL * 1024 * 1024;
+
+std::string fastresume_path(std::string const& state_dir, std::string const& torrenthash,
+                            char const* suffix)
+{
+    return join_path(join_path(state_dir, "fastresume"), torrenthash + suffix);
+}
+
+void discard_fastresume(std::string const& state_dir, std::string const& torrenthash)
+{
+    if (state_dir.empty()) return;
+    remove_file(fastresume_path(state_dir, torrenthash, ".resume"));
+    remove_file(fastresume_path(state_dir, torrenthash, ".fingerprint.json"));
+}
+
+struct FastresumeStamp
+{
+    int index = -1;
+    std::string path;
+    std::int64_t size = -1;
+    std::int64_t mtime = -1;
+};
+
+std::vector<FastresumeStamp> compute_fingerprint(
+    lt::file_storage const& fs, lt::renamed_files const& renames,
+    std::string const& save_path, std::vector<lt::download_priority_t> const& priorities)
+{
+    std::vector<FastresumeStamp> out;
+    for (lt::file_index_t const index : fs.file_range())
+    {
+        if (fs.pad_file_at(index)) continue;
+        std::size_t const i = static_cast<std::size_t>(static_cast<int>(index));
+        if (i < priorities.size() &&
+            priorities[i] == lt::download_priority_t(lt::dont_download))
+            continue;
+        std::string const path =
+            absolute_target(renames.file_path(fs, index, save_path), std::string());
+        out.push_back({static_cast<int>(index), path, file_size(path), file_mtime_ticks(path)});
+    }
+    return out;
+}
+
+void write_fastresume(std::string const& state_dir, std::string const& torrenthash,
+                      lt::add_torrent_params const& params, lt::torrent_handle const& handle)
+{
+    if (state_dir.empty() || !handle.is_valid()) return;
+    std::shared_ptr<lt::torrent_info const> const ti = handle.torrent_file();
+    if (!ti) return;
+
+    lt::torrent_status const status =
+        handle.status(lt::torrent_handle::query_save_path | lt::torrent_handle::query_renamed_files);
+    std::vector<FastresumeStamp> const files =
+        compute_fingerprint(ti->layout(), status.renamed_files, status.save_path,
+                            params.file_priorities);
+    if (files.empty()) return;
+    // `std::filesystem::file_time_type` counts can legitimately be negative on
+    // MinGW, where the file clock's epoch makes the current count overflow a
+    // signed 64-bit value. Only -1 is the helper's error sentinel.
+    for (FastresumeStamp const& file : files)
+        if (file.size < 0 || file.mtime == -1) return;
+
+    nlohmann::json stamp;
+    stamp["version"] = 1;
+    stamp["torrenthash"] = torrenthash;
+    stamp["files"] = nlohmann::json::array();
+    for (FastresumeStamp const& file : files)
+        stamp["files"].push_back({{"index", file.index},
+                                  {"path", file.path},
+                                  {"size", file.size},
+                                  {"mtime", file.mtime}});
+
+    std::vector<char> const bytes = lt::write_resume_data_buf(params);
+    if (bytes.empty()) return;
+
+    std::string const resume_path = fastresume_path(state_dir, torrenthash, ".resume");
+    std::string const stamp_path =
+        fastresume_path(state_dir, torrenthash, ".fingerprint.json");
+    // Never leave the previous resume paired with a newer fingerprint when the
+    // process dies halfway through writing the pair.
+    remove_file(resume_path);
+    write_file_atomic(stamp_path, stamp.dump());
+    write_file_atomic(resume_path, std::string_view(bytes.data(), bytes.size()));
+}
+
+bool load_fastresume(lt::add_torrent_params& atp, std::string const& torrenthash,
+                     std::string const& state_dir)
+{
+    if (state_dir.empty() || !atp.ti) return false;
+    std::string const resume_path = fastresume_path(state_dir, torrenthash, ".resume");
+    std::string const stamp_path =
+        fastresume_path(state_dir, torrenthash, ".fingerprint.json");
+    try
+    {
+        if (!path_exists(resume_path) || !path_exists(stamp_path))
+        {
+            discard_fastresume(state_dir, torrenthash);
+            return false;
+        }
+        std::int64_t const resume_size = file_size(resume_path);
+        std::int64_t const stamp_size = file_size(stamp_path);
+        if (resume_size <= 0 || resume_size > kMaxResumeBytes || stamp_size <= 0 ||
+            stamp_size > kMaxResumeBytes)
+        {
+            discard_fastresume(state_dir, torrenthash);
+            return false;
+        }
+
+        lt::renamed_files renames;
+        renames.import_filenames(atp.ti->layout(), atp.renamed_files);
+        std::vector<FastresumeStamp> const expected =
+            compute_fingerprint(atp.ti->layout(), renames, atp.save_path, atp.file_priorities);
+        if (expected.empty()) return false;
+
+        nlohmann::json const stamp = nlohmann::json::parse(read_file(stamp_path));
+        if (stamp.value("version", 0) != 1 ||
+            stamp.value("torrenthash", std::string()) != torrenthash)
+            throw std::runtime_error("fingerprint header mismatch");
+        auto const& files = stamp.at("files");
+        if (!files.is_array() || files.size() != expected.size())
+            throw std::runtime_error("fingerprint file count mismatch");
+        for (std::size_t i = 0; i < expected.size(); ++i)
+        {
+            auto const& file = files.at(i);
+            if (file.value("index", -1) != expected[i].index ||
+                file.value("path", std::string()) != expected[i].path ||
+                file.value("size", std::int64_t(-1)) != expected[i].size ||
+                file.value("mtime", std::int64_t(-1)) != expected[i].mtime)
+                throw std::runtime_error("fingerprint file mismatch");
+        }
+
+        std::string const bytes = read_file(resume_path);
+        lt::error_code ec;
+        lt::add_torrent_params resume =
+            lt::read_resume_data(lt::span<char const>(bytes.data(), bytes.size()), ec);
+        if (ec || !(resume.info_hashes == atp.ti->info_hashes()))
+            throw std::runtime_error("resume data mismatch");
+
+        // A resume file is untrusted input: keep only the completion state it
+        // carries. Save paths, renames, priorities and trackers stay exactly as
+        // the caller and the manifest specified.
+        atp.have_pieces = std::move(resume.have_pieces);
+        atp.unfinished_pieces = std::move(resume.unfinished_pieces);
+        atp.verified_pieces = std::move(resume.verified_pieces);
+        atp.merkle_trees = std::move(resume.merkle_trees);
+        atp.merkle_tree_mask = std::move(resume.merkle_tree_mask);
+        atp.verified_leaf_hashes = std::move(resume.verified_leaf_hashes);
+        return true;
+    }
+    catch (...)
+    {
+        discard_fastresume(state_dir, torrenthash);
+        return false;
+    }
 }
 
 } // anonymous namespace
@@ -523,6 +692,11 @@ void TorrentEngine::start(ClientOptions const& options, std::string const& state
     pack.set_str(lt::settings_pack::listen_interfaces,
                  "0.0.0.0:" + std::to_string(options.listen_port_start) + ",[::]:" +
                      std::to_string(options.listen_port_start));
+    int const listen_end =
+        (options.listen_port_start > 0 && options.listen_port_end > options.listen_port_start)
+            ? options.listen_port_end
+            : options.listen_port_start;
+    pack.set_int(lt::settings_pack::max_retry_port_bind, listen_end - options.listen_port_start);
     // If the configured port is taken (very common: 6881 is the first port any
     // other torrent client grabs), let the OS pick one instead of running with
     // no sockets at all.
@@ -533,7 +707,7 @@ void TorrentEngine::start(ClientOptions const& options, std::string const& state
     pack.set_bool(lt::settings_pack::enable_dht, options.enable_dht);
     pack.set_bool(lt::settings_pack::enable_lsd, options.enable_lsd);
     pack.set_bool(lt::settings_pack::allow_multiple_connections_per_ip, true);
-    pack.set_int(lt::settings_pack::connections_limit, 200);
+    pack.set_int(lt::settings_pack::connections_limit, connection_limit_for(options));
     pack.set_int(lt::settings_pack::active_limit, 40);
     // A Nodestone torrent maps each file to one or more HTTP web seeds (origin
     // host plus any ns-mirrors), so a single version can carry dozens of
@@ -662,6 +836,73 @@ void TorrentEngine::stop()
     // no limit is configured, and neither can throw.
     m_impl->accumulate_upload_usage();
     m_impl->save_upload_usage(true);
+
+    // Ask every live handle for its resume data before the session goes away.
+    // libtorrent answers asynchronously through an alert, so wait briefly for
+    // the batch; shutdown must not hang on a torrent that never answers.
+    if (!m_impl->state_dir.empty() && m_impl->session)
+    {
+        struct PendingResume
+        {
+            std::string hash;
+            lt::torrent_handle handle;
+        };
+        std::vector<PendingResume> pending;
+        for (auto const& entry : m_impl->torrents)
+        {
+            if (!entry.second.is_valid()) continue;
+            discard_fastresume(m_impl->state_dir, entry.first);
+            try
+            {
+                entry.second.save_resume_data();
+                pending.push_back({entry.first, entry.second});
+            }
+            catch (std::exception const&)
+            {
+                // A handle that cannot serialize simply starts cold next time.
+            }
+        }
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!pending.empty() && std::chrono::steady_clock::now() < deadline)
+        {
+            std::vector<lt::alert*> alerts;
+            m_impl->session->pop_alerts(&alerts);
+            for (lt::alert* alert : alerts)
+            {
+                if (auto const* saved = lt::alert_cast<lt::save_resume_data_alert>(alert))
+                {
+                    lt::torrent_handle const handle = saved->handle;
+                    auto const i = std::find_if(
+                        pending.begin(), pending.end(), [&](PendingResume const& item) {
+                            return item.handle.info_hashes() == handle.info_hashes();
+                        });
+                    if (i == pending.end()) continue;
+                    try
+                    {
+                        write_fastresume(m_impl->state_dir, i->hash, saved->params, handle);
+                    }
+                    catch (...)
+                    {
+                        // Resume is an optimization; a failed save must not
+                        // turn shutdown into an exception.
+                    }
+                    pending.erase(i);
+                }
+                else if (auto const* failed =
+                             lt::alert_cast<lt::save_resume_data_failed_alert>(alert))
+                {
+                    lt::torrent_handle const handle = failed->handle;
+                    auto const i = std::find_if(
+                        pending.begin(), pending.end(), [&](PendingResume const& item) {
+                            return item.handle.info_hashes() == handle.info_hashes();
+                        });
+                    if (i != pending.end()) pending.erase(i);
+                }
+            }
+            if (!pending.empty())
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
 
     // Torrent handles must all be gone before the session they point into is
     // destroyed. Destroying the session first and dropping handles afterwards
@@ -893,6 +1134,9 @@ void TorrentEngine::add(std::string const& torrenthash, std::string const& torre
     }
     atp.file_priorities = priorities;
 
+    std::string const fastresume_hash = to_hex(atp.ti->info_hashes().v2.to_string());
+    load_fastresume(atp, fastresume_hash, m_impl->state_dir);
+
     for (auto const& tracker : m_impl->extra_trackers)
     {
         if (tracker.empty()) continue;
@@ -1107,6 +1351,7 @@ std::vector<WaitOutcome> TorrentEngine::wait_for_all(
         // libtorrent's disk cache, so the slot lingers until the flush alert.
         bool flushing = false;
         clock::time_point flush_deadline;
+        bool stall_retried = false;
     };
 
     std::vector<Slot> active;
@@ -1391,6 +1636,26 @@ std::vector<WaitOutcome> TorrentEngine::wait_for_all(
                      clock::now() - slot.last_change >
                          std::chrono::seconds(m_impl->stall_timeout_seconds))
             {
+                if (!slot.stall_retried)
+                {
+                    // A peer or URL seed can go silent without closing its
+                    // socket. Re-announce once and give the transfer another
+                    // full window before treating the torrent as stuck.
+                    slot.stall_retried = true;
+                    slot.last_bytes = done;
+                    slot.last_change = clock::now();
+                    try
+                    {
+                        slot.handle.force_reannounce(
+                            0, lt::torrent_handle::ignore_min_interval);
+                    }
+                    catch (std::exception const&)
+                    {
+                        // An announce failure is only advisory; the retry
+                        // window still runs, and the second stall fails below.
+                    }
+                    continue;
+                }
                 std::string const window = std::to_string(m_impl->stall_timeout_seconds);
                 if (st.num_peers == 0)
                 {
@@ -1436,7 +1701,7 @@ std::vector<WaitOutcome> TorrentEngine::wait_for_all(
                         }
                     }
                     catch (Error const& error) {
-                        fail(slot.index, ErrorCode::StorageFailure,
+                        fail(slot.index, error.code(),
                              "torrent " + group.torrenthash + ": " + error.what());
                     }
                     finished.push_back(std::size_t(&slot - active.data()));
@@ -1451,7 +1716,15 @@ std::vector<WaitOutcome> TorrentEngine::wait_for_all(
                     Slot const& slot = active[s];
                     if (slot.handle.info_hashes() != error->handle.info_hashes()) continue;
                     WaitGroup const& group = groups[slot.index];
-                    fail(slot.index, ErrorCode::DownloadFailed,
+                    int const storage_value = error->error.value();
+#if defined(_WIN32)
+                    bool const no_space = storage_value == ENOSPC ||
+                                          storage_value == 112 || storage_value == 39;
+#else
+                    bool const no_space = storage_value == ENOSPC;
+#endif
+                    fail(slot.index,
+                         no_space ? ErrorCode::DiskFull : ErrorCode::DownloadFailed,
                          "torrent " + group.torrenthash + ": " + error->error.message());
                     finished.push_back(s);
                 }
@@ -1584,6 +1857,7 @@ void TorrentEngine::fill_aggregate(Progress& progress) const
 void TorrentEngine::remove(std::string const& torrenthash)
 {
     m_impl->gate.forget(torrenthash);
+    discard_fastresume(m_impl->state_dir, torrenthash);
     auto const i = m_impl->torrents.find(torrenthash);
     if (i == m_impl->torrents.end()) return;
     if (m_impl->session && i->second.is_valid())
@@ -1629,8 +1903,9 @@ int classify_seed_state(lt::torrent_status const& st)
 } // anonymous namespace
 
 std::string TorrentEngine::seed(std::string const& torrent_file, std::string const& save_path,
-                                std::string const& content_path)
+                                std::string const& content_path, bool* resumed_out)
 {
+    if (resumed_out) *resumed_out = false;
     if (!m_impl->running || !m_impl->session)
         throw Error(ErrorCode::NotInitialised, "torrent engine is not running");
 
@@ -1718,6 +1993,8 @@ std::string TorrentEngine::seed(std::string const& torrent_file, std::string con
     atp.file_priorities.assign(std::size_t(num_files),
                                lt::download_priority_t(lt::default_priority));
 
+    bool const resumed = load_fastresume(atp, torrenthash, m_impl->state_dir);
+
     for (auto const& tracker : m_impl->extra_trackers)
     {
         if (tracker.empty()) continue;
@@ -1733,14 +2010,16 @@ std::string TorrentEngine::seed(std::string const& torrent_file, std::string con
     m_impl->torrents[torrenthash] = handle;
     // Verify what is on disk against the torrent's hashes so the handle reaches
     // the `seeding` state instead of claiming to have data it does not.
-    handle.force_recheck();
+    if (!resumed) handle.force_recheck();
+    if (resumed_out) *resumed_out = resumed;
     return torrenthash;
 }
 
 std::string TorrentEngine::seed_mapped(std::string const& torrent_file, std::string const& save_path,
                                        std::vector<WantedFile> const& present,
-                                       std::vector<int> const& absent)
+                                       std::vector<int> const& absent, bool* resumed_out)
 {
+    if (resumed_out) *resumed_out = false;
     if (!m_impl->running || !m_impl->session)
         throw Error(ErrorCode::NotInitialised, "torrent engine is not running");
 
@@ -1795,6 +2074,8 @@ std::string TorrentEngine::seed_mapped(std::string const& torrent_file, std::str
     atp.flags &= ~lt::torrent_flags::paused;
     atp.flags &= ~lt::torrent_flags::auto_managed;
 
+    bool const resumed = load_fastresume(atp, torrenthash, m_impl->state_dir);
+
     for (auto const& tracker : m_impl->extra_trackers) {
         if (tracker.empty()) continue;
         atp.trackers.push_back(tracker);
@@ -1807,7 +2088,8 @@ std::string TorrentEngine::seed_mapped(std::string const& torrent_file, std::str
                     "cannot add torrent for seeding " + torrenthash + ": " + ec.message());
 
     m_impl->torrents[torrenthash] = handle;
-    handle.force_recheck();
+    if (!resumed) handle.force_recheck();
+    if (resumed_out) *resumed_out = resumed;
     return torrenthash;
 }
 
@@ -1917,6 +2199,7 @@ void TorrentEngine::apply_options(ClientOptions const& options)
                  static_cast<int>(options.source_filter));
     pack.set_int(lt::settings_pack::max_web_seed_connections,
                  options.max_web_seed_connections > 0 ? options.max_web_seed_connections : 32);
+    pack.set_int(lt::settings_pack::connections_limit, connection_limit_for(options));
     apply_web_seed_switch_settings(pack, options);
     m_impl->session->apply_settings(std::move(pack));
     m_impl->apply_budget();

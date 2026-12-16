@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1528,8 +1529,40 @@ NSTEST_CASE(error_codes, the_c_abi_and_cpp_error_codes_stay_in_step)
                     static_cast<int>(ErrorCode::StorageFailure));
     NSTEST_CHECK_EQ(std::string(error_code_name(ErrorCode::CaBundleMissing)),
                     std::string("CaBundleMissing"));
+    NSTEST_CHECK_EQ(static_cast<int>(NS_ERROR_DISK_FULL),
+                    static_cast<int>(ErrorCode::DiskFull));
+    NSTEST_CHECK_EQ(std::string(error_code_name(ErrorCode::DiskFull)),
+                    std::string("DiskFull"));
     NSTEST_CHECK_EQ(std::string(error_code_name(ErrorCode::InternalError)),
                     std::string("InternalError"));
+}
+
+NSTEST_CASE(disk_space, rejects_impossible_space_requirements)
+{
+    nstest::TempDir temp("disk-space");
+    bool small_ok = true;
+    try
+    {
+        require_free_space(temp.path(), 1);
+    }
+    catch (...)
+    {
+        small_ok = false;
+    }
+    NSTEST_CHECK(small_ok);
+
+    bool threw = false;
+    try
+    {
+        require_free_space(temp.path(), std::numeric_limits<std::int64_t>::max());
+    }
+    catch (Error const& error)
+    {
+        threw = true;
+        NSTEST_CHECK_EQ(static_cast<int>(error.code()),
+                        static_cast<int>(ErrorCode::DiskFull));
+    }
+    NSTEST_CHECK(threw);
 }
 
 // ---------------------------------------------------------------------------

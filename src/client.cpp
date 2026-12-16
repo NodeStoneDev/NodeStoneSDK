@@ -31,6 +31,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -2483,12 +2484,14 @@ Obtained Client::Impl::obtain_direct(std::size_t provider_index, Target const& t
                 throw Error(ErrorCode::IntegrityFailure,
                             "inline payload hashes to " + digest + ", expected " + target.hash,
                             target.orig_url);
+            require_free_space(destination, static_cast<std::int64_t>(delivery->payload.size()));
             write_file_atomic(destination, delivery->payload);
             return finish_direct(target.hash, destination, "integrated", target.orig_url);
         }
 
         if (delivery->kind == Delivery::Kind::Url)
         {
+            if (expected_size > 0) require_free_space(destination, expected_size);
             if (on_progress && expected_size > 0) on_progress(0, expected_size);
             bool expired = false;
             last_error.clear();
@@ -2505,9 +2508,11 @@ Obtained Client::Impl::obtain_direct(std::size_t provider_index, Target const& t
                 }
                 catch (Error const& error)
                 {
-                    // A cancelled transfer is the caller's decision, not a
-                    // reason to try the next mirror.
-                    if (error.code() == ErrorCode::Cancelled) throw;
+                    // A cancelled transfer is the caller's decision, and a full
+                    // disk will not become emptier by trying the next mirror.
+                    if (error.code() == ErrorCode::Cancelled ||
+                        error.code() == ErrorCode::DiskFull)
+                        throw;
                     last_error = error.what();
                 }
             }
@@ -3157,6 +3162,21 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
         plans.push_back(std::move(plan));
     }
 
+    if (!wait_groups.empty())
+    {
+        std::int64_t needed = 0;
+        constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+        for (WaitGroup const& group : wait_groups) {
+            if (group.expected_total <= 0) continue;
+            if (needed > kMax - group.expected_total) {
+                needed = kMax;
+                break;
+            }
+            needed += group.expected_total;
+        }
+        require_free_space(d.download_dir, needed);
+    }
+
     // -- 5. wait for every torrent from one poller -------------------------
     // One `wait_for_all` for the whole batch: it keeps up to
     // `max_parallel_torrents` groups in flight and polls all of them from this
@@ -3372,9 +3392,11 @@ std::string Client::seedTorrent(std::string const& torrent_file, std::string con
         if (path_exists(cached)) path = cached;
     }
 
-    std::string const hash = d.engine->seed(path, save_path, content_path);
+    bool resumed = false;
+    std::string const hash = d.engine->seed(path, save_path, content_path, &resumed);
     d.added.insert(hash);
-    d.emit(0, "seeding torrent " + hash + " from " + path);
+    d.emit(0, "seeding torrent " + hash + " from " + path +
+                  (resumed ? " (resumed)" : ""));
     return hash;
 }
 
@@ -3454,10 +3476,12 @@ std::string Client::seedDownloaded(std::string const& torrenthash)
     SeedPlan const plan = planSeed(torrenthash);
     // Like `seedTorrent()`, trust the hash the engine computed from the torrent
     // itself rather than the one the caller passed in.
+    bool resumed = false;
     std::string const seeded =
-        d.engine->seed(d.store->torrent_path(torrenthash), {}, plan.content_path);
+        d.engine->seed(d.store->torrent_path(torrenthash), {}, plan.content_path, &resumed);
     d.added.insert(seeded);
-    d.emit(0, "seeding downloaded torrent " + seeded + " from " + plan.content_path);
+    d.emit(0, "seeding downloaded torrent " + seeded + " from " + plan.content_path +
+                  (resumed ? " (resumed)" : ""));
     return seeded;
 }
 
@@ -4086,7 +4110,10 @@ std::unique_ptr<Client> Client::create(std::vector<Provider> const& providers,
     if (providers.empty())
         throw Error(ErrorCode::InvalidArgument,
                     "at least one provider must be registered");
-
+    if (options.listen_port_start < 0 || options.listen_port_start > 65535 ||
+        options.listen_port_end < 0 || options.listen_port_end > 65535)
+        throw Error(ErrorCode::InvalidArgument,
+                    "listen ports must be between 0 and 65535");
     std::set<std::string> namespaces;
     for (Provider const& provider : providers)
     {

@@ -39,16 +39,21 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <functional>
+#include <iomanip>
 #include <memory>
 #include <openssl/pem.h>
 
+#include <sstream>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -1032,11 +1037,22 @@ using tcp = net::ip::tcp;
 using Clock = std::chrono::steady_clock;
 using TimePoint = Clock::time_point;
 
-/** Curl's CURLOPT_LOW_SPEED_LIMIT, kept so the abort threshold does not move. */
-constexpr std::int64_t kLowSpeedLimit = 512;
-
 /** Curl's CURLOPT_MAXREDIRS: eight hops, then the request fails. */
 constexpr int kMaxRedirects = 8;
+
+/** Two retries (three attempts) for transient HTTP failures. */
+constexpr int kMaxRetries = 2;
+
+/**
+ * Bodies up to this size skip the low-speed floor. A five-megabyte file that
+ * takes a minute is slow but not broken, while the same floor on a tiny asset
+ * would reject a perfectly healthy short transfer before it starts.
+ */
+constexpr std::int64_t kLowSpeedExemptBytes = 5LL * 1024 * 1024;
+
+/** The generic low-speed floor for larger transfers: 16 KiB/s over the window. */
+constexpr std::int64_t kLowSpeedMinBytes = 64LL * 1024;
+constexpr std::int64_t kLowSpeedBytesPerSecond = 16LL * 1024;
 
 /**
  * Ceiling for a file body that arrives without a usable length.
@@ -1078,6 +1094,7 @@ struct BodySink {
 struct HopResult {
     unsigned status = 0;
     std::int64_t total = -1;
+    long retry_after = -1;
     bool redirect = false;
     bool cancelled = false;
     bool failed = false;
@@ -1085,6 +1102,69 @@ struct HopResult {
     std::string effective_url;
     std::string detail;
 };
+
+bool retryable_status(unsigned status)
+{
+    return status == 429 || status == 502 || status == 503 || status == 504;
+}
+
+/** Failures that say "try again", excluding TLS, proxy and body-limit errors. */
+bool retryable_transport(std::string const& detail)
+{
+    static constexpr char const* prefixes[] = {
+        "resolving ", "connecting to ", "sending the request",
+        "reading the response header", "receiving the response body",
+    };
+    for (char const* prefix : prefixes) {
+        if (detail.rfind(prefix, 0) == 0) return true;
+    }
+    return false;
+}
+
+/** Retry-After: seconds or an IMF-fixdate; -1 means the header is absent/bad. */
+long parse_retry_after(std::string const& raw)
+{
+    std::string const value = trim(raw);
+    if (value.empty()) return -1;
+
+    bool digits = true;
+    for (char c : value) {
+        if (c < '0' || c > '9') {
+            digits = false;
+            break;
+        }
+    }
+    if (digits) {
+        long long const seconds = std::strtoll(value.c_str(), nullptr, 10);
+        return seconds > 3600 ? 3600 : static_cast<long>(seconds);
+    }
+
+    std::istringstream in(value);
+    in.imbue(std::locale::classic());
+    std::tm tm{};
+    in >> std::get_time(&tm, "%a, %d %b %Y %H:%M:%S");
+    if (in.fail()) return -1;
+#if defined(_WIN32)
+    std::time_t const when = _mkgmtime(&tm);
+#else
+    std::time_t const when = timegm(&tm);
+#endif
+    if (when == static_cast<std::time_t>(-1)) return -1;
+    std::time_t const now = std::time(nullptr);
+    if (when <= now) return 0;
+    long long const seconds = static_cast<long long>(when - now);
+    return seconds > 3600 ? 3600 : static_cast<long>(seconds);
+}
+
+std::chrono::milliseconds retry_delay(long retry_after_seconds, int attempt)
+{
+    if (retry_after_seconds >= 0) {
+        return std::chrono::seconds(std::min<long>(retry_after_seconds, 10));
+    }
+    return std::chrono::milliseconds(500 * (1 << std::min(attempt, 4)));
+}
+
+enum class RetryWait { Ready, Cancelled, NoBudget };
 
 int effective_port(UrlParts const& parts, bool tls)
 {
@@ -1185,6 +1265,36 @@ Deadlines make_deadlines(Settings const& settings)
     out.connect = now + std::chrono::seconds(connect_seconds);
     if (out.total_limited) out.connect = std::min(out.connect, out.total);
     return out;
+}
+
+/** A retry is a fresh connection; give its connect phase a fresh slice while
+ *  keeping the call's overall total deadline. */
+Deadlines renewed_connect_deadline(Settings const& settings, Deadlines const& current)
+{
+    Deadlines out = current;
+    auto const now = Clock::now();
+    int const connect_seconds =
+        settings.connect_timeout > 0 ? settings.connect_timeout : settings.total_timeout;
+    out.connect = now + std::chrono::seconds(connect_seconds);
+    if (out.total_limited) out.connect = std::min(out.connect, out.total);
+    return out;
+}
+
+RetryWait wait_before_retry(CancelGate const& gate, Deadlines const& deadlines,
+                            std::chrono::milliseconds delay)
+{
+    if (gate.cancelled()) return RetryWait::Cancelled;
+    auto const until = Clock::now() + delay;
+    if (deadlines.total_limited && until >= deadlines.total) return RetryWait::NoBudget;
+
+    while (Clock::now() < until) {
+        if (gate.cancelled()) return RetryWait::Cancelled;
+        auto const left = until - Clock::now();
+        std::this_thread::sleep_for(
+            std::min(std::chrono::duration_cast<std::chrono::milliseconds>(left),
+                     std::chrono::milliseconds(20)));
+    }
+    return gate.cancelled() ? RetryWait::Cancelled : RetryWait::Ready;
 }
 
 /**
@@ -1491,6 +1601,11 @@ private:
         auto const& response = m_parser.get();
         unsigned const status = response.result_int();
         m_hop.status = status;
+        for (auto const& field : response) {
+            if (ascii_lower(to_std_string(field.name_string())) == "retry-after") {
+                m_hop.retry_after = parse_retry_after(to_std_string(field.value()));
+            }
+        }
 
         bool const redirect =
             status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
@@ -1673,22 +1788,25 @@ private:
     bool speed_is_acceptable()
     {
         if (m_settings.total_timeout <= 0) return true;
+        if (m_hop.total > 0 && m_hop.total <= kLowSpeedExemptBytes) return true;
 
         auto const now = Clock::now();
         double const elapsed = std::chrono::duration<double>(now - m_window_start).count();
         if (elapsed < static_cast<double>(m_settings.total_timeout)) return true;
 
-        double const rate = static_cast<double>(m_received - m_window_bytes) / elapsed;
-        if (rate >= static_cast<double>(kLowSpeedLimit)) {
+        std::int64_t const gained = m_received - m_window_bytes;
+        std::int64_t const needed = std::max<std::int64_t>(
+            kLowSpeedMinBytes, static_cast<std::int64_t>(kLowSpeedBytesPerSecond * elapsed));
+        if (gained >= needed) {
             m_window_start = now;
             m_window_bytes = m_received;
             return true;
         }
 
         m_hop.failed = true;
-        m_hop.detail = "the transfer averaged " + std::to_string(static_cast<long long>(rate)) +
-            " bytes/s for " + std::to_string(static_cast<long long>(elapsed)) +
-            " s, below the " + std::to_string(kLowSpeedLimit) + " bytes/s floor";
+        m_hop.detail = "the transfer received " + std::to_string(gained) +
+            " bytes in " + std::to_string(static_cast<long long>(elapsed)) +
+            " s, below the low-speed floor of " + std::to_string(needed) + " bytes";
         close();
         return false;
     }
@@ -2722,9 +2840,11 @@ HttpResponse HttpClient::get(std::string const& url, CancellationToken const& ca
     std::string current = url;
     // One budget for the whole call: curl's CURLOPT_TIMEOUT also spanned the
     // redirect chain, not each hop.
-    Deadlines const deadlines = make_deadlines(m_impl->settings);
+    Deadlines deadlines = make_deadlines(m_impl->settings);
+    int retries = 0;
+    int redirects = 0;
 
-    for (int redirects = 0;; ++redirects) {
+    for (;;) {
         std::string body;
         BodySink sink;
         sink.on_data = [&body](char const* data, std::size_t size) {
@@ -2739,10 +2859,33 @@ HttpResponse HttpClient::get(std::string const& url, CancellationToken const& ca
         // Either the sink refused the bytes or the token tripped mid-hop; both
         // mean "the caller asked to stop", and the partial body is discarded.
         if (hop.cancelled) throw Error(ErrorCode::Cancelled, "download cancelled: " + url);
-        if (hop.failed)
+        if (hop.failed) {
+            if (retries < kMaxRetries && retryable_transport(hop.detail)) {
+                auto const wait =
+                    wait_before_retry(gate, deadlines, retry_delay(-1, retries));
+                if (wait == RetryWait::Cancelled)
+                    throw Error(ErrorCode::Cancelled, "download cancelled: " + url);
+                if (wait == RetryWait::Ready) {
+                    ++retries;
+                    deadlines = renewed_connect_deadline(m_impl->settings, deadlines);
+                    continue;
+                }
+            }
             throw Error(ErrorCode::SourceUnreachable, "GET " + url + " failed: " + hop.detail);
+        }
 
         if (!hop.redirect) {
+            if (retries < kMaxRetries && retryable_status(hop.status)) {
+                auto const wait =
+                    wait_before_retry(gate, deadlines, retry_delay(hop.retry_after, retries));
+                if (wait == RetryWait::Cancelled)
+                    throw Error(ErrorCode::Cancelled, "download cancelled: " + url);
+                if (wait == RetryWait::Ready) {
+                    ++retries;
+                    deadlines = renewed_connect_deadline(m_impl->settings, deadlines);
+                    continue;
+                }
+            }
             HttpResponse out;
             out.status = static_cast<long>(hop.status);
             out.body = std::move(body);
@@ -2756,6 +2899,7 @@ HttpResponse HttpClient::get(std::string const& url, CancellationToken const& ca
                             ") redirects followed");
 
         current = resolve_location(current, hop.location);
+        ++redirects;
     }
 }
 
@@ -2771,9 +2915,13 @@ bool HttpClient::download_to_file(
     // download next to the destination, then rename: an interrupted transfer
     // must never leave a truncated file that looks complete
     std::string const partial = target_path + ".part";
+    errno = 0;
     std::FILE* file = open_binary_for_write(partial);
-    if (file == nullptr)
-        throw Error(ErrorCode::StorageFailure, "cannot open for writing: " + partial);
+    if (file == nullptr) {
+        std::error_code const ec(errno != 0 ? errno : EIO, std::generic_category());
+        throw Error(is_no_space_error(ec) ? ErrorCode::DiskFull : ErrorCode::StorageFailure,
+                    "cannot open for writing: " + partial + ": " + describe(ec));
+    }
 
     struct FileState {
         std::FILE* file = nullptr;
@@ -2784,6 +2932,7 @@ bool HttpClient::download_to_file(
         // A failing fwrite is a storage problem, not a cancellation; curl
         // reported it as a transport error and so does this.
         bool write_failed = false;
+        int write_error = 0;
         // The body outran the length it announced, or the ceiling above: a
         // broken or hostile server, not a short read.
         bool oversized = false;
@@ -2796,6 +2945,7 @@ bool HttpClient::download_to_file(
     sink.on_data = [&state](char const* data, std::size_t size) {
         if (std::fwrite(data, 1, size, state.file) != size) {
             state.write_failed = true;
+            state.write_error = errno != 0 ? errno : EIO;
             return false;
         }
         state.written += static_cast<std::int64_t>(size);
@@ -2818,30 +2968,77 @@ bool HttpClient::download_to_file(
 
     std::string current = url;
     HopResult hop;
-    Deadlines const deadlines = make_deadlines(m_impl->settings);
-    for (int redirects = 0;; ++redirects) {
-        if (redirects > 0) {
-            // A redirect restarts the body: whatever the previous hop wrote is
-            // a landing page, not the file.
-            std::fseek(file, 0, SEEK_SET);
-            state.written = 0;
+    Deadlines deadlines = make_deadlines(m_impl->settings);
+    int retries = 0;
+    for (;;) {
+        for (int redirects = 0;; ++redirects) {
+            if (redirects > 0) {
+                // A redirect restarts the body: whatever the previous hop wrote is
+                // a landing page, not the file.
+                std::fseek(file, 0, SEEK_SET);
+                state.written = 0;
+            }
+
+            hop = HopResult{};
+            m_impl->perform(current, deadlines, -1, sink, hop, gate, true);
+
+            if (hop.failed || hop.cancelled) break;
+            if (!hop.redirect) break;
+
+            if (redirects >= kMaxRedirects) {
+                hop.failed = true;
+                hop.detail = "maximum (" + std::to_string(kMaxRedirects) + ") redirects followed";
+                break;
+            }
+            current = resolve_location(current, hop.location);
         }
 
-        hop = HopResult{};
-        m_impl->perform(current, deadlines, -1, sink, hop, gate, true);
+        bool retry = false;
+        std::chrono::milliseconds delay{0};
+        if (retries < kMaxRetries && !state.write_failed && !state.oversized &&
+            !state.cancelled) {
+            if (hop.failed && !hop.cancelled && retryable_transport(hop.detail)) {
+                retry = true;
+                delay = retry_delay(-1, retries);
+            } else if (!hop.failed && !hop.cancelled && retryable_status(hop.status)) {
+                retry = true;
+                delay = retry_delay(hop.retry_after, retries);
+            }
+        }
+        if (!retry) break;
 
-        if (hop.failed || hop.cancelled) break;
-        if (!hop.redirect) break;
-
-        if (redirects >= kMaxRedirects) {
-            hop.failed = true;
-            hop.detail = "maximum (" + std::to_string(kMaxRedirects) + ") redirects followed";
+        auto const wait = wait_before_retry(gate, deadlines, delay);
+        if (wait == RetryWait::Cancelled) {
+            hop.cancelled = true;
+            hop.detail = "request cancelled";
             break;
         }
-        current = resolve_location(current, hop.location);
+        if (wait == RetryWait::NoBudget) break;
+
+        ++retries;
+        deadlines = renewed_connect_deadline(m_impl->settings, deadlines);
+        std::fclose(file);
+        errno = 0;
+        file = open_binary_for_write(partial);
+        if (file == nullptr) {
+            std::error_code const ec(errno != 0 ? errno : EIO, std::generic_category());
+            std::error_code ignored;
+            std::filesystem::remove(native(to_path(partial)), ignored);
+            throw Error(is_no_space_error(ec) ? ErrorCode::DiskFull : ErrorCode::StorageFailure,
+                        "cannot open for writing: " + partial + ": " + describe(ec));
+        }
+        state.file = file;
+        state.written = 0;
+        state.total = 0;
+        state.cancelled = false;
+        state.write_failed = false;
+        state.write_error = 0;
+        state.oversized = false;
+        current = url;
     }
 
-    std::fclose(file);
+    bool const close_failed = std::fclose(file) != 0;
+    int const close_error = close_failed ? (errno != 0 ? errno : EIO) : 0;
 
     if (state.oversized) {
         std::error_code ec;
@@ -2859,8 +3056,12 @@ bool HttpClient::download_to_file(
         // fwrite is a storage problem, `on_progress` returning false and a
         // tripped token are both cancellations. The `.part` file is already
         // gone, so a later retry starts clean instead of resuming a half file.
-        if (state.write_failed)
-            throw Error(ErrorCode::StorageFailure, "cannot write to: " + partial);
+        if (state.write_failed) {
+            std::error_code const write_ec(state.write_error, std::generic_category());
+            throw Error(is_no_space_error(write_ec) ? ErrorCode::DiskFull
+                                                     : ErrorCode::StorageFailure,
+                        "cannot write to: " + partial + ": " + describe(write_ec));
+        }
         if (state.cancelled || hop.cancelled)
             throw Error(ErrorCode::Cancelled, "download cancelled: " + url);
         throw Error(ErrorCode::SourceUnreachable, "GET " + url + " failed: " + hop.detail);
@@ -2883,6 +3084,14 @@ bool HttpClient::download_to_file(
                         std::to_string(state.total) + " bytes");
     }
 
+    if (close_failed) {
+        std::error_code ignored;
+        std::filesystem::remove(native(to_path(partial)), ignored);
+        std::error_code const close_ec(close_error, std::generic_category());
+        throw Error(is_no_space_error(close_ec) ? ErrorCode::DiskFull : ErrorCode::StorageFailure,
+                    "cannot close " + partial + ": " + describe(close_ec));
+    }
+
     std::error_code ec;
     std::filesystem::path const staged = native(to_path(partial));
     std::filesystem::path const destination = native(to_path(target_path));
@@ -2901,8 +3110,8 @@ bool HttpClient::download_to_file(
         if (ec) {
             std::error_code ignored;
             std::filesystem::remove(staged, ignored);
-            throw Error(ErrorCode::StorageFailure,
-                        "cannot move download into place: " + target_path);
+            throw Error(is_no_space_error(ec) ? ErrorCode::DiskFull : ErrorCode::StorageFailure,
+                        "cannot move download into place: " + target_path + ": " + describe(ec));
         }
     }
     sync_parent_directory(target_path);

@@ -1554,6 +1554,123 @@ NSTEST_CASE(e2e, a_stalled_direct_body_still_times_out)
     NSTEST_CHECK(elapsed.count() < 4000);
 }
 
+NSTEST_CASE(e2e, http_get_retries_transient_status_then_succeeds)
+{
+    World& w = world();
+    nodestone_test::make_dirs(join(w.origin_root, "transient"));
+    nodestone_test::write_file(join(w.origin_root, "transient/retry.txt"), "recovered");
+
+    detail::HttpClient client;
+    client.configure("nodestone-test", 2, 10, 1024 * 1024);
+    std::string const url = w.origin.base() + "/transient/retry.txt";
+    w.origin.clear_log();
+    // Two 503s with Retry-After: 0, then the real response.
+    w.origin.set_transient_status("/transient/retry.txt", 2, 503, "0");
+
+    detail::HttpResponse const response = client.get(url);
+    NSTEST_CHECK_EQ(response.status, 200L);
+    NSTEST_CHECK_EQ(response.body, std::string("recovered"));
+    NSTEST_CHECK_EQ(w.origin.count_path("/transient/retry.txt"), 3);
+}
+
+NSTEST_CASE(e2e, http_get_does_not_retry_permanent_status)
+{
+    World& w = world();
+    detail::HttpClient client;
+    client.configure("nodestone-test", 2, 10, 1024 * 1024);
+    w.origin.clear_log();
+    w.origin.set_transient_status("/transient/permanent.txt", 4, 404);
+
+    detail::HttpResponse const response =
+        client.get(w.origin.base() + "/transient/permanent.txt");
+    NSTEST_CHECK_EQ(response.status, 404L);
+    NSTEST_CHECK_EQ(w.origin.count_path("/transient/permanent.txt"), 1);
+}
+
+NSTEST_CASE(e2e, http_get_does_not_wait_past_the_request_budget)
+{
+    World& w = world();
+    detail::HttpClient client;
+    client.configure("nodestone-test", 2, 1, 1024 * 1024);
+    w.origin.clear_log();
+    // Retry-After exceeds the one-second total budget: the client must return
+    // the 503 promptly instead of sleeping for ten seconds or retrying anyway.
+    w.origin.set_transient_status("/transient/budget.txt", 1, 503, "30");
+
+    auto const started = std::chrono::steady_clock::now();
+    detail::HttpResponse const response = client.get(w.origin.base() + "/transient/budget.txt");
+    auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started);
+
+    NSTEST_CHECK_EQ(response.status, 503L);
+    NSTEST_CHECK_EQ(w.origin.count_path("/transient/budget.txt"), 1);
+    NSTEST_CHECK(elapsed.count() < 3000);
+}
+
+NSTEST_CASE(e2e, http_download_reports_the_path_on_write_failure)
+{
+    World& w = world();
+    nodestone_test::write_file(join(w.origin_root, "transient/write-failure.txt"), "payload");
+    std::string const target = w.temp.sub("write-failure.bin");
+    // A directory where the .part file would be makes opening it fail.
+    nodestone_test::make_dirs(target + ".part");
+
+    detail::HttpClient client;
+    client.configure("nodestone-test", 2, 10, 1024 * 1024);
+    bool failed = false;
+    try
+    {
+        client.download_to_file(w.origin.base() + "/transient/write-failure.txt", target, {});
+    }
+    catch (Error const& error)
+    {
+        failed = error.code() == ErrorCode::StorageFailure &&
+                 std::string(error.what()).find("cannot open for writing: " + target + ".part") !=
+                     std::string::npos;
+    }
+    NSTEST_CHECK(failed);
+}
+
+NSTEST_CASE(e2e, client_create_rejects_invalid_listen_port_ranges)
+{
+    World& w = world();
+    std::string const cache = w.temp.sub("cache-invalid-ports");
+    std::string const download = w.temp.sub("download-invalid-ports");
+    nodestone_test::make_dirs(cache);
+    nodestone_test::make_dirs(download);
+
+    auto rejects = [&](int start, int end, std::string const& expected) {
+        ClientOptions options;
+        options.enable_dht = false;
+        options.enable_lsd = false;
+        options.listen_port_start = start;
+        options.listen_port_end = end;
+        bool rejected = false;
+        try
+        {
+            (void)Client::create(provider_for("http://127.0.0.1:1"), cache, download, options);
+        }
+        catch (Error const& error)
+        {
+            rejected = error.code() == ErrorCode::InvalidArgument &&
+                       std::string(error.what()).find(expected) != std::string::npos;
+        }
+        NSTEST_CHECK(rejected);
+    };
+    rejects(70000, 70000, "listen port");
+
+    // An end below the start leaves the historical default in place when only
+    // listen_port_start is customized; it must remain usable as a single port
+    // instead of becoming an error.
+    ClientOptions options;
+    options.enable_dht = false;
+    options.enable_lsd = false;
+    options.listen_port_start = nodestone_test::free_loopback_port();
+    options.listen_port_end = options.listen_port_start - 1;
+    NSTEST_CHECK(Client::create(provider_for("http://127.0.0.1:1"), cache, download, options) !=
+                 nullptr);
+}
+
 NSTEST_CASE(e2e, default_verification_checks_metadata_and_caches_sha1)
 {
     World& w = world();
@@ -1943,6 +2060,104 @@ NSTEST_CASE(e2e, seed_torrent_rechecks_disk_and_reaches_seeding)
     client->resumeSeed(hash);
     client->stopSeed(hash);
     NSTEST_CHECK_THROWS(client->seedStatus(hash), Error, "not in the session");
+}
+
+// A restart is allowed to skip the hash check only while the bytes it verified
+// are still the bytes on disk. The fingerprint covers every file the torrent
+// was given, so a changed file invalidates the cached completion state and the
+// seed falls back to a full check instead of advertising stale data.
+NSTEST_CASE(e2e, seeding_reuses_fastresume_and_rechecks_changed_files)
+{
+    World& w = world();
+
+    std::string const build_root = w.temp.sub("fastresume-build");
+    std::string const payload_root = join(build_root, "fastresume-seed");
+    FixtureFile const file{"127.0.0.1/fastresume/payload.bin", w.seed_payload_body};
+    BuiltTorrent const fixture =
+        build_torrent(build_root, "fastresume-seed", {file}, {"https"}, {});
+    std::string const payload_path =
+        join(payload_root, "127.0.0.1/fastresume/payload.bin");
+
+    std::string const torrent_dir = w.temp.sub("fastresume-torrents");
+    nodestone_test::make_dirs(torrent_dir);
+    std::string const torrent_file = join(torrent_dir, "fastresume.torrent");
+    nodestone_test::write_file(torrent_file, fixture.bytes);
+
+    std::string const cache_dir = w.temp.sub("fastresume-cache");
+    std::string const dl_dir = w.temp.sub("fastresume-download");
+    std::vector<std::string> logs;
+
+    auto open = [&]() {
+        ClientOptions options;
+        options.enable_dht = false;
+        options.enable_lsd = false;
+        options.manifest_ttl_seconds = 3600;
+        options.listen_port_start = 0;
+        options.listen_port_end = 0;
+        auto client = Client::create(provider_for("http://127.0.0.1:1/unused"), cache_dir,
+                                     dl_dir, options);
+        client->setLogCallback([&logs](int, std::string const& message) {
+            logs.push_back(message);
+        });
+        return client;
+    };
+    auto said_resumed = [&logs]() {
+        return std::any_of(logs.begin(), logs.end(), [](std::string const& line) {
+            return line.find("(resumed)") != std::string::npos;
+        });
+    };
+    auto wait_for_seeding = [](Client& client, std::string const& hash) {
+        std::string state;
+        for (int i = 0; i < 100; ++i)
+        {
+            SeedStatus const status = client.serviceSeed(hash, 100);
+            state = status.state;
+            if (state == "seeding") break;
+        }
+        return state;
+    };
+
+    auto client = open();
+    std::string const hash = client->seedTorrent(torrent_file, {}, payload_root);
+    NSTEST_CHECK_EQ(hash, fixture.torrenthash);
+    client->flushCallbacks();
+    NSTEST_CHECK(!said_resumed());
+    NSTEST_CHECK_EQ(wait_for_seeding(*client, hash), std::string("seeding"));
+    client->shutdown();
+    client.reset();
+
+    std::string const fastresume_dir = join(cache_dir, ".nodestone/session/fastresume");
+    std::string const resume_path = join(fastresume_dir, hash + ".resume");
+    std::string const stamp_path = join(fastresume_dir, hash + ".fingerprint.json");
+    NSTEST_CHECK(nodestone_test::file_exists(resume_path));
+    NSTEST_CHECK(nodestone_test::file_exists(stamp_path));
+
+    // Same bytes and timestamps: the second process trusts the saved state.
+    logs.clear();
+    client = open();
+    client->seedTorrent(torrent_file, {}, payload_root);
+    client->flushCallbacks();
+    NSTEST_CHECK(said_resumed());
+    NSTEST_CHECK_EQ(wait_for_seeding(*client, hash), std::string("seeding"));
+    client->shutdown();
+    client.reset();
+
+    // Touch the payload without changing its size. The fingerprint mismatch
+    // must discard the resume and force libtorrent to verify the file again.
+    std::error_code ec;
+    auto const previous_mtime = std::filesystem::last_write_time(payload_path, ec);
+    NSTEST_CHECK(!ec);
+    std::filesystem::last_write_time(payload_path, previous_mtime + std::chrono::seconds(2), ec);
+    NSTEST_CHECK(!ec);
+
+    logs.clear();
+    client = open();
+    client->seedTorrent(torrent_file, {}, payload_root);
+    client->flushCallbacks();
+    NSTEST_CHECK(!said_resumed());
+    NSTEST_CHECK_EQ(wait_for_seeding(*client, hash), std::string("seeding"));
+    client->shutdown();
+    client.reset();
 }
 
 // The point of the seeding path, end to end: bytes leave one client and arrive

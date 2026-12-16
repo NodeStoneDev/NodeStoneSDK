@@ -261,15 +261,22 @@ struct NS_API ClientOptions {
     /**
      * Directory holding the libtorrent session's own state.
      *
-     * What is stored is the session's settings and DHT state, not per-torrent
-     * resume data: a restarted client starts with an empty torrent list and
-     * re-checks whatever it downloads again. Callers that want a seed to
-     * survive a restart must re-add it (`seedTorrent()`) after constructing the
-     * client.
+     * The session's settings and DHT state live here, together with per-torrent
+     * fastresume data and a fingerprint of the files it covers. A restarted
+     * client reuses that completion state only while every covered file still
+     * has the recorded size and modification time; anything else forces a full
+     * hash check. Callers still re-add downloads and seeds after constructing
+     * the client, as before.
      */
     std::string session_state_path;
 
-    /** TCP port for the BitTorrent peer listener; 0 picks an ephemeral one. */
+    /**
+     * TCP port range for the BitTorrent peer listener: libtorrent tries
+     * `listen_port_start` first and then increments up to `listen_port_end`
+     * when a port is taken. 0 for `listen_port_start` picks an ephemeral port;
+     * 0 for `listen_port_end` (or an end below the start) means "do not try a
+     * range": only `listen_port_start` is used.
+     */
     int listen_port_start = 6881;
     int listen_port_end = 6891;
 
@@ -997,7 +1004,10 @@ public:
      * This turns the client into a seeder: the torrent is added with every file
      * wanted, the payload already on disk is hash-checked, and once complete the
      * session serves the torrent to peers over the BitTorrent v2 swarm (DHT,
-     * PEX and any trackers configured in `ClientOptions`).
+     * PEX and any trackers configured in `ClientOptions`). A clean shutdown
+     * saves libtorrent resume data plus a size/mtime fingerprint of every file
+     * under `session_state_path/fastresume/`; a later call reuses it, skipping
+     * the recheck, only while all those files are unchanged.
      *
      * @param torrent_file  the `.torrent` to seed (raw bytes, not a magnet).
      * @param save_path     the directory whose torrent-layout children are the
@@ -1032,7 +1042,8 @@ public:
      *
      * The call returns as soon as the torrents are added; hashing runs in the
      * session, so `seedStatus()` reports "checking" first and "seeding" once a
-     * torrent's data has been verified. A launcher typically calls
+     * torrent's data has been verified (unless a matching fastresume entry
+     * skips the check). A launcher typically calls
      * `seedVersion()` once after an install or on startup, then `serviceSeed()`
      * from its worker loop.
      *
@@ -1130,7 +1141,7 @@ public:
     std::int64_t cacheSize() const;
 
     /**
-     * Stops the libtorrent session and flushes resume data.
+     * Stops the libtorrent session and saves its session state.
      *
      * In-flight operations observe the shutdown and are cancelled, and this
      * call waits for them to leave the client before returning. It may be

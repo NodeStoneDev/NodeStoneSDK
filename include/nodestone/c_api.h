@@ -77,6 +77,8 @@ enum NodestoneErrorCode {
     NS_ERROR_UPLOAD_DISABLED = 43,
     /* The manifest publishes none of the files of the version being seeded. */
     NS_ERROR_METADATA_UNAVAILABLE = 44,
+    /* The filesystem ran out of space, or a pre-download check refused to start. */
+    NS_ERROR_DISK_FULL = 45,
 
     NS_ERROR_INTERNAL = 99
 };

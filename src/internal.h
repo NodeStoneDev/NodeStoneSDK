@@ -89,13 +89,25 @@ std::string trim(std::string_view s);
 
 /** Reads a whole file into a string. Throws Error(StorageFailure). */
 std::string read_file(std::string const& path);
-/** Writes a file atomically (tmp file + rename). Throws Error(StorageFailure). */
+/**
+ * Writes a file atomically (tmp file + rename). Throws Error(DiskFull) when
+ * the filesystem reports no space, otherwise Error(StorageFailure).
+ */
 void write_file_atomic(std::string const& path, std::string_view bytes);
 /**
  * Flushes a file's bytes to stable storage (fsync / FlushFileBuffers).
- * Throws Error(StorageFailure) when the file cannot be opened or synced.
+ * Throws Error(DiskFull) when the filesystem reports no space, otherwise
+ * Error(StorageFailure), when the file cannot be opened or synced.
  */
 void sync_file(std::string const& path);
+/** True when `ec` means the filesystem or device ran out of space. */
+bool is_no_space_error(std::error_code const& ec) noexcept;
+/**
+ * Throws Error(DiskFull) when the filesystem holding `path` does not have
+ * room for `needed` additional bytes plus the safety margin. A filesystem
+ * that cannot report free space is left to the write path to reject.
+ */
+void require_free_space(std::string const& path, std::int64_t needed);
 /**
  * Best-effort flush of the directory containing `path`, so a preceding rename
  * is durable on POSIX. No-op on Windows.
@@ -1309,7 +1321,7 @@ public:
      * name is assumed. Returns the v2 info-hash of the seeded torrent.
      */
     std::string seed(std::string const& torrent_file, std::string const& save_path,
-                     std::string const& content_path);
+                     std::string const& content_path, bool* resumed = nullptr);
 
     /**
      * Adds `torrent_file` as a seed whose files live where the caller says.
@@ -1327,7 +1339,7 @@ public:
      */
     std::string seed_mapped(std::string const& torrent_file, std::string const& save_path,
                             std::vector<WantedFile> const& present,
-                            std::vector<int> const& absent);
+                            std::vector<int> const& absent, bool* resumed = nullptr);
 
     /** A status snapshot for one seeded torrent. Unknown hashes throw. */
     TorrentSeedState seed_status(std::string const& torrenthash);
