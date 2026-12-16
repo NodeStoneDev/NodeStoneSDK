@@ -1383,6 +1383,20 @@ std::vector<WaitOutcome> TorrentEngine::wait_for_all(
                 {
                     if (!slot.flushing) continue;
                     if (slot.handle.info_hashes() != flushed->handle.info_hashes()) continue;
+                    WaitGroup const& group = groups[slot.index];
+                    try {
+                        for (WantedFile const& wanted : group.wanted) {
+                            std::string const path = absolute_target(wanted.target_path, group.save_path);
+                            if (!path_exists(path))
+                                throw Error(ErrorCode::StorageFailure,
+                                            "completed file is missing: " + path);
+                            sync_file(path);
+                        }
+                    }
+                    catch (Error const& error) {
+                        fail(slot.index, ErrorCode::StorageFailure,
+                             "torrent " + group.torrenthash + ": " + error.what());
+                    }
                     finished.push_back(std::size_t(&slot - active.data()));
                 }
                 continue;

@@ -132,6 +132,7 @@ BatchResult fetched = client->fetchFiles(urls, progress, cancel);  // 解析 + �
 - 文件按种子分组，只选择被请求的那些文件，其余 `dont_download`；不同种子并行（`max_parallel_torrents`），进度按整批聚合。
 - **进度回调返回 `void`，不能用返回值中止**：C++ 侧唯一的取消通道是 `CancellationToken`（C ABI 的进度回调返回 `int`，非零即中止）。回调在调用线程上执行，不要在回调里再调 `Client` 的方法。
 - 取消会在约 50 ms 内传到 HTTP 层：卡住的 DNS、TLS 握手、正在拉的清单或 `.torrent` 都会被打断。
+- 落盘保证：直链下载先写 `<target>.part`，在 `fsync` / `FlushFileBuffers` 后 rename 到目标；清单、元数据缓存与校验缓存经临时文件 + rename 并同步落盘；种子文件在 libtorrent 报告磁盘缓存已刷新后、向调用方报告成功前逐个同步。POSIX 下 rename 后还会尽力 `fsync` 父目录。
 - `BatchResult::files` 是成功项，`failures` 是失败项（`ErrorCode`），`files_verified` / `files_unverifiable` 是额外校验的两个计数（没开校验时都是 0）。
 - `fail_fast = true`（默认）时第一个失败就抛 `Error`；`false` 时整批跑完，失败留在 `failures` 里。
 

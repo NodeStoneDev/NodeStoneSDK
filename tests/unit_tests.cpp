@@ -1271,6 +1271,8 @@ NSTEST_CASE(util, path_helpers_behave_on_this_platform)
     write_file_atomic(join_path(nested, "f.txt"), "hello");
     NSTEST_CHECK_EQ(read_file(join_path(nested, "f.txt")), std::string("hello"));
     NSTEST_CHECK_EQ(file_size(join_path(nested, "f.txt")), 5LL);
+    sync_file(join_path(nested, "f.txt"));
+    NSTEST_CHECK_EQ(list_directory(nested).size(), std::size_t(1));
 
     // A non-ASCII name is where the two conventions used to split: the
     // directory was created from the UTF-8 bytes, and the file written through

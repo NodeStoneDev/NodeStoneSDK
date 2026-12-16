@@ -259,6 +259,8 @@ nodestone_client_download_files(client, requests, n, on_progress, NULL, NULL, &b
 
 从进度回调返回非零（或设置 `*cancel_flag`）会以 `NS_ERROR_CANCELLED` 中止下载。取消不再只在一个种子结束处生效：它会在约 50 ms 内传到 HTTP 层，所以卡住的 DNS 查询、卡住的 TLS 握手、正在拉取清单、`.torrent` 或直链文件的请求都会被打断，而不用等整个 `request_timeout_seconds` 走完。文件下载的请求超时按响应体空闲时间计，只要还有字节持续到达，慢速传输不会因总时长超过 `request_timeout_seconds` 被误杀。已经取消的种子会被移出会话，未完成的 `.part` 文件会被删掉。
 
+落盘一致性：直链先写 `<target>.part`，同步（`fsync` / `FlushFileBuffers`）后再 rename 到目标；清单、元数据与校验缓存的原子写同样在 rename 前同步；种子文件在 libtorrent 报告磁盘缓存已刷新后、报告成功前逐个同步。POSIX 下 rename 后还会尽力 `fsync` 父目录。
+
 ### 额外校验：对照 Mojang / BMCLAPI 的官方哈希
 
 种子里的 Merkle 树能证明“这份字节就是种子作者发布的字节”，但证明不了“种子作者发布的就是 Mojang 发布的那份”。0.4.0 补上了这一层：拿官方的版本元数据（`versions/<id>/<id>.json` 与 `assets/indexes/<id>.json`）里的 SHA-1 去核对下载结果。

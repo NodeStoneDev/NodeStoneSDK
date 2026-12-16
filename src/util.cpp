@@ -17,12 +17,16 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -514,6 +518,57 @@ void make_directories(std::string const& path)
                     "cannot create directory " + path + ": " + describe(ec));
 }
 
+void sync_file(std::string const& path)
+{
+#if defined(_WIN32)
+    HANDLE handle = CreateFileW(native(to_path(path)).c_str(), GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        std::error_code const ec(static_cast<int>(GetLastError()), std::system_category());
+        throw Error(ErrorCode::StorageFailure,
+                    "cannot open " + path + " to flush: " + ec.message());
+    }
+    BOOL const synced = FlushFileBuffers(handle);
+    DWORD const error = synced ? 0 : GetLastError();
+    CloseHandle(handle);
+    if (!synced) {
+        std::error_code const ec(static_cast<int>(error), std::system_category());
+        throw Error(ErrorCode::StorageFailure,
+                    "cannot flush " + path + " to disk: " + ec.message());
+    }
+#else
+    int const fd = ::open(native(to_path(path)).c_str(), O_RDONLY);
+    if (fd < 0) {
+        std::error_code const ec(errno, std::generic_category());
+        throw Error(ErrorCode::StorageFailure,
+                    "cannot open " + path + " to flush: " + ec.message());
+    }
+    int const synced = ::fsync(fd);
+    int const error = errno;
+    ::close(fd);
+    if (synced != 0) {
+        std::error_code const ec(error, std::generic_category());
+        throw Error(ErrorCode::StorageFailure,
+                    "cannot flush " + path + " to disk: " + ec.message());
+    }
+#endif
+}
+
+void sync_parent_directory(std::string const& path)
+{
+#if !defined(_WIN32)
+    auto const dir = parent_path(path);
+    if (dir.empty()) return;
+    int const fd = ::open(native(to_path(dir)).c_str(), O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return;
+    (void)::fsync(fd);
+    ::close(fd);
+#else
+    (void)path;
+#endif
+}
+
 void write_file_atomic(std::string const& path, std::string_view bytes)
 {
     auto const dir = parent_path(path);
@@ -535,6 +590,15 @@ void write_file_atomic(std::string const& path, std::string_view bytes)
         }
     }
 
+    try {
+        sync_file(tmp);
+    }
+    catch (...) {
+        std::error_code ignored;
+        fs::remove(native(to_path(tmp)), ignored);
+        throw;
+    }
+
     std::error_code ec;
     fs::rename(native(to_path(tmp)), native(to_path(path)), ec);
     if (ec) {
@@ -550,6 +614,7 @@ void write_file_atomic(std::string const& path, std::string_view bytes)
                         "cannot replace " + path + ": " + describe(ec));
         }
     }
+    sync_parent_directory(path);
 }
 
 bool path_exists(std::string const& path)

@@ -91,6 +91,16 @@ std::string trim(std::string_view s);
 std::string read_file(std::string const& path);
 /** Writes a file atomically (tmp file + rename). Throws Error(StorageFailure). */
 void write_file_atomic(std::string const& path, std::string_view bytes);
+/**
+ * Flushes a file's bytes to stable storage (fsync / FlushFileBuffers).
+ * Throws Error(StorageFailure) when the file cannot be opened or synced.
+ */
+void sync_file(std::string const& path);
+/**
+ * Best-effort flush of the directory containing `path`, so a preceding rename
+ * is durable on POSIX. No-op on Windows.
+ */
+void sync_parent_directory(std::string const& path);
 /** Creates a directory and all missing parents. */
 void make_directories(std::string const& path);
 bool path_exists(std::string const& path);

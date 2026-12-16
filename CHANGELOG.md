@@ -19,6 +19,7 @@
 
 ### Changed
 
+- **落盘一致性**：直链下载继续使用 `<target>.part` 临时文件，并在 rename 前执行 `fsync` / `FlushFileBuffers`；清单、元数据与校验缓存的原子写同样先同步临时文件；种子文件在 libtorrent 报告磁盘缓存已刷新后、向调用方报告成功前逐个同步。POSIX 下 rename 后还会尽力 `fsync` 父目录。不新增公开配置项。
 - **上传配额改为结构化**：`ClientOptions::upload_limits`（`{rate_limit, daily_limit}`）成为唯一入口，`upload_rate_limit` 降级为兼容别名（`upload_limits.rate_limit` 优先）。计量按 UTC 日归零、跨重启保留（`<session_state_path>/upload-usage.txt`），额度用尽时上传速率降到 1 B/s——种子不暂停、不断连，只是不再出载荷。
 - **多 Provider 的解析顺序即优先级**：`Provider` 没有单独的优先级字段，`create()` 的传入顺序 / `addProvider()` 的追加顺序就是解析顺序。
 - **`seedVersion()` 的错误契约**：清单发布不了这个版本的任何文件（`torrents_added == 0 && files_seeded == 0`）现在抛 `Error(MetadataUnavailable)`（错误码 44），不再返回一份全 0 的结果——"清单覆盖不到这个版本"和"这份安装已经没有可做种的文件"是两件事，启动器必须能分开处理。`version_json` 为空 / 不存在 / 版本文档读不出来仍然是 `InvalidArgument`；这个接口**不抛** `ParseError`。`CaBundleMissing`（42）仍然只是保留值。

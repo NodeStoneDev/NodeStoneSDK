@@ -2579,6 +2579,14 @@ bool HttpClient::download_to_file(
     std::error_code ec;
     std::filesystem::path const staged = native(to_path(partial));
     std::filesystem::path const destination = native(to_path(target_path));
+    try {
+        sync_file(partial);
+    }
+    catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove(staged, ignored);
+        throw;
+    }
     std::filesystem::rename(staged, destination, ec);
     if (ec) {
         std::filesystem::remove(destination, ec);
@@ -2590,6 +2598,7 @@ bool HttpClient::download_to_file(
                         "cannot move download into place: " + target_path);
         }
     }
+    sync_parent_directory(target_path);
     return true;
 }
 
