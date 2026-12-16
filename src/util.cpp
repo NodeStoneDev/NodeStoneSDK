@@ -584,6 +584,14 @@ std::int64_t file_age_seconds(std::string const& path)
         std::chrono::duration_cast<std::chrono::seconds>(age).count());
 }
 
+std::int64_t file_mtime_ticks(std::string const& path)
+{
+    std::error_code ec;
+    auto const written = fs::last_write_time(native(to_path(path)), ec);
+    if (ec) return -1;
+    return static_cast<std::int64_t>(written.time_since_epoch().count());
+}
+
 std::vector<std::string> list_directory(std::string const& path)
 {
     std::vector<std::string> out;

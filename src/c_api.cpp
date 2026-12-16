@@ -257,7 +257,7 @@ NodestoneOptions default_options()
     out.upload_rate_limit = static_cast<int>(defaults.upload_limits.rate_limit);
     out.upload_limits.rate_limit = defaults.upload_limits.rate_limit;
     out.upload_limits.daily_limit = defaults.upload_limits.daily_limit;
-    out.metadata_verification = NODESTONE_VERIFY_DISABLED;
+    out.metadata_verification = NODESTONE_VERIFY_AUTO;
     out.metadata_base_url = nullptr;
     out.metadata_timeout_seconds = defaults.metadata_timeout_seconds;
     out.version_metadata_ids = nullptr;

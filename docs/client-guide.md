@@ -59,7 +59,7 @@ struct Provider
 | `max_parallel_torrents` | 8 | 一个批次里同时传的种子数；`<= 0` 不限 |
 | `upload_limits` | `{0, 0}` | 上传速率（B/s）与每日配额（字节/UTC 日），`0` = 不限 |
 | `source_filter` | `Both` | `MirrorOnly` / `OriginOnly` 可强制只走一边，用于对比测速 |
-| `metadata_verification` | `Disabled` | 额外校验：`Mojang` / `Bmclapi` / `Auto` |
+| `metadata_verification` | `Auto` | 额外校验：`Disabled` / `Mojang` / `Bmclapi` / `Auto` |
 | `metadata_base_url` | 空 | 非空则**只**用它取版本元数据 |
 | `metadata_timeout_seconds` | 15 | 元数据请求超时 |
 | `version_metadata_ids` | 空 | 要校验/做种的版本 id，空 = 不校验 |
@@ -145,9 +145,10 @@ options.metadata_base_url     = "";                            // 空 = 按 veri
 client->setOptions(options);
 ```
 
-- `Disabled`（默认）/ `Mojang` / `Bmclapi` / `Auto`。`metadata_base_url` 非空时独占，其余隐含主机让位。
+- `Auto`（默认）/ `Disabled` / `Mojang` / `Bmclapi`。`metadata_base_url` 非空时独占，其余隐含主机让位。
 - 校验发生在字节落盘之后：取元数据里描述该 URL 的 SHA-1 与本地 SHA-1 比较，**不额外下载**。磁盘上原有的文件同样会被校验。
 - 不匹配：删文件、记 `IntegrityFailure`；`fail_fast` 决定立刻抛还是继续。匹配：`files_verified++`。元数据没描述该 URL：`files_unverifiable++`，**不算失败**（第三方文件本来就不在官方元数据里）。
+- 首次 SHA-1 校验通过后，路径、大小、mtime 与 SHA-1 写入 `<download_dir>/.nsverify.json`；文件未变时下次直接命中缓存，不重新哈希。
 - 开着校验但 `version_metadata_ids` 为空时只记一条警告，什么也不校验。
 - `downloadFiles()` / `fetchFiles()` 的第四个参数是"本次调用追加的 id"，与 `options.version_metadata_ids` 合并去重。
 

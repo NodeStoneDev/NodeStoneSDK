@@ -21,6 +21,8 @@
 
 #include "internal.h"
 
+#include "nlohmann/json.hpp"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -768,6 +770,19 @@ struct Client::Impl {
     std::map<std::string, MetadataSlot> metadata_cache;
     /** `<base url>` -> (version id -> that version's document URL). */
     std::map<std::string, std::map<std::string, std::string>> metadata_manifest_index;
+
+    struct VerificationCacheEntry {
+        std::int64_t size = -1;
+        std::int64_t mtime = 0;
+        std::string sha1;
+    };
+    /** Verified SHA-1 files, keyed by their generic path under download_dir. */
+    std::map<std::string, VerificationCacheEntry> verification_cache;
+    bool verification_cache_loaded = false;
+    bool verification_cache_dirty = false;
+
+    void load_verification_cache();
+    void flush_verification_cache();
 
     bool verification_enabled() const
     {
@@ -2023,6 +2038,67 @@ std::string Client::Impl::metadata_cache_dir() const
     return join_path(store_root, "metadata");
 }
 
+void Client::Impl::load_verification_cache()
+{
+    if (verification_cache_loaded) return;
+    verification_cache_loaded = true;
+    std::string const cache_path = join_path(download_dir, ".nsverify.json");
+    if (!path_exists(cache_path)) return;
+    try
+    {
+        nlohmann::json const doc = nlohmann::json::parse(read_file(cache_path));
+        if (!doc.is_object()) return;
+        auto const files = doc.find("files");
+        if (files == doc.end() || !files->is_object()) return;
+        for (auto it = files->begin(); it != files->end(); ++it)
+        {
+            if (!it.value().is_object()) continue;
+            VerificationCacheEntry entry;
+            entry.size = it.value().value("size", std::int64_t{-1});
+            entry.mtime = it.value().value("mtime", std::int64_t{0});
+            entry.sha1 = it.value().value("sha1", std::string{});
+            if (entry.size >= 0 && !entry.sha1.empty())
+                verification_cache[it.key()] = std::move(entry);
+        }
+    }
+    catch (...)
+    {
+        // A damaged or foreign cache is simply ignored; verification still
+        // re-hashes the file when the metadata mentions it.
+        verification_cache.clear();
+    }
+}
+
+void Client::Impl::flush_verification_cache()
+{
+    if (!verification_cache_loaded || !verification_cache_dirty) return;
+    verification_cache_dirty = false;
+    try
+    {
+        nlohmann::json files = nlohmann::json::object();
+        for (auto const& item : verification_cache)
+        {
+            files[item.first] = nlohmann::json{{"size", item.second.size},
+                                               {"mtime", item.second.mtime},
+                                               {"sha1", item.second.sha1}};
+        }
+        nlohmann::json const doc{{"version", 1}, {"files", std::move(files)}};
+        write_file_atomic(join_path(download_dir, ".nsverify.json"), doc.dump());
+    }
+    catch (Error const& error)
+    {
+        emit(1, "cannot save verification cache: " + std::string(error.what()));
+    }
+    catch (std::exception const& error)
+    {
+        emit(1, "cannot save verification cache: " + std::string(error.what()));
+    }
+    catch (...)
+    {
+        emit(1, "cannot save verification cache");
+    }
+}
+
 std::string Client::Impl::mirror_url(std::string const& base, std::string const& url)
 {
     UrlParts want;
@@ -2273,6 +2349,24 @@ Client::Impl::VerifyOutcome Client::Impl::verify_file(std::vector<std::string> c
 
         outcome.expected = ascii_lower(use_sha256 ? file->sha256 : file->sha1);
         outcome.source = id;
+        std::string const cache_key = use_sha256 ? std::string{} : to_generic_path(path);
+        std::int64_t cached_size = -1;
+        std::int64_t cached_mtime = -1;
+        if (!use_sha256)
+        {
+            load_verification_cache();
+            cached_size = file_size(path);
+            cached_mtime = file_mtime_ticks(path);
+            auto const cached = verification_cache.find(cache_key);
+            if (cached_size >= 0 && cached_mtime != -1 && cached != verification_cache.end() &&
+                cached->second.size == cached_size && cached->second.mtime == cached_mtime &&
+                cached->second.sha1 == outcome.expected)
+            {
+                outcome.actual = outcome.expected;
+                outcome.verdict = Verdict::Match;
+                return outcome;
+            }
+        }
         outcome.actual = digest(use_sha256);
         if (outcome.actual.empty()) {
             outcome.verdict = Verdict::Unknown;
@@ -2281,6 +2375,20 @@ Client::Impl::VerifyOutcome Client::Impl::verify_file(std::vector<std::string> c
         }
         outcome.verdict =
             outcome.actual == outcome.expected ? Verdict::Match : Verdict::Mismatch;
+        if (!use_sha256)
+        {
+            if (outcome.verdict == Verdict::Match && cached_size >= 0 && cached_mtime != -1)
+            {
+                verification_cache[cache_key] =
+                    VerificationCacheEntry{cached_size, cached_mtime, outcome.actual};
+                verification_cache_dirty = true;
+            }
+            else if (outcome.verdict == Verdict::Mismatch &&
+                     verification_cache.erase(cache_key) > 0)
+            {
+                verification_cache_dirty = true;
+            }
+        }
         return outcome;
     }
 
@@ -2632,6 +2740,13 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
     Impl& d = *m_impl;
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
     d.require_running();
+
+    // getFiles may return early per entry but downloadFiles is the path that
+    // hashes files, so its cache writes must land even when the batch throws.
+    struct VerificationCacheFlush {
+        Impl& client;
+        ~VerificationCacheFlush() { client.flush_verification_cache(); }
+    } verification_cache_flush{d};
 
     BatchResult result;
 

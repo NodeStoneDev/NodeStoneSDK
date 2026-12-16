@@ -98,6 +98,8 @@ bool is_directory(std::string const& path);
 std::int64_t file_size(std::string const& path);
 /** Seconds since a file was last written, or -1 when it does not exist. */
 std::int64_t file_age_seconds(std::string const& path);
+/** Opaque modification-time ticks for change detection, or -1 on error. */
+std::int64_t file_mtime_ticks(std::string const& path);
 std::vector<std::string> list_directory(std::string const& path);
 
 /** Joins path fragments with the platform separator. */

@@ -201,8 +201,10 @@ struct NS_API UploadPolicy {
  * `.json`/asset-index documents. Anything else is downloaded unverified and
  * counted in `Client::diagnostics()`.
  *
- * `Disabled` is the default: enabling costs one small metadata fetch per
- * version id and a SHA-1 pass over every downloaded byte.
+ * `Auto` is the default. Verification actually runs when at least one version
+ * id is supplied; it costs one small metadata fetch per version id and a one
+ * time SHA-1 pass per downloaded file (results are cached in
+ * `<download_dir>/.nsverify.json`).
  */
 enum class MetadataVerification {
     /** No extra verification. The manifest and the torrents are the only check. */
@@ -379,9 +381,10 @@ struct NS_API ClientOptions {
 
     /**
      * Whether to cross-check downloaded files against Mojang's or BMCLAPI's
-     * SHA-1 hashes. See `MetadataVerification`; off by default.
+     * SHA-1 hashes. See `MetadataVerification`; enabled by default when
+     * version metadata ids are supplied.
      */
-    MetadataVerification metadata_verification = MetadataVerification::Disabled;
+    MetadataVerification metadata_verification = MetadataVerification::Auto;
 
     /**
      * Base URL the version metadata is fetched from. Empty means "the endpoint

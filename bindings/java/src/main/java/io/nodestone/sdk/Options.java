@@ -301,7 +301,7 @@ public final class Options {
 
     /**
      * How downloaded Minecraft metadata is verified, or null to leave it unset
-     * (the SDK default, off). Accepted values are the {@code VERIFY_*}
+     * (the SDK default, {@code Auto}). Accepted values are the {@code VERIFY_*}
      * constants — verification disabled is a real mode, so "unset" travels as
      * {@code 0} and the modes start at {@code 1} on the wire; the SDK rejects
      * anything else.

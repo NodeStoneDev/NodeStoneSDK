@@ -154,7 +154,7 @@ for (TorrentListing listing : client.listTorrents()) {
 Options options = Options.builder()
         .maxWebSeedConnections(32)                     // 0 = 默认（32）
         .sourceFilter(SourceFilter.ALL)                // ALL / MIRRORS_ONLY / ORIGIN_ONLY
-        .metadataVerification(Options.VERIFY_BMCLAPI)  // 省略 = 不启用
+        .metadataVerification(Options.VERIFY_BMCLAPI)  // 省略 = 默认 Auto（无 versionMetadataIds 时不执行）
         .metadataBaseUrl("https://bmclapi2.bangbang93.com")
         .metadataTimeoutSeconds(30)                    // 0 = 默认（15）
         .versionMetadataIds("1.21.4", "1.21.5")        // 省略 = 覆盖全部版本

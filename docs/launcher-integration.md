@@ -236,7 +236,7 @@ long long minecraft_rev = client->providerRevision("minecraft");  // 无缓存�
 
 ```cpp
 ClientOptions options;
-options.metadata_verification = MetadataVerification::Auto;   // 默认是 Disabled
+options.metadata_verification = MetadataVerification::Auto;   // 默认就是 Auto
 options.version_metadata_ids  = { "1.21.4" };                 // version 清单里的 id
 client->setOptions(options);                                  // 或建客户端时直接给
 
@@ -251,7 +251,7 @@ printf("通过 %d，无法校验 %d，失败 %zu\n",
 - **不符就删。** 哈希不符时删掉文件、记进 `failures`（`ErrorCode::IntegrityFailure`）；`fail_fast = true`（默认）直接抛 `Error(IntegrityFailure)`，设成 `false` 则整批跑完再一起报。
 - **元数据没描述的文件不算失败**，计进 `files_unverifiable` 并照常接受。官方元数据只描述与版本相关的东西，第三方文件本来就不在里面。
 - 开着校验却没给 id 时，SDK 只记一条警告（`extra verification is enabled but no version id was given; files are checked against the torrent only`）然后什么也不做——别指望“打开开关就自动挑版本”。
-- 代价是每个文件一次本地 SHA-1：一个完整版本是几万个文件、几 GB 的顺序读。默认关闭是有意的。
+- 首次校验通过后会在 `<download_dir>/.nsverify.json` 缓存路径、大小、mtime 与 SHA-1，文件未变时后续不重复哈希；不提供 `version_metadata_ids` 时即使默认 `Auto` 也不执行额外校验。
 
 ## 13. 按版本做种
 

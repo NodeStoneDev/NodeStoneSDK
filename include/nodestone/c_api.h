@@ -294,7 +294,7 @@ typedef struct NodestoneOptions {
 
     /*
      * Extra verification against a Minecraft version metadata document:
-     * NODESTONE_VERIFY_*, or 0 to keep the default (disabled). The torrent's
+     * NODESTONE_VERIFY_*, or 0 to keep the default (Auto). The torrent's
      * own verification always runs; this catches a manifest that is internally
      * consistent but publishes the wrong bytes.
      */
@@ -332,7 +332,7 @@ typedef struct NodestoneOptions {
 /** `source_filter`: use the origin only. */
 #define NODESTONE_SOURCE_ORIGIN_ONLY 3
 
-/** `metadata_verification`: off (the default). */
+/** `metadata_verification`: off. */
 #define NODESTONE_VERIFY_DISABLED 1
 /** `metadata_verification`: check against Mojang's metadata. */
 #define NODESTONE_VERIFY_MOJANG 2

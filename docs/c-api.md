@@ -71,7 +71,7 @@ nodestone_client_destroy(client);   // 同时调用 shutdown()；NULL 是空操�
 
 整个结构只有一条规则：**数值字段 `0` = 未设置，字符串 / 数组 `NULL` = 未设置。** 对 `nodestone_client_create()` 来说“未设置”就是取文档里的默认值；对 `nodestone_client_set_options()` 来说“未设置”就是**保持当前运行值**——正是这一条让启动器只改一个旋钮而不必重述另外二十个。
 
-`nodestone_options_init()` 把这些默认值**显式**写进结构体：60 秒清单 TTL、10 秒连接 / 60 秒请求超时、30 秒停滞窗口、8 个并发种子、32 MiB 清单和种子上限、4 个源、端口 6881–6891、`max_web_seed_connections = 32`、切换成本四项 `15 / 1 / 8 / 24`、`metadata_timeout_seconds = 15`，以及 `enable_dht = NODESTONE_ON`、`enable_lsd = NODESTONE_OFF`、`fail_fast = NODESTONE_ON`、`source_filter = NODESTONE_SOURCE_ORIGIN_AND_MIRRORS`、`metadata_verification = NODESTONE_VERIFY_DISABLED`；`session_state_path` / `user_agent` / `client_id` / `metadata_base_url` / 数组留 `NULL`，由 SDK 按各自规则推导。用户代理是 `NodestoneSDK/<SDK 版本>`（`<SDK 版本>` 即 `project(... VERSION ...)` 的值）。
+`nodestone_options_init()` 把这些默认值**显式**写进结构体：60 秒清单 TTL、10 秒连接 / 60 秒请求超时、30 秒停滞窗口、8 个并发种子、32 MiB 清单和种子上限、4 个源、端口 6881–6891、`max_web_seed_connections = 32`、切换成本四项 `15 / 1 / 8 / 24`、`metadata_timeout_seconds = 15`，以及 `enable_dht = NODESTONE_ON`、`enable_lsd = NODESTONE_OFF`、`fail_fast = NODESTONE_ON`、`source_filter = NODESTONE_SOURCE_ORIGIN_AND_MIRRORS`、`metadata_verification = NODESTONE_VERIFY_AUTO`；`session_state_path` / `user_agent` / `client_id` / `metadata_base_url` / 数组留 `NULL`，由 SDK 按各自规则推导。用户代理是 `NodestoneSDK/<SDK 版本>`（`<SDK 版本>` 即 `project(... VERSION ...)` 的值）。
 
 “关掉恰好是 0”的旋钮因此用**命名常量**而不是 0/1：`NODESTONE_ON` / `NODESTONE_OFF`（`enable_dht` / `enable_lsd` / `fail_fast`）、`NODESTONE_SOURCE_*`（`source_filter`）、`NODESTONE_VERIFY_*`（`metadata_verification`）。例外只有三个需要表达“关闭 / 不限”的秒数字段：`stall_timeout_seconds`、`max_parallel_torrents`、`web_seed_stall_timeout_seconds`——`0` 是未设置，**负数**才是关闭 / 不限，正数是取值。逐字段的完整规则见「运行时配置」。
 
@@ -86,7 +86,7 @@ nodestone_client_destroy(client);   // 同时调用 shutdown()；NULL 是空操�
 | `source_filter` | `NODESTONE_SOURCE_ORIGIN_AND_MIRRORS` | 1 | 源站与镜像都试（`create()` 的默认） |
 | `source_filter` | `NODESTONE_SOURCE_MIRRORS_ONLY` | 2 | 只走镜像 |
 | `source_filter` | `NODESTONE_SOURCE_ORIGIN_ONLY` | 3 | 只走源站 |
-| `metadata_verification` | `NODESTONE_VERIFY_DISABLED` | 1 | 关闭（`nodestone_options_init()` 写的默认值） |
+| `metadata_verification` | `NODESTONE_VERIFY_AUTO` | 4 | 默认：先 Mojang，失败再 BMCLAPI（`nodestone_options_init()` 写的默认值） |
 | `metadata_verification` | `NODESTONE_VERIFY_MOJANG` | 2 | 用 Mojang 的元数据主机 |
 | `metadata_verification` | `NODESTONE_VERIFY_BMCLAPI` | 3 | 用 BMCLAPI（中国大陆常用镜像） |
 | `metadata_verification` | `NODESTONE_VERIFY_AUTO` | 4 | 先 Mojang，失败再 BMCLAPI |
@@ -279,7 +279,7 @@ printf("校验通过 %d，无法校验 %d，失败 %zu\n",
        batch.files_verified, batch.files_unverifiable, batch.failure_count);
 ```
 
-`metadata_verification` 用命名常量取值：`NODESTONE_VERIFY_MOJANG`（只用 Mojang 的元数据主机）、`NODESTONE_VERIFY_BMCLAPI`（只用 BMCLAPI，中国大陆常用镜像）、`NODESTONE_VERIFY_AUTO`（先 Mojang、失败再 BMCLAPI）；`0` 表示不改动，`nodestone_options_init()` 写的是 `NODESTONE_VERIFY_DISABLED`（关闭）。`metadata_base_url` 非空时**只**用它，上面三种的隐含主机全部让位——自建元数据镜像走这条路。
+`metadata_verification` 用命名常量取值：`NODESTONE_VERIFY_MOJANG`（只用 Mojang 的元数据主机）、`NODESTONE_VERIFY_BMCLAPI`（只用 BMCLAPI，中国大陆常用镜像）、`NODESTONE_VERIFY_AUTO`（先 Mojang、失败再 BMCLAPI）；`0` 表示不改动，`nodestone_options_init()` 写的是 `NODESTONE_VERIFY_AUTO`（默认开启）；要显式关闭用 `NODESTONE_VERIFY_DISABLED`。`metadata_base_url` 非空时**只**用它，上面三种的隐含主机全部让位——自建元数据镜像走这条路。
 
 语义上有四件事必须知道：
 
@@ -288,7 +288,9 @@ printf("校验通过 %d，无法校验 %d，失败 %zu\n",
 * **元数据没描述的文件不算失败。** 有些 URL 官方元数据根本不提（最典型的是只在 asset index 里出现的物件，以及任何不属于该版本的第三方文件），它们被计进 `files_unverifiable` 并**照常接受**。想区分“没核对”和“核对通过”，就看这两个计数。
 * **它需要版本 id。** `version_metadata_ids` 为空而 `metadata_verification` 开着时，SDK 记一条 `extra verification is enabled but no version id was given; files are checked against the torrent only` 然后什么也不校验；`downloadFiles()` / `fetchFiles()` 的第四个参数可以在单次调用上追加 id（C++ 才有，C ABI 只认 `NodestoneOptions` 里的列表）。
 
-开销：每个被校验的文件多一次版本元数据查找（第一次会取 `version_manifest_v2.json` 与该版本的 `.json`，之后按 `metadata_base_url` 的 host 缓存），加上一次本地 SHA-1 计算。一个完整版本是几万个文件，SHA-1 的开销是千兆字节级别的顺序读——想省掉它就保持默认的关闭状态。
+首次通过 SHA-1 校验后，SDK 在 `<download_dir>/.nsverify.json` 记录文件路径、大小、mtime 与 SHA-1；后续大小与 mtime 未变时直接命中缓存，不再重复读取大文件。要完全关闭额外校验，请显式设 `metadata_verification = Disabled` / `NODESTONE_VERIFY_DISABLED`；只设默认 `Auto` 但不提供 `version_metadata_ids` 时只记警告，不执行额外校验。
+
+开销：每个没有缓存命中的被校验文件多一次版本元数据查找（第一次会取 `version_manifest_v2.json` 与该版本的 `.json`，之后按 `metadata_base_url` 的 host 缓存），加上一次本地 SHA-1 计算。一个完整版本是几万个文件，SHA-1 的开销是千兆字节级别的顺序读——已有 `.nsverify.json` 记录的文件可避免重复开销。
 
 ## 做种
 

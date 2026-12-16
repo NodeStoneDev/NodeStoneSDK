@@ -679,6 +679,45 @@ std::string without_direct_file_container(std::string const& manifest_json)
     return doc.dump(2);
 }
 
+/**
+ * Writes a two-level Mojang-style version metadata tree under the data server
+ * and returns the base URL a client can point `metadata_base_url` at.
+ */
+std::string write_version_metadata(World& w, std::string const& root_name,
+                                   std::string const& version_id,
+                                   std::string const& artifact_path,
+                                   std::string const& artifact_url,
+                                   std::string const& artifact_sha1,
+                                   std::int64_t artifact_size)
+{
+    std::string const root = join(w.data_root, root_name);
+    nlohmann::json manifest;
+    manifest["versions"] = nlohmann::json::array(
+        {{{"id", version_id},
+          {"url", "https://piston-meta.mojang.com/v1/packages/verify/" +
+                      version_id + ".json"}}});
+    nodestone_test::make_dirs(join(root, "mc/game"));
+    nodestone_test::write_file(join(root, "mc/game/version_manifest_v2.json"),
+                               manifest.dump());
+
+    nlohmann::json document;
+    document["id"] = version_id;
+    document["type"] = "release";
+    document["libraries"] = nlohmann::json::array(
+        {{{"name", "com.example:verify:1.0"},
+          {"downloads",
+           {{"artifact",
+             {{"path", artifact_path},
+              {"url", artifact_url},
+              {"sha1", artifact_sha1},
+              {"size", artifact_size}}}}}}});
+    nodestone_test::make_dirs(join(root, "v1/packages/verify"));
+    nodestone_test::write_file(join(root, "v1/packages/verify/" + version_id + ".json"),
+                               document.dump());
+
+    return "http://127.0.0.1:" + std::to_string(w.data.port()) + "/" + root_name;
+}
+
 } // anonymous namespace
 
 // ---------------------------------------------------------------------------
@@ -1380,6 +1419,119 @@ NSTEST_CASE(e2e, a_stalled_direct_body_still_times_out)
     NSTEST_CHECK(failed);
     NSTEST_CHECK(elapsed.count() >= 900);
     NSTEST_CHECK(elapsed.count() < 4000);
+}
+
+NSTEST_CASE(e2e, default_verification_checks_metadata_and_caches_sha1)
+{
+    World& w = world();
+    std::string const artifact_path = "com/example/verify/1.0/verify-1.0.jar";
+    std::string const payload = nodestone_test::make_blob(0x5A1A, 9 * 1024 + 17);
+    std::string const sha1 = nodestone::detail::sha1(payload);
+    std::string const official_url = "https://libraries.minecraft.net/" + artifact_path;
+
+    nodestone_test::make_dirs(dirname_of(join(w.origin_root, artifact_path)));
+    nodestone_test::write_file(join(w.origin_root, artifact_path), payload);
+    std::string const local_url =
+        "http://127.0.0.1:" + std::to_string(w.origin.port()) + "/" + artifact_path;
+
+    std::string const metadata_base =
+        write_version_metadata(w, "verify-default-meta", "verify-default", artifact_path,
+                               official_url, sha1,
+                               static_cast<std::int64_t>(payload.size()));
+    std::string const hash =
+        nodestone::detail::to_hex(nodestone::detail::sha256(payload));
+    std::string const nsfid = "url:" + nodestone_test::base64_encode(official_url);
+    std::string const manifest = make_manifest(
+        1, {}, {{nsfid, hash}}, {{hash, url_delivery({local_url})}});
+    std::string const source =
+        w.publish("verify-default", manifest, w.trusted_comment(1));
+
+    ClientOptions options;
+    NSTEST_CHECK_EQ(options.metadata_verification, MetadataVerification::Auto);
+    options.metadata_base_url = metadata_base;
+    options.version_metadata_ids = {"verify-default"};
+    Sandbox sandbox("verify-default", source, options);
+    NSTEST_CHECK_EQ(sandbox.client->refreshManifest(), 1LL);
+
+    BatchResult const first = sandbox.client->fetchFiles({official_url});
+    NSTEST_CHECK(first.failures.empty());
+    NSTEST_CHECK_EQ(first.files.size(), std::size_t(1));
+    if (!first.files.empty())
+        NSTEST_CHECK_EQ(nodestone_test::read_file(first.files.begin()->second.local_path),
+                        payload);
+    NSTEST_CHECK_EQ(first.files_verified, 1);
+    NSTEST_CHECK_EQ(first.files_unverifiable, 0);
+
+    std::string const cache_path = join(sandbox.download_dir, ".nsverify.json");
+    NSTEST_CHECK(nodestone_test::file_exists(cache_path));
+    bool cached = false;
+    if (nodestone_test::file_exists(cache_path))
+    {
+        nlohmann::json const cache =
+            nlohmann::json::parse(nodestone_test::read_file(cache_path));
+        auto const files = cache.find("files");
+        if (files != cache.end() && files->is_object())
+        {
+            for (auto const& entry : files->items())
+            {
+                if (entry.value().value("sha1", std::string()) == sha1 &&
+                    entry.value().value("size", std::int64_t{-1}) ==
+                        static_cast<std::int64_t>(payload.size()))
+                {
+                    cached = true;
+                }
+            }
+        }
+    }
+    NSTEST_CHECK(cached);
+
+    BatchResult const second = sandbox.client->fetchFiles({official_url});
+    NSTEST_CHECK(second.failures.empty());
+    NSTEST_CHECK_EQ(second.files.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(second.files_verified, 1);
+}
+
+NSTEST_CASE(e2e, metadata_mismatch_removes_the_verified_file)
+{
+    World& w = world();
+    std::string const artifact_path = "com/example/verify-bad/1.0/verify-bad-1.0.jar";
+    std::string const payload = nodestone_test::make_blob(0xBAD5EED, 4 * 1024 + 11);
+    std::string const wrong_sha1 = nodestone::detail::sha1("different bytes");
+    std::string const official_url = "https://libraries.minecraft.net/" + artifact_path;
+
+    nodestone_test::make_dirs(dirname_of(join(w.origin_root, artifact_path)));
+    nodestone_test::write_file(join(w.origin_root, artifact_path), payload);
+    std::string const local_url =
+        "http://127.0.0.1:" + std::to_string(w.origin.port()) + "/" + artifact_path;
+
+    std::string const metadata_base =
+        write_version_metadata(w, "verify-bad-meta", "verify-bad", artifact_path,
+                               official_url, wrong_sha1,
+                               static_cast<std::int64_t>(payload.size()));
+    std::string const hash =
+        nodestone::detail::to_hex(nodestone::detail::sha256(payload));
+    std::string const nsfid = "url:" + nodestone_test::base64_encode(official_url);
+    std::string const manifest = make_manifest(
+        1, {}, {{nsfid, hash}}, {{hash, url_delivery({local_url})}});
+    std::string const source =
+        w.publish("verify-bad", manifest, w.trusted_comment(1));
+
+    ClientOptions options;
+    options.fail_fast = false;
+    options.metadata_base_url = metadata_base;
+    options.version_metadata_ids = {"verify-bad"};
+    Sandbox sandbox("verify-bad", source, options);
+    NSTEST_CHECK_EQ(sandbox.client->refreshManifest(), 1LL);
+
+    BatchResult const result = sandbox.client->fetchFiles({official_url});
+    NSTEST_CHECK(result.files.empty());
+    NSTEST_CHECK_EQ(result.failures.size(), std::size_t(1));
+    if (!result.failures.empty())
+        NSTEST_CHECK_EQ(result.failures.begin()->second, ErrorCode::IntegrityFailure);
+
+    std::string const expected_path =
+        join(sandbox.download_dir, "verify-bad-1.0.jar");
+    NSTEST_CHECK(!nodestone_test::file_exists(expected_path));
 }
 
 NSTEST_CASE(e2e, cancelling_a_direct_download_interrupts_the_transfer)

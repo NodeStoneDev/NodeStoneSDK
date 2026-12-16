@@ -6,7 +6,7 @@
 
 ### Added
 
-- **额外校验（对照官方元数据）**：`ClientOptions::metadata_verification`（`Disabled` / `Mojang` / `Bmclapi` / `Auto`，默认关闭）、`metadata_base_url`、`metadata_timeout_seconds`、`version_metadata_ids`；`downloadFiles()` 与 `fetchFiles()` 增加第四个参数，可在单次调用上追加版本 id。哈希不符的文件被删除并报 `IntegrityFailure`，官方元数据未描述的文件计为"无法校验"而不是失败。C ABI 对应 `NodestoneOptions` 的五个新字段。
+- **额外校验（对照官方元数据）**：`ClientOptions::metadata_verification`（`Disabled` / `Mojang` / `Bmclapi` / `Auto`，默认 `Auto`）、`metadata_base_url`、`metadata_timeout_seconds`、`version_metadata_ids`；`downloadFiles()` 与 `fetchFiles()` 增加第四个参数，可在单次调用上追加版本 id。哈希不符的文件被删除并报 `IntegrityFailure`，官方元数据未描述的文件计为"无法校验"而不是失败；首次 SHA-1 校验通过后写入 `<download_dir>/.nsverify.json` 以免重复哈希。C ABI 对应 `NodestoneOptions` 的五个新字段。
 - **`BatchResult::files_verified` / `files_unverifiable`**（C ABI：`NodestoneBatchResult` 两个新字段），用于区分"校验通过"与"没有元数据可核对"。
 - **`Client::seedVersion()`**：给一份 `versions/<id>/<id>.json`，SDK 推出这个版本的全部文件、用 NSFID 在清单里找到种子、按磁盘现状原地做种——不复制、不硬链接、不额外占盘。配套 `SeedVersionOptions` / `SeedVersionResult`，C ABI 为 `nodestone_client_seed_version()` / `NodestoneSeedVersionResult` / `nodestone_seed_version_result_free()`。
 - **Web 源切换成本**：`max_web_seed_connections` 之外新增四个旋钮 `web_seed_stall_timeout_seconds`（15）、`web_seed_stall_rate_bytes`（1）、`web_seed_dwell_seconds`（8）、`web_seed_stall_limit`（24）。一个源在窗口内没有交付到规定字节数就被降级、让位一段时间，累计降级到上限后不再连它。需要 libtorrent fork 的 `856f367c3`（配置期硬检查）。
