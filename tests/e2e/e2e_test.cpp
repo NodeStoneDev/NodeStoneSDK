@@ -949,6 +949,34 @@ NSTEST_CASE(e2e, a_second_download_of_a_complete_file_touches_the_network_not_at
         NSTEST_CHECK(path.find("client.json") == std::string::npos);
 }
 
+NSTEST_CASE(e2e, refetches_a_truncated_file_instead_of_reporting_it_done)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}},
+        {{w.nsfid_by_url[w.client_json_url], w.torrent.torrenthash}});
+    Sandbox sandbox("wrong-size", w.publish("wrong-size", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    BatchResult const first = sandbox.client->fetchFiles({w.client_json_url});
+    NSTEST_CHECK(first.failures.empty());
+    std::string const path = first.files.at(w.nsfid_by_url[w.client_json_url]).local_path;
+    std::string const complete = nodestone_test::read_file(path);
+    NSTEST_CHECK(!complete.empty());
+
+    // A truncated file left by an interrupted run has the cache's name but not
+    // its bytes. The next call must replace it, not count it as already done.
+    nodestone_test::write_file(path, complete.substr(0, complete.size() / 2));
+    w.origin.clear_log();
+
+    BatchResult const second = sandbox.client->fetchFiles({w.client_json_url});
+    NSTEST_CHECK(second.failures.empty());
+    NSTEST_CHECK_EQ(second.files.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(second.files.at(w.nsfid_by_url[w.client_json_url]).local_path, path);
+    NSTEST_CHECK_EQ(nodestone_test::read_file(path), complete);
+    NSTEST_CHECK(w.origin.saw_path("/v1/packages/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/client.json"));
+}
+
 NSTEST_CASE(e2e, delivers_a_raw_file_and_verifies_its_digest)
 {
     World& w = world();

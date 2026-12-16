@@ -2641,16 +2641,26 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
      * and it costs nothing per entry. Proving the bytes still needs the extra
      * verification above; this only refuses the ones that are provably wrong.
      */
-    auto wrong_size = [&](Item const& item, std::string const& path, std::int64_t expected) {
-        if (expected <= 0) return false;
+    enum class SizeCheck {
+        InRange,
+        Removed,
+        RemoveFailed,
+    };
+    auto wrong_size = [&](Item const& item, std::string const& path,
+                          std::int64_t expected) -> SizeCheck {
+        if (expected <= 0) return SizeCheck::InRange;
         std::int64_t const actual = file_size(path);
-        if (actual < 0 || actual == expected) return false;
+        if (actual < 0 || actual == expected) return SizeCheck::InRange;
         d.emit(1, item.orig_url + " is " + std::to_string(actual)
                       + " bytes on disk but the manifest says " + std::to_string(expected)
                       + "; fetching it again");
-        std::error_code ignored;
-        std::filesystem::remove(std::filesystem::path(path), ignored);
-        return true;
+        std::error_code ec;
+        std::filesystem::remove(native(to_path(path)), ec);
+        if (ec) {
+            d.emit(1, "cannot remove " + path + " before fetching it again: " + describe(ec));
+            return SizeCheck::RemoveFailed;
+        }
+        return SizeCheck::Removed;
     };
 
     // -- 1. resolve --------------------------------------------------------
@@ -2851,22 +2861,36 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
             // place is no evidence that its bytes are right — and a file that
             // fails it has already been deleted, so the download below
             // replaces it.
-            if (path_exists(destination) && wrong_size(item, destination, found->second->size))
+            if (path_exists(destination))
             {
-                // Deleted here; the download below fetches it again. Without
-                // this, a truncated file from an interrupted run stayed "done"
-                // for every later call, because the cache trusted the name.
-                continue;
-            }
-            if (path_exists(destination) && accept(item, destination))
-            {
-                FileResult file;
-                file.local_path = destination;
-                file.orig_url = item.orig_url;
-                file.torrenthash = hash;
-                result.files[item.nsfid] = std::move(file);
-                ++files_done;
-                continue;
+                // A wrong-length file is deleted here and then fetched again
+                // below. Without this, a truncated file from an interrupted run
+                // stayed "done" for every later call because the cache trusted
+                // the name. A file that cannot be removed must not be accepted
+                // as present either: accept() would still trust it when extra
+                // verification is off.
+                SizeCheck const check = wrong_size(item, destination, found->second->size);
+                if (check == SizeCheck::RemoveFailed)
+                {
+                    result.failures[item.nsfid] = ErrorCode::StorageFailure;
+                    ++files_done;
+                    if (d.options.fail_fast)
+                        throw Error(ErrorCode::StorageFailure,
+                                    "cannot remove " + destination +
+                                        " before fetching it again",
+                                    item.orig_url, item.nsfid, d.store->get_revision());
+                    continue;
+                }
+                if (check == SizeCheck::InRange && accept(item, destination))
+                {
+                    FileResult file;
+                    file.local_path = destination;
+                    file.orig_url = item.orig_url;
+                    file.torrenthash = hash;
+                    result.files[item.nsfid] = std::move(file);
+                    ++files_done;
+                    continue;
+                }
             }
 
             WantedFile request;

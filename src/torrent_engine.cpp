@@ -1119,6 +1119,17 @@ std::vector<WaitOutcome> TorrentEngine::wait_for_all(
                 else
                 {
                     prioritize(group.torrenthash, group.wanted);
+                    if (!group.wanted.empty())
+                    {
+                        // The caller only adds a wanted entry for a file that
+                        // was missing, truncated or rejected. The torrent may
+                        // still be in the session from an earlier batch and
+                        // libtorrent still believes those pieces are present on
+                        // disk; without a recheck it reports completion without
+                        // fetching anything.
+                        if (lt::torrent_handle const* handle = m_impl->find(group.torrenthash))
+                            handle->force_recheck();
+                    }
                 }
             }
             catch (Error const& error)
@@ -1289,6 +1300,13 @@ std::vector<WaitOutcome> TorrentEngine::wait_for_all(
                            st.state == lt::torrent_status::finished ||
                            (total > 0 && done >= total);
             }
+
+            // While libtorrent is hashing the files on disk, its progress
+            // counters still describe the previous check. Do not treat that
+            // stale state as completion.
+            if (st.state == lt::torrent_status::checking_files ||
+                st.state == lt::torrent_status::checking_resume_data)
+                complete = false;
 
             if (complete)
             {
