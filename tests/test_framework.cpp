@@ -9,6 +9,7 @@
 #include "../src/internal.h"
 
 #include <chrono>
+#include <csignal>
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
@@ -96,6 +97,13 @@ std::vector<TestCase>& registry()
 
 int run_all(int argc, char** argv)
 {
+#ifndef _WIN32
+    // Test HTTP servers deliberately write to sockets the client may have
+    // already closed (timeouts and cancellations). A write to such a socket
+    // must fail the server operation, not terminate the whole test process.
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+
     // An optional filter argument keeps the runner usable while iterating on a
     // single failing case.
     std::string filter;
