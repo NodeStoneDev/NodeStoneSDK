@@ -305,6 +305,39 @@ NSTEST_CASE(url, make_portable_segment_rewrites_what_windows_cannot_store)
     NSTEST_CHECK(is_portable_segment(make_portable_segment("a?b*c|d")));
 }
 
+NSTEST_CASE(util, torrent_file_paths_are_portable_and_case_unique)
+{
+    auto file = [](std::string rel_path, bool pad = false) {
+        TorrentFileEntry entry;
+        entry.rel_path = std::move(rel_path);
+        entry.pad_file = pad;
+        return entry;
+    };
+
+    validate_torrent_file_paths(
+        "ok.torrent",
+        {file("assets.minecraft.net/assets/a.jar"), file("pad", true)});
+
+    auto rejected = [&](std::vector<TorrentFileEntry> files, std::string const& needle) {
+        try {
+            validate_torrent_file_paths("bad.torrent", files);
+        }
+        catch (Error const& error) {
+            NSTEST_CHECK(error.code() == ErrorCode::TorrentInvalid);
+            NSTEST_CHECK(std::string(error.what()).find(needle) != std::string::npos);
+            return;
+        }
+        NSTEST_FAIL("expected TorrentInvalid mentioning \"" + needle + "\"");
+    };
+
+    rejected({file("assets.minecraft.net/CON.txt")}, "non-portable");
+    rejected({file("assets.minecraft.net/a:b")}, "non-portable");
+    rejected({file("assets.minecraft.net/../escape")}, "non-portable");
+    rejected({file("assets.minecraft.net/trailing.")}, "non-portable");
+    rejected({file("assets.minecraft.net/A.txt"), file("assets.minecraft.net/a.txt")},
+             "A.txt");
+}
+
 NSTEST_CASE(url, split_url_extracts_components)
 {
     UrlParts parts;

@@ -47,6 +47,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <set>
 #include <system_error>
@@ -761,7 +762,41 @@ TorrentInspection TorrentEngine::inspect(std::string const& torrent_file) const
         out.files.push_back(std::move(entry));
     }
 
+    validate_torrent_file_paths(torrent_file, out.files);
     return out;
+}
+
+void validate_torrent_file_paths(std::string const& torrent_file,
+                                 std::vector<TorrentFileEntry> const& files)
+{
+    std::map<std::string, std::string> seen;
+    for (TorrentFileEntry const& file : files)
+    {
+        if (file.pad_file || file.rel_path.empty()) continue;
+
+        std::size_t begin = 0;
+        while (begin <= file.rel_path.size())
+        {
+            std::size_t const end = file.rel_path.find('/', begin);
+            std::size_t const segment_end = end == std::string::npos
+                                                ? file.rel_path.size() : end;
+            std::string_view const segment(file.rel_path.data() + begin,
+                                           segment_end - begin);
+            if (!is_portable_segment(segment))
+                throw Error(ErrorCode::TorrentInvalid,
+                            "torrent " + torrent_file +
+                                " contains a non-portable file path: " + file.rel_path);
+            if (end == std::string::npos) break;
+            begin = end + 1;
+        }
+
+        auto const inserted = seen.emplace(ascii_lower(file.rel_path), file.rel_path);
+        if (!inserted.second)
+            throw Error(ErrorCode::TorrentInvalid,
+                        "torrent " + torrent_file +
+                            " contains case-colliding file paths: " +
+                            inserted.first->second + " and " + file.rel_path);
+    }
 }
 
 SeedPlan build_seed_plan(TorrentInspection const& inspection, std::string const& download_dir)

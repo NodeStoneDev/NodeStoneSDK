@@ -960,6 +960,13 @@ struct TorrentInspection {
 };
 
 /**
+ * Rejects file tree paths that cannot be stored safely on every supported
+ * platform, and paths that collide once case-folded. Throws TorrentInvalid.
+ */
+void validate_torrent_file_paths(std::string const& torrent_file,
+                                 std::vector<TorrentFileEntry> const& files);
+
+/**
  * Works out where a downloaded torrent's files are expected on disk and whether
  * they are all there.
  *

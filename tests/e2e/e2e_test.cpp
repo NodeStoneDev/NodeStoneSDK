@@ -235,16 +235,20 @@ void fill_v2_piece_hashes(lt::create_torrent& creator,
 BuiltTorrent build_torrent(std::string const& workspace, std::string const& name,
                            std::vector<FixtureFile> const& files,
                            std::vector<std::string> const& schemes,
-                           std::map<std::string, std::vector<std::string>> const& mirrors)
+                           std::map<std::string, std::vector<std::string>> const& mirrors,
+                           bool materialise = true)
 {
     std::vector<lt::create_file_entry> entries;
     entries.reserve(files.size());
     for (FixtureFile const& file : files)
     {
         std::string const torrent_path = name + "/" + file.rel_path;
-        std::string const on_disk = join(workspace, torrent_path);
-        nodestone_test::make_dirs(dirname_of(on_disk));
-        nodestone_test::write_file(on_disk, file.content);
+        if (materialise)
+        {
+            std::string const on_disk = join(workspace, torrent_path);
+            nodestone_test::make_dirs(dirname_of(on_disk));
+            nodestone_test::write_file(on_disk, file.content);
+        }
         entries.emplace_back(torrent_path, static_cast<std::int64_t>(file.content.size()));
     }
 
@@ -1110,6 +1114,50 @@ NSTEST_CASE(e2e, reports_a_torrent_whose_bytes_do_not_match_its_hash)
     std::string const cached =
         join(sandbox.cache_dir, ".nodestone/torrents/" + wrong_hash + ".torrent");
     NSTEST_CHECK(!nodestone_test::file_exists(cached));
+}
+
+NSTEST_CASE(e2e, rejects_torrents_with_unportable_or_case_colliding_paths)
+{
+    World& w = world();
+    auto mirrors = std::map<std::string, std::vector<std::string>>{
+        {"127.0.0.1", {"http://127.0.0.1:" + std::to_string(w.origin.port())}}};
+    std::string const build_dir = w.temp.sub("build");
+
+    BuiltTorrent const bad_path = build_torrent(
+        build_dir, "bad-path", {{"127.0.0.1/bad:name.txt", "bad\n"}}, {"https"},
+        mirrors, false);
+    std::string const bad_manifest = make_manifest(
+        1, {{bad_path.torrenthash, integrated_torrent_delivery(bad_path.bytes)}}, {});
+    Sandbox bad_sandbox("bad-path", w.publish("bad-path", bad_manifest, w.trusted_comment(1)));
+    try
+    {
+        bad_sandbox.client->getTorrent(bad_path.torrenthash, {});
+        NSTEST_FAIL("getTorrent() should reject a non-portable file path");
+    }
+    catch (Error const& error)
+    {
+        NSTEST_CHECK_EQ(error.code(), ErrorCode::TorrentInvalid);
+        NSTEST_CHECK(std::string(error.what()).find("non-portable") != std::string::npos);
+    }
+
+    BuiltTorrent const collision = build_torrent(
+        build_dir, "collision",
+        {{"127.0.0.1/A.txt", "a\n"}, {"127.0.0.1/a.txt", "b\n"}}, {"https"},
+        mirrors, false);
+    std::string const collision_manifest = make_manifest(
+        1, {{collision.torrenthash, integrated_torrent_delivery(collision.bytes)}}, {});
+    Sandbox collision_sandbox(
+        "collision", w.publish("collision", collision_manifest, w.trusted_comment(1)));
+    try
+    {
+        collision_sandbox.client->getTorrent(collision.torrenthash, {});
+        NSTEST_FAIL("getTorrent() should reject case-colliding file paths");
+    }
+    catch (Error const& error)
+    {
+        NSTEST_CHECK_EQ(error.code(), ErrorCode::TorrentInvalid);
+        NSTEST_CHECK(std::string(error.what()).find("case-colliding") != std::string::npos);
+    }
 }
 
 // ---------------------------------------------------------------------------
