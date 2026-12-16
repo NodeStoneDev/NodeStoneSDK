@@ -479,6 +479,37 @@ bool parse_proxy_endpoint(std::string const& value, std::string const& source,
 bool proxy_bypasses(std::string const& no_proxy_list, std::string const& host, int port);
 
 /**
+ * Reads one scheme out of a Windows `ProxyServer` registry value.
+ *
+ * The value is either a single `host:port` (the "same proxy for every
+ * protocol" checkbox) or a semicolon-separated `scheme=host:port` list.
+ * `out` is empty when the value does not configure `tls`; `detail` is filled
+ * when the value cannot be used at all (for example a `socks=` entry, which
+ * this build does not speak). Exposed for tests, like the parser above.
+ */
+bool parse_windows_proxy_server(std::string const& value, bool tls, std::string& out,
+                                std::string& detail);
+
+/**
+ * Whether a Windows `ProxyOverride` list bypasses `host:port`.
+ *
+ * The list is semicolon- or comma-separated. Entries are case-insensitive,
+ * `<local>` covers single-label host names, and `*` acts as a wildcard within
+ * an entry (`127.*`, `*.corp.example`), as the Windows proxy dialog uses it.
+ */
+bool windows_proxy_bypasses(std::string const& override_list, std::string const& host, int port);
+
+/**
+ * Translates a Windows `ProxyOverride` list into a `no_proxy` list understood
+ * by the libtorrent fork's `ns_no_proxy` setting.
+ *
+ * The fork understands `*`, bare domains (and their subdomains) and
+ * `host[:port]`, but not arbitrary wildcard patterns or `<local>`; those
+ * entries are dropped. The HTTP client applies the full Windows semantics.
+ */
+std::string windows_proxy_no_proxy(std::string const& override_list);
+
+/**
  * The proxy the environment would use, for `diagnostics()`.
  *
  * "none" when nothing is configured, otherwise

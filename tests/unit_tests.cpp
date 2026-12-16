@@ -1675,11 +1675,12 @@ NSTEST_CASE(proxy, the_diagnostics_line_never_prints_a_password)
         {
             for (char const* name : {"http_proxy", "HTTP_PROXY", "https_proxy",
                                      "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy",
-                                     "NO_PROXY"}) {
+                                     "NO_PROXY", "NODESTONE_SYSTEM_PROXY"}) {
                 if (char const* value = std::getenv(name)) saved.emplace_back(name, value);
                 else absent.emplace_back(name);
                 set(name, "");
             }
+            set("NODESTONE_SYSTEM_PROXY", "off");
         }
 
         static void set(char const* name, char const* value)
@@ -1723,6 +1724,64 @@ NSTEST_CASE(proxy, the_diagnostics_line_never_prints_a_password)
     NSTEST_CHECK_EQ(endpoint.source, std::string("https_proxy"));
 }
 
+NSTEST_CASE(proxy, windows_proxy_server_parses_global_and_per_scheme_values)
+{
+    std::string server;
+    std::string detail;
+
+    NSTEST_CHECK(parse_windows_proxy_server("proxy.example.com:8080", false, server, detail));
+    NSTEST_CHECK_EQ(server, std::string("proxy.example.com:8080"));
+
+    std::string const per_scheme =
+        "http=127.0.0.1:8080; https=127.0.0.1:8443; ftp=127.0.0.1:2121";
+    NSTEST_CHECK(parse_windows_proxy_server(per_scheme, false, server, detail));
+    NSTEST_CHECK_EQ(server, std::string("127.0.0.1:8080"));
+    NSTEST_CHECK(parse_windows_proxy_server(per_scheme, true, server, detail));
+    NSTEST_CHECK_EQ(server, std::string("127.0.0.1:8443"));
+
+    // A per-scheme value that names only https leaves http direct.
+    NSTEST_CHECK(parse_windows_proxy_server("https=127.0.0.1:8443", false, server, detail));
+    NSTEST_CHECK(server.empty());
+
+    // socks= is not something the HTTP client can speak: fail instead of
+    // silently connecting directly.
+    NSTEST_CHECK(!parse_windows_proxy_server("socks=127.0.0.1:1080", false, server, detail));
+    NSTEST_CHECK(detail.find("socks") != std::string::npos);
+
+    // Mixing bare and scheme= entries is ambiguous (which scheme does the bare
+    // value apply to?), so it is refused as well.
+    NSTEST_CHECK(!parse_windows_proxy_server("127.0.0.1:8080;https=127.0.0.1:8443",
+                                            false, server, detail));
+    NSTEST_CHECK(!parse_windows_proxy_server("http=one:1;http=two:2", false, server, detail));
+}
+
+NSTEST_CASE(proxy, windows_proxy_overrides_follow_registry_rules)
+{
+    std::string const overrides =
+        "localhost;*.example.com;192.168.*;10.0.0.1:8080;<local>";
+
+    NSTEST_CHECK(windows_proxy_bypasses(overrides, "localhost", 443));
+    NSTEST_CHECK(windows_proxy_bypasses(overrides, "api.example.com", 443));
+    NSTEST_CHECK(windows_proxy_bypasses(overrides, "example.com", 443));
+    NSTEST_CHECK(windows_proxy_bypasses(overrides, "192.168.1.5", 80));
+    NSTEST_CHECK(windows_proxy_bypasses(overrides, "10.0.0.1", 8080));
+    NSTEST_CHECK(!windows_proxy_bypasses(overrides, "10.0.0.1", 80));
+    NSTEST_CHECK(windows_proxy_bypasses(overrides, "intranet", 80));  // <local>
+    NSTEST_CHECK(!windows_proxy_bypasses(overrides, "notexample.com", 443));
+    NSTEST_CHECK(!windows_proxy_bypasses("localhost;<local>", "intranet.example.com", 80));
+    NSTEST_CHECK(windows_proxy_bypasses("localhost;<local>", "intranet", 80));
+    NSTEST_CHECK(windows_proxy_bypasses("*", "anything.example", 443));
+    NSTEST_CHECK(windows_proxy_bypasses("*.corp.example", "a.b.corp.example", 443));
+    NSTEST_CHECK(!windows_proxy_bypasses("*.corp.example", "corp.example.evil", 443));
+
+    // Only entries the libtorrent no_proxy matcher understands survive the
+    // conversion; <local> and arbitrary wildcards are documented as not
+    // representable there.
+    NSTEST_CHECK_EQ(windows_proxy_no_proxy(overrides),
+                    std::string("localhost, example.com, 10.0.0.1:8080"));
+    NSTEST_CHECK_EQ(windows_proxy_no_proxy("<local>;*"), std::string("*"));
+}
+
 // ---------------------------------------------------------------------------
 // Engine (web seed) proxy
 // ---------------------------------------------------------------------------
@@ -1742,11 +1801,12 @@ NSTEST_CASE(proxy, the_engine_prefers_https_proxy_and_reports_no_proxy)
         {
             for (char const* name : {"http_proxy", "HTTP_PROXY", "https_proxy",
                                      "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy",
-                                     "NO_PROXY"}) {
+                                     "NO_PROXY", "NODESTONE_SYSTEM_PROXY"}) {
                 if (char const* value = std::getenv(name)) saved.emplace_back(name, value);
                 else absent.emplace_back(name);
                 set(name, "");
             }
+            set("NODESTONE_SYSTEM_PROXY", "off");
         }
 
         static void set(char const* name, char const* value)

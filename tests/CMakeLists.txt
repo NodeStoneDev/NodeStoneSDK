@@ -82,7 +82,7 @@ if(WIN32)
     # libtorrent is a DLL it imports them itself. The real target in
     # CMakeLists.txt lists them for the same reason.
     target_link_libraries(nodestone_test_core PUBLIC ws2_32 crypt32 iphlpapi mswsock
-        ole32 oleaut32)
+        ole32 oleaut32 advapi32)
 endif()
 
 # --- shared bits -----------------------------------------------------------

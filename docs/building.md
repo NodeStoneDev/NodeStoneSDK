@@ -412,6 +412,23 @@ SDK 有两条完全独立的网络链路，两条都读同一套代理环境变�
 libtorrent 的 `settings_pack::proxy_*`——它是 **session 级**的，没有 per-torrent
 覆盖，也没有 `no_proxy`，所以豁免是在 fork 里按每条 web 种子单独判定的。
 
+环境变量优先。没有配置任何代理环境变量时，Windows 上两条链路都会回退到当前用户
+「Internet 选项」里的静态系统代理（`HKCU\Software\Microsoft\Windows\CurrentVersion\
+Internet Settings` 的 `ProxyEnable` / `ProxyServer` / `ProxyOverride`）。Linux 与
+macOS 不读取系统代理，只用环境变量。设置 `NODESTONE_SYSTEM_PROXY=off`（也接受
+`0` / `false` / `no` / `disable` / `disabled`，大小写不敏感）可关闭 Windows 系统
+代理回退；环境变量代理仍照常生效。
+
+Windows 的 `AutoConfigURL`（PAC）**不会被评估**。只要检测到它，请求就明确失败并在
+错误信息里说明 PAC 不受支持，而不会忽略它改走直连或改用静态值；要使用代理请配置
+静态 `ProxyServer` 或 `http_proxy` / `https_proxy`。`ProxyServer` 支持单个
+`host:port`，也支持 `http=host:port;https=host:port` 的分 scheme 写法（按目标
+scheme 选择）；`socks=` 会明确报不支持。`ProxyOverride` 支持分号或逗号分隔、
+`<local>`、`*` 通配、域名后缀以及可选的 `:port`。引擎只有一个 session 级代理：
+系统代理为分 scheme 写法时优先取 `https`，没有 `https` 才取 `http`；转换给
+libtorrent 的 `ns_no_proxy` 时只保留 fork 能表示的项（`*`、域名、`host:port`），
+`<local>` 与任意字符通配会被丢弃。
+
 ### 变量与优先级
 
 | 目标 | 依次尝试 | 说明 |
@@ -459,9 +476,11 @@ sidecar 都这么用），自动豁免会让那类部署静默失效。要在本
 `no_proxy=127.0.0.1,localhost`。
 
 这一条对 SDK 自己的端到端测试同样成立，所以 `tests/e2e/e2e_test.cpp` 在启动
-本地源之前会清掉全部八个代理变量（`clear_proxy_environment()`）。否则开发者
-shell 里导出的代理会让整套用例全部报"连不上代理"，看起来像是代理功能坏了，
-实际只是环境被污染。清变量的是测试，不是客户端——客户端保持与 curl 一致。
+本地源之前会清掉全部八个代理变量，并设置 `NODESTONE_SYSTEM_PROXY=off`
+（`clear_proxy_environment()`），单元测试的代理环境守卫也做同样处理。否则开发者
+shell 里导出的代理或 Windows 系统代理会让整套用例全部报"连不上代理"，看起来像是
+代理功能坏了，实际只是环境被污染。清变量的是测试，不是客户端——客户端保持与
+curl 一致。
 
 ### 引擎侧的 `no_proxy`：一条种子一个判定
 
@@ -556,10 +575,10 @@ SOCKS5 则是另一种形态：它是一条**透明字节流**隧道，握手一
   一条需要维护的握手路径；配了 `socks4://` 会明确报错，不会静默直连。
 * **`https://` 形式的代理**（HTTP/1.1 over TLS 到代理本身）：要额外一层 TLS
   到代理，且真实部署极少；同样显式报错。
-* **PAC / WPAD 自动配置**：要嵌一个 JS 引擎，代价远超收益。
-* **WinINET / 系统"Internet 选项"里的代理**：那是 IE/Edge 的设置，读它需要
-  WinHTTP API，且会让 SDK 的行为随用户桌面配置漂移，对服务端部署不友好。
-  要代理就设环境变量，这是可复现的。
+* **PAC / WPAD 自动配置**：要嵌一个 JS 引擎，代价远超收益；检测到 `AutoConfigURL`
+  会明确报错，不会静默直连。
+* **Linux / macOS 的系统代理**：只读环境变量。Windows 的静态系统代理支持见上面的
+  章节；`NODESTONE_SYSTEM_PROXY=off` 可让它完全不读注册表。
 
 ## 8. HTTP 压缩（`Accept-Encoding`）
 

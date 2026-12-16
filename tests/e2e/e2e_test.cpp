@@ -98,6 +98,13 @@ void clear_proxy_environment()
         unsetenv(name);
 #endif
     }
+    // A developer's Windows system proxy must not leak into the fixture servers:
+    // the e2e cases exercise explicit proxy configurations only.
+#ifdef _WIN32
+    _putenv_s("NODESTONE_SYSTEM_PROXY", "off");
+#else
+    setenv("NODESTONE_SYSTEM_PROXY", "off", 1);
+#endif
 }
 
 std::string join(std::string const& a, std::string const& b)

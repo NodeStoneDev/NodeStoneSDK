@@ -27,6 +27,7 @@
 - **`seedVersion()` 的路径解析**：交给引擎的每个文件目标都是**相对 `save_path`** 的路径（`save_path` 由 `seed_dir` / `assets_dir` / `libraries_dir` 的公共前缀算出），引擎按 `save_path` 拼接，不再与进程的当前工作目录（CWD）相关——从哪个目录启动都得到同一个结果。
 - **不可移植或大小写冲突的相对路径**：torrent 解析时把每个文件的 `rel_path` 按段校验（拒绝空段、控制字符、`\/:*?"<>|`、尾随点/空格、Windows 设备名等），并按 ASCII 小写检测大小写折叠冲突；发现问题时抛出 `ErrorCode::TorrentInvalid`（错误码 31），消息中给出具体路径或冲突的两条路径。
 - **已加入会话的 torrent 重设优先级时统一解析基准**：`prioritize()` 现在与 `add()` 一样把相对目标路径解析到该批次的 `save_path`（即 `download_dir`），不再落到进程当前工作目录；显式传入相对 `FileRequest::target_path` 的续批下载会写到调用方预期的位置。
+- **Windows 系统代理回退**：未设置代理环境变量时，`HttpClient` 与 web 种子引擎回退到当前用户的静态系统代理（`ProxyEnable` / `ProxyServer` / `ProxyOverride`）；`NODESTONE_SYSTEM_PROXY=off` 可关闭回退。`AutoConfigURL`（PAC）不评估，检测到即明确报错；`socks=` 与 `https://` 代理明确报错；Linux/macOS 仍只读环境变量。环境变量代理优先，且 `no_proxy` 对系统代理同样生效。诊断中的 `proxy:` / `web seed proxy:` 会显示生效来源。
 - **命名常量的编号口径**：`NODESTONE_SOURCE_*`（1–3）与 `NODESTONE_VERIFY_*`（1–4）在 C 层从 1 起，对应的 C++ 枚举从 0 起（进 C++ 时减 1）；Java 绑定的 `Options.VERIFY_*` 是 0..3、过 C ABI 时 +1，.NET 的 `NodestoneOptions.Verify*` 直接就是 1..4；`nodestone_client_options_json()` 读回的 `source_filter` / `metadata_verification` 与入参同一套编号（1..3 / 1..4），JSON 可以原样改完再写回。
 - `CMakeLists.txt` 版本 0.3.0 → 0.4.0；`NODESTONE_LIBTORRENT_IS_PATCHED` 现在同时要求 `NS_METADATA`、`NS_SOURCE_FILTER`、`NS_WEB_SEED_STALL` 三步探测，缺任何一步都是硬失败。
 - Java / .NET 绑定跟进：`Options` 增加 `metadataVerification` 与 `versionMetadataIds`，`BatchResult` 增加两个校验计数，新增 `SeedVersionResult` 与 `seedVersion()`，`SourceFilter` / `SourceFilterMode` 改用命名值（底层 1–3），`NodestoneOptions` 的开关类字段改用同样的命名常量。

@@ -59,6 +59,8 @@
 #include <windows.h>
 // The ROOT store walk below; wincrypt.h must follow windows.h.
 #include <wincrypt.h>
+// RegOpenKeyExW / RegQueryValueExW for the Windows system proxy.
+#include <winreg.h>
 #endif
 
 #include <openssl/ssl.h>
@@ -210,6 +212,31 @@ bool split_authority(std::string const& authority, std::string& host, int& port)
     return port >= 0 && !host.empty();
 }
 
+/** Glob-style match used by the Windows `ProxyOverride` wildcard entries. */
+bool wildcard_match(std::string_view pattern, std::string_view text)
+{
+    std::size_t p = 0;
+    std::size_t t = 0;
+    std::size_t star = std::string_view::npos;
+    std::size_t mark = 0;
+    while (t < text.size()) {
+        if (p < pattern.size() && (pattern[p] == '?' || pattern[p] == text[t])) {
+            ++p;
+            ++t;
+        } else if (p < pattern.size() && pattern[p] == '*') {
+            star = p++;
+            mark = t;
+        } else if (star != std::string_view::npos) {
+            p = star + 1;
+            t = ++mark;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.size() && pattern[p] == '*') ++p;
+    return p == pattern.size();
+}
+
 } // namespace
 
 bool parse_proxy_endpoint(std::string const& value, std::string const& source,
@@ -330,6 +357,128 @@ bool proxy_bypasses(std::string const& no_proxy_list, std::string const& host, i
     return false;
 }
 
+bool parse_windows_proxy_server(std::string const& value, bool tls, std::string& out,
+                                std::string& detail)
+{
+    out.clear();
+    detail.clear();
+    std::string const text = trim(value);
+    if (text.empty()) return true;
+
+    if (text.find('=') == std::string::npos) {
+        if (text.find(';') != std::string::npos || text.find(',') != std::string::npos) {
+            detail = "the Windows system proxy server value is not a single host:port or a "
+                     "scheme=host:port list: " + text;
+            return false;
+        }
+        out = text;
+        return true;
+    }
+
+    std::string const wanted = tls ? "https" : "http";
+    bool socks_seen = false;
+    std::size_t begin = 0;
+    while (begin <= text.size()) {
+        auto const semi = text.find(';', begin);
+        std::size_t const end = semi == std::string::npos ? text.size() : semi;
+        std::string const token = trim(text.substr(begin, end - begin));
+        begin = end + 1;
+        if (token.empty()) continue;
+
+        auto const eq = token.find('=');
+        if (eq == std::string::npos) {
+            detail = "the Windows system proxy server value mixes a bare server with "
+                     "scheme=server entries: " + text;
+            return false;
+        }
+        std::string const key = ascii_lower(trim(token.substr(0, eq)));
+        std::string const item = trim(token.substr(eq + 1));
+        if (item.empty()) continue;
+        if (key == "http" || key == "https") {
+            if (key == wanted) {
+                if (!out.empty()) {
+                    detail = "the Windows system proxy server value names " + key + " more than once";
+                    return false;
+                }
+                out = item;
+            }
+        } else if (key == "socks") {
+            socks_seen = true;
+        }
+    }
+    if (out.empty() && socks_seen) {
+        detail = "the Windows system proxy uses a socks= server, which this build does not "
+                 "support; configure an HTTP proxy or set http_proxy/https_proxy";
+        return false;
+    }
+    return true;
+}
+
+bool windows_proxy_bypasses(std::string const& override_list, std::string const& host, int port)
+{
+    if (override_list.empty()) return false;
+    std::string const target = ascii_lower(host);
+
+    std::size_t begin = 0;
+    while (begin <= override_list.size()) {
+        auto const sep = override_list.find_first_of(";,", begin);
+        std::size_t const end = sep == std::string::npos ? override_list.size() : sep;
+        std::string token = ascii_lower(trim(override_list.substr(begin, end - begin)));
+        begin = end + 1;
+        if (token.empty()) continue;
+
+        if (token == "*") return true;
+        if (token == "<local>") {
+            if (target.find('.') == std::string::npos && target.find(':') == std::string::npos)
+                return true;
+            continue;
+        }
+
+        if (starts_with(token, "*.")) token.erase(0, 1);
+        if (!token.empty() && token.front() == '.') token.erase(0, 1);
+        if (token.empty()) continue;
+
+        std::string entry_host;
+        int entry_port = 0;
+        if (!split_authority(token, entry_host, entry_port)) continue;
+        if (entry_port != 0 && entry_port != port) continue;
+        entry_host = ascii_lower(entry_host);
+
+        if (target == entry_host) return true;
+        if (entry_host.find('*') != std::string::npos || entry_host.find('?') != std::string::npos) {
+            if (wildcard_match(entry_host, target)) return true;
+        } else if (ends_with(target, "." + entry_host)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string windows_proxy_no_proxy(std::string const& override_list)
+{
+    std::string out;
+    std::size_t begin = 0;
+    while (begin <= override_list.size()) {
+        auto const sep = override_list.find_first_of(";,", begin);
+        std::size_t const end = sep == std::string::npos ? override_list.size() : sep;
+        std::string token = ascii_lower(trim(override_list.substr(begin, end - begin)));
+        begin = end + 1;
+        if (token.empty() || token == "<local>") continue;
+        if (token == "*") return "*";
+        if (starts_with(token, "*.")) token.erase(0, 1);
+        if (!token.empty() && token.front() == '.') token.erase(0, 1);
+        if (token.empty() || token.find('*') != std::string::npos ||
+            token.find('?') != std::string::npos)
+            continue;
+        std::string entry_host;
+        int entry_port = 0;
+        if (!split_authority(token, entry_host, entry_port)) continue;
+        if (!out.empty()) out += ", ";
+        out += token;
+    }
+    return out;
+}
+
 namespace {
 
 /** What the environment says about one hop. */
@@ -353,6 +502,95 @@ EnvValue proxy_value_for(bool tls)
                : first_env({"http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"});
 }
 
+/** True when NODESTONE_SYSTEM_PROXY disables the OS proxy lookup. */
+bool system_proxy_opt_out()
+{
+    char const* const raw = std::getenv("NODESTONE_SYSTEM_PROXY");
+    if (raw == nullptr) return false;
+    std::string const value = ascii_lower(trim(raw));
+    return value == "0" || value == "off" || value == "false" || value == "no" ||
+        value == "disable" || value == "disabled";
+}
+
+struct SystemProxySettings {
+    bool enabled = false;
+    bool pac = false;
+    std::string server;
+    std::string override_list;
+    std::string detail;
+};
+
+#ifdef _WIN32
+std::string registry_string(HKEY key, wchar_t const* name)
+{
+    DWORD type = 0;
+    DWORD bytes = 0;
+    if (RegQueryValueExW(key, name, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS) return {};
+    if ((type != REG_SZ && type != REG_EXPAND_SZ) || bytes == 0) return {};
+
+    std::wstring buffer(static_cast<std::size_t>(bytes / sizeof(wchar_t)) + 1, L'\0');
+    DWORD size = bytes;
+    if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(buffer.data()),
+                        &size) != ERROR_SUCCESS)
+        return {};
+    buffer.resize(static_cast<std::size_t>(size / sizeof(wchar_t)));
+    while (!buffer.empty() && buffer.back() == L'\0') buffer.pop_back();
+    if (buffer.empty()) return {};
+
+    int const needed = WideCharToMultiByte(CP_UTF8, 0, buffer.data(),
+        static_cast<int>(buffer.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, buffer.data(), static_cast<int>(buffer.size()), out.data(),
+        needed, nullptr, nullptr);
+    return out;
+}
+
+DWORD registry_dword(HKEY key, wchar_t const* name)
+{
+    DWORD type = 0;
+    DWORD value = 0;
+    DWORD bytes = sizeof(value);
+    if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(&value), &bytes) !=
+        ERROR_SUCCESS)
+        return 0;
+    if (type != REG_DWORD || bytes != sizeof(value)) return 0;
+    return value;
+}
+#endif
+
+SystemProxySettings read_system_proxy()
+{
+    SystemProxySettings out;
+    if (system_proxy_opt_out()) return out;
+#ifdef _WIN32
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0,
+            KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+        return out;
+
+    DWORD const enabled = registry_dword(key, L"ProxyEnable");
+    std::string const server = trim(registry_string(key, L"ProxyServer"));
+    std::string const override_list = trim(registry_string(key, L"ProxyOverride"));
+    std::string const pac_url = trim(registry_string(key, L"AutoConfigURL"));
+    RegCloseKey(key);
+
+    if (!pac_url.empty()) {
+        out.pac = true;
+        out.detail = "the Windows system proxy is configured by AutoConfigURL (PAC), which this "
+                     "SDK does not evaluate; configure a static ProxyServer, set http_proxy/https_proxy, "
+                     "or set NODESTONE_SYSTEM_PROXY=off to ignore the system proxy";
+        return out;
+    }
+    if (enabled == 0 || server.empty()) return out;
+    out.enabled = true;
+    out.server = server;
+    out.override_list = override_list;
+#endif
+    return out;
+}
+
 /**
  * Chooses the proxy for one hop, or reports why it cannot.
  *
@@ -364,15 +602,39 @@ ProxyDecision decide_proxy(bool tls, std::string const& host, int port)
     ProxyDecision out;
 
     EnvValue const configured = proxy_value_for(tls);
-    if (configured.empty()) return out;
-
-    // no_proxy is consulted before the value is parsed: an exclusion list is
-    // how a launcher reaches an intranet host, and a malformed proxy setting
-    // must not stop that host from being fetched directly.
     EnvValue const bypass = first_env({"no_proxy", "NO_PROXY"});
-    if (!bypass.empty() && proxy_bypasses(bypass.value, host, port)) return out;
+    if (!configured.empty()) {
+        // no_proxy is consulted before the value is parsed: an exclusion list is
+        // how a launcher reaches an intranet host, and a malformed proxy setting
+        // must not stop that host from being fetched directly.
+        if (!bypass.empty() && proxy_bypasses(bypass.value, host, port)) return out;
+        if (!parse_proxy_endpoint(configured.value, configured.name, out.endpoint, out.detail)) {
+            out.failed = true;
+            return out;
+        }
+        out.use = true;
+        return out;
+    }
 
-    if (!parse_proxy_endpoint(configured.value, configured.name, out.endpoint, out.detail)) {
+    SystemProxySettings const system = read_system_proxy();
+    if (!system.enabled && !system.pac) return out;
+    if (!bypass.empty() && proxy_bypasses(bypass.value, host, port)) return out;
+    if (system.pac) {
+        out.failed = true;
+        out.detail = system.detail;
+        return out;
+    }
+    if (windows_proxy_bypasses(system.override_list, host, port)) return out;
+
+    std::string server;
+    std::string detail;
+    if (!parse_windows_proxy_server(system.server, tls, server, detail)) {
+        out.failed = true;
+        out.detail = detail;
+        return out;
+    }
+    if (server.empty()) return out;
+    if (!parse_proxy_endpoint(server, "Windows system proxy", out.endpoint, out.detail)) {
         out.failed = true;
         return out;
     }
@@ -407,13 +669,32 @@ bool engine_proxy_settings(EngineProxy& out, std::string& detail)
     // chain the HTTP client uses for http sources.
     EnvValue const configured =
         first_env({"https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"});
-    if (configured.empty()) {
-        detail.clear();
-        return false;
+    detail.clear();
+    std::string value;
+    std::string source;
+    if (!configured.empty()) {
+        value = configured.value;
+        source = configured.name;
+    } else {
+        SystemProxySettings const system = read_system_proxy();
+        if (system.pac) {
+            detail = system.detail;
+            return false;
+        }
+        if (!system.enabled) return false;
+        std::string server;
+        if (!parse_windows_proxy_server(system.server, true, server, detail)) return false;
+        if (server.empty()) {
+            server.clear();
+            if (!parse_windows_proxy_server(system.server, false, server, detail)) return false;
+        }
+        if (server.empty()) return false;
+        value = server;
+        source = "Windows system proxy";
     }
 
     ProxyEndpoint endpoint;
-    if (!parse_proxy_endpoint(configured.value, configured.name, endpoint, detail)) {
+    if (!parse_proxy_endpoint(value, source, endpoint, detail)) {
         // Left for the caller to report: the alternative is an engine that
         // quietly connects directly, which is exactly what an operator who
         // configured a proxy is trying to prevent.
@@ -432,8 +713,35 @@ bool engine_proxy_settings(EngineProxy& out, std::string& detail)
 std::string engine_no_proxy()
 {
     EnvValue const value = first_env({"no_proxy", "NO_PROXY"});
-    return value.value;
+    if (!value.empty()) return value.value;
+    SystemProxySettings const system = read_system_proxy();
+    if (system.enabled) return windows_proxy_no_proxy(system.override_list);
+    return {};
 }
+
+namespace {
+
+std::string describe_proxy_endpoint(ProxyEndpoint const& endpoint, std::string const& source)
+{
+    std::string out = endpoint.kind == ProxyKind::Socks5
+        ? (endpoint.remote_dns ? "socks5h://" : "socks5://")
+        : "http://";
+    if (!endpoint.user.empty()) {
+        // The user name is worth seeing — it identifies which credential a
+        // deployment is using — but the password never is.
+        out += endpoint.user;
+        out += ":***@";
+    }
+    out += endpoint.host;
+    out += ":";
+    out += std::to_string(endpoint.port);
+    out += " (from ";
+    out += source;
+    out += ")";
+    return out;
+}
+
+} // namespace
 
 std::string proxy_status_summary()
 {
@@ -454,25 +762,24 @@ std::string proxy_status_summary()
         ProxyEndpoint endpoint;
         std::string detail;
         if (!parse_proxy_endpoint(found.value, found.name, endpoint, detail)) return detail;
-
-        std::string out = endpoint.kind == ProxyKind::Socks5
-            ? (endpoint.remote_dns ? "socks5h://" : "socks5://")
-            : "http://";
-        if (!endpoint.user.empty()) {
-            // The user name is worth seeing — it identifies which credential a
-            // deployment is using — but the password never is.
-            out += endpoint.user;
-            out += ":***@";
-        }
-        out += endpoint.host;
-        out += ":";
-        out += std::to_string(endpoint.port);
-        out += " (from ";
-        out += found.name;
-        out += ")";
-        return out;
+        return describe_proxy_endpoint(endpoint, found.name);
     }
-    return "none";
+
+    SystemProxySettings const system = read_system_proxy();
+    if (system.pac) return system.detail;
+    if (!system.enabled) return "none";
+
+    std::string server;
+    std::string detail;
+    if (!parse_windows_proxy_server(system.server, true, server, detail)) return detail;
+    if (server.empty()) {
+        server.clear();
+        if (!parse_windows_proxy_server(system.server, false, server, detail)) return detail;
+    }
+    if (server.empty()) return "none";
+    ProxyEndpoint endpoint;
+    if (!parse_proxy_endpoint(server, "Windows system proxy", endpoint, detail)) return detail;
+    return describe_proxy_endpoint(endpoint, "Windows system proxy");
 }
 
 // ---------------------------------------------------------------------------
