@@ -47,7 +47,7 @@ struct Provider
 | `stall_timeout_seconds` | 30 | 按**载荷字节进展**判停滞的窗口；`0` 关闭 |
 | `max_manifest_bytes` / `max_torrent_bytes` | 32 MiB | 单个响应体上限 |
 | `max_sources_to_try` | 4 | 一次刷新最多试几个源就放弃 |
-| `session_state_path` | `<cache>/.nodestone/session` | 续传与上传计数的落盘目录 |
+| `session_state_path` | `<cache>/.nodestone/session` | 会话与 DHT 状态、上传计数、种子级 fastresume 的落盘目录；正常关闭时写入，重启后文件大小与 mtime 未变则跳过重新校验 |
 | `listen_port_start` / `listen_port_end` | 6881 / 6891 | BT 监听端口范围 |
 | `extra_trackers` | 空 | 追加的 tracker |
 | `enable_dht` / `enable_lsd` | `true` / `false` | 本地发现关闭是有意的 |
@@ -163,6 +163,8 @@ SeedStatus st = client->serviceSeed(hash, 1000);   // 推进至多 1000 ms 并�
 client->pauseSeed(hash);  client->resumeSeed(hash);  client->stopSeed(hash);
 ```
 
+正常关闭（`shutdown()` 或析构）时，引擎把每个会话内种子的 libtorrent resume 数据与参与文件的大小/mtime 指纹写到 `<session_state_path>/fastresume/<hash>.resume` 和 `.fingerprint.json`。再次把同一个种子加入会话时，只有所有指纹都匹配才复用这份完成状态、跳过全量重哈希；任何文件缺失、大小或 mtime 变化，或缓存损坏，都会丢弃这两份文件并回到 `checking` 做完整校验。恢复只信任完成位图与 Merkle 状态，保存路径、文件名映射、优先级和 tracker 仍以本次调用为准；`stopSeed()` 会删除对应的缓存文件。
+
 ### `seedVersion()`
 
 ```cpp
@@ -251,6 +253,7 @@ client->setOptions(current);                 // 只有这四个字段会抛
 | 42 | `CaBundleMissing` | 保留值，当前不产生 |
 | 43 | `UploadDisabled` | 计费链路策略禁止做种（见第 8 节「计费网络」） |
 | 44 | `MetadataUnavailable` | `seedVersion()` 时清单发布不了该版本的任何文件（`torrents_added == 0 && files_seeded == 0`） |
+| 45 | `DiskFull` | 预检发现目标盘空间不足，或写入时遇到磁盘已满 |
 | 99 | `InternalError` | 其他 |
 
 `Error` 还有 `orig_url()` / `nsfid()` / `local_revision()`，未设置时为空串/`-1`。
@@ -264,7 +267,7 @@ client->setLogCallback([](int level, std::string const& msg) {
     if (level >= 1) fprintf(stderr, "%s\n", msg.c_str());   // 0 info / 1 warning / 2 error
 });
 std::string snapshot = client->diagnostics();   // 多行快照，适合贴进 issue
-client->shutdown();                             // 停会话、刷续传；析构前仍可用
+client->shutdown();                             // 取消在飞操作、停会话、刷会话状态；析构前仍可用
 std::vector<TorrentListing> all = client->listTorrents();
 ```
 
@@ -279,15 +282,10 @@ client->refreshManifest();                                     // 1. 清单
 BatchResult docs = client->fetchFiles({ version_json_url, asset_index_url });
 std::string version_json = docs.files.at(version_json_nsfid_or_url).local_path;
 
-// 3. 从版本文档与资源索引里收集 URL，批量解析成"缺哪些"
+// 3. 从版本文档与资源索引里收集 URL，直接批量解析并下载；
+//    SDK 会按清单、哈希与元数据校验缺失或损坏的文件。
 std::vector<std::string> urls = collect_urls(version_json);
-BatchResult mapped = client->getFiles(urls);
-std::vector<std::string> missing;
-for (auto const& [nsfid, file] : mapped.files)
-    if (!std::filesystem::exists(file.local_path)) missing.push_back(file.orig_url);
-
-// 4. 解析 + 下载（这一步才真的取字节）
-BatchResult done = client->fetchFiles(missing, on_progress, cancel);
+BatchResult done = client->fetchFiles(urls, on_progress, cancel);
 ```
 
 安装完之后想把自己这台机器的版本贡献回去，接着调 `seedVersion()`（第 5 节）。

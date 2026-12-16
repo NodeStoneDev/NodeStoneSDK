@@ -19,6 +19,12 @@
 
 ### Changed
 
+- **HTTP 瞬时失败重试与低速判定**：连接/传输瞬时失败及 429/502/503/504 最多重试 2 次（遵循 `Retry-After`，最多等 10 秒）；响应体大于 5 MiB 时，低速中止按 60 秒窗口的 `max(64 KiB, 16 KiB/s × 窗口)` 字节进展判定，不超过 5 MiB 的响应豁免。重试仍受总超时预算约束，每次重试前重置连接超时。
+- **磁盘空间预检与 `DiskFull`**：下载前按 `需求 + 10% + 512 MiB` 预检目标盘可用空间（空间查询失败不拦截），写入路径遇到 ENOSPC 映射为新增错误码 `DiskFull`（45，C ABI `NS_ERROR_DISK_FULL`）；Java 与 .NET 同步新增 `DISK_FULL` / `DiskFull`。
+- **停滞自动重连**：种子停滞窗口首次触发时调用 `force_reannounce(0)` 一次并重置窗口，第二次停滞才按 `DownloadFailed` 失败；`cache_flushed_alert` 保留底层错误码，磁盘已满也会归为 `DiskFull`。
+- **会话连接上限与监听端口**：libtorrent 的 `connections_limit` 从固定 200 改为按并发种子数与每种子 Web 连接数动态计算（`clamp(512, 4096, max_parallel × max_web_seed + 128)`，默认 512）；`listen_port_end` 小于 `listen_port_start` 时按单端口处理，不再直接拒绝。
+- **批次进度与绑定补齐**：下载进度改为单调递增并在返回前补发终态帧；Java 的 `close()` 会取消在飞操作，`seedTorrent(torrent, savePath)` 第二参数语义与 C++/.NET 对齐，`Progress` / `Options` 补齐聚合字段与 `toBuilder()` 字段；.NET `NodestoneOptions` 补齐 `StallTimeoutSeconds` / `MaxParallelTorrents`。`MetadataUnavailable` 的错误码文档修正为 44。
+- **做种 fastresume**：正常关闭（`shutdown()` 与析构）时，把会话内每个种子的 libtorrent resume 完成状态与参与文件的大小/mtime 指纹分别写到 `<session_state_path>/fastresume/<hash>.resume` / `.fingerprint.json`；再次 `seedTorrent()` / `seedVersion()` 时全部指纹匹配就跳过全量哈希校验，任一文件缺失、大小/mtime 变化或缓存损坏都会丢弃两份缓存并重新校验。恢复只合并完成位图与 Merkle 状态，路径、文件名映射、优先级与 tracker 以本次调用为准；`stopSeed()` 删除对应缓存。
 - **落盘一致性**：直链下载继续使用 `<target>.part` 临时文件，并在 rename 前执行 `fsync` / `FlushFileBuffers`；清单、元数据与校验缓存的原子写同样先同步临时文件；种子文件在 libtorrent 报告磁盘缓存已刷新后、向调用方报告成功前逐个同步。POSIX 下 rename 后还会尽力 `fsync` 父目录。不新增公开配置项。
 - **`seedVersion()` 的存在性判定**：只有普通文件且大小与版本文档/资源索引登记的一致才算已安装；同名目录、设备或截断/大小不符的文件计入 `files_missing`，不再伪装成已做种。
 - **上传配额改为结构化**：`ClientOptions::upload_limits`（`{rate_limit, daily_limit}`）成为唯一入口，`upload_rate_limit` 降级为兼容别名（`upload_limits.rate_limit` 优先）。计量按 UTC 日归零、跨重启保留（`<session_state_path>/upload-usage.txt`），额度用尽时上传速率降到 1 B/s——种子不暂停、不断连，只是不再出载荷。

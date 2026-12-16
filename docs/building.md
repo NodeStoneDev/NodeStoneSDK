@@ -566,7 +566,7 @@ SOCKS5 则是另一种形态：它是一条**透明字节流**隧道，握手一
 * **CONNECT 的时间算在连接预算里**（`connect_timeout`），不是总预算。一个
   接得住 TCP 却永不回应 CONNECT 的代理，算"连得慢"，不算"传得慢"。
 * **整条重定向链共用总预算**（`total_timeout`），代理路径不会让预算翻倍。
-* 512 B/s 低速中止、32 MiB 响应上限、最多 8 次重定向，全部不变。
+* 低速中止：响应体超过 5 MiB 时，`total_timeout` 窗口内的字节进展不足 `max(64 KiB, 16 KiB/s × 窗口)` 即失败；32 MiB 文档响应上限、最多 8 次重定向不变。连接/传输瞬时失败与 429/502/503/504 最多重试 2 次（遵循 `Retry-After`，上限 10 秒）。
 * 连不上代理时报的是"连不上代理 `host:port`"，不会误报目标源不可达。
 
 ### 没做的事
@@ -702,7 +702,7 @@ peers` 与 `despite N connected peer(s)`，调用方一眼能看出该查网络�
 不能靠"多开几个线程各调 `wait_for()`"来并行：会话只有一条告警队列，每个线程
 `pop_alerts()` 都会抢走别人的告警，于是等待 `cache_flushed_alert` 的那段会空转
 满 60 秒预算。并发上限也不能只写在轮询器里——libtorrent 的 `active_limit`（40）
-和 `connections_limit`（200）是会话级的，`max_web_seed_connections` 是**每种子**
+和动态计算的 `connections_limit`（`max_parallel_torrents × max_web_seed_connections + 128`，夹在 512–4096，默认 512）是会话级的，`max_web_seed_connections` 是**每种子**
 的，所以把一整批种子提前全加进会话，就等于让它们全部同时传输。这也是为什么
 `add()`/`prioritize()` 被搬进了 `wait_for_all()`，由它按上限逐个放行。
 

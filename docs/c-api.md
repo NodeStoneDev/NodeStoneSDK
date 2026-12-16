@@ -32,6 +32,7 @@
 | `NS_ERROR_CA_BUNDLE_MISSING` | 42 | 保留值；当前版本不再产生（TLS 默认使用系统信任库） |
 | `NS_ERROR_UPLOAD_DISABLED` | 43 | 计费链路策略禁止做种（见「计费网络」） |
 | `NS_ERROR_METADATA_UNAVAILABLE` | 44 | 清单发布不了该版本的任何文件（`seedVersion()` 的 `torrents_added == 0 && files_seeded == 0`） |
+| `NS_ERROR_DISK_FULL` | 45 | 目标盘空间不足（下载前预检或写入时遇到磁盘已满） |
 | `NS_ERROR_INTERNAL` | 99 | 意外的内部错误 |
 
 `nodestone_error_code_name(code)` 为上述任一代码返回一个静态字符串。
@@ -377,7 +378,7 @@ if (rc != NS_OK) {
 
 `fetch_missing_metadata` 为 `0` 时只认本地文件：版本文档里提到的资源索引文件（`assets/indexes/<id>.json`）不存在就直接跳过，不联网。为 `1` 时允许按版本文档里的 `assetIndex.url` 去取一份——注意那是个普通 HTTPS 请求，会走 SDK 的 HTTP 栈与代理设置，但**不**走 BT 引擎。想在完全离线的机器上做种就传 `0`。
 
-错误码：`version_json` 为空或文件不存在返回 `NS_ERROR_INVALID_ARGUMENT`（`message` 分别是 `version_json must name the version's JSON document` 与 `version document not found: <path>`）；JSON 解析失败同样是 `NS_ERROR_INVALID_ARGUMENT`（`message` 形如 `<path>: <细节>`）——这个接口不抛 `ParseError`，版本文档读不出来一律是参数错误；磁盘不可写返回 `NS_ERROR_STORAGE_FAILURE`。**清单发布不了这个版本的任何文件时返回 `NS_ERROR_METADATA_UNAVAILABLE`（43）**：判据是 `torrents_added == 0 && files_seeded == 0`，最常见的成因是清单覆盖的是另一种 Minecraft 发行版，其次是这份版本文档的文件全部继承自父版本。它不是“已经装完了”那种成功——前者要提示用户换源或换版本，后者只是没东西可做种，启动器必须能区分，所以 0.4.0 起改成了错误。取不到资源索引**不是**错误：`fetch_missing_metadata` 开着但取不到、或取回的文件解析不了，都会被静默忽略（唯一例外是取消，它会向上抛 `NS_ERROR_CANCELLED`；`client.h` 的 `@throws Error(SourceUnreachable)` 与实现不符，实际代码把这类失败吞掉了），代价是那些只被索引描述的资源被计入 `files_unknown`——这时做种仍然成立，只是少了资源对象那一批文件。
+错误码：`version_json` 为空或文件不存在返回 `NS_ERROR_INVALID_ARGUMENT`（`message` 分别是 `version_json must name the version's JSON document` 与 `version document not found: <path>`）；JSON 解析失败同样是 `NS_ERROR_INVALID_ARGUMENT`（`message` 形如 `<path>: <细节>`）——这个接口不抛 `ParseError`，版本文档读不出来一律是参数错误；磁盘不可写返回 `NS_ERROR_STORAGE_FAILURE`。**清单发布不了这个版本的任何文件时返回 `NS_ERROR_METADATA_UNAVAILABLE`（44）**：判据是 `torrents_added == 0 && files_seeded == 0`，最常见的成因是清单覆盖的是另一种 Minecraft 发行版，其次是这份版本文档的文件全部继承自父版本。它不是“已经装完了”那种成功——前者要提示用户换源或换版本，后者只是没东西可做种，启动器必须能区分，所以 0.4.0 起改成了错误。取不到资源索引**不是**错误：`fetch_missing_metadata` 开着但取不到、或取回的文件解析不了，都会被静默忽略（唯一例外是取消，它会向上抛 `NS_ERROR_CANCELLED`；`client.h` 的 `@throws Error(SourceUnreachable)` 与实现不符，实际代码把这类失败吞掉了），代价是那些只被索引描述的资源被计入 `files_unknown`——这时做种仍然成立，只是少了资源对象那一批文件。
 
 单个种子的失败不会让整个调用失败：加不进去的种子只记一条日志（`failed to seed <hash>: ...`），其余继续，返回值仍是 `NS_OK`。要确认“我以为都进去了”的话，比对 `torrents_added` 与 `torrent_hash_count` 同自己算出的期望值。
 

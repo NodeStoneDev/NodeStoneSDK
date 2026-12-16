@@ -50,7 +50,7 @@ peers` 与 `despite N connected peer(s)`，调用方一眼能看出该查网络�
 不能靠"多开几个线程各调 `wait_for()`"来并行：会话只有一条告警队列，每个线程
 `pop_alerts()` 都会抢走别人的告警，于是等待 `cache_flushed_alert` 的那段会空转
 满 60 秒预算。并发上限也不能只写在轮询器里——libtorrent 的 `active_limit`（40）
-和 `connections_limit`（200）是会话级的，`max_web_seed_connections` 是**每种子**
+和动态计算的 `connections_limit`（`max_parallel_torrents × max_web_seed_connections + 128`，夹在 512–4096，默认 512）是会话级的，`max_web_seed_connections` 是**每种子**
 的，所以把一整批种子提前全加进会话，就等于让它们全部同时传输。这也是为什么
 `add()`/`prioritize()` 被搬进了 `wait_for_all()`，由它按上限逐个放行。
 

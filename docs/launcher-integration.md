@@ -78,14 +78,8 @@ std::string path = client->getFile(
 std::string version_json = client->getFile(version_json_url);
 std::string asset_index  = client->getFile(asset_index_url);
 
-// 映射你需要的每个 URL，然后只下载缺失的部分。
-BatchResult mapped = client->getFiles(library_and_asset_urls);
-std::vector<std::string> missing;
-for (auto const& [nsfid, file] : mapped.files) {
-    if (!std::filesystem::exists(file.local_path))
-        missing.push_back(file.orig_url);
-}
-BatchResult downloaded = client->fetchFiles(missing);
+// 直接批量下载你需要的每个 URL；SDK 会跳过已通过校验的文件。
+BatchResult downloaded = client->fetchFiles(library_and_asset_urls);
 ```
 
 **始终使用批量调用。** 一个版本有数百到数万个 `libraries`/`assets` 文件，逐文件调用会使查找和调度成本成倍增加。`fetchFiles()` 一次性解析并下载，并按种子对文件分组，使每个种子的优先级只设置一次——仅选择你所请求的文件，其余均为 `dont_download`。不同种子之间是并行下载的（默认最多 8 个，见 `ClientOptions::max_parallel_torrents`），所以整批的墙钟时间取决于最慢的那个种子，而不是所有种子之和；进度回调也是按整批聚合上报的。
@@ -175,7 +169,7 @@ std::string seeded = client->seedDownloaded(hash);  // 用同一个客户端做�
 
 - `planSeed()` 把缓存 `.torrent` 的文件树按下载布局展开：每个文件给出**期望**落点（`files[i].expected_path`）、实际大小（`actual_size`，`-1` 表示磁盘上没有这个文件）以及是否匹配；`missing` / `size_mismatch` 是文件索引列表。没有缓存的 `.torrent` 时抛 `Error(NotFound)`——这说明该哈希从未下载过，不是布局问题。
 - `seedDownloaded()` 就是 `planSeed()` + `seedTorrent(torrent_file, {}, plan.content_path)`，并根据单文件/多文件自动选好根目录。
-- 两者都不读取文件内容、也不触发校验：真正的重哈希仍由加入会话后的第一次 recheck 完成，`seedStatus()` 会看到 `checking` → `seeding`。
+- 两者都不读取文件内容、也不触发校验：没有可复用的 fastresume 时，真正的重哈希由加入会话后的第一次 recheck 完成，`seedStatus()` 会看到 `checking` → `seeding`。正常关闭时引擎会把每个种子的 resume 与参与文件大小/mtime 指纹写到 `<session_state_path>/fastresume/`；下次启动指纹一致就跳过重哈希。
 - 文件缺失或大小不对时 `seedDownloaded()` 不会失败：种子照常加入，libtorrent 会去补缺失的分片，状态停在 `downloading`。想要“要么完整要么不做”，调用前先看 `planSeed().complete()`。
 
 C ABI 对应 `nodestone_client_plan_seed()` / `nodestone_seed_plan_free()` / `nodestone_client_seed_downloaded()`，见 `docs/c-api.md`。
