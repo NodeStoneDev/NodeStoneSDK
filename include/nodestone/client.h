@@ -450,17 +450,24 @@ struct NS_API Progress {
     /** Files completed so far, and the total the batch asked for. */
     int files_done = 0;
     int files_total = 0;
-    /** Bytes downloaded so far, and the batch's total expected payload. */
+    /**
+     * Bytes downloaded so far, and the batch's total expected payload.
+     * `bytes_done` is monotonic across a batch; the terminal frame reports
+     * `files_done == files_total` and `current_nsfid` empty.
+     */
     std::int64_t bytes_done = 0;
     std::int64_t bytes_total = 0;
-    /** The file currently being transferred, for a status line. */
+    /**
+     * The first still-pending file, for a status line. Empty once the batch
+     * has finished (the terminal frame), including when every file failed.
+     */
     std::string current_nsfid;
     /** Downloads per second, smoothed. */
     double rate = 0.0;
 
     // -- aggregate swarm state (all torrents in this client's session) -----
     //
-    // Refreshed a few times per second by the transfer loop. These exist so a
+    // Filled from the session on every progress frame. These exist so a
     // launcher can show BitTorrent-specific detail (peers, seeds, upload rate)
     // without having to add a second, cross-thread query API: the download
     // holds the client's mutex for its whole duration, so anything that called

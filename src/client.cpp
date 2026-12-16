@@ -2886,6 +2886,10 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
     int files_done = 0;
     std::int64_t bytes_total = 0;
     std::int64_t bytes_done = 0;
+    std::int64_t reported_bytes = 0;
+    std::chrono::steady_clock::time_point report_time = std::chrono::steady_clock::now();
+    std::int64_t report_bytes = 0;
+    double report_rate = 0.0;
 
     // The engine owns upload metering, and the daily cap has to be enforced
     // while the client is downloading too — not only while it seeds. This is
@@ -2905,12 +2909,24 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
     auto report = [&](std::string const& current) {
         tick();
         if (!on_progress) return;
+        std::chrono::steady_clock::time_point const now = std::chrono::steady_clock::now();
+        double const elapsed = std::chrono::duration<double>(now - report_time).count();
+        if (elapsed >= 0.1)
+        {
+            std::int64_t const delta = bytes_done - report_bytes;
+            if (delta >= 0) report_rate = double(delta) / elapsed;
+            report_time = now;
+            report_bytes = bytes_done;
+        }
         Progress progress;
         progress.files_done = files_done;
         progress.files_total = files_total;
-        progress.bytes_done = bytes_done;
-        progress.bytes_total = bytes_total;
+        progress.bytes_done = std::max(bytes_done, reported_bytes);
+        reported_bytes = progress.bytes_done;
+        progress.bytes_total = std::max(bytes_total, progress.bytes_done);
         progress.current_nsfid = current;
+        progress.rate = report_rate;
+        d.engine->fill_aggregate(progress);
         // Delivered on the dispatcher thread: the poller must not wait for a
         // launcher that repaints synchronously.
         d.report_progress(std::move(progress), on_progress);
@@ -3149,9 +3165,23 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
     // cache-flush wait to sit out its full budget.
     if (!wait_groups.empty())
     {
+        ProgressCallback engine_progress;
+        if (on_progress)
+        {
+            engine_progress = [&](Progress const& update) {
+                tick();
+                Progress progress = update;
+                progress.bytes_done = std::max(progress.bytes_done, reported_bytes);
+                reported_bytes = progress.bytes_done;
+                progress.bytes_total = std::max(progress.bytes_total, progress.bytes_done);
+                // Keep every frame on the dispatcher, like the direct-file
+                // frames, so progress order matches the order it was queued.
+                d.report_progress(std::move(progress), on_progress);
+            };
+        }
         std::vector<WaitOutcome> const outcomes = d.engine->wait_for_all(
             wait_groups, d.options.max_parallel_torrents, files_done, files_total, bytes_done,
-            bytes_total, on_progress, cancel);
+            bytes_total, engine_progress, cancel);
 
         // -- 6. book the outcome of each group -----------------------------
         // Both halves of the session bookkeeping happen here, for every group,
@@ -3245,6 +3275,7 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
         }
     }
 
+    report({});
     return result;
 }
 

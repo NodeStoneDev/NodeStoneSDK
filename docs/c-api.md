@@ -244,7 +244,7 @@ nodestone_client_download_files(client, requests, 2, NULL, NULL, &cancel_flag, &
 nodestone_batch_result_free(&batch);
 ```
 
-`nsfid_or_url` 接受完整的 NSFID（`url:...` / `sha256:...`）或普通的源 URL。文件在内部按种子分组，仅选择所请求的文件；其余为 `dont_download`。最多 `max_parallel_torrents` 个种子同时传输，进度按整批聚合上报（`Progress.current_nsfid` 是当前第一个仍在等待的种子）。`nodestone_client_fetch_files()` 是同一机制上的一站式“解析 + 下载”包装。
+`nsfid_or_url` 接受完整的 NSFID（`url:...` / `sha256:...`）或普通的源 URL。文件在内部按种子分组，仅选择所请求的文件；其余为 `dont_download`。最多 `max_parallel_torrents` 个种子同时传输，进度按整批聚合上报（`Progress.current_nsfid` 是当前第一个仍在等待的项）。`nodestone_client_fetch_files()` 是同一机制上的一站式“解析 + 下载”包装。
 
 ### 进度
 
@@ -258,6 +258,8 @@ nodestone_client_download_files(client, requests, n, on_progress, NULL, NULL, &b
 ```
 
 从进度回调返回非零（或设置 `*cancel_flag`）会以 `NS_ERROR_CANCELLED` 中止下载。取消不再只在一个种子结束处生效：它会在约 50 ms 内传到 HTTP 层，所以卡住的 DNS 查询、卡住的 TLS 握手、正在拉取清单、`.torrent` 或直链文件的请求都会被打断，而不用等整个 `request_timeout_seconds` 走完。文件下载的请求超时按响应体空闲时间计，只要还有字节持续到达，慢速传输不会因总时长超过 `request_timeout_seconds` 被误杀。已经取消的种子会被移出会话，未完成的 `.part` 文件会被删掉。
+
+进度回调在该客户端的回调线程上执行，`nodestone_client_download_files()` / `nodestone_client_fetch_files()` 返回前会冲刷已排队的回调，因此它们返回后不会再收到属于这次调用的进度。传输结束（无论成功还是失败）会发出终帧：`files_done == files_total`、`current_nsfid == NULL`；整批结果仍以 `NodestoneBatchResult` 为准。`bytes_done` 和 `files_done` 在批内不回退；聚合字段（`upload_rate`、`download_rate`、`num_peers`、`num_seeds`、`torrent_count`、`total_upload`、`total_download`）来自当前会话中所有种子。
 
 落盘一致性：直链先写 `<target>.part`，同步（`fsync` / `FlushFileBuffers`）后再 rename 到目标；清单、元数据与校验缓存的原子写同样在 rename 前同步；种子文件在 libtorrent 报告磁盘缓存已刷新后、报告成功前逐个同步。POSIX 下 rename 后还会尽力 `fsync` 父目录。
 

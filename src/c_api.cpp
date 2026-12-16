@@ -146,6 +146,16 @@ struct ProgressScope {
 
     ~ProgressScope()
     {
+        // Progress is delivered on the client's dispatcher thread. Flush before
+        // restoring the callback so no frame can arrive after the caller has
+        // returned and released its delegate.
+        try
+        {
+            handle->client->flushCallbacks();
+        }
+        catch (...)
+        {
+        }
         handle->progress_callback = previous_callback;
         handle->progress_user = previous_user;
     }

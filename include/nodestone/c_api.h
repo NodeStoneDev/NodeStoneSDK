@@ -480,7 +480,8 @@ typedef struct NodestoneProgress {
     int files_total;
     long long bytes_done;
     long long bytes_total;
-    /* Owned by the callback invocation; copy it if you need to keep it. */
+    /* Owned by the callback invocation; copy it if you need to keep it.
+       Empty on the terminal frame, when files_done == files_total. */
     const char* current_nsfid;
     double rate;
     /* Aggregate swarm state across every torrent in the session. */

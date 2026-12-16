@@ -1115,6 +1115,7 @@ std::vector<WaitOutcome> TorrentEngine::wait_for_all(
 
     std::int64_t completed_bytes = bytes_done_base;
     int completed_files = files_done_base;
+    std::int64_t reported_bytes = bytes_done_base;
 
     // The batch's own byte span, for Progress. A caller that only cares about
     // one torrent (wait_for) passes 0 and gets that torrent's size instead.
@@ -1214,7 +1215,13 @@ std::vector<WaitOutcome> TorrentEngine::wait_for_all(
             WaitGroup const& group = groups[slot.index];
             std::string const& hash = group.torrenthash;
 
-            if (slot.flushing) continue;
+            if (slot.flushing)
+            {
+                // The payload is already complete; its bytes are still part of
+                // the batch progress until the flush retires the slot.
+                active_bytes += slot.done;
+                continue;
+            }
 
             lt::torrent_status const st = slot.handle.status(
                 lt::torrent_handle::query_name |
@@ -1460,7 +1467,6 @@ std::vector<WaitOutcome> TorrentEngine::wait_for_all(
             std::string current;
             for (Slot const& slot : active)
             {
-                if (slot.flushing) continue;
                 current = groups[slot.index].nsfid;
                 break;
             }
@@ -1470,9 +1476,13 @@ std::vector<WaitOutcome> TorrentEngine::wait_for_all(
             progress.files_done = completed_files;
             progress.files_total = files_total;
             progress.bytes_done = completed_bytes + active_bytes;
+            if (progress.bytes_done < reported_bytes) progress.bytes_done = reported_bytes;
+            else reported_bytes = progress.bytes_done;
             progress.bytes_total = batch_total;
+            if (progress.bytes_total < progress.bytes_done) progress.bytes_total = progress.bytes_done;
             progress.current_nsfid = current;
             progress.rate = active_rate;
+            fill_aggregate(progress);
             on_progress(progress);
         }
 
@@ -1493,6 +1503,22 @@ std::vector<WaitOutcome> TorrentEngine::wait_for_all(
                 }
                 active.erase(active.begin() + std::ptrdiff_t(*i));
             }
+        }
+
+        // The last transfer may retire before the next poll: emit a terminal
+        // frame here so consumers always see files_done == files_total and
+        // current_nsfid empty, even when every slot completed in one pass.
+        if (on_progress && active.empty() && next >= groups.size())
+        {
+            Progress progress;
+            progress.files_done = completed_files;
+            progress.files_total = files_total;
+            progress.bytes_done = std::max(completed_bytes, reported_bytes);
+            reported_bytes = progress.bytes_done;
+            progress.bytes_total = std::max(batch_total, progress.bytes_done);
+            progress.rate = 0.0;
+            fill_aggregate(progress);
+            on_progress(progress);
         }
 
         bool const flushing = std::any_of(active.begin(), active.end(),
@@ -1535,6 +1561,23 @@ std::vector<WaitOutcome> TorrentEngine::wait_for_all(
     }
 
     return outcomes;
+}
+
+void TorrentEngine::fill_aggregate(Progress& progress) const
+{
+    if (!m_impl) return;
+    progress.torrents = int(m_impl->torrents.size());
+    for (auto const& entry : m_impl->torrents)
+    {
+        if (!entry.second.is_valid()) continue;
+        lt::torrent_status const st = entry.second.status();
+        progress.upload_rate += double(st.upload_payload_rate);
+        progress.download_rate += double(st.download_payload_rate);
+        progress.num_peers += int(st.num_peers);
+        progress.num_seeds += int(st.num_seeds);
+        progress.total_upload += std::int64_t(st.total_upload);
+        progress.total_download += std::int64_t(st.total_download);
+    }
 }
 
 

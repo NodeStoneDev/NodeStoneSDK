@@ -1257,6 +1257,9 @@ public:
                                           ProgressCallback const& on_progress,
                                           CancellationToken const& cancel);
 
+    /** Fills the aggregate swarm fields of `progress` from the session. */
+    void fill_aggregate(Progress& progress) const;
+
     /**
      * Resolves a magnet link into a complete `.torrent` and returns its bytes.
      *

@@ -1317,6 +1317,7 @@ NSTEST_CASE(e2e, download_files_honours_an_explicit_target_path)
     BatchResult const result = sandbox.client->downloadFiles(
         {FileRequest{w.nsfid_by_url[w.client_json_url], explicit_path}},
         [&](Progress const& p) { progress.push_back(p); });
+    sandbox.client->flushCallbacks();
 
     NSTEST_CHECK(result.failures.empty());
     NSTEST_CHECK_EQ(result.files.size(), std::size_t(1));
@@ -1369,6 +1370,47 @@ NSTEST_CASE(e2e, prioritize_resolves_relative_targets_against_the_save_path)
                         "v1/packages/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/"
                         "logging/1.1.1/logging-1.1.1.jar")));
     NSTEST_CHECK(!nodestone_test::file_exists(relative_target));
+}
+
+NSTEST_CASE(e2e, download_files_reports_monotonic_progress_and_a_terminal_frame)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}},
+        {{w.nsfid_by_url[w.client_json_url], w.torrent.torrenthash},
+         {w.nsfid_by_url[w.jar_url], w.torrent.torrenthash}});
+    Sandbox sandbox("progress-terminal",
+                    w.publish("progress-terminal", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    std::vector<Progress> progress;
+    BatchResult const result = sandbox.client->fetchFiles(
+        {w.client_json_url, w.jar_url}, [&](Progress const& p) { progress.push_back(p); });
+    sandbox.client->flushCallbacks();
+
+    NSTEST_CHECK(result.failures.empty());
+    NSTEST_CHECK_EQ(result.files.size(), std::size_t(2));
+    NSTEST_CHECK(!progress.empty());
+    std::int64_t last_bytes = -1;
+    int last_files = -1;
+    for (Progress const& p : progress)
+    {
+        NSTEST_CHECK(p.bytes_done >= last_bytes);
+        NSTEST_CHECK(p.files_done >= last_files);
+        NSTEST_CHECK(p.files_done <= p.files_total);
+        NSTEST_CHECK(p.bytes_total >= p.bytes_done);
+        last_bytes = p.bytes_done;
+        last_files = p.files_done;
+    }
+    if (!progress.empty())
+    {
+        Progress const& final = progress.back();
+        NSTEST_CHECK_EQ(final.files_done, 2);
+        NSTEST_CHECK_EQ(final.files_total, 2);
+        NSTEST_CHECK_EQ(final.bytes_done, final.bytes_total);
+        NSTEST_CHECK(final.current_nsfid.empty());
+        NSTEST_CHECK_EQ(final.torrents, 1);
+    }
 }
 
 NSTEST_CASE(e2e, download_files_accepts_an_nsfid_as_well_as_a_url)
@@ -1442,6 +1484,7 @@ NSTEST_CASE(e2e, a_trickling_direct_download_keeps_an_idle_timeout_and_reports_p
     std::vector<Progress> progress;
     BatchResult const result = client->fetchFiles(
         {url}, [&](Progress const& p) { progress.push_back(p); });
+    client->flushCallbacks();
     NSTEST_CHECK(result.failures.empty());
     NSTEST_CHECK_EQ(result.files.size(), std::size_t(1));
     if (!result.files.empty())
