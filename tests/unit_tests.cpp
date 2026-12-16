@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -303,6 +304,39 @@ NSTEST_CASE(url, make_portable_segment_rewrites_what_windows_cannot_store)
     // Whatever comes out is by construction something the writer can store.
     NSTEST_CHECK(is_portable_segment(make_portable_segment("lpt9:a")));
     NSTEST_CHECK(is_portable_segment(make_portable_segment("a?b*c|d")));
+}
+
+NSTEST_CASE(util, torrent_file_paths_are_portable_and_case_unique)
+{
+    auto file = [](std::string rel_path, bool pad = false) {
+        TorrentFileEntry entry;
+        entry.rel_path = std::move(rel_path);
+        entry.pad_file = pad;
+        return entry;
+    };
+
+    validate_torrent_file_paths(
+        "ok.torrent",
+        {file("assets.minecraft.net/assets/a.jar"), file("pad", true)});
+
+    auto rejected = [&](std::vector<TorrentFileEntry> files, std::string const& needle) {
+        try {
+            validate_torrent_file_paths("bad.torrent", files);
+        }
+        catch (Error const& error) {
+            NSTEST_CHECK(error.code() == ErrorCode::TorrentInvalid);
+            NSTEST_CHECK(std::string(error.what()).find(needle) != std::string::npos);
+            return;
+        }
+        NSTEST_FAIL("expected TorrentInvalid mentioning \"" + needle + "\"");
+    };
+
+    rejected({file("assets.minecraft.net/CON.txt")}, "non-portable");
+    rejected({file("assets.minecraft.net/a:b")}, "non-portable");
+    rejected({file("assets.minecraft.net/../escape")}, "non-portable");
+    rejected({file("assets.minecraft.net/trailing.")}, "non-portable");
+    rejected({file("assets.minecraft.net/A.txt"), file("assets.minecraft.net/a.txt")},
+             "A.txt");
 }
 
 NSTEST_CASE(url, split_url_extracts_components)
@@ -1267,10 +1301,14 @@ NSTEST_CASE(util, path_helpers_behave_on_this_platform)
     NSTEST_CHECK_EQ(to_generic_path(nested), to_generic_path(to_generic_path(nested)));
     make_directories(nested);
     NSTEST_CHECK(is_directory(nested));
+    NSTEST_CHECK(!is_regular_file(nested));
     NSTEST_CHECK(!path_exists(join_path(nested, "nope")));
     write_file_atomic(join_path(nested, "f.txt"), "hello");
+    NSTEST_CHECK(is_regular_file(join_path(nested, "f.txt")));
     NSTEST_CHECK_EQ(read_file(join_path(nested, "f.txt")), std::string("hello"));
     NSTEST_CHECK_EQ(file_size(join_path(nested, "f.txt")), 5LL);
+    sync_file(join_path(nested, "f.txt"));
+    NSTEST_CHECK_EQ(list_directory(nested).size(), std::size_t(1));
 
     // A non-ASCII name is where the two conventions used to split: the
     // directory was created from the UTF-8 bytes, and the file written through
@@ -1491,8 +1529,40 @@ NSTEST_CASE(error_codes, the_c_abi_and_cpp_error_codes_stay_in_step)
                     static_cast<int>(ErrorCode::StorageFailure));
     NSTEST_CHECK_EQ(std::string(error_code_name(ErrorCode::CaBundleMissing)),
                     std::string("CaBundleMissing"));
+    NSTEST_CHECK_EQ(static_cast<int>(NS_ERROR_DISK_FULL),
+                    static_cast<int>(ErrorCode::DiskFull));
+    NSTEST_CHECK_EQ(std::string(error_code_name(ErrorCode::DiskFull)),
+                    std::string("DiskFull"));
     NSTEST_CHECK_EQ(std::string(error_code_name(ErrorCode::InternalError)),
                     std::string("InternalError"));
+}
+
+NSTEST_CASE(disk_space, rejects_impossible_space_requirements)
+{
+    nstest::TempDir temp("disk-space");
+    bool small_ok = true;
+    try
+    {
+        require_free_space(temp.path(), 1);
+    }
+    catch (...)
+    {
+        small_ok = false;
+    }
+    NSTEST_CHECK(small_ok);
+
+    bool threw = false;
+    try
+    {
+        require_free_space(temp.path(), std::numeric_limits<std::int64_t>::max());
+    }
+    catch (Error const& error)
+    {
+        threw = true;
+        NSTEST_CHECK_EQ(static_cast<int>(error.code()),
+                        static_cast<int>(ErrorCode::DiskFull));
+    }
+    NSTEST_CHECK(threw);
 }
 
 // ---------------------------------------------------------------------------
@@ -1638,11 +1708,12 @@ NSTEST_CASE(proxy, the_diagnostics_line_never_prints_a_password)
         {
             for (char const* name : {"http_proxy", "HTTP_PROXY", "https_proxy",
                                      "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy",
-                                     "NO_PROXY"}) {
+                                     "NO_PROXY", "NODESTONE_SYSTEM_PROXY"}) {
                 if (char const* value = std::getenv(name)) saved.emplace_back(name, value);
                 else absent.emplace_back(name);
                 set(name, "");
             }
+            set("NODESTONE_SYSTEM_PROXY", "off");
         }
 
         static void set(char const* name, char const* value)
@@ -1686,6 +1757,64 @@ NSTEST_CASE(proxy, the_diagnostics_line_never_prints_a_password)
     NSTEST_CHECK_EQ(endpoint.source, std::string("https_proxy"));
 }
 
+NSTEST_CASE(proxy, windows_proxy_server_parses_global_and_per_scheme_values)
+{
+    std::string server;
+    std::string detail;
+
+    NSTEST_CHECK(parse_windows_proxy_server("proxy.example.com:8080", false, server, detail));
+    NSTEST_CHECK_EQ(server, std::string("proxy.example.com:8080"));
+
+    std::string const per_scheme =
+        "http=127.0.0.1:8080; https=127.0.0.1:8443; ftp=127.0.0.1:2121";
+    NSTEST_CHECK(parse_windows_proxy_server(per_scheme, false, server, detail));
+    NSTEST_CHECK_EQ(server, std::string("127.0.0.1:8080"));
+    NSTEST_CHECK(parse_windows_proxy_server(per_scheme, true, server, detail));
+    NSTEST_CHECK_EQ(server, std::string("127.0.0.1:8443"));
+
+    // A per-scheme value that names only https leaves http direct.
+    NSTEST_CHECK(parse_windows_proxy_server("https=127.0.0.1:8443", false, server, detail));
+    NSTEST_CHECK(server.empty());
+
+    // socks= is not something the HTTP client can speak: fail instead of
+    // silently connecting directly.
+    NSTEST_CHECK(!parse_windows_proxy_server("socks=127.0.0.1:1080", false, server, detail));
+    NSTEST_CHECK(detail.find("socks") != std::string::npos);
+
+    // Mixing bare and scheme= entries is ambiguous (which scheme does the bare
+    // value apply to?), so it is refused as well.
+    NSTEST_CHECK(!parse_windows_proxy_server("127.0.0.1:8080;https=127.0.0.1:8443",
+                                            false, server, detail));
+    NSTEST_CHECK(!parse_windows_proxy_server("http=one:1;http=two:2", false, server, detail));
+}
+
+NSTEST_CASE(proxy, windows_proxy_overrides_follow_registry_rules)
+{
+    std::string const overrides =
+        "localhost;*.example.com;192.168.*;10.0.0.1:8080;<local>";
+
+    NSTEST_CHECK(windows_proxy_bypasses(overrides, "localhost", 443));
+    NSTEST_CHECK(windows_proxy_bypasses(overrides, "api.example.com", 443));
+    NSTEST_CHECK(windows_proxy_bypasses(overrides, "example.com", 443));
+    NSTEST_CHECK(windows_proxy_bypasses(overrides, "192.168.1.5", 80));
+    NSTEST_CHECK(windows_proxy_bypasses(overrides, "10.0.0.1", 8080));
+    NSTEST_CHECK(!windows_proxy_bypasses(overrides, "10.0.0.1", 80));
+    NSTEST_CHECK(windows_proxy_bypasses(overrides, "intranet", 80));  // <local>
+    NSTEST_CHECK(!windows_proxy_bypasses(overrides, "notexample.com", 443));
+    NSTEST_CHECK(!windows_proxy_bypasses("localhost;<local>", "intranet.example.com", 80));
+    NSTEST_CHECK(windows_proxy_bypasses("localhost;<local>", "intranet", 80));
+    NSTEST_CHECK(windows_proxy_bypasses("*", "anything.example", 443));
+    NSTEST_CHECK(windows_proxy_bypasses("*.corp.example", "a.b.corp.example", 443));
+    NSTEST_CHECK(!windows_proxy_bypasses("*.corp.example", "corp.example.evil", 443));
+
+    // Only entries the libtorrent no_proxy matcher understands survive the
+    // conversion; <local> and arbitrary wildcards are documented as not
+    // representable there.
+    NSTEST_CHECK_EQ(windows_proxy_no_proxy(overrides),
+                    std::string("localhost, example.com, 10.0.0.1:8080"));
+    NSTEST_CHECK_EQ(windows_proxy_no_proxy("<local>;*"), std::string("*"));
+}
+
 // ---------------------------------------------------------------------------
 // Engine (web seed) proxy
 // ---------------------------------------------------------------------------
@@ -1705,11 +1834,12 @@ NSTEST_CASE(proxy, the_engine_prefers_https_proxy_and_reports_no_proxy)
         {
             for (char const* name : {"http_proxy", "HTTP_PROXY", "https_proxy",
                                      "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy",
-                                     "NO_PROXY"}) {
+                                     "NO_PROXY", "NODESTONE_SYSTEM_PROXY"}) {
                 if (char const* value = std::getenv(name)) saved.emplace_back(name, value);
                 else absent.emplace_back(name);
                 set(name, "");
             }
+            set("NODESTONE_SYSTEM_PROXY", "off");
         }
 
         static void set(char const* name, char const* value)

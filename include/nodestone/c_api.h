@@ -77,6 +77,8 @@ enum NodestoneErrorCode {
     NS_ERROR_UPLOAD_DISABLED = 43,
     /* The manifest publishes none of the files of the version being seeded. */
     NS_ERROR_METADATA_UNAVAILABLE = 44,
+    /* The filesystem ran out of space, or a pre-download check refused to start. */
+    NS_ERROR_DISK_FULL = 45,
 
     NS_ERROR_INTERNAL = 99
 };
@@ -294,7 +296,7 @@ typedef struct NodestoneOptions {
 
     /*
      * Extra verification against a Minecraft version metadata document:
-     * NODESTONE_VERIFY_*, or 0 to keep the default (disabled). The torrent's
+     * NODESTONE_VERIFY_*, or 0 to keep the default (Auto). The torrent's
      * own verification always runs; this catches a manifest that is internally
      * consistent but publishes the wrong bytes.
      */
@@ -332,7 +334,7 @@ typedef struct NodestoneOptions {
 /** `source_filter`: use the origin only. */
 #define NODESTONE_SOURCE_ORIGIN_ONLY 3
 
-/** `metadata_verification`: off (the default). */
+/** `metadata_verification`: off. */
 #define NODESTONE_VERIFY_DISABLED 1
 /** `metadata_verification`: check against Mojang's metadata. */
 #define NODESTONE_VERIFY_MOJANG 2
@@ -480,7 +482,8 @@ typedef struct NodestoneProgress {
     int files_total;
     long long bytes_done;
     long long bytes_total;
-    /* Owned by the callback invocation; copy it if you need to keep it. */
+    /* Owned by the callback invocation; copy it if you need to keep it.
+       Empty on the terminal frame, when files_done == files_total. */
     const char* current_nsfid;
     double rate;
     /* Aggregate swarm state across every torrent in the session. */
@@ -1020,7 +1023,7 @@ NS_C_API int nodestone_client_prune(NodestoneClient* client, NodestoneError* out
 /** Bytes currently occupied by the SDK's state directory. */
 NS_C_API long long nodestone_client_cache_size(NodestoneClient* client);
 
-/** Stops the session. The handle stays valid for `_destroy()`. */
+/** Stops the session and cancels in-flight operations. The handle stays valid for `_destroy()`. */
 NS_C_API void nodestone_client_shutdown(NodestoneClient* client);
 
 /** Installs a diagnostic sink, or removes it with NULL. */

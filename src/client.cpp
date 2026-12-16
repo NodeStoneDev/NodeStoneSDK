@@ -21,6 +21,8 @@
 
 #include "internal.h"
 
+#include "nlohmann/json.hpp"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -29,6 +31,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -326,13 +329,28 @@ public:
             stopped_ = true;
             if (!thread_.joinable()) return;
             stopping_ = true;
+            if (thread_.get_id() == std::this_thread::get_id())
+            {
+                // Called from a callback on the dispatcher itself: let this
+                // task finish and the loop exit, but keep `thread_` so a later
+                // stop() (or the destructor) on another thread can join it.
+                wake_.notify_all();
+                return;
+            }
             worker = std::move(thread_);
         }
         wake_.notify_all();
-        if (worker.get_id() == std::this_thread::get_id()) return;
         worker.join();
         std::lock_guard<std::mutex> guard(mutex_);
         queue_.clear();
+    }
+
+    /** True while running on the callback dispatcher's own thread. */
+    bool on_thread() const
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return dispatcher_id_ != std::thread::id() &&
+               dispatcher_id_ == std::this_thread::get_id();
     }
 
     /** How many callbacks were dropped because the queue was full. */
@@ -352,15 +370,19 @@ private:
 
     void run()
     {
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            dispatcher_id_ = std::this_thread::get_id();
+        }
         for (;;)
         {
             Task task;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 wake_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+                if (stopping_) return;
                 if (queue_.empty())
                 {
-                    if (stopping_) return;
                     continue;
                 }
                 task = std::move(queue_.front());
@@ -391,6 +413,7 @@ private:
     std::condition_variable idle_;
     std::deque<Task> queue_;
     std::thread thread_;
+    std::thread::id dispatcher_id_;
     std::size_t dropped_ = 0;
     bool stopping_ = false;
     bool busy_ = false;
@@ -402,6 +425,16 @@ struct Client::Impl {
     std::vector<ProviderState> providers;
 
     ClientOptions options;
+    /**
+     * Set before shutdown waits for `mutex`. Blocking loops hold `mutex` for
+     * their whole call, so they cannot observe `shut_down` (which needs that
+     * lock); this atomic flag is what makes them return and release it.
+     */
+    std::atomic<bool> shutting_down{false};
+    /** Completion gate for concurrent or re-entrant shutdown callers. */
+    std::atomic<bool> shutdown_done{false};
+    std::mutex shutdown_mutex;
+    std::condition_variable shutdown_cv;
     std::string store_root;
     std::string download_dir;
 
@@ -489,6 +522,11 @@ struct Client::Impl {
 
     bool shut_down = false;
 
+    bool stop_requested(CancellationToken const& cancel) const noexcept
+    {
+        return shutting_down.load(std::memory_order_acquire) || cancel.cancelled();
+    }
+
     void emit(int level, std::string const& message) const
     {
         // Copied under the lock, then handed to the dispatcher: the sink
@@ -558,7 +596,7 @@ struct Client::Impl {
 
     void require_running() const
     {
-        if (shut_down)
+        if (shut_down || shutting_down.load(std::memory_order_acquire))
             throw Error(ErrorCode::NotInitialised, "the client has been shut down");
     }
 
@@ -693,11 +731,13 @@ struct Client::Impl {
     NsciRow resolve(std::string const& nsfid, CancellationToken const& cancel);
 
     Obtained obtain(Target const& target, std::string const& target_path,
-                    CancellationToken const& cancel);
+                    CancellationToken const& cancel,
+                    std::function<void(std::int64_t, std::int64_t)> const& on_progress = {});
     Obtained obtain_torrent(std::size_t provider_index, Target const& target,
                             CancellationToken const& cancel);
     Obtained obtain_direct(std::size_t provider_index, Target const& target,
-                           std::string const& target_path, CancellationToken const& cancel);
+                           std::string const& target_path, CancellationToken const& cancel,
+                           std::function<void(std::int64_t, std::int64_t)> const& on_progress = {});
 
     /** The delivery for one whole-file payload, or null when it is gone. */
     Delivery const* direct_delivery(std::size_t provider_index, std::string const& sha);
@@ -708,7 +748,7 @@ struct Client::Impl {
                            std::string const& kind, std::string const& orig_url);
     void record_direct_file(std::string const& sha, std::string const& path);
     /** The status a URL answers with, or 0 when the request cannot be made. */
-    long probe_status(std::string const& url);
+    long probe_status(std::string const& url, CancellationToken const& cancel);
 
     void expand_pending_torrents();
     void delete_dropped(std::vector<std::string> const& hashes);
@@ -731,6 +771,19 @@ struct Client::Impl {
     std::map<std::string, MetadataSlot> metadata_cache;
     /** `<base url>` -> (version id -> that version's document URL). */
     std::map<std::string, std::map<std::string, std::string>> metadata_manifest_index;
+
+    struct VerificationCacheEntry {
+        std::int64_t size = -1;
+        std::int64_t mtime = 0;
+        std::string sha1;
+    };
+    /** Verified SHA-1 files, keyed by their generic path under download_dir. */
+    std::map<std::string, VerificationCacheEntry> verification_cache;
+    bool verification_cache_loaded = false;
+    bool verification_cache_dirty = false;
+
+    void load_verification_cache();
+    void flush_verification_cache();
 
     bool verification_enabled() const
     {
@@ -795,17 +848,36 @@ struct Client::Impl {
 
     std::string default_local_path(NsciRow const& row, std::string const& target_path) const
     {
-        if (!target_path.empty()) return target_path;
-        if (row.rel_path.empty())
-            return join_path(download_dir, url_file_name(row.orig_url));
-        // `rel_path` is published by the provider, so it is fenced: a `..`
-        // there must not place a download outside the caller's download_dir.
-        try {
-            return join_under(download_dir, row.rel_path);
+        std::string path;
+        if (!target_path.empty()) {
+            // An explicit relative destination belongs to the configured
+            // download directory, just like a derived one. Absolute paths are
+            // returned verbatim so callers keep their own spelling.
+            path = to_path(target_path).is_relative() ? join_path(download_dir, target_path)
+                                                      : target_path;
+        } else if (row.rel_path.empty()) {
+            path = join_path(download_dir, url_file_name(row.orig_url));
+        } else {
+            // `rel_path` is published by the provider, so it is fenced: a `..`
+            // there must not place a download outside the caller's download_dir.
+            try {
+                path = join_under(download_dir, row.rel_path);
+            }
+            catch (Error const&) {
+                path = join_path(download_dir, url_file_name(row.orig_url));
+            }
         }
-        catch (Error const&) {
-            return join_path(download_dir, url_file_name(row.orig_url));
+        // The engine resolves relative wanted-file destinations against its
+        // session save path, and the completion checks below use the returned
+        // path. Make a relative result absolute once, against the process's
+        // working directory, so every layer agrees on the same file.
+        if (to_path(path).is_relative()) {
+            std::error_code ec;
+            std::filesystem::path const absolute =
+                std::filesystem::absolute(to_path(path), ec);
+            if (!ec) return to_utf8(absolute.lexically_normal());
         }
+        return path;
     }
 };
 
@@ -851,7 +923,7 @@ Client::Impl::RefreshReport Client::Impl::refresh_manifests(CancellationToken co
     for (std::size_t i = 0; i < providers.size(); ++i)
     {
         ProviderState& state = providers[i];
-        if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
+        if (stop_requested(cancel)) throw Error(ErrorCode::Cancelled, "download cancelled");
         try
         {
             refresh_provider(state, cancel, deadline);
@@ -1023,7 +1095,7 @@ long long Client::Impl::refresh_provider(ProviderState& state, CancellationToken
 
         // A cancelled batch must not spend its remaining budget walking the
         // source list, so the token is observed before every fetch.
-        if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
+        if (stop_requested(cancel)) throw Error(ErrorCode::Cancelled, "download cancelled");
 
         std::string const url = manifest_url(base, provider.namespace_id);
         std::string manifest_body;
@@ -1662,7 +1734,8 @@ void Client::Impl::delete_dropped(std::vector<std::string> const& hashes)
 }
 
 Obtained Client::Impl::obtain(Target const& target, std::string const& target_path,
-                              CancellationToken const& cancel)
+                              CancellationToken const& cancel,
+                              std::function<void(std::int64_t, std::int64_t)> const& on_progress)
 {
     std::string const path = store->torrent_path(target.hash);
 
@@ -1685,7 +1758,7 @@ Obtained Client::Impl::obtain(Target const& target, std::string const& target_pa
         if (!state.has_manifest) continue;
 
         if (state.manifest.direct_files.find(target.hash) != state.manifest.direct_files.end())
-            return obtain_direct(i, target, target_path, cancel);
+            return obtain_direct(i, target, target_path, cancel, on_progress);
 
         auto const entry = state.manifest.torrents.find(target.hash);
         if (entry == state.manifest.torrents.end()) continue;
@@ -1696,7 +1769,7 @@ Obtained Client::Impl::obtain(Target const& target, std::string const& target_pa
         Delivery const& delivery = entry->second.delivery;
         if (delivery.kind == Delivery::Kind::Integrated &&
             delivery.integrated_type == "raw_file")
-            return obtain_direct(i, target, target_path, cancel);
+            return obtain_direct(i, target, target_path, cancel, on_progress);
 
         return obtain_torrent(i, target, cancel);
     }
@@ -1905,7 +1978,7 @@ void Client::Impl::record_direct_file(std::string const& sha, std::string const&
     store->set_direct_file_state(state);
 }
 
-long Client::Impl::probe_status(std::string const& url)
+long Client::Impl::probe_status(std::string const& url, CancellationToken const& cancel)
 {
     // `download_to_file()` reports success or failure only, so a caller that
     // has to tell "this signed link expired" from "the mirror is down" needs
@@ -1913,10 +1986,11 @@ long Client::Impl::probe_status(std::string const& url)
     // request costs nothing on the happy path.
     try
     {
-        return http.get(url).status;
+        return http.get(url, cancel).status;
     }
-    catch (Error const&)
+    catch (Error const& error)
     {
+        if (error.code() == ErrorCode::Cancelled) throw;
         return 0;
     }
 }
@@ -1982,6 +2056,67 @@ std::vector<std::string> Client::Impl::metadata_bases() const
 std::string Client::Impl::metadata_cache_dir() const
 {
     return join_path(store_root, "metadata");
+}
+
+void Client::Impl::load_verification_cache()
+{
+    if (verification_cache_loaded) return;
+    verification_cache_loaded = true;
+    std::string const cache_path = join_path(download_dir, ".nsverify.json");
+    if (!path_exists(cache_path)) return;
+    try
+    {
+        nlohmann::json const doc = nlohmann::json::parse(read_file(cache_path));
+        if (!doc.is_object()) return;
+        auto const files = doc.find("files");
+        if (files == doc.end() || !files->is_object()) return;
+        for (auto it = files->begin(); it != files->end(); ++it)
+        {
+            if (!it.value().is_object()) continue;
+            VerificationCacheEntry entry;
+            entry.size = it.value().value("size", std::int64_t{-1});
+            entry.mtime = it.value().value("mtime", std::int64_t{0});
+            entry.sha1 = it.value().value("sha1", std::string{});
+            if (entry.size >= 0 && !entry.sha1.empty())
+                verification_cache[it.key()] = std::move(entry);
+        }
+    }
+    catch (...)
+    {
+        // A damaged or foreign cache is simply ignored; verification still
+        // re-hashes the file when the metadata mentions it.
+        verification_cache.clear();
+    }
+}
+
+void Client::Impl::flush_verification_cache()
+{
+    if (!verification_cache_loaded || !verification_cache_dirty) return;
+    verification_cache_dirty = false;
+    try
+    {
+        nlohmann::json files = nlohmann::json::object();
+        for (auto const& item : verification_cache)
+        {
+            files[item.first] = nlohmann::json{{"size", item.second.size},
+                                               {"mtime", item.second.mtime},
+                                               {"sha1", item.second.sha1}};
+        }
+        nlohmann::json const doc{{"version", 1}, {"files", std::move(files)}};
+        write_file_atomic(join_path(download_dir, ".nsverify.json"), doc.dump());
+    }
+    catch (Error const& error)
+    {
+        emit(1, "cannot save verification cache: " + std::string(error.what()));
+    }
+    catch (std::exception const& error)
+    {
+        emit(1, "cannot save verification cache: " + std::string(error.what()));
+    }
+    catch (...)
+    {
+        emit(1, "cannot save verification cache");
+    }
 }
 
 std::string Client::Impl::mirror_url(std::string const& base, std::string const& url)
@@ -2234,6 +2369,24 @@ Client::Impl::VerifyOutcome Client::Impl::verify_file(std::vector<std::string> c
 
         outcome.expected = ascii_lower(use_sha256 ? file->sha256 : file->sha1);
         outcome.source = id;
+        std::string const cache_key = use_sha256 ? std::string{} : to_generic_path(path);
+        std::int64_t cached_size = -1;
+        std::int64_t cached_mtime = -1;
+        if (!use_sha256)
+        {
+            load_verification_cache();
+            cached_size = file_size(path);
+            cached_mtime = file_mtime_ticks(path);
+            auto const cached = verification_cache.find(cache_key);
+            if (cached_size >= 0 && cached_mtime != -1 && cached != verification_cache.end() &&
+                cached->second.size == cached_size && cached->second.mtime == cached_mtime &&
+                cached->second.sha1 == outcome.expected)
+            {
+                outcome.actual = outcome.expected;
+                outcome.verdict = Verdict::Match;
+                return outcome;
+            }
+        }
         outcome.actual = digest(use_sha256);
         if (outcome.actual.empty()) {
             outcome.verdict = Verdict::Unknown;
@@ -2242,6 +2395,20 @@ Client::Impl::VerifyOutcome Client::Impl::verify_file(std::vector<std::string> c
         }
         outcome.verdict =
             outcome.actual == outcome.expected ? Verdict::Match : Verdict::Mismatch;
+        if (!use_sha256)
+        {
+            if (outcome.verdict == Verdict::Match && cached_size >= 0 && cached_mtime != -1)
+            {
+                verification_cache[cache_key] =
+                    VerificationCacheEntry{cached_size, cached_mtime, outcome.actual};
+                verification_cache_dirty = true;
+            }
+            else if (outcome.verdict == Verdict::Mismatch &&
+                     verification_cache.erase(cache_key) > 0)
+            {
+                verification_cache_dirty = true;
+            }
+        }
         return outcome;
     }
 
@@ -2252,11 +2419,24 @@ Client::Impl::VerifyOutcome Client::Impl::verify_file(std::vector<std::string> c
 }
 Obtained Client::Impl::obtain_direct(std::size_t provider_index, Target const& target,
                                      std::string const& target_path,
-                                     CancellationToken const& cancel)
+                                     CancellationToken const& cancel,
+                                     std::function<void(std::int64_t, std::int64_t)> const& on_progress)
 {
     std::string const destination = direct_target_path(target, target_path);
     std::string const parent = parent_path(destination);
     if (!parent.empty()) make_directories(parent);
+
+    std::int64_t expected_size = -1;
+    auto const& direct_files = providers[provider_index].manifest.direct_files;
+    if (auto const entry = direct_files.find(target.hash); entry != direct_files.end())
+        expected_size = entry->second.size;
+
+    std::function<bool(std::int64_t, std::int64_t)> progress_sink;
+    if (on_progress)
+        progress_sink = [&on_progress](std::int64_t done, std::int64_t total) {
+            on_progress(done, total);
+            return true;
+        };
 
     // A verified copy already on disk is the whole point of a content-addressed
     // store: no network work, and no chance of serving a truncated file.
@@ -2304,30 +2484,35 @@ Obtained Client::Impl::obtain_direct(std::size_t provider_index, Target const& t
                 throw Error(ErrorCode::IntegrityFailure,
                             "inline payload hashes to " + digest + ", expected " + target.hash,
                             target.orig_url);
+            require_free_space(destination, static_cast<std::int64_t>(delivery->payload.size()));
             write_file_atomic(destination, delivery->payload);
             return finish_direct(target.hash, destination, "integrated", target.orig_url);
         }
 
         if (delivery->kind == Delivery::Kind::Url)
         {
+            if (expected_size > 0) require_free_space(destination, expected_size);
+            if (on_progress && expected_size > 0) on_progress(0, expected_size);
             bool expired = false;
             last_error.clear();
             for (std::string const& candidate : delivery->urls)
             {
                 try
                 {
-                    if (http.download_to_file(candidate, destination, nullptr))
+                    if (http.download_to_file(candidate, destination, progress_sink, cancel))
                         return finish_direct(target.hash, destination, "url", target.orig_url);
 
-                    long const status = probe_status(candidate);
+                    long const status = probe_status(candidate, cancel);
                     last_error = "HTTP " + std::to_string(status) + " from " + candidate;
                     if (is_expired_link_status(status)) expired = true;
                 }
                 catch (Error const& error)
                 {
-                    // A cancelled transfer is the caller's decision, not a
-                    // reason to try the next mirror.
-                    if (error.code() == ErrorCode::Cancelled) throw;
+                    // A cancelled transfer is the caller's decision, and a full
+                    // disk will not become emptier by trying the next mirror.
+                    if (error.code() == ErrorCode::Cancelled ||
+                        error.code() == ErrorCode::DiskFull)
+                        throw;
                     last_error = error.what();
                 }
             }
@@ -2508,7 +2693,7 @@ BatchResult Client::getFiles(std::vector<std::string> const& orig_urls,
 
     for (std::string const& url : orig_urls)
     {
-        if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
+        if (d.stop_requested(cancel)) throw Error(ErrorCode::Cancelled, "download cancelled");
         std::string nsfid;
         try
         {
@@ -2580,6 +2765,13 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
     std::lock_guard<std::recursive_mutex> guard(d.mutex);
     d.require_running();
 
+    // getFiles may return early per entry but downloadFiles is the path that
+    // hashes files, so its cache writes must land even when the batch throws.
+    struct VerificationCacheFlush {
+        Impl& client;
+        ~VerificationCacheFlush() { client.flush_verification_cache(); }
+    } verification_cache_flush{d};
+
     BatchResult result;
 
     struct Item {
@@ -2641,16 +2833,26 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
      * and it costs nothing per entry. Proving the bytes still needs the extra
      * verification above; this only refuses the ones that are provably wrong.
      */
-    auto wrong_size = [&](Item const& item, std::string const& path, std::int64_t expected) {
-        if (expected <= 0) return false;
+    enum class SizeCheck {
+        InRange,
+        Removed,
+        RemoveFailed,
+    };
+    auto wrong_size = [&](Item const& item, std::string const& path,
+                          std::int64_t expected) -> SizeCheck {
+        if (expected <= 0) return SizeCheck::InRange;
         std::int64_t const actual = file_size(path);
-        if (actual < 0 || actual == expected) return false;
+        if (actual < 0 || actual == expected) return SizeCheck::InRange;
         d.emit(1, item.orig_url + " is " + std::to_string(actual)
                       + " bytes on disk but the manifest says " + std::to_string(expected)
                       + "; fetching it again");
-        std::error_code ignored;
-        std::filesystem::remove(std::filesystem::path(path), ignored);
-        return true;
+        std::error_code ec;
+        std::filesystem::remove(native(to_path(path)), ec);
+        if (ec) {
+            d.emit(1, "cannot remove " + path + " before fetching it again: " + describe(ec));
+            return SizeCheck::RemoveFailed;
+        }
+        return SizeCheck::Removed;
     };
 
     // -- 1. resolve --------------------------------------------------------
@@ -2658,7 +2860,7 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
     ErrorCode const ensure_code = d.ensure_manifests_for_entries(cancel);
     for (FileRequest const& request : requests)
     {
-        if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
+        if (d.stop_requested(cancel)) throw Error(ErrorCode::Cancelled, "download cancelled");
         std::string nsfid;
         try
         {
@@ -2689,6 +2891,10 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
     int files_done = 0;
     std::int64_t bytes_total = 0;
     std::int64_t bytes_done = 0;
+    std::int64_t reported_bytes = 0;
+    std::chrono::steady_clock::time_point report_time = std::chrono::steady_clock::now();
+    std::int64_t report_bytes = 0;
+    double report_rate = 0.0;
 
     // The engine owns upload metering, and the daily cap has to be enforced
     // while the client is downloading too — not only while it seeds. This is
@@ -2708,12 +2914,24 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
     auto report = [&](std::string const& current) {
         tick();
         if (!on_progress) return;
+        std::chrono::steady_clock::time_point const now = std::chrono::steady_clock::now();
+        double const elapsed = std::chrono::duration<double>(now - report_time).count();
+        if (elapsed >= 0.1)
+        {
+            std::int64_t const delta = bytes_done - report_bytes;
+            if (delta >= 0) report_rate = double(delta) / elapsed;
+            report_time = now;
+            report_bytes = bytes_done;
+        }
         Progress progress;
         progress.files_done = files_done;
         progress.files_total = files_total;
-        progress.bytes_done = bytes_done;
-        progress.bytes_total = bytes_total;
+        progress.bytes_done = std::max(bytes_done, reported_bytes);
+        reported_bytes = progress.bytes_done;
+        progress.bytes_total = std::max(bytes_total, progress.bytes_done);
         progress.current_nsfid = current;
+        progress.rate = report_rate;
+        d.engine->fill_aggregate(progress);
         // Delivered on the dispatcher thread: the poller must not wait for a
         // launcher that repaints synchronously.
         d.report_progress(std::move(progress), on_progress);
@@ -2743,7 +2961,30 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
         std::string const& hash = group.first;
         std::vector<std::size_t> const& indexes = group.second;
 
-        if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
+        if (d.stop_requested(cancel)) throw Error(ErrorCode::Cancelled, "download cancelled");
+
+        std::int64_t const bytes_done_base = bytes_done;
+        std::int64_t const bytes_total_base = bytes_total;
+        std::int64_t direct_total = 0;
+        std::int64_t direct_high = 0;
+        std::int64_t direct_reported = -1;
+        std::string const current_nsfid = items[indexes.front()].nsfid;
+        auto direct_progress = [&](std::int64_t done, std::int64_t total) {
+            if (total > 0 && direct_total == 0) {
+                direct_total = total;
+                bytes_total += total;
+            }
+            if (done < 0) done = 0;
+            if (total > 0 && done > total) done = total;
+            if (done < direct_high) done = direct_high;
+            direct_high = done;
+            bytes_done = bytes_done_base + done;
+            if (bytes_total < bytes_done) bytes_total = bytes_done;
+            bool const final = total > 0 && done >= total;
+            if (!final && direct_reported >= 0 && done - direct_reported < 64 * 1024) return;
+            direct_reported = done;
+            report(current_nsfid);
+        };
 
         Obtained obtained;
         try
@@ -2754,11 +2995,13 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
             target.nsfid = first.nsfid;
             target.rel_path = first.row.rel_path;
             target.orig_url = first.orig_url;
-            obtained = d.obtain(target, {}, cancel);
+            obtained = d.obtain(target, {}, cancel, direct_progress);
         }
         catch (Error const& error)
         {
             if (error.code() == ErrorCode::Cancelled) throw;
+            bytes_done = bytes_done_base;
+            bytes_total = bytes_total_base;
             for (std::size_t const index : indexes)
             {
                 result.failures[items[index].nsfid] = error.code();
@@ -2770,6 +3013,20 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
 
         if (obtained.direct_file)
         {
+            std::int64_t const delivered_size = file_size(obtained.local_path);
+            if (delivered_size >= 0) {
+                if (direct_total == 0) {
+                    if (delivered_size > 0) bytes_total += delivered_size;
+                } else if (delivered_size != direct_total) {
+                    bytes_total += delivered_size - direct_total;
+                }
+                direct_total = delivered_size;
+                direct_high = std::max(direct_high, delivered_size);
+                bytes_done = bytes_done_base + direct_high;
+                if (bytes_total < bytes_done) bytes_total = bytes_done;
+                report(current_nsfid);
+            }
+
             // A direct_file payload is one whole file, so it is checked once
             // even when several requests resolved to the same NSFID.
             bool const direct_ok = accept(items[indexes.front()], obtained.local_path);
@@ -2851,22 +3108,36 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
             // place is no evidence that its bytes are right — and a file that
             // fails it has already been deleted, so the download below
             // replaces it.
-            if (path_exists(destination) && wrong_size(item, destination, found->second->size))
+            if (path_exists(destination))
             {
-                // Deleted here; the download below fetches it again. Without
-                // this, a truncated file from an interrupted run stayed "done"
-                // for every later call, because the cache trusted the name.
-                continue;
-            }
-            if (path_exists(destination) && accept(item, destination))
-            {
-                FileResult file;
-                file.local_path = destination;
-                file.orig_url = item.orig_url;
-                file.torrenthash = hash;
-                result.files[item.nsfid] = std::move(file);
-                ++files_done;
-                continue;
+                // A wrong-length file is deleted here and then fetched again
+                // below. Without this, a truncated file from an interrupted run
+                // stayed "done" for every later call because the cache trusted
+                // the name. A file that cannot be removed must not be accepted
+                // as present either: accept() would still trust it when extra
+                // verification is off.
+                SizeCheck const check = wrong_size(item, destination, found->second->size);
+                if (check == SizeCheck::RemoveFailed)
+                {
+                    result.failures[item.nsfid] = ErrorCode::StorageFailure;
+                    ++files_done;
+                    if (d.options.fail_fast)
+                        throw Error(ErrorCode::StorageFailure,
+                                    "cannot remove " + destination +
+                                        " before fetching it again",
+                                    item.orig_url, item.nsfid, d.store->get_revision());
+                    continue;
+                }
+                if (check == SizeCheck::InRange && accept(item, destination))
+                {
+                    FileResult file;
+                    file.local_path = destination;
+                    file.orig_url = item.orig_url;
+                    file.torrenthash = hash;
+                    result.files[item.nsfid] = std::move(file);
+                    ++files_done;
+                    continue;
+                }
             }
 
             WantedFile request;
@@ -2891,6 +3162,21 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
         plans.push_back(std::move(plan));
     }
 
+    if (!wait_groups.empty())
+    {
+        std::int64_t needed = 0;
+        constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+        for (WaitGroup const& group : wait_groups) {
+            if (group.expected_total <= 0) continue;
+            if (needed > kMax - group.expected_total) {
+                needed = kMax;
+                break;
+            }
+            needed += group.expected_total;
+        }
+        require_free_space(d.download_dir, needed);
+    }
+
     // -- 5. wait for every torrent from one poller -------------------------
     // One `wait_for_all` for the whole batch: it keeps up to
     // `max_parallel_torrents` groups in flight and polls all of them from this
@@ -2899,9 +3185,23 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
     // cache-flush wait to sit out its full budget.
     if (!wait_groups.empty())
     {
+        ProgressCallback engine_progress;
+        if (on_progress)
+        {
+            engine_progress = [&](Progress const& update) {
+                tick();
+                Progress progress = update;
+                progress.bytes_done = std::max(progress.bytes_done, reported_bytes);
+                reported_bytes = progress.bytes_done;
+                progress.bytes_total = std::max(progress.bytes_total, progress.bytes_done);
+                // Keep every frame on the dispatcher, like the direct-file
+                // frames, so progress order matches the order it was queued.
+                d.report_progress(std::move(progress), on_progress);
+            };
+        }
         std::vector<WaitOutcome> const outcomes = d.engine->wait_for_all(
             wait_groups, d.options.max_parallel_torrents, files_done, files_total, bytes_done,
-            bytes_total, on_progress, cancel);
+            bytes_total, engine_progress, cancel);
 
         // -- 6. book the outcome of each group -----------------------------
         // Both halves of the session bookkeeping happen here, for every group,
@@ -2995,6 +3295,7 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
         }
     }
 
+    report({});
     return result;
 }
 
@@ -3091,9 +3392,11 @@ std::string Client::seedTorrent(std::string const& torrent_file, std::string con
         if (path_exists(cached)) path = cached;
     }
 
-    std::string const hash = d.engine->seed(path, save_path, content_path);
+    bool resumed = false;
+    std::string const hash = d.engine->seed(path, save_path, content_path, &resumed);
     d.added.insert(hash);
-    d.emit(0, "seeding torrent " + hash + " from " + path);
+    d.emit(0, "seeding torrent " + hash + " from " + path +
+                  (resumed ? " (resumed)" : ""));
     return hash;
 }
 
@@ -3173,10 +3476,12 @@ std::string Client::seedDownloaded(std::string const& torrenthash)
     SeedPlan const plan = planSeed(torrenthash);
     // Like `seedTorrent()`, trust the hash the engine computed from the torrent
     // itself rather than the one the caller passed in.
+    bool resumed = false;
     std::string const seeded =
-        d.engine->seed(d.store->torrent_path(torrenthash), {}, plan.content_path);
+        d.engine->seed(d.store->torrent_path(torrenthash), {}, plan.content_path, &resumed);
     d.added.insert(seeded);
-    d.emit(0, "seeding downloaded torrent " + seeded + " from " + plan.content_path);
+    d.emit(0, "seeding downloaded torrent " + seeded + " from " + plan.content_path +
+                  (resumed ? " (resumed)" : ""));
     return seeded;
 }
 
@@ -3451,24 +3756,54 @@ std::int64_t Client::cacheSize() const
 void Client::shutdown()
 {
     Impl& d = *m_impl;
-    std::lock_guard<std::recursive_mutex> guard(d.mutex);
-    if (d.shut_down) return;
-    d.shut_down = true;
-    d.added.clear();
-    // Client::create can fail before the engine exists and the destructor then
-    // unwinds through here, so the engine has to be checked rather than assumed.
-    if (!d.engine) return;
-    try
+    bool const first = !d.shutting_down.exchange(true, std::memory_order_acq_rel);
+    if (first)
     {
-        d.engine->stop();
+        {
+            // In-flight calls hold this lock for their whole blocking loop.
+            // They see `shutting_down` through their cancellation polling and
+            // release it; waiting here is what guarantees none is still using
+            // the engine or callbacks when the lock finally returns.
+            std::unique_lock<std::recursive_mutex> guard(d.mutex);
+            if (!d.shut_down)
+            {
+                d.shut_down = true;
+                d.added.clear();
+                // Client::create can fail before the engine exists and the
+                // destructor then unwinds through here, so check it.
+                if (d.engine)
+                {
+                    try
+                    {
+                        d.engine->stop();
+                    }
+                    catch (...)
+                    {
+                        // Shutting down must not throw; state flushing is
+                        // best-effort.
+                    }
+                }
+            }
+        }
+        // Join callbacks without holding `mutex`: a callback that calls back
+        // into the client can then acquire the lock, observe `shutting_down`
+        // and fail fast instead of deadlocking the join.
+        d.callbacks.stop();
+        {
+            std::lock_guard<std::mutex> lock(d.shutdown_mutex);
+            d.shutdown_done.store(true, std::memory_order_release);
+        }
+        d.shutdown_cv.notify_all();
+        return;
     }
-    catch (...)
-    {
-        // Shutting down must not throw; state flushing is best-effort.
-    }
-    // After the engine, so nothing posts once the thread is gone. Queued lines
-    // are dropped rather than delivered: their owner is tearing down.
-    d.callbacks.stop();
+
+    // A callback running on the dispatcher cannot wait for its own thread to
+    // be joined by the shutdown it is observing.
+    if (d.callbacks.on_thread()) return;
+    std::unique_lock<std::mutex> lock(d.shutdown_mutex);
+    d.shutdown_cv.wait(lock, [&d] {
+        return d.shutdown_done.load(std::memory_order_acquire);
+    });
 }
 
 void Client::flushCallbacks() { m_impl->flush_callbacks(); }
@@ -3775,7 +4110,10 @@ std::unique_ptr<Client> Client::create(std::vector<Provider> const& providers,
     if (providers.empty())
         throw Error(ErrorCode::InvalidArgument,
                     "at least one provider must be registered");
-
+    if (options.listen_port_start < 0 || options.listen_port_start > 65535 ||
+        options.listen_port_end < 0 || options.listen_port_end > 65535)
+        throw Error(ErrorCode::InvalidArgument,
+                    "listen ports must be between 0 and 65535");
     std::set<std::string> namespaces;
     for (Provider const& provider : providers)
     {
@@ -3836,6 +4174,8 @@ std::unique_ptr<Client> Client::create(std::vector<Provider> const& providers,
 
     d.store.reset(new Store(d.store_root));
     d.engine.reset(new TorrentEngine());
+    d.http.set_stop_flag(&d.shutting_down);
+    d.engine->set_stop_flag(&d.shutting_down);
 
     d.http.configure(options.user_agent, options.connect_timeout_seconds,
                      options.request_timeout_seconds,
@@ -4020,6 +4360,7 @@ SeedVersionResult Client::seedVersion(SeedVersionOptions const& options,
         std::string local_path;
         std::string torrenthash;
         std::string rel_path;
+        std::int64_t expected_size = -1;
     };
 
     auto url_rel_path = [](std::string const& url) {
@@ -4108,6 +4449,7 @@ SeedVersionResult Client::seedVersion(SeedVersionOptions const& options,
         candidate.local_path = local;
         candidate.torrenthash = row->torrenthash;
         candidate.rel_path = row->rel_path.empty() ? url_rel_path(file.url) : row->rel_path;
+        candidate.expected_size = file.size;
         if (candidate.rel_path.empty()) {
             ++unknown_total;
             if (unknown.size() < 32) unknown.push_back(file.path);
@@ -4178,7 +4520,14 @@ SeedVersionResult Client::seedVersion(SeedVersionOptions const& options,
             auto const index = index_of_rel_path.find(to_posix_path(candidate->rel_path));
             if (index == index_of_rel_path.end()) continue;
 
-            if (path_exists(candidate->local_path)) {
+            // Only a regular file of the size the document describes counts as
+            // installed. A directory or device with the same name, or a
+            // truncated/wrong-size file, must be reported missing: otherwise
+            // the engine checks something that cannot seed the torrent.
+            bool usable = is_regular_file(candidate->local_path);
+            if (usable && candidate->expected_size >= 0)
+                usable = file_size(candidate->local_path) == candidate->expected_size;
+            if (usable) {
                 WantedFile wanted;
                 wanted.file_index = index->second;
                 wanted.target_path = candidate->local_path;

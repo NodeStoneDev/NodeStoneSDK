@@ -162,6 +162,8 @@ public final class Options {
         builder.webSeedStallRateBytes = webSeedStallRateBytes;
         builder.webSeedDwellSeconds = webSeedDwellSeconds;
         builder.webSeedStallLimit = webSeedStallLimit;
+        builder.stallTimeoutSeconds = stallTimeoutSeconds;
+        builder.maxParallelTorrents = maxParallelTorrents;
         return builder;
     }
 
@@ -196,8 +198,8 @@ public final class Options {
     }
 
     /**
-     * Where libtorrent keeps its resume data, or null to derive it from the
-     * cache directory ({@code <cache_dir>/.nodestone/session}).
+     * Where libtorrent keeps its session state and upload counters, or null to
+     * derive it from the cache directory ({@code <cache_dir>/.nodestone/session}).
      */
     public String sessionStatePath() {
         return sessionStatePath;
@@ -208,7 +210,7 @@ public final class Options {
         return listenPortStart;
     }
 
-    /** Last TCP port for the peer listener; 0 = default range. */
+    /** Last TCP port for the peer listener; 0 = default range, a value below the start means start only. */
     public int listenPortEnd() {
         return listenPortEnd;
     }
@@ -301,7 +303,7 @@ public final class Options {
 
     /**
      * How downloaded Minecraft metadata is verified, or null to leave it unset
-     * (the SDK default, off). Accepted values are the {@code VERIFY_*}
+     * (the SDK default, {@code Auto}). Accepted values are the {@code VERIFY_*}
      * constants — verification disabled is a real mode, so "unset" travels as
      * {@code 0} and the modes start at {@code 1} on the wire; the SDK rejects
      * anything else.
@@ -341,17 +343,17 @@ public final class Options {
         return webSeedStallTimeoutSeconds;
     }
 
-    /** Rate below which a web seed counts as stalled, in bytes/s; null or 0 = default. */
+    /** Payload bytes a web seed must deliver in one stall window; null or 0 = default. */
     public Integer webSeedStallRateBytes() {
         return webSeedStallRateBytes;
     }
 
-    /** Seconds a web seed must hold its rate before it counts as stalled; null or 0 = default. */
+    /** Grace period after a web seed connects before stall rules apply, in seconds; null or 0 = default. */
     public Integer webSeedDwellSeconds() {
         return webSeedDwellSeconds;
     }
 
-    /** How many web seeds may stall before the torrent gives up on them; null or 0 = default. */
+    /** How many times one web seed may be demoted before it is dropped; null or 0 = default. */
     public Integer webSeedStallLimit() {
         return webSeedStallLimit;
     }
@@ -404,7 +406,7 @@ public final class Options {
                 + ", metadataBaseUrl=" + metadataBaseUrl
                 + ", metadataTimeout=" + metadataTimeoutSeconds
                 + ", versionMetadataIds=" + (versionMetadataIds == null ? "all" : versionMetadataIds.length)
-                + ", webSeedStall=" + webSeedStallTimeoutSeconds + "s/" + webSeedStallRateBytes + "B/s"
+                + ", webSeedStall=" + webSeedStallTimeoutSeconds + "s/" + webSeedStallRateBytes + "B/window"
                 + ", webSeedDwell=" + webSeedDwellSeconds + ", webSeedStallLimit=" + webSeedStallLimit
                 + ", stallTimeout=" + stallTimeoutSeconds + "s"
                 + ", parallelTorrents=" + maxParallelTorrents + "]";
@@ -579,19 +581,19 @@ public final class Options {
             return this;
         }
 
-        /** 0 keeps the SDK default. */
-        public Builder webSeedStallRateBytes(int bytesPerSecond) {
-            this.webSeedStallRateBytes = requireNonNegative(bytesPerSecond, "webSeedStallRateBytes");
+        /** Payload bytes required per stall window; 0 keeps the SDK default. */
+        public Builder webSeedStallRateBytes(int bytesPerWindow) {
+            this.webSeedStallRateBytes = requireNonNegative(bytesPerWindow, "webSeedStallRateBytes");
             return this;
         }
 
-        /** 0 keeps the SDK default. */
+        /** Grace period after a web seed connects; 0 keeps the SDK default. */
         public Builder webSeedDwellSeconds(int seconds) {
             this.webSeedDwellSeconds = requireNonNegative(seconds, "webSeedDwellSeconds");
             return this;
         }
 
-        /** 0 keeps the SDK default. */
+        /** Demotions before a web seed is dropped; 0 keeps the SDK default. */
         public Builder webSeedStallLimit(int count) {
             this.webSeedStallLimit = requireNonNegative(count, "webSeedStallLimit");
             return this;

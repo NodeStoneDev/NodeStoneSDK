@@ -40,11 +40,8 @@ int main() {
         client->getFile(version_json_url);
         client->getFile(asset_index_url);
 
-        BatchResult mapped = client->getFiles({version_json_url, client_jar_url});
-        std::vector<std::string> missing;
-        for (auto const& [nsfid, file] : mapped.files)
-            if (!std::filesystem::exists(file.local_path)) missing.push_back(file.orig_url);
-        BatchResult got = client->fetchFiles(missing);
+        // 直接交给 fetchFiles：SDK 会按清单、哈希与元数据校验缺失或损坏的文件。
+        BatchResult got = client->fetchFiles({version_json_url, client_jar_url});
         client->shutdown();
     } catch (Error const& e) {
         // e.code() 用来分支，e.message() 只写日志。

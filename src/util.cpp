@@ -17,12 +17,16 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -30,6 +34,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -72,6 +77,7 @@ char const* error_code_name(ErrorCode code) noexcept
     case ErrorCode::CaBundleMissing: return "CaBundleMissing";
     case ErrorCode::UploadDisabled: return "UploadDisabled";
     case ErrorCode::MetadataUnavailable: return "MetadataUnavailable";
+    case ErrorCode::DiskFull: return "DiskFull";
     case ErrorCode::InternalError: return "InternalError";
     }
     return "Unknown";
@@ -489,6 +495,15 @@ std::FILE* open_binary_for_write(std::string const& path)
 #endif
 }
 
+bool is_no_space_error(std::error_code const& ec) noexcept
+{
+    if (ec == std::errc::no_space_on_device || ec.value() == ENOSPC) return true;
+#if defined(_WIN32)
+    if (ec.value() == ERROR_DISK_FULL || ec.value() == ERROR_HANDLE_DISK_FULL) return true;
+#endif
+    return false;
+}
+
 std::string read_file(std::string const& path)
 {
     std::ifstream in(native(to_path(path)), std::ios::binary);
@@ -510,8 +525,59 @@ void make_directories(std::string const& path)
     fs::path const target = native(to_path(path));
     fs::create_directories(target, ec);
     if (ec && !fs::is_directory(target))
-        throw Error(ErrorCode::StorageFailure,
+        throw Error(is_no_space_error(ec) ? ErrorCode::DiskFull : ErrorCode::StorageFailure,
                     "cannot create directory " + path + ": " + describe(ec));
+}
+
+void sync_file(std::string const& path)
+{
+#if defined(_WIN32)
+    HANDLE handle = CreateFileW(native(to_path(path)).c_str(), GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        std::error_code const ec(static_cast<int>(GetLastError()), std::system_category());
+        throw Error(is_no_space_error(ec) ? ErrorCode::DiskFull : ErrorCode::StorageFailure,
+                    "cannot open " + path + " to flush: " + ec.message());
+    }
+    BOOL const synced = FlushFileBuffers(handle);
+    DWORD const error = synced ? 0 : GetLastError();
+    CloseHandle(handle);
+    if (!synced) {
+        std::error_code const ec(static_cast<int>(error), std::system_category());
+        throw Error(is_no_space_error(ec) ? ErrorCode::DiskFull : ErrorCode::StorageFailure,
+                    "cannot flush " + path + " to disk: " + ec.message());
+    }
+#else
+    int const fd = ::open(native(to_path(path)).c_str(), O_RDONLY);
+    if (fd < 0) {
+        std::error_code const ec(errno, std::generic_category());
+        throw Error(is_no_space_error(ec) ? ErrorCode::DiskFull : ErrorCode::StorageFailure,
+                    "cannot open " + path + " to flush: " + ec.message());
+    }
+    int const synced = ::fsync(fd);
+    int const error = errno;
+    ::close(fd);
+    if (synced != 0) {
+        std::error_code const ec(error, std::generic_category());
+        throw Error(is_no_space_error(ec) ? ErrorCode::DiskFull : ErrorCode::StorageFailure,
+                    "cannot flush " + path + " to disk: " + ec.message());
+    }
+#endif
+}
+
+void sync_parent_directory(std::string const& path)
+{
+#if !defined(_WIN32)
+    auto const dir = parent_path(path);
+    if (dir.empty()) return;
+    int const fd = ::open(native(to_path(dir)).c_str(), O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return;
+    (void)::fsync(fd);
+    ::close(fd);
+#else
+    (void)path;
+#endif
 }
 
 void write_file_atomic(std::string const& path, std::string_view bytes)
@@ -524,15 +590,32 @@ void write_file_atomic(std::string const& path, std::string_view bytes)
     std::string const tmp = path + ".tmp" + std::to_string(counter.fetch_add(1));
 
     {
+        errno = 0;
         std::ofstream out(native(to_path(tmp)), std::ios::binary | std::ios::trunc);
-        if (!out) throw Error(ErrorCode::StorageFailure, "cannot open for writing: " + tmp);
+        if (!out) {
+            std::error_code const ec(errno != 0 ? errno : EIO, std::generic_category());
+            throw Error(is_no_space_error(ec) ? ErrorCode::DiskFull : ErrorCode::StorageFailure,
+                        "cannot open for writing: " + tmp);
+        }
+        errno = 0;
         out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         out.flush();
         if (!out) {
+            std::error_code const ec(errno != 0 ? errno : EIO, std::generic_category());
             std::error_code ignored;
             fs::remove(native(to_path(tmp)), ignored);
-            throw Error(ErrorCode::StorageFailure, "write failed: " + tmp);
+            throw Error(is_no_space_error(ec) ? ErrorCode::DiskFull : ErrorCode::StorageFailure,
+                        "write failed: " + tmp);
         }
+    }
+
+    try {
+        sync_file(tmp);
+    }
+    catch (...) {
+        std::error_code ignored;
+        fs::remove(native(to_path(tmp)), ignored);
+        throw;
     }
 
     std::error_code ec;
@@ -546,9 +629,39 @@ void write_file_atomic(std::string const& path, std::string_view bytes)
         fs::rename(native(to_path(tmp)), native(to_path(path)), ec);
         if (ec) {
             fs::remove(native(to_path(tmp)), ignored);
-            throw Error(ErrorCode::StorageFailure,
+            throw Error(is_no_space_error(ec) ? ErrorCode::DiskFull : ErrorCode::StorageFailure,
                         "cannot replace " + path + ": " + describe(ec));
         }
+    }
+    sync_parent_directory(path);
+}
+
+void require_free_space(std::string const& path, std::int64_t needed)
+{
+    if (needed <= 0) return;
+
+    // Keep a reserve for files this API does not account for (the manifest
+    // cache, SQLite, logs) and a 10% allowance for piece overhead and
+    // simultaneous small writes.
+    constexpr std::int64_t kReserve = 512LL * 1024 * 1024;
+    constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+    auto const required = needed > (kMax - kReserve) / 11 * 10
+                              ? kMax
+                              : needed + needed / 10 + kReserve;
+
+    std::string const probe = path_exists(path) ? path : parent_path(path);
+    if (probe.empty()) return;
+    std::error_code ec;
+    // std::filesystem::space() rejects the \\?\ prefix on Windows, so pass
+    // the ordinary absolute path here instead of native().
+    auto const info = fs::space(to_path(probe), ec);
+    if (ec) return;
+    if (info.available < static_cast<std::uintmax_t>(required)) {
+        throw Error(ErrorCode::DiskFull,
+                    "not enough free disk space for " + path + ": need " +
+                        std::to_string(required) + " bytes, " +
+                        std::to_string(static_cast<std::uintmax_t>(info.available)) +
+                        " available");
     }
 }
 
@@ -562,6 +675,12 @@ bool is_directory(std::string const& path)
 {
     std::error_code ec;
     return fs::is_directory(native(to_path(path)), ec);
+}
+
+bool is_regular_file(std::string const& path)
+{
+    std::error_code ec;
+    return fs::is_regular_file(native(to_path(path)), ec);
 }
 
 std::int64_t file_size(std::string const& path)
@@ -582,6 +701,14 @@ std::int64_t file_age_seconds(std::string const& path)
     auto const age = fs::file_time_type::clock::now() - written;
     return static_cast<std::int64_t>(
         std::chrono::duration_cast<std::chrono::seconds>(age).count());
+}
+
+std::int64_t file_mtime_ticks(std::string const& path)
+{
+    std::error_code ec;
+    auto const written = fs::last_write_time(native(to_path(path)), ec);
+    if (ec) return -1;
+    return static_cast<std::int64_t>(written.time_since_epoch().count());
 }
 
 std::vector<std::string> list_directory(std::string const& path)

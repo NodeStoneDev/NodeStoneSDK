@@ -39,6 +39,7 @@
 
 #include "test_framework.h"
 #include "test_support.h"
+#include <atomic>
 #include <chrono>
 #include <thread>
 
@@ -97,6 +98,13 @@ void clear_proxy_environment()
         unsetenv(name);
 #endif
     }
+    // A developer's Windows system proxy must not leak into the fixture servers:
+    // the e2e cases exercise explicit proxy configurations only.
+#ifdef _WIN32
+    _putenv_s("NODESTONE_SYSTEM_PROXY", "off");
+#else
+    setenv("NODESTONE_SYSTEM_PROXY", "off", 1);
+#endif
 }
 
 std::string join(std::string const& a, std::string const& b)
@@ -234,16 +242,20 @@ void fill_v2_piece_hashes(lt::create_torrent& creator,
 BuiltTorrent build_torrent(std::string const& workspace, std::string const& name,
                            std::vector<FixtureFile> const& files,
                            std::vector<std::string> const& schemes,
-                           std::map<std::string, std::vector<std::string>> const& mirrors)
+                           std::map<std::string, std::vector<std::string>> const& mirrors,
+                           bool materialise = true)
 {
     std::vector<lt::create_file_entry> entries;
     entries.reserve(files.size());
     for (FixtureFile const& file : files)
     {
         std::string const torrent_path = name + "/" + file.rel_path;
-        std::string const on_disk = join(workspace, torrent_path);
-        nodestone_test::make_dirs(dirname_of(on_disk));
-        nodestone_test::write_file(on_disk, file.content);
+        if (materialise)
+        {
+            std::string const on_disk = join(workspace, torrent_path);
+            nodestone_test::make_dirs(dirname_of(on_disk));
+            nodestone_test::write_file(on_disk, file.content);
+        }
         entries.emplace_back(torrent_path, static_cast<std::int64_t>(file.content.size()));
     }
 
@@ -545,6 +557,25 @@ private:
     }
 };
 
+/** A client with an explicit request timeout, for timeout-behavior cases. */
+std::unique_ptr<Client> direct_client_with_timeout(std::string const& source_base,
+                                                   std::string const& label,
+                                                   int request_timeout_seconds)
+{
+    std::string const cache_dir = world().temp.sub("cache-" + label);
+    std::string const download_dir = world().temp.sub("download-" + label);
+    nodestone_test::make_dirs(cache_dir);
+    nodestone_test::make_dirs(download_dir);
+
+    ClientOptions options;
+    options.enable_dht = false;
+    options.enable_lsd = false;
+    options.connect_timeout_seconds = 10;
+    options.request_timeout_seconds = request_timeout_seconds;
+    options.manifest_ttl_seconds = 3600;
+    return Client::create(provider_for(source_base), cache_dir, download_dir, options);
+}
+
 /** Defined with the other delivery builders, below. */
 nlohmann::json integrated_delivery(std::string const& payload);
 
@@ -657,6 +688,45 @@ std::string without_direct_file_container(std::string const& manifest_json)
     nlohmann::json doc = nlohmann::json::parse(manifest_json);
     doc["assets"].erase("direct_file");
     return doc.dump(2);
+}
+
+/**
+ * Writes a two-level Mojang-style version metadata tree under the data server
+ * and returns the base URL a client can point `metadata_base_url` at.
+ */
+std::string write_version_metadata(World& w, std::string const& root_name,
+                                   std::string const& version_id,
+                                   std::string const& artifact_path,
+                                   std::string const& artifact_url,
+                                   std::string const& artifact_sha1,
+                                   std::int64_t artifact_size)
+{
+    std::string const root = join(w.data_root, root_name);
+    nlohmann::json manifest;
+    manifest["versions"] = nlohmann::json::array(
+        {{{"id", version_id},
+          {"url", "https://piston-meta.mojang.com/v1/packages/verify/" +
+                      version_id + ".json"}}});
+    nodestone_test::make_dirs(join(root, "mc/game"));
+    nodestone_test::write_file(join(root, "mc/game/version_manifest_v2.json"),
+                               manifest.dump());
+
+    nlohmann::json document;
+    document["id"] = version_id;
+    document["type"] = "release";
+    document["libraries"] = nlohmann::json::array(
+        {{{"name", "com.example:verify:1.0"},
+          {"downloads",
+           {{"artifact",
+             {{"path", artifact_path},
+              {"url", artifact_url},
+              {"sha1", artifact_sha1},
+              {"size", artifact_size}}}}}}});
+    nodestone_test::make_dirs(join(root, "v1/packages/verify"));
+    nodestone_test::write_file(join(root, "v1/packages/verify/" + version_id + ".json"),
+                               document.dump());
+
+    return "http://127.0.0.1:" + std::to_string(w.data.port()) + "/" + root_name;
 }
 
 } // anonymous namespace
@@ -949,6 +1019,34 @@ NSTEST_CASE(e2e, a_second_download_of_a_complete_file_touches_the_network_not_at
         NSTEST_CHECK(path.find("client.json") == std::string::npos);
 }
 
+NSTEST_CASE(e2e, refetches_a_truncated_file_instead_of_reporting_it_done)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}},
+        {{w.nsfid_by_url[w.client_json_url], w.torrent.torrenthash}});
+    Sandbox sandbox("wrong-size", w.publish("wrong-size", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    BatchResult const first = sandbox.client->fetchFiles({w.client_json_url});
+    NSTEST_CHECK(first.failures.empty());
+    std::string const path = first.files.at(w.nsfid_by_url[w.client_json_url]).local_path;
+    std::string const complete = nodestone_test::read_file(path);
+    NSTEST_CHECK(!complete.empty());
+
+    // A truncated file left by an interrupted run has the cache's name but not
+    // its bytes. The next call must replace it, not count it as already done.
+    nodestone_test::write_file(path, complete.substr(0, complete.size() / 2));
+    w.origin.clear_log();
+
+    BatchResult const second = sandbox.client->fetchFiles({w.client_json_url});
+    NSTEST_CHECK(second.failures.empty());
+    NSTEST_CHECK_EQ(second.files.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(second.files.at(w.nsfid_by_url[w.client_json_url]).local_path, path);
+    NSTEST_CHECK_EQ(nodestone_test::read_file(path), complete);
+    NSTEST_CHECK(w.origin.saw_path("/v1/packages/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/client.json"));
+}
+
 NSTEST_CASE(e2e, delivers_a_raw_file_and_verifies_its_digest)
 {
     World& w = world();
@@ -1023,6 +1121,50 @@ NSTEST_CASE(e2e, reports_a_torrent_whose_bytes_do_not_match_its_hash)
     std::string const cached =
         join(sandbox.cache_dir, ".nodestone/torrents/" + wrong_hash + ".torrent");
     NSTEST_CHECK(!nodestone_test::file_exists(cached));
+}
+
+NSTEST_CASE(e2e, rejects_torrents_with_unportable_or_case_colliding_paths)
+{
+    World& w = world();
+    auto mirrors = std::map<std::string, std::vector<std::string>>{
+        {"127.0.0.1", {"http://127.0.0.1:" + std::to_string(w.origin.port())}}};
+    std::string const build_dir = w.temp.sub("build");
+
+    BuiltTorrent const bad_path = build_torrent(
+        build_dir, "bad-path", {{"127.0.0.1/bad:name.txt", "bad\n"}}, {"https"},
+        mirrors, false);
+    std::string const bad_manifest = make_manifest(
+        1, {{bad_path.torrenthash, integrated_torrent_delivery(bad_path.bytes)}}, {});
+    Sandbox bad_sandbox("bad-path", w.publish("bad-path", bad_manifest, w.trusted_comment(1)));
+    try
+    {
+        bad_sandbox.client->getTorrent(bad_path.torrenthash, {});
+        NSTEST_FAIL("getTorrent() should reject a non-portable file path");
+    }
+    catch (Error const& error)
+    {
+        NSTEST_CHECK_EQ(error.code(), ErrorCode::TorrentInvalid);
+        NSTEST_CHECK(std::string(error.what()).find("non-portable") != std::string::npos);
+    }
+
+    BuiltTorrent const collision = build_torrent(
+        build_dir, "collision",
+        {{"127.0.0.1/A.txt", "a\n"}, {"127.0.0.1/a.txt", "b\n"}}, {"https"},
+        mirrors, false);
+    std::string const collision_manifest = make_manifest(
+        1, {{collision.torrenthash, integrated_torrent_delivery(collision.bytes)}}, {});
+    Sandbox collision_sandbox(
+        "collision", w.publish("collision", collision_manifest, w.trusted_comment(1)));
+    try
+    {
+        collision_sandbox.client->getTorrent(collision.torrenthash, {});
+        NSTEST_FAIL("getTorrent() should reject case-colliding file paths");
+    }
+    catch (Error const& error)
+    {
+        NSTEST_CHECK_EQ(error.code(), ErrorCode::TorrentInvalid);
+        NSTEST_CHECK(std::string(error.what()).find("case-colliding") != std::string::npos);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1175,6 +1317,7 @@ NSTEST_CASE(e2e, download_files_honours_an_explicit_target_path)
     BatchResult const result = sandbox.client->downloadFiles(
         {FileRequest{w.nsfid_by_url[w.client_json_url], explicit_path}},
         [&](Progress const& p) { progress.push_back(p); });
+    sandbox.client->flushCallbacks();
 
     NSTEST_CHECK(result.failures.empty());
     NSTEST_CHECK_EQ(result.files.size(), std::size_t(1));
@@ -1191,6 +1334,82 @@ NSTEST_CASE(e2e, download_files_honours_an_explicit_target_path)
         NSTEST_CHECK_EQ(p.files_total, 1);
         NSTEST_CHECK(p.files_done <= p.files_total);
         NSTEST_CHECK(p.bytes_total >= 0);
+    }
+}
+
+NSTEST_CASE(e2e, prioritize_resolves_relative_targets_against_the_save_path)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}},
+        {{w.nsfid_by_url[w.client_json_url], w.torrent.torrenthash},
+         {w.nsfid_by_url[w.jar_url], w.torrent.torrenthash}});
+    Sandbox sandbox("prioritize-path",
+                    w.publish("prioritize-path", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    // First call adds the torrent with one file; the second call reaches the
+    // already-added path and reprioritises it with a relative destination.
+    BatchResult const first = sandbox.client->downloadFiles(
+        {FileRequest{w.client_json_url, {}}});
+    NSTEST_CHECK(first.failures.empty());
+
+    std::string const relative_target = "prioritized-second-file.jar";
+    std::string const expected = join(sandbox.download_dir, relative_target);
+    std::error_code ignored;
+    std::filesystem::remove(std::filesystem::path(relative_target), ignored);
+
+    BatchResult const second = sandbox.client->downloadFiles(
+        {FileRequest{w.jar_url, relative_target}});
+    NSTEST_CHECK(second.failures.empty());
+    NSTEST_CHECK(second.files.count(w.nsfid_by_url[w.jar_url]) == 1);
+    NSTEST_CHECK_EQ(second.files.at(w.nsfid_by_url[w.jar_url]).local_path, expected);
+    NSTEST_CHECK(nodestone_test::file_exists(expected));
+    NSTEST_CHECK_EQ(nodestone_test::read_file(expected),
+                    nodestone_test::read_file(join(w.origin_root,
+                        "v1/packages/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/"
+                        "logging/1.1.1/logging-1.1.1.jar")));
+    NSTEST_CHECK(!nodestone_test::file_exists(relative_target));
+}
+
+NSTEST_CASE(e2e, download_files_reports_monotonic_progress_and_a_terminal_frame)
+{
+    World& w = world();
+    std::string const manifest = make_manifest(
+        1, {{w.torrent.torrenthash, integrated_torrent_delivery(w.torrent.bytes)}},
+        {{w.nsfid_by_url[w.client_json_url], w.torrent.torrenthash},
+         {w.nsfid_by_url[w.jar_url], w.torrent.torrenthash}});
+    Sandbox sandbox("progress-terminal",
+                    w.publish("progress-terminal", manifest, w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+
+    std::vector<Progress> progress;
+    BatchResult const result = sandbox.client->fetchFiles(
+        {w.client_json_url, w.jar_url}, [&](Progress const& p) { progress.push_back(p); });
+    sandbox.client->flushCallbacks();
+
+    NSTEST_CHECK(result.failures.empty());
+    NSTEST_CHECK_EQ(result.files.size(), std::size_t(2));
+    NSTEST_CHECK(!progress.empty());
+    std::int64_t last_bytes = -1;
+    int last_files = -1;
+    for (Progress const& p : progress)
+    {
+        NSTEST_CHECK(p.bytes_done >= last_bytes);
+        NSTEST_CHECK(p.files_done >= last_files);
+        NSTEST_CHECK(p.files_done <= p.files_total);
+        NSTEST_CHECK(p.bytes_total >= p.bytes_done);
+        last_bytes = p.bytes_done;
+        last_files = p.files_done;
+    }
+    if (!progress.empty())
+    {
+        Progress const& final = progress.back();
+        NSTEST_CHECK_EQ(final.files_done, 2);
+        NSTEST_CHECK_EQ(final.files_total, 2);
+        NSTEST_CHECK_EQ(final.bytes_done, final.bytes_total);
+        NSTEST_CHECK(final.current_nsfid.empty());
+        NSTEST_CHECK_EQ(final.torrents, 1);
     }
 }
 
@@ -1234,6 +1453,463 @@ NSTEST_CASE(e2e, a_cancelled_download_reports_cancelled)
     {
         NSTEST_CHECK_EQ(error.code(), ErrorCode::Cancelled);
     }
+}
+
+NSTEST_CASE(e2e, a_trickling_direct_download_keeps_an_idle_timeout_and_reports_progress)
+{
+    World& w = world();
+
+    // 160 KiB in 16 KiB chunks, one chunk every 350 ms: the complete transfer
+    // takes far longer than the one-second request timeout, but no gap between
+    // body chunks does. A total transfer deadline would fail it; an idle body
+    // timeout must let it finish.
+    std::string const body = nodestone_test::make_blob(0xD1EC7, 160 * 1024 + 17);
+    std::string const rel = "slow/trickle.bin";
+    nodestone_test::make_dirs(join(w.origin_root, "slow"));
+    nodestone_test::write_file(join(w.origin_root, rel), body);
+    w.origin.set_chunked_response("/" + rel, 16 * 1024, std::chrono::milliseconds(350));
+
+    std::string const url =
+        "http://127.0.0.1:" + std::to_string(w.origin.port()) + "/" + rel;
+    std::string const hash =
+        nodestone::detail::to_hex(nodestone::detail::sha256(body));
+    std::string const nsfid = "url:" + nodestone_test::base64_encode(url);
+    std::string const manifest =
+        make_manifest(1, {}, {{nsfid, hash}}, {{hash, url_delivery({url})}});
+    std::string const source = w.publish("slow-direct", manifest, w.trusted_comment(1));
+
+    std::unique_ptr<Client> const client = direct_client_with_timeout(source, "slow-direct", 1);
+    NSTEST_CHECK_EQ(client->refreshManifest(), 1LL);
+
+    std::vector<Progress> progress;
+    BatchResult const result = client->fetchFiles(
+        {url}, [&](Progress const& p) { progress.push_back(p); });
+    client->flushCallbacks();
+    NSTEST_CHECK(result.failures.empty());
+    NSTEST_CHECK_EQ(result.files.size(), std::size_t(1));
+    if (!result.files.empty())
+        NSTEST_CHECK_EQ(nodestone_test::read_file(result.files.begin()->second.local_path),
+                        body);
+
+    NSTEST_CHECK(!progress.empty());
+    std::int64_t last_bytes = -1;
+    bool saw_partial = false;
+    for (Progress const& p : progress)
+    {
+        NSTEST_CHECK(p.bytes_done >= last_bytes);
+        last_bytes = p.bytes_done;
+        if (p.bytes_done > 0 && p.bytes_done < static_cast<std::int64_t>(body.size()))
+            saw_partial = true;
+    }
+    NSTEST_CHECK(saw_partial);
+    if (!progress.empty())
+    {
+        NSTEST_CHECK_EQ(progress.back().bytes_done, static_cast<std::int64_t>(body.size()));
+        NSTEST_CHECK_EQ(progress.back().bytes_total, static_cast<std::int64_t>(body.size()));
+        NSTEST_CHECK_EQ(progress.back().files_done, 1LL);
+    }
+}
+
+NSTEST_CASE(e2e, a_stalled_direct_body_still_times_out)
+{
+    World& w = world();
+
+    // Headers arrive immediately, then the first body chunk is held for longer
+    // than the request timeout. The idle deadline must still fire while nothing
+    // is arriving, instead of turning the timeout into "unlimited".
+    std::string const body = nodestone_test::make_blob(0x57A11, 8 * 1024 + 3);
+    std::string const rel = "slow/stalled.bin";
+    nodestone_test::make_dirs(join(w.origin_root, "slow"));
+    nodestone_test::write_file(join(w.origin_root, rel), body);
+    w.origin.set_chunked_response("/" + rel, 4 * 1024, std::chrono::milliseconds(1500));
+
+    std::string const url =
+        "http://127.0.0.1:" + std::to_string(w.origin.port()) + "/" + rel;
+    std::string const hash =
+        nodestone::detail::to_hex(nodestone::detail::sha256(body));
+    std::string const nsfid = "url:" + nodestone_test::base64_encode(url);
+    std::string const manifest =
+        make_manifest(1, {}, {{nsfid, hash}}, {{hash, url_delivery({url})}});
+    std::string const source = w.publish("stalled-direct", manifest, w.trusted_comment(1));
+
+    std::unique_ptr<Client> const client =
+        direct_client_with_timeout(source, "stalled-direct", 1);
+    NSTEST_CHECK_EQ(client->refreshManifest(), 1LL);
+
+    auto const started = std::chrono::steady_clock::now();
+    bool failed = false;
+    try
+    {
+        client->fetchFiles({url});
+    }
+    catch (Error const& error)
+    {
+        failed = error.code() == ErrorCode::DownloadFailed;
+    }
+    auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started);
+
+    NSTEST_CHECK(failed);
+    NSTEST_CHECK(elapsed.count() >= 900);
+    NSTEST_CHECK(elapsed.count() < 4000);
+}
+
+NSTEST_CASE(e2e, http_get_retries_transient_status_then_succeeds)
+{
+    World& w = world();
+    nodestone_test::make_dirs(join(w.origin_root, "transient"));
+    nodestone_test::write_file(join(w.origin_root, "transient/retry.txt"), "recovered");
+
+    detail::HttpClient client;
+    client.configure("nodestone-test", 2, 10, 1024 * 1024);
+    std::string const url = w.origin.base() + "/transient/retry.txt";
+    w.origin.clear_log();
+    // Two 503s with Retry-After: 0, then the real response.
+    w.origin.set_transient_status("/transient/retry.txt", 2, 503, "0");
+
+    detail::HttpResponse const response = client.get(url);
+    NSTEST_CHECK_EQ(response.status, 200L);
+    NSTEST_CHECK_EQ(response.body, std::string("recovered"));
+    NSTEST_CHECK_EQ(w.origin.count_path("/transient/retry.txt"), 3);
+}
+
+NSTEST_CASE(e2e, http_get_does_not_retry_permanent_status)
+{
+    World& w = world();
+    detail::HttpClient client;
+    client.configure("nodestone-test", 2, 10, 1024 * 1024);
+    w.origin.clear_log();
+    w.origin.set_transient_status("/transient/permanent.txt", 4, 404);
+
+    detail::HttpResponse const response =
+        client.get(w.origin.base() + "/transient/permanent.txt");
+    NSTEST_CHECK_EQ(response.status, 404L);
+    NSTEST_CHECK_EQ(w.origin.count_path("/transient/permanent.txt"), 1);
+}
+
+NSTEST_CASE(e2e, http_get_does_not_wait_past_the_request_budget)
+{
+    World& w = world();
+    detail::HttpClient client;
+    client.configure("nodestone-test", 2, 1, 1024 * 1024);
+    w.origin.clear_log();
+    // Retry-After exceeds the one-second total budget: the client must return
+    // the 503 promptly instead of sleeping for ten seconds or retrying anyway.
+    w.origin.set_transient_status("/transient/budget.txt", 1, 503, "30");
+
+    auto const started = std::chrono::steady_clock::now();
+    detail::HttpResponse const response = client.get(w.origin.base() + "/transient/budget.txt");
+    auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started);
+
+    NSTEST_CHECK_EQ(response.status, 503L);
+    NSTEST_CHECK_EQ(w.origin.count_path("/transient/budget.txt"), 1);
+    NSTEST_CHECK(elapsed.count() < 3000);
+}
+
+NSTEST_CASE(e2e, http_download_reports_the_path_on_write_failure)
+{
+    World& w = world();
+    nodestone_test::write_file(join(w.origin_root, "transient/write-failure.txt"), "payload");
+    std::string const target = w.temp.sub("write-failure.bin");
+    // A directory where the .part file would be makes opening it fail.
+    nodestone_test::make_dirs(target + ".part");
+
+    detail::HttpClient client;
+    client.configure("nodestone-test", 2, 10, 1024 * 1024);
+    bool failed = false;
+    try
+    {
+        client.download_to_file(w.origin.base() + "/transient/write-failure.txt", target, {});
+    }
+    catch (Error const& error)
+    {
+        failed = error.code() == ErrorCode::StorageFailure &&
+                 std::string(error.what()).find("cannot open for writing: " + target + ".part") !=
+                     std::string::npos;
+    }
+    NSTEST_CHECK(failed);
+}
+
+NSTEST_CASE(e2e, client_create_rejects_invalid_listen_port_ranges)
+{
+    World& w = world();
+    std::string const cache = w.temp.sub("cache-invalid-ports");
+    std::string const download = w.temp.sub("download-invalid-ports");
+    nodestone_test::make_dirs(cache);
+    nodestone_test::make_dirs(download);
+
+    auto rejects = [&](int start, int end, std::string const& expected) {
+        ClientOptions options;
+        options.enable_dht = false;
+        options.enable_lsd = false;
+        options.listen_port_start = start;
+        options.listen_port_end = end;
+        bool rejected = false;
+        try
+        {
+            (void)Client::create(provider_for("http://127.0.0.1:1"), cache, download, options);
+        }
+        catch (Error const& error)
+        {
+            rejected = error.code() == ErrorCode::InvalidArgument &&
+                       std::string(error.what()).find(expected) != std::string::npos;
+        }
+        NSTEST_CHECK(rejected);
+    };
+    rejects(70000, 70000, "listen port");
+
+    // An end below the start leaves the historical default in place when only
+    // listen_port_start is customized; it must remain usable as a single port
+    // instead of becoming an error.
+    ClientOptions options;
+    options.enable_dht = false;
+    options.enable_lsd = false;
+    options.listen_port_start = nodestone_test::free_loopback_port();
+    options.listen_port_end = options.listen_port_start - 1;
+    NSTEST_CHECK(Client::create(provider_for("http://127.0.0.1:1"), cache, download, options) !=
+                 nullptr);
+}
+
+NSTEST_CASE(e2e, default_verification_checks_metadata_and_caches_sha1)
+{
+    World& w = world();
+    std::string const artifact_path = "com/example/verify/1.0/verify-1.0.jar";
+    std::string const payload = nodestone_test::make_blob(0x5A1A, 9 * 1024 + 17);
+    std::string const sha1 = nodestone::detail::sha1(payload);
+    std::string const official_url = "https://libraries.minecraft.net/" + artifact_path;
+
+    nodestone_test::make_dirs(dirname_of(join(w.origin_root, artifact_path)));
+    nodestone_test::write_file(join(w.origin_root, artifact_path), payload);
+    std::string const local_url =
+        "http://127.0.0.1:" + std::to_string(w.origin.port()) + "/" + artifact_path;
+
+    std::string const metadata_base =
+        write_version_metadata(w, "verify-default-meta", "verify-default", artifact_path,
+                               official_url, sha1,
+                               static_cast<std::int64_t>(payload.size()));
+    std::string const hash =
+        nodestone::detail::to_hex(nodestone::detail::sha256(payload));
+    std::string const nsfid = "url:" + nodestone_test::base64_encode(official_url);
+    std::string const manifest = make_manifest(
+        1, {}, {{nsfid, hash}}, {{hash, url_delivery({local_url})}});
+    std::string const source =
+        w.publish("verify-default", manifest, w.trusted_comment(1));
+
+    ClientOptions options;
+    NSTEST_CHECK_EQ(options.metadata_verification, MetadataVerification::Auto);
+    options.metadata_base_url = metadata_base;
+    options.version_metadata_ids = {"verify-default"};
+    Sandbox sandbox("verify-default", source, options);
+    NSTEST_CHECK_EQ(sandbox.client->refreshManifest(), 1LL);
+
+    BatchResult const first = sandbox.client->fetchFiles({official_url});
+    NSTEST_CHECK(first.failures.empty());
+    NSTEST_CHECK_EQ(first.files.size(), std::size_t(1));
+    if (!first.files.empty())
+        NSTEST_CHECK_EQ(nodestone_test::read_file(first.files.begin()->second.local_path),
+                        payload);
+    NSTEST_CHECK_EQ(first.files_verified, 1);
+    NSTEST_CHECK_EQ(first.files_unverifiable, 0);
+
+    std::string const cache_path = join(sandbox.download_dir, ".nsverify.json");
+    NSTEST_CHECK(nodestone_test::file_exists(cache_path));
+    bool cached = false;
+    if (nodestone_test::file_exists(cache_path))
+    {
+        nlohmann::json const cache =
+            nlohmann::json::parse(nodestone_test::read_file(cache_path));
+        auto const files = cache.find("files");
+        if (files != cache.end() && files->is_object())
+        {
+            for (auto const& entry : files->items())
+            {
+                if (entry.value().value("sha1", std::string()) == sha1 &&
+                    entry.value().value("size", std::int64_t{-1}) ==
+                        static_cast<std::int64_t>(payload.size()))
+                {
+                    cached = true;
+                }
+            }
+        }
+    }
+    NSTEST_CHECK(cached);
+
+    BatchResult const second = sandbox.client->fetchFiles({official_url});
+    NSTEST_CHECK(second.failures.empty());
+    NSTEST_CHECK_EQ(second.files.size(), std::size_t(1));
+    NSTEST_CHECK_EQ(second.files_verified, 1);
+}
+
+NSTEST_CASE(e2e, metadata_mismatch_removes_the_verified_file)
+{
+    World& w = world();
+    std::string const artifact_path = "com/example/verify-bad/1.0/verify-bad-1.0.jar";
+    std::string const payload = nodestone_test::make_blob(0xBAD5EED, 4 * 1024 + 11);
+    std::string const wrong_sha1 = nodestone::detail::sha1("different bytes");
+    std::string const official_url = "https://libraries.minecraft.net/" + artifact_path;
+
+    nodestone_test::make_dirs(dirname_of(join(w.origin_root, artifact_path)));
+    nodestone_test::write_file(join(w.origin_root, artifact_path), payload);
+    std::string const local_url =
+        "http://127.0.0.1:" + std::to_string(w.origin.port()) + "/" + artifact_path;
+
+    std::string const metadata_base =
+        write_version_metadata(w, "verify-bad-meta", "verify-bad", artifact_path,
+                               official_url, wrong_sha1,
+                               static_cast<std::int64_t>(payload.size()));
+    std::string const hash =
+        nodestone::detail::to_hex(nodestone::detail::sha256(payload));
+    std::string const nsfid = "url:" + nodestone_test::base64_encode(official_url);
+    std::string const manifest = make_manifest(
+        1, {}, {{nsfid, hash}}, {{hash, url_delivery({local_url})}});
+    std::string const source =
+        w.publish("verify-bad", manifest, w.trusted_comment(1));
+
+    ClientOptions options;
+    options.fail_fast = false;
+    options.metadata_base_url = metadata_base;
+    options.version_metadata_ids = {"verify-bad"};
+    Sandbox sandbox("verify-bad", source, options);
+    NSTEST_CHECK_EQ(sandbox.client->refreshManifest(), 1LL);
+
+    BatchResult const result = sandbox.client->fetchFiles({official_url});
+    NSTEST_CHECK(result.files.empty());
+    NSTEST_CHECK_EQ(result.failures.size(), std::size_t(1));
+    if (!result.failures.empty())
+        NSTEST_CHECK_EQ(result.failures.begin()->second, ErrorCode::IntegrityFailure);
+
+    std::string const expected_path =
+        join(sandbox.download_dir, "verify-bad-1.0.jar");
+    NSTEST_CHECK(!nodestone_test::file_exists(expected_path));
+}
+
+NSTEST_CASE(e2e, cancelling_a_direct_download_interrupts_the_transfer)
+{
+    World& w = world();
+
+    // Slow enough that cancellation has to interrupt an in-flight body, not
+    // merely meet an already-finished download.
+    std::string const body = nodestone_test::make_blob(0xCA11CE, 256 * 1024 + 5);
+    std::string const rel = "slow/cancel.bin";
+    nodestone_test::make_dirs(join(w.origin_root, "slow"));
+    nodestone_test::write_file(join(w.origin_root, rel), body);
+    w.origin.set_chunked_response("/" + rel, 8 * 1024, std::chrono::milliseconds(150));
+
+    std::string const url =
+        "http://127.0.0.1:" + std::to_string(w.origin.port()) + "/" + rel;
+    std::string const hash =
+        nodestone::detail::to_hex(nodestone::detail::sha256(body));
+    std::string const nsfid = "url:" + nodestone_test::base64_encode(url);
+    std::string const manifest =
+        make_manifest(1, {}, {{nsfid, hash}}, {{hash, url_delivery({url})}});
+    std::string const source = w.publish("cancel-direct", manifest, w.trusted_comment(1));
+
+    std::unique_ptr<Client> const client =
+        direct_client_with_timeout(source, "cancel-direct", 5);
+    NSTEST_CHECK_EQ(client->refreshManifest(), 1LL);
+
+    CancellationToken token;
+    std::thread canceller([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        token.cancel();
+    });
+
+    auto const started = std::chrono::steady_clock::now();
+    bool cancelled = false;
+    try
+    {
+        client->fetchFiles({url}, {}, token);
+    }
+    catch (Error const& error)
+    {
+        cancelled = error.code() == ErrorCode::Cancelled;
+    }
+    auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started);
+    canceller.join();
+
+    NSTEST_CHECK(cancelled);
+    NSTEST_CHECK(elapsed.count() < 2500);
+}
+
+NSTEST_CASE(e2e, shutdown_cancels_an_in_flight_direct_download_and_returns_promptly)
+{
+    World& w = world();
+
+    // Long enough that shutdown has to interrupt the body transfer instead of
+    // merely outlasting it.
+    std::string const body = nodestone_test::make_blob(0x5D07, 320 * 1024 + 9);
+    std::string const rel = "slow/shutdown.bin";
+    nodestone_test::make_dirs(join(w.origin_root, "slow"));
+    nodestone_test::write_file(join(w.origin_root, rel), body);
+    w.origin.set_chunked_response("/" + rel, 8 * 1024, std::chrono::milliseconds(100));
+
+    std::string const url =
+        "http://127.0.0.1:" + std::to_string(w.origin.port()) + "/" + rel;
+    std::string const hash =
+        nodestone::detail::to_hex(nodestone::detail::sha256(body));
+    std::string const nsfid = "url:" + nodestone_test::base64_encode(url);
+    std::string const manifest =
+        make_manifest(1, {}, {{nsfid, hash}}, {{hash, url_delivery({url})}});
+    std::string const source =
+        w.publish("shutdown-direct", manifest, w.trusted_comment(1));
+
+    std::unique_ptr<Client> const client =
+        direct_client_with_timeout(source, "shutdown-direct", 30);
+    NSTEST_CHECK_EQ(client->refreshManifest(), 1LL);
+
+    std::atomic<std::int64_t> bytes_seen{0};
+    std::atomic<bool> finished{false};
+    ErrorCode worker_code = ErrorCode::Ok;
+    std::thread worker([&] {
+        try
+        {
+            client->fetchFiles({url}, [&](Progress const& p) {
+                bytes_seen.store(p.bytes_done, std::memory_order_relaxed);
+            });
+        }
+        catch (Error const& error)
+        {
+            worker_code = error.code();
+        }
+        catch (...)
+        {
+            worker_code = ErrorCode::StorageFailure;
+        }
+        finished.store(true, std::memory_order_release);
+    });
+
+    auto const wait_started = std::chrono::steady_clock::now();
+    while (!finished.load(std::memory_order_acquire) &&
+           bytes_seen.load(std::memory_order_relaxed) == 0 &&
+           std::chrono::steady_clock::now() - wait_started < std::chrono::seconds(5))
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    NSTEST_CHECK(bytes_seen.load(std::memory_order_relaxed) > 0);
+    NSTEST_CHECK(!finished.load(std::memory_order_acquire));
+
+    auto const started = std::chrono::steady_clock::now();
+    client->shutdown();
+    auto const shutdown_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started);
+    worker.join();
+
+    NSTEST_CHECK(finished.load(std::memory_order_acquire));
+    NSTEST_CHECK_EQ(worker_code, ErrorCode::Cancelled);
+    NSTEST_CHECK(shutdown_elapsed.count() < 2500);
+
+    bool rejected = false;
+    try
+    {
+        (void)client->refreshManifest();
+    }
+    catch (Error const& error)
+    {
+        rejected = error.code() == ErrorCode::NotInitialised;
+    }
+    NSTEST_CHECK(rejected);
 }
 
 // ---------------------------------------------------------------------------
@@ -1384,6 +2060,104 @@ NSTEST_CASE(e2e, seed_torrent_rechecks_disk_and_reaches_seeding)
     client->resumeSeed(hash);
     client->stopSeed(hash);
     NSTEST_CHECK_THROWS(client->seedStatus(hash), Error, "not in the session");
+}
+
+// A restart is allowed to skip the hash check only while the bytes it verified
+// are still the bytes on disk. The fingerprint covers every file the torrent
+// was given, so a changed file invalidates the cached completion state and the
+// seed falls back to a full check instead of advertising stale data.
+NSTEST_CASE(e2e, seeding_reuses_fastresume_and_rechecks_changed_files)
+{
+    World& w = world();
+
+    std::string const build_root = w.temp.sub("fastresume-build");
+    std::string const payload_root = join(build_root, "fastresume-seed");
+    FixtureFile const file{"127.0.0.1/fastresume/payload.bin", w.seed_payload_body};
+    BuiltTorrent const fixture =
+        build_torrent(build_root, "fastresume-seed", {file}, {"https"}, {});
+    std::string const payload_path =
+        join(payload_root, "127.0.0.1/fastresume/payload.bin");
+
+    std::string const torrent_dir = w.temp.sub("fastresume-torrents");
+    nodestone_test::make_dirs(torrent_dir);
+    std::string const torrent_file = join(torrent_dir, "fastresume.torrent");
+    nodestone_test::write_file(torrent_file, fixture.bytes);
+
+    std::string const cache_dir = w.temp.sub("fastresume-cache");
+    std::string const dl_dir = w.temp.sub("fastresume-download");
+    std::vector<std::string> logs;
+
+    auto open = [&]() {
+        ClientOptions options;
+        options.enable_dht = false;
+        options.enable_lsd = false;
+        options.manifest_ttl_seconds = 3600;
+        options.listen_port_start = 0;
+        options.listen_port_end = 0;
+        auto client = Client::create(provider_for("http://127.0.0.1:1/unused"), cache_dir,
+                                     dl_dir, options);
+        client->setLogCallback([&logs](int, std::string const& message) {
+            logs.push_back(message);
+        });
+        return client;
+    };
+    auto said_resumed = [&logs]() {
+        return std::any_of(logs.begin(), logs.end(), [](std::string const& line) {
+            return line.find("(resumed)") != std::string::npos;
+        });
+    };
+    auto wait_for_seeding = [](Client& client, std::string const& hash) {
+        std::string state;
+        for (int i = 0; i < 100; ++i)
+        {
+            SeedStatus const status = client.serviceSeed(hash, 100);
+            state = status.state;
+            if (state == "seeding") break;
+        }
+        return state;
+    };
+
+    auto client = open();
+    std::string const hash = client->seedTorrent(torrent_file, {}, payload_root);
+    NSTEST_CHECK_EQ(hash, fixture.torrenthash);
+    client->flushCallbacks();
+    NSTEST_CHECK(!said_resumed());
+    NSTEST_CHECK_EQ(wait_for_seeding(*client, hash), std::string("seeding"));
+    client->shutdown();
+    client.reset();
+
+    std::string const fastresume_dir = join(cache_dir, ".nodestone/session/fastresume");
+    std::string const resume_path = join(fastresume_dir, hash + ".resume");
+    std::string const stamp_path = join(fastresume_dir, hash + ".fingerprint.json");
+    NSTEST_CHECK(nodestone_test::file_exists(resume_path));
+    NSTEST_CHECK(nodestone_test::file_exists(stamp_path));
+
+    // Same bytes and timestamps: the second process trusts the saved state.
+    logs.clear();
+    client = open();
+    client->seedTorrent(torrent_file, {}, payload_root);
+    client->flushCallbacks();
+    NSTEST_CHECK(said_resumed());
+    NSTEST_CHECK_EQ(wait_for_seeding(*client, hash), std::string("seeding"));
+    client->shutdown();
+    client.reset();
+
+    // Touch the payload without changing its size. The fingerprint mismatch
+    // must discard the resume and force libtorrent to verify the file again.
+    std::error_code ec;
+    auto const previous_mtime = std::filesystem::last_write_time(payload_path, ec);
+    NSTEST_CHECK(!ec);
+    std::filesystem::last_write_time(payload_path, previous_mtime + std::chrono::seconds(2), ec);
+    NSTEST_CHECK(!ec);
+
+    logs.clear();
+    client = open();
+    client->seedTorrent(torrent_file, {}, payload_root);
+    client->flushCallbacks();
+    NSTEST_CHECK(!said_resumed());
+    NSTEST_CHECK_EQ(wait_for_seeding(*client, hash), std::string("seeding"));
+    client->shutdown();
+    client.reset();
 }
 
 // The point of the seeding path, end to end: bytes leave one client and arrive
@@ -2659,6 +3433,56 @@ NSTEST_CASE(e2e, seed_version_reports_installed_files_that_are_missing)
                     fixture.jar_sha1);
     NSTEST_CHECK_EQ(nodestone_test::read_file(fixture.asset_path), fixture.asset_body);
     NSTEST_CHECK(!nodestone_test::file_exists(fixture.library_path));
+
+    sandbox.client->stopSeed(fixture.torrent.torrenthash);
+}
+
+NSTEST_CASE(e2e, seed_version_does_not_count_directories_or_wrong_sized_files)
+{
+    World& w = world();
+    SeedVersionFixture fixture("seed-version-wrong-shape");
+
+    // A directory in place of a library and a truncated asset object: both
+    // names exist, but neither is the regular file of the documented size.
+    std::error_code ec;
+    NSTEST_CHECK(std::filesystem::remove(fixture.library_path, ec));
+    nodestone_test::make_dirs(fixture.library_path);
+    NSTEST_CHECK(std::filesystem::is_directory(fixture.library_path));
+    nodestone_test::write_file(fixture.asset_path, "too short");
+
+    Sandbox sandbox("seed-version-wrong-shape",
+                    w.publish("seed-version-wrong-shape",
+                              seed_version_manifest(fixture, 1), w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+    sandbox.client->getTorrentForUrl(fixture.jar_url);
+
+    SeedVersionOptions options;
+    options.version_json = fixture.version_json;
+    options.seed_dir = fixture.version_dir;
+    options.assets_dir = fixture.assets_root;
+    options.libraries_dir = fixture.libraries_root;
+
+    SeedVersionResult const result = sandbox.client->seedVersion(options);
+
+    NSTEST_CHECK_EQ(result.torrents_added, std::size_t(1));
+    NSTEST_CHECK_EQ(result.files_seeded, std::size_t(1));
+    NSTEST_CHECK_EQ(result.files_missing, std::size_t(2));
+    NSTEST_CHECK_EQ(result.files_unknown, std::size_t(0));
+    NSTEST_CHECK_EQ(result.missing.size(), std::size_t(2));
+    NSTEST_CHECK(std::find(result.missing.begin(), result.missing.end(),
+                           fixture.library_rel_path) != result.missing.end());
+    NSTEST_CHECK(std::find(result.missing.begin(), result.missing.end(),
+                           fixture.asset_rel_path) != result.missing.end());
+
+    // Only the JAR is wanted; neither malformed path is repaired or downloaded.
+    SeedStatus const status =
+        service_until(*sandbox.client, fixture.torrent.torrenthash, "finished");
+    std::int64_t const jar_size = static_cast<std::int64_t>(fixture.jar_body.size());
+    NSTEST_CHECK_EQ(status.total_size, jar_size);
+    NSTEST_CHECK_EQ(status.total_done, jar_size);
+    NSTEST_CHECK_EQ(status.total_download, std::int64_t(0));
+    NSTEST_CHECK(std::filesystem::is_directory(fixture.library_path));
+    NSTEST_CHECK_EQ(nodestone_test::read_file(fixture.asset_path), std::string("too short"));
 
     sandbox.client->stopSeed(fixture.torrent.torrenthash);
 }

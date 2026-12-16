@@ -43,11 +43,11 @@ struct Provider
 | --- | --- | --- |
 | `manifest_ttl_seconds` | 60 | 未命中后多久允许重新拉清单 |
 | `connect_timeout_seconds` | 10 | HTTP 连接超时 |
-| `request_timeout_seconds` | 60 | 单次请求总超时 |
+| `request_timeout_seconds` | 60 | 单次请求总超时；文件下载的响应体按空闲超时计，每收到一块字节重新计时 |
 | `stall_timeout_seconds` | 30 | 按**载荷字节进展**判停滞的窗口；`0` 关闭 |
 | `max_manifest_bytes` / `max_torrent_bytes` | 32 MiB | 单个响应体上限 |
 | `max_sources_to_try` | 4 | 一次刷新最多试几个源就放弃 |
-| `session_state_path` | `<cache>/.nodestone/session` | 续传与上传计数的落盘目录 |
+| `session_state_path` | `<cache>/.nodestone/session` | 会话与 DHT 状态、上传计数、种子级 fastresume 的落盘目录；正常关闭时写入，重启后文件大小与 mtime 未变则跳过重新校验 |
 | `listen_port_start` / `listen_port_end` | 6881 / 6891 | BT 监听端口范围 |
 | `extra_trackers` | 空 | 追加的 tracker |
 | `enable_dht` / `enable_lsd` | `true` / `false` | 本地发现关闭是有意的 |
@@ -59,7 +59,7 @@ struct Provider
 | `max_parallel_torrents` | 8 | 一个批次里同时传的种子数；`<= 0` 不限 |
 | `upload_limits` | `{0, 0}` | 上传速率（B/s）与每日配额（字节/UTC 日），`0` = 不限 |
 | `source_filter` | `Both` | `MirrorOnly` / `OriginOnly` 可强制只走一边，用于对比测速 |
-| `metadata_verification` | `Disabled` | 额外校验：`Mojang` / `Bmclapi` / `Auto` |
+| `metadata_verification` | `Auto` | 额外校验：`Disabled` / `Mojang` / `Bmclapi` / `Auto` |
 | `metadata_base_url` | 空 | 非空则**只**用它取版本元数据 |
 | `metadata_timeout_seconds` | 15 | 元数据请求超时 |
 | `version_metadata_ids` | 空 | 要校验/做种的版本 id，空 = 不校验 |
@@ -130,8 +130,9 @@ BatchResult fetched = client->fetchFiles(urls, progress, cancel);  // 解析 + �
 ```
 
 - 文件按种子分组，只选择被请求的那些文件，其余 `dont_download`；不同种子并行（`max_parallel_torrents`），进度按整批聚合。
-- **进度回调返回 `void`，不能用返回值中止**：C++ 侧唯一的取消通道是 `CancellationToken`（C ABI 的进度回调返回 `int`，非零即中止）。回调在调用线程上执行，不要在回调里再调 `Client` 的方法。
+- **进度回调返回 `void`，不能用返回值中止**：C++ 侧唯一的取消通道是 `CancellationToken`（C ABI 的进度回调返回 `int`，非零即中止）。回调在 SDK 的回调线程上异步执行；需要确认已排队的进度都送达时调用 `flushCallbacks()`，不要在回调里再调 `Client` 的方法（`shutdown()` 例外）。进度在批内单调不回退，结束时发出终帧（`files_done == files_total`、`current_nsfid` 为空）；`rate`/聚合字段随帧填充。
 - 取消会在约 50 ms 内传到 HTTP 层：卡住的 DNS、TLS 握手、正在拉的清单或 `.torrent` 都会被打断。
+- 落盘保证：直链下载先写 `<target>.part`，在 `fsync` / `FlushFileBuffers` 后 rename 到目标；清单、元数据缓存与校验缓存经临时文件 + rename 并同步落盘；种子文件在 libtorrent 报告磁盘缓存已刷新后、向调用方报告成功前逐个同步。POSIX 下 rename 后还会尽力 `fsync` 父目录。
 - `BatchResult::files` 是成功项，`failures` 是失败项（`ErrorCode`），`files_verified` / `files_unverifiable` 是额外校验的两个计数（没开校验时都是 0）。
 - `fail_fast = true`（默认）时第一个失败就抛 `Error`；`false` 时整批跑完，失败留在 `failures` 里。
 
@@ -145,9 +146,10 @@ options.metadata_base_url     = "";                            // 空 = 按 veri
 client->setOptions(options);
 ```
 
-- `Disabled`（默认）/ `Mojang` / `Bmclapi` / `Auto`。`metadata_base_url` 非空时独占，其余隐含主机让位。
+- `Auto`（默认）/ `Disabled` / `Mojang` / `Bmclapi`。`metadata_base_url` 非空时独占，其余隐含主机让位。
 - 校验发生在字节落盘之后：取元数据里描述该 URL 的 SHA-1 与本地 SHA-1 比较，**不额外下载**。磁盘上原有的文件同样会被校验。
 - 不匹配：删文件、记 `IntegrityFailure`；`fail_fast` 决定立刻抛还是继续。匹配：`files_verified++`。元数据没描述该 URL：`files_unverifiable++`，**不算失败**（第三方文件本来就不在官方元数据里）。
+- 首次 SHA-1 校验通过后，路径、大小、mtime 与 SHA-1 写入 `<download_dir>/.nsverify.json`；文件未变时下次直接命中缓存，不重新哈希。
 - 开着校验但 `version_metadata_ids` 为空时只记一条警告，什么也不校验。
 - `downloadFiles()` / `fetchFiles()` 的第四个参数是"本次调用追加的 id"，与 `options.version_metadata_ids` 合并去重。
 
@@ -160,6 +162,8 @@ SeedVersionResult seeded = client->seedVersion(opts);                  // 加一
 SeedStatus st = client->serviceSeed(hash, 1000);   // 推进至多 1000 ms 并读状态
 client->pauseSeed(hash);  client->resumeSeed(hash);  client->stopSeed(hash);
 ```
+
+正常关闭（`shutdown()` 或析构）时，引擎把每个会话内种子的 libtorrent resume 数据与参与文件的大小/mtime 指纹写到 `<session_state_path>/fastresume/<hash>.resume` 和 `.fingerprint.json`。再次把同一个种子加入会话时，只有所有指纹都匹配才复用这份完成状态、跳过全量重哈希；任何文件缺失、大小或 mtime 变化，或缓存损坏，都会丢弃这两份文件并回到 `checking` 做完整校验。恢复只信任完成位图与 Merkle 状态，保存路径、文件名映射、优先级和 tracker 仍以本次调用为准；`stopSeed()` 会删除对应的缓存文件。
 
 ### `seedVersion()`
 
@@ -174,7 +178,7 @@ opts.fetch_missing_metadata = true;   // 缺 assets/indexes/*.json 时允许取�
 
 `SeedVersionOptions` 只有这五个字段。原生库**没有**单独的目录参数：版本文档给 natives 的 URL 就是 Maven 布局，它们与普通 library 落在同一个 `libraries_dir` 下，同一个 jar 既用于加载也用于做种（解压出来的 DLL 不在清单里，不参与做种）。也没有「记录日志」之类的开关，诊断信息统一走 `setLogCallback()`。
 
-- 读版本文档 → 推出文件清单 → 用 NSFID 在清单里查种子 → 每个种子按磁盘现状修剪（有 = `have_files`，无 = `dont_download`）→ 用 `seed_dir` / `assets_dir` / `libraries_dir` 的公共前缀算出 `save_path` 一次性加入。
+- 读版本文档 → 推出文件清单 → 用 NSFID 在清单里查种子 → 每个种子按磁盘现状修剪（普通文件且大小与文档一致 = `have_files`，否则 = `dont_download` 并计入 `files_missing`）→ 用 `seed_dir` / `assets_dir` / `libraries_dir` 的公共前缀算出 `save_path` 一次性加入。
 - 交给引擎的文件目标是**相对 `save_path`** 的路径（引擎把映射直接拼上去，不再解析），所以调 `seedVersion()` 时进程的当前工作目录（CWD）不参与任何路径计算——从哪里启动都一样。
 - **不复制、不硬链接、不额外占盘。** 缺的文件计入 `files_missing`，做种照常成立。
 - `SeedVersionResult`：`version_id`、`torrents_added`、`files_seeded`、`files_missing`、`files_unknown`、`torrent_hashes`、`missing` / `unknown`（示例列表，**各最多 32 条**，总数看计数）。
@@ -249,6 +253,7 @@ client->setOptions(current);                 // 只有这四个字段会抛
 | 42 | `CaBundleMissing` | 保留值，当前不产生 |
 | 43 | `UploadDisabled` | 计费链路策略禁止做种（见第 8 节「计费网络」） |
 | 44 | `MetadataUnavailable` | `seedVersion()` 时清单发布不了该版本的任何文件（`torrents_added == 0 && files_seeded == 0`） |
+| 45 | `DiskFull` | 预检发现目标盘空间不足，或写入时遇到磁盘已满 |
 | 99 | `InternalError` | 其他 |
 
 `Error` 还有 `orig_url()` / `nsfid()` / `local_revision()`，未设置时为空串/`-1`。
@@ -262,7 +267,7 @@ client->setLogCallback([](int level, std::string const& msg) {
     if (level >= 1) fprintf(stderr, "%s\n", msg.c_str());   // 0 info / 1 warning / 2 error
 });
 std::string snapshot = client->diagnostics();   // 多行快照，适合贴进 issue
-client->shutdown();                             // 停会话、刷续传；析构前仍可用
+client->shutdown();                             // 取消在飞操作、停会话、刷会话状态；析构前仍可用
 std::vector<TorrentListing> all = client->listTorrents();
 ```
 
@@ -277,15 +282,10 @@ client->refreshManifest();                                     // 1. 清单
 BatchResult docs = client->fetchFiles({ version_json_url, asset_index_url });
 std::string version_json = docs.files.at(version_json_nsfid_or_url).local_path;
 
-// 3. 从版本文档与资源索引里收集 URL，批量解析成"缺哪些"
+// 3. 从版本文档与资源索引里收集 URL，直接批量解析并下载；
+//    SDK 会按清单、哈希与元数据校验缺失或损坏的文件。
 std::vector<std::string> urls = collect_urls(version_json);
-BatchResult mapped = client->getFiles(urls);
-std::vector<std::string> missing;
-for (auto const& [nsfid, file] : mapped.files)
-    if (!std::filesystem::exists(file.local_path)) missing.push_back(file.orig_url);
-
-// 4. 解析 + 下载（这一步才真的取字节）
-BatchResult done = client->fetchFiles(missing, on_progress, cancel);
+BatchResult done = client->fetchFiles(urls, on_progress, cancel);
 ```
 
 安装完之后想把自己这台机器的版本贡献回去，接着调 `seedVersion()`（第 5 节）。
@@ -294,5 +294,5 @@ BatchResult done = client->fetchFiles(missing, on_progress, cancel);
 
 - `Client` 的方法内部串行化，但**不要**在两个线程里同时推进两批下载：一个轮询器推进所有种子是设计前提。
 - 可以从别的线程调 `CancellationToken::cancel()`，那是唯一被文档化的跨线程写操作。
-- 回调（进度、日志）在调用线程上执行；不要在回调里再调 `Client` 的方法（会撞锁）。
-- `shutdown()` 之后句柄仍可析构，但任何操作抛 `NotInitialised`。
+- 回调（进度、日志）在 SDK 自己的回调线程上执行；不要在回调里再调 `Client` 的方法（会阻塞在该操作持有的锁上），但 `shutdown()` 例外，可用来中断当前操作。
+- `shutdown()` 会取消正在进行的操作并等待它们退出；之后句柄仍可析构，但任何操作抛 `NotInitialised`。

@@ -376,7 +376,7 @@ bool ensure_cache(JNIEnv* env)
         "([Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;"
         "[Ljava/lang/String;[III)Lio/nodestone/sdk/BatchResult;");
     g_cache.progress_ctor = env->GetMethodID(g_cache.progress_class, "<init>",
-                                             "(IIJJLjava/lang/String;D)V");
+                                             "(IIJJLjava/lang/String;DDDIIIJJ)V");
     g_cache.seed_status_from_native = env->GetStaticMethodID(
         g_cache.seed_status_class, "fromNative",
         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;FJJJJDDIII)"
@@ -601,7 +601,14 @@ int callback_progress(NodestoneProgress const* progress, void* user)
                                   static_cast<jint>(current_values.files_total),
                                   static_cast<jlong>(current_values.bytes_done),
                                   static_cast<jlong>(current_values.bytes_total), current,
-                                  static_cast<jdouble>(current_values.rate));
+                                  static_cast<jdouble>(current_values.rate),
+                                  static_cast<jdouble>(current_values.upload_rate),
+                                  static_cast<jdouble>(current_values.download_rate),
+                                  static_cast<jint>(current_values.num_peers),
+                                  static_cast<jint>(current_values.num_seeds),
+                                  static_cast<jint>(current_values.torrent_count),
+                                  static_cast<jlong>(current_values.total_upload),
+                                  static_cast<jlong>(current_values.total_download));
     }
 
     if (snapshot != nullptr && !env->ExceptionCheck())

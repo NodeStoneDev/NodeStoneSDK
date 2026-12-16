@@ -39,16 +39,21 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <functional>
+#include <iomanip>
 #include <memory>
 #include <openssl/pem.h>
 
+#include <sstream>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -59,6 +64,8 @@
 #include <windows.h>
 // The ROOT store walk below; wincrypt.h must follow windows.h.
 #include <wincrypt.h>
+// RegOpenKeyExW / RegQueryValueExW for the Windows system proxy.
+#include <winreg.h>
 #endif
 
 #include <openssl/ssl.h>
@@ -210,6 +217,31 @@ bool split_authority(std::string const& authority, std::string& host, int& port)
     return port >= 0 && !host.empty();
 }
 
+/** Glob-style match used by the Windows `ProxyOverride` wildcard entries. */
+bool wildcard_match(std::string_view pattern, std::string_view text)
+{
+    std::size_t p = 0;
+    std::size_t t = 0;
+    std::size_t star = std::string_view::npos;
+    std::size_t mark = 0;
+    while (t < text.size()) {
+        if (p < pattern.size() && (pattern[p] == '?' || pattern[p] == text[t])) {
+            ++p;
+            ++t;
+        } else if (p < pattern.size() && pattern[p] == '*') {
+            star = p++;
+            mark = t;
+        } else if (star != std::string_view::npos) {
+            p = star + 1;
+            t = ++mark;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.size() && pattern[p] == '*') ++p;
+    return p == pattern.size();
+}
+
 } // namespace
 
 bool parse_proxy_endpoint(std::string const& value, std::string const& source,
@@ -330,6 +362,128 @@ bool proxy_bypasses(std::string const& no_proxy_list, std::string const& host, i
     return false;
 }
 
+bool parse_windows_proxy_server(std::string const& value, bool tls, std::string& out,
+                                std::string& detail)
+{
+    out.clear();
+    detail.clear();
+    std::string const text = trim(value);
+    if (text.empty()) return true;
+
+    if (text.find('=') == std::string::npos) {
+        if (text.find(';') != std::string::npos || text.find(',') != std::string::npos) {
+            detail = "the Windows system proxy server value is not a single host:port or a "
+                     "scheme=host:port list: " + text;
+            return false;
+        }
+        out = text;
+        return true;
+    }
+
+    std::string const wanted = tls ? "https" : "http";
+    bool socks_seen = false;
+    std::size_t begin = 0;
+    while (begin <= text.size()) {
+        auto const semi = text.find(';', begin);
+        std::size_t const end = semi == std::string::npos ? text.size() : semi;
+        std::string const token = trim(text.substr(begin, end - begin));
+        begin = end + 1;
+        if (token.empty()) continue;
+
+        auto const eq = token.find('=');
+        if (eq == std::string::npos) {
+            detail = "the Windows system proxy server value mixes a bare server with "
+                     "scheme=server entries: " + text;
+            return false;
+        }
+        std::string const key = ascii_lower(trim(token.substr(0, eq)));
+        std::string const item = trim(token.substr(eq + 1));
+        if (item.empty()) continue;
+        if (key == "http" || key == "https") {
+            if (key == wanted) {
+                if (!out.empty()) {
+                    detail = "the Windows system proxy server value names " + key + " more than once";
+                    return false;
+                }
+                out = item;
+            }
+        } else if (key == "socks") {
+            socks_seen = true;
+        }
+    }
+    if (out.empty() && socks_seen) {
+        detail = "the Windows system proxy uses a socks= server, which this build does not "
+                 "support; configure an HTTP proxy or set http_proxy/https_proxy";
+        return false;
+    }
+    return true;
+}
+
+bool windows_proxy_bypasses(std::string const& override_list, std::string const& host, int port)
+{
+    if (override_list.empty()) return false;
+    std::string const target = ascii_lower(host);
+
+    std::size_t begin = 0;
+    while (begin <= override_list.size()) {
+        auto const sep = override_list.find_first_of(";,", begin);
+        std::size_t const end = sep == std::string::npos ? override_list.size() : sep;
+        std::string token = ascii_lower(trim(override_list.substr(begin, end - begin)));
+        begin = end + 1;
+        if (token.empty()) continue;
+
+        if (token == "*") return true;
+        if (token == "<local>") {
+            if (target.find('.') == std::string::npos && target.find(':') == std::string::npos)
+                return true;
+            continue;
+        }
+
+        if (starts_with(token, "*.")) token.erase(0, 1);
+        if (!token.empty() && token.front() == '.') token.erase(0, 1);
+        if (token.empty()) continue;
+
+        std::string entry_host;
+        int entry_port = 0;
+        if (!split_authority(token, entry_host, entry_port)) continue;
+        if (entry_port != 0 && entry_port != port) continue;
+        entry_host = ascii_lower(entry_host);
+
+        if (target == entry_host) return true;
+        if (entry_host.find('*') != std::string::npos || entry_host.find('?') != std::string::npos) {
+            if (wildcard_match(entry_host, target)) return true;
+        } else if (ends_with(target, "." + entry_host)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string windows_proxy_no_proxy(std::string const& override_list)
+{
+    std::string out;
+    std::size_t begin = 0;
+    while (begin <= override_list.size()) {
+        auto const sep = override_list.find_first_of(";,", begin);
+        std::size_t const end = sep == std::string::npos ? override_list.size() : sep;
+        std::string token = ascii_lower(trim(override_list.substr(begin, end - begin)));
+        begin = end + 1;
+        if (token.empty() || token == "<local>") continue;
+        if (token == "*") return "*";
+        if (starts_with(token, "*.")) token.erase(0, 1);
+        if (!token.empty() && token.front() == '.') token.erase(0, 1);
+        if (token.empty() || token.find('*') != std::string::npos ||
+            token.find('?') != std::string::npos)
+            continue;
+        std::string entry_host;
+        int entry_port = 0;
+        if (!split_authority(token, entry_host, entry_port)) continue;
+        if (!out.empty()) out += ", ";
+        out += token;
+    }
+    return out;
+}
+
 namespace {
 
 /** What the environment says about one hop. */
@@ -353,6 +507,95 @@ EnvValue proxy_value_for(bool tls)
                : first_env({"http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"});
 }
 
+/** True when NODESTONE_SYSTEM_PROXY disables the OS proxy lookup. */
+bool system_proxy_opt_out()
+{
+    char const* const raw = std::getenv("NODESTONE_SYSTEM_PROXY");
+    if (raw == nullptr) return false;
+    std::string const value = ascii_lower(trim(raw));
+    return value == "0" || value == "off" || value == "false" || value == "no" ||
+        value == "disable" || value == "disabled";
+}
+
+struct SystemProxySettings {
+    bool enabled = false;
+    bool pac = false;
+    std::string server;
+    std::string override_list;
+    std::string detail;
+};
+
+#ifdef _WIN32
+std::string registry_string(HKEY key, wchar_t const* name)
+{
+    DWORD type = 0;
+    DWORD bytes = 0;
+    if (RegQueryValueExW(key, name, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS) return {};
+    if ((type != REG_SZ && type != REG_EXPAND_SZ) || bytes == 0) return {};
+
+    std::wstring buffer(static_cast<std::size_t>(bytes / sizeof(wchar_t)) + 1, L'\0');
+    DWORD size = bytes;
+    if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(buffer.data()),
+                        &size) != ERROR_SUCCESS)
+        return {};
+    buffer.resize(static_cast<std::size_t>(size / sizeof(wchar_t)));
+    while (!buffer.empty() && buffer.back() == L'\0') buffer.pop_back();
+    if (buffer.empty()) return {};
+
+    int const needed = WideCharToMultiByte(CP_UTF8, 0, buffer.data(),
+        static_cast<int>(buffer.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, buffer.data(), static_cast<int>(buffer.size()), out.data(),
+        needed, nullptr, nullptr);
+    return out;
+}
+
+DWORD registry_dword(HKEY key, wchar_t const* name)
+{
+    DWORD type = 0;
+    DWORD value = 0;
+    DWORD bytes = sizeof(value);
+    if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(&value), &bytes) !=
+        ERROR_SUCCESS)
+        return 0;
+    if (type != REG_DWORD || bytes != sizeof(value)) return 0;
+    return value;
+}
+#endif
+
+SystemProxySettings read_system_proxy()
+{
+    SystemProxySettings out;
+    if (system_proxy_opt_out()) return out;
+#ifdef _WIN32
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0,
+            KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+        return out;
+
+    DWORD const enabled = registry_dword(key, L"ProxyEnable");
+    std::string const server = trim(registry_string(key, L"ProxyServer"));
+    std::string const override_list = trim(registry_string(key, L"ProxyOverride"));
+    std::string const pac_url = trim(registry_string(key, L"AutoConfigURL"));
+    RegCloseKey(key);
+
+    if (!pac_url.empty()) {
+        out.pac = true;
+        out.detail = "the Windows system proxy is configured by AutoConfigURL (PAC), which this "
+                     "SDK does not evaluate; configure a static ProxyServer, set http_proxy/https_proxy, "
+                     "or set NODESTONE_SYSTEM_PROXY=off to ignore the system proxy";
+        return out;
+    }
+    if (enabled == 0 || server.empty()) return out;
+    out.enabled = true;
+    out.server = server;
+    out.override_list = override_list;
+#endif
+    return out;
+}
+
 /**
  * Chooses the proxy for one hop, or reports why it cannot.
  *
@@ -364,15 +607,39 @@ ProxyDecision decide_proxy(bool tls, std::string const& host, int port)
     ProxyDecision out;
 
     EnvValue const configured = proxy_value_for(tls);
-    if (configured.empty()) return out;
-
-    // no_proxy is consulted before the value is parsed: an exclusion list is
-    // how a launcher reaches an intranet host, and a malformed proxy setting
-    // must not stop that host from being fetched directly.
     EnvValue const bypass = first_env({"no_proxy", "NO_PROXY"});
-    if (!bypass.empty() && proxy_bypasses(bypass.value, host, port)) return out;
+    if (!configured.empty()) {
+        // no_proxy is consulted before the value is parsed: an exclusion list is
+        // how a launcher reaches an intranet host, and a malformed proxy setting
+        // must not stop that host from being fetched directly.
+        if (!bypass.empty() && proxy_bypasses(bypass.value, host, port)) return out;
+        if (!parse_proxy_endpoint(configured.value, configured.name, out.endpoint, out.detail)) {
+            out.failed = true;
+            return out;
+        }
+        out.use = true;
+        return out;
+    }
 
-    if (!parse_proxy_endpoint(configured.value, configured.name, out.endpoint, out.detail)) {
+    SystemProxySettings const system = read_system_proxy();
+    if (!system.enabled && !system.pac) return out;
+    if (!bypass.empty() && proxy_bypasses(bypass.value, host, port)) return out;
+    if (system.pac) {
+        out.failed = true;
+        out.detail = system.detail;
+        return out;
+    }
+    if (windows_proxy_bypasses(system.override_list, host, port)) return out;
+
+    std::string server;
+    std::string detail;
+    if (!parse_windows_proxy_server(system.server, tls, server, detail)) {
+        out.failed = true;
+        out.detail = detail;
+        return out;
+    }
+    if (server.empty()) return out;
+    if (!parse_proxy_endpoint(server, "Windows system proxy", out.endpoint, out.detail)) {
         out.failed = true;
         return out;
     }
@@ -407,13 +674,32 @@ bool engine_proxy_settings(EngineProxy& out, std::string& detail)
     // chain the HTTP client uses for http sources.
     EnvValue const configured =
         first_env({"https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"});
-    if (configured.empty()) {
-        detail.clear();
-        return false;
+    detail.clear();
+    std::string value;
+    std::string source;
+    if (!configured.empty()) {
+        value = configured.value;
+        source = configured.name;
+    } else {
+        SystemProxySettings const system = read_system_proxy();
+        if (system.pac) {
+            detail = system.detail;
+            return false;
+        }
+        if (!system.enabled) return false;
+        std::string server;
+        if (!parse_windows_proxy_server(system.server, true, server, detail)) return false;
+        if (server.empty()) {
+            server.clear();
+            if (!parse_windows_proxy_server(system.server, false, server, detail)) return false;
+        }
+        if (server.empty()) return false;
+        value = server;
+        source = "Windows system proxy";
     }
 
     ProxyEndpoint endpoint;
-    if (!parse_proxy_endpoint(configured.value, configured.name, endpoint, detail)) {
+    if (!parse_proxy_endpoint(value, source, endpoint, detail)) {
         // Left for the caller to report: the alternative is an engine that
         // quietly connects directly, which is exactly what an operator who
         // configured a proxy is trying to prevent.
@@ -432,8 +718,35 @@ bool engine_proxy_settings(EngineProxy& out, std::string& detail)
 std::string engine_no_proxy()
 {
     EnvValue const value = first_env({"no_proxy", "NO_PROXY"});
-    return value.value;
+    if (!value.empty()) return value.value;
+    SystemProxySettings const system = read_system_proxy();
+    if (system.enabled) return windows_proxy_no_proxy(system.override_list);
+    return {};
 }
+
+namespace {
+
+std::string describe_proxy_endpoint(ProxyEndpoint const& endpoint, std::string const& source)
+{
+    std::string out = endpoint.kind == ProxyKind::Socks5
+        ? (endpoint.remote_dns ? "socks5h://" : "socks5://")
+        : "http://";
+    if (!endpoint.user.empty()) {
+        // The user name is worth seeing — it identifies which credential a
+        // deployment is using — but the password never is.
+        out += endpoint.user;
+        out += ":***@";
+    }
+    out += endpoint.host;
+    out += ":";
+    out += std::to_string(endpoint.port);
+    out += " (from ";
+    out += source;
+    out += ")";
+    return out;
+}
+
+} // namespace
 
 std::string proxy_status_summary()
 {
@@ -454,25 +767,24 @@ std::string proxy_status_summary()
         ProxyEndpoint endpoint;
         std::string detail;
         if (!parse_proxy_endpoint(found.value, found.name, endpoint, detail)) return detail;
-
-        std::string out = endpoint.kind == ProxyKind::Socks5
-            ? (endpoint.remote_dns ? "socks5h://" : "socks5://")
-            : "http://";
-        if (!endpoint.user.empty()) {
-            // The user name is worth seeing — it identifies which credential a
-            // deployment is using — but the password never is.
-            out += endpoint.user;
-            out += ":***@";
-        }
-        out += endpoint.host;
-        out += ":";
-        out += std::to_string(endpoint.port);
-        out += " (from ";
-        out += found.name;
-        out += ")";
-        return out;
+        return describe_proxy_endpoint(endpoint, found.name);
     }
-    return "none";
+
+    SystemProxySettings const system = read_system_proxy();
+    if (system.pac) return system.detail;
+    if (!system.enabled) return "none";
+
+    std::string server;
+    std::string detail;
+    if (!parse_windows_proxy_server(system.server, true, server, detail)) return detail;
+    if (server.empty()) {
+        server.clear();
+        if (!parse_windows_proxy_server(system.server, false, server, detail)) return detail;
+    }
+    if (server.empty()) return "none";
+    ProxyEndpoint endpoint;
+    if (!parse_proxy_endpoint(server, "Windows system proxy", endpoint, detail)) return detail;
+    return describe_proxy_endpoint(endpoint, "Windows system proxy");
 }
 
 // ---------------------------------------------------------------------------
@@ -487,6 +799,22 @@ namespace beast = boost::beast;
 namespace net = boost::asio;
 namespace ssl = net::ssl;
 using system_error_code = boost::system::error_code;
+
+/**
+ * Cancellation as seen by one request: the caller's token plus the client's
+ * shutdown flag. A separate type keeps the public CancellationToken ABI
+ * untouched while still letting every polling loop stop promptly on shutdown.
+ */
+struct CancelGate {
+    CancellationToken const& token;
+    std::atomic<bool> const* stop = nullptr;
+
+    bool cancelled() const noexcept
+    {
+        return token.cancelled() ||
+               (stop != nullptr && stop->load(std::memory_order_relaxed));
+    }
+};
 
 /**
  * Number of objects (certificates and CRLs) currently held by `store`.
@@ -709,11 +1037,22 @@ using tcp = net::ip::tcp;
 using Clock = std::chrono::steady_clock;
 using TimePoint = Clock::time_point;
 
-/** Curl's CURLOPT_LOW_SPEED_LIMIT, kept so the abort threshold does not move. */
-constexpr std::int64_t kLowSpeedLimit = 512;
-
 /** Curl's CURLOPT_MAXREDIRS: eight hops, then the request fails. */
 constexpr int kMaxRedirects = 8;
+
+/** Two retries (three attempts) for transient HTTP failures. */
+constexpr int kMaxRetries = 2;
+
+/**
+ * Bodies up to this size skip the low-speed floor. A five-megabyte file that
+ * takes a minute is slow but not broken, while the same floor on a tiny asset
+ * would reject a perfectly healthy short transfer before it starts.
+ */
+constexpr std::int64_t kLowSpeedExemptBytes = 5LL * 1024 * 1024;
+
+/** The generic low-speed floor for larger transfers: 16 KiB/s over the window. */
+constexpr std::int64_t kLowSpeedMinBytes = 64LL * 1024;
+constexpr std::int64_t kLowSpeedBytesPerSecond = 16LL * 1024;
 
 /**
  * Ceiling for a file body that arrives without a usable length.
@@ -755,6 +1094,7 @@ struct BodySink {
 struct HopResult {
     unsigned status = 0;
     std::int64_t total = -1;
+    long retry_after = -1;
     bool redirect = false;
     bool cancelled = false;
     bool failed = false;
@@ -762,6 +1102,69 @@ struct HopResult {
     std::string effective_url;
     std::string detail;
 };
+
+bool retryable_status(unsigned status)
+{
+    return status == 429 || status == 502 || status == 503 || status == 504;
+}
+
+/** Failures that say "try again", excluding TLS, proxy and body-limit errors. */
+bool retryable_transport(std::string const& detail)
+{
+    static constexpr char const* prefixes[] = {
+        "resolving ", "connecting to ", "sending the request",
+        "reading the response header", "receiving the response body",
+    };
+    for (char const* prefix : prefixes) {
+        if (detail.rfind(prefix, 0) == 0) return true;
+    }
+    return false;
+}
+
+/** Retry-After: seconds or an IMF-fixdate; -1 means the header is absent/bad. */
+long parse_retry_after(std::string const& raw)
+{
+    std::string const value = trim(raw);
+    if (value.empty()) return -1;
+
+    bool digits = true;
+    for (char c : value) {
+        if (c < '0' || c > '9') {
+            digits = false;
+            break;
+        }
+    }
+    if (digits) {
+        long long const seconds = std::strtoll(value.c_str(), nullptr, 10);
+        return seconds > 3600 ? 3600 : static_cast<long>(seconds);
+    }
+
+    std::istringstream in(value);
+    in.imbue(std::locale::classic());
+    std::tm tm{};
+    in >> std::get_time(&tm, "%a, %d %b %Y %H:%M:%S");
+    if (in.fail()) return -1;
+#if defined(_WIN32)
+    std::time_t const when = _mkgmtime(&tm);
+#else
+    std::time_t const when = timegm(&tm);
+#endif
+    if (when == static_cast<std::time_t>(-1)) return -1;
+    std::time_t const now = std::time(nullptr);
+    if (when <= now) return 0;
+    long long const seconds = static_cast<long long>(when - now);
+    return seconds > 3600 ? 3600 : static_cast<long>(seconds);
+}
+
+std::chrono::milliseconds retry_delay(long retry_after_seconds, int attempt)
+{
+    if (retry_after_seconds >= 0) {
+        return std::chrono::seconds(std::min<long>(retry_after_seconds, 10));
+    }
+    return std::chrono::milliseconds(500 * (1 << std::min(attempt, 4)));
+}
+
+enum class RetryWait { Ready, Cancelled, NoBudget };
 
 int effective_port(UrlParts const& parts, bool tls)
 {
@@ -837,9 +1240,10 @@ bool prepare_tls(TlsStream& stream, std::string const& host, std::string& detail
  * The two deadlines one hop runs under.
  *
  * Curl kept them apart too: CURLOPT_CONNECTTIMEOUT bounded name resolution plus
- * the TCP/TLS setup, and CURLOPT_TIMEOUT bounded the whole request. Both are
- * absolute instants counted from the moment the hop starts, so a transfer that
- * keeps trickling cannot push its own deadline out.
+ * the TCP/TLS setup, and CURLOPT_TIMEOUT bounded the whole request. The total
+ * budget normally stays an absolute instant counted from the moment the call
+ * starts. File downloads instead move it forward whenever body bytes arrive,
+ * so it becomes an idle limit and a slow but progressing download can finish.
  */
 struct Deadlines {
     bool total_limited = false;
@@ -861,6 +1265,36 @@ Deadlines make_deadlines(Settings const& settings)
     out.connect = now + std::chrono::seconds(connect_seconds);
     if (out.total_limited) out.connect = std::min(out.connect, out.total);
     return out;
+}
+
+/** A retry is a fresh connection; give its connect phase a fresh slice while
+ *  keeping the call's overall total deadline. */
+Deadlines renewed_connect_deadline(Settings const& settings, Deadlines const& current)
+{
+    Deadlines out = current;
+    auto const now = Clock::now();
+    int const connect_seconds =
+        settings.connect_timeout > 0 ? settings.connect_timeout : settings.total_timeout;
+    out.connect = now + std::chrono::seconds(connect_seconds);
+    if (out.total_limited) out.connect = std::min(out.connect, out.total);
+    return out;
+}
+
+RetryWait wait_before_retry(CancelGate const& gate, Deadlines const& deadlines,
+                            std::chrono::milliseconds delay)
+{
+    if (gate.cancelled()) return RetryWait::Cancelled;
+    auto const until = Clock::now() + delay;
+    if (deadlines.total_limited && until >= deadlines.total) return RetryWait::NoBudget;
+
+    while (Clock::now() < until) {
+        if (gate.cancelled()) return RetryWait::Cancelled;
+        auto const left = until - Clock::now();
+        std::this_thread::sleep_for(
+            std::min(std::chrono::duration_cast<std::chrono::milliseconds>(left),
+                     std::chrono::milliseconds(20)));
+    }
+    return gate.cancelled() ? RetryWait::Cancelled : RetryWait::Ready;
 }
 
 /**
@@ -1048,12 +1482,13 @@ template <class Stream>
 class Exchange : public std::enable_shared_from_this<Exchange<Stream>> {
 public:
     Exchange(Stream& stream, Settings const& settings, Deadlines deadlines,
-             std::int64_t body_limit, HopResult& hop)
+             std::int64_t body_limit, HopResult& hop, bool idle_body_timeout)
         : m_stream(stream)
         , m_settings(settings)
         , m_deadlines(deadlines)
         , m_body_limit(body_limit)
         , m_hop(hop)
+        , m_idle_body_timeout(idle_body_timeout)
     {
     }
 
@@ -1166,6 +1601,11 @@ private:
         auto const& response = m_parser.get();
         unsigned const status = response.result_int();
         m_hop.status = status;
+        for (auto const& field : response) {
+            if (ascii_lower(to_std_string(field.name_string())) == "retry-after") {
+                m_hop.retry_after = parse_retry_after(to_std_string(field.value()));
+            }
+        }
 
         bool const redirect =
             status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
@@ -1216,6 +1656,11 @@ private:
             close();
             return;
         }
+        // A download's total budget is an idle timeout while the body is read:
+        // headers arriving, then every body chunk, restart it. Ordinary
+        // requests keep the absolute budget documented on Deadlines.
+        if (m_idle_body_timeout && m_deadlines.total_limited)
+            m_deadlines.total = Clock::now() + std::chrono::seconds(m_settings.total_timeout);
         m_window_start = Clock::now();
         read_body();
     }
@@ -1248,6 +1693,8 @@ private:
             bool const delivered = m_decoder.active() ? push_decoded(produced) : deliver(m_chunk.data(), produced);
             if (!delivered) return;
             if (!speed_is_acceptable()) return;
+            if (m_idle_body_timeout && m_deadlines.total_limited)
+                m_deadlines.total = Clock::now() + std::chrono::seconds(m_settings.total_timeout);
         }
 
         if (ec) {
@@ -1341,22 +1788,25 @@ private:
     bool speed_is_acceptable()
     {
         if (m_settings.total_timeout <= 0) return true;
+        if (m_hop.total > 0 && m_hop.total <= kLowSpeedExemptBytes) return true;
 
         auto const now = Clock::now();
         double const elapsed = std::chrono::duration<double>(now - m_window_start).count();
         if (elapsed < static_cast<double>(m_settings.total_timeout)) return true;
 
-        double const rate = static_cast<double>(m_received - m_window_bytes) / elapsed;
-        if (rate >= static_cast<double>(kLowSpeedLimit)) {
+        std::int64_t const gained = m_received - m_window_bytes;
+        std::int64_t const needed = std::max<std::int64_t>(
+            kLowSpeedMinBytes, static_cast<std::int64_t>(kLowSpeedBytesPerSecond * elapsed));
+        if (gained >= needed) {
             m_window_start = now;
             m_window_bytes = m_received;
             return true;
         }
 
         m_hop.failed = true;
-        m_hop.detail = "the transfer averaged " + std::to_string(static_cast<long long>(rate)) +
-            " bytes/s for " + std::to_string(static_cast<long long>(elapsed)) +
-            " s, below the " + std::to_string(kLowSpeedLimit) + " bytes/s floor";
+        m_hop.detail = "the transfer received " + std::to_string(gained) +
+            " bytes in " + std::to_string(static_cast<long long>(elapsed)) +
+            " s, below the low-speed floor of " + std::to_string(needed) + " bytes";
         close();
         return false;
     }
@@ -1388,6 +1838,7 @@ private:
     Deadlines m_deadlines;
     std::int64_t m_body_limit;
     HopResult& m_hop;
+    bool m_idle_body_timeout = false;
 
     http::request<http::empty_body> m_request;
     http::response_parser<http::buffer_body> m_parser;
@@ -1579,7 +2030,7 @@ struct Step {
  * queued behind this loop and never runs.
  */
 template <typename StepFn, typename CancelFn>
-Step await_step(net::io_context& ioc, CancellationToken const& cancel, TimePoint until,
+Step await_step(net::io_context& ioc, CancelGate const& cancel, TimePoint until,
                 StepFn&& step, CancelFn&& on_cancel)
 {
     // Shared with the handler: the operation may still complete after this
@@ -1612,7 +2063,7 @@ Step await_step(net::io_context& ioc, CancellationToken const& cancel, TimePoint
     }
 }
 
-bool drive(net::io_context& ioc, CancellationToken const& cancel)
+bool drive(net::io_context& ioc, CancelGate const& cancel)
 {
     while (!ioc.stopped()) {
         if (cancel.cancelled()) {
@@ -1652,7 +2103,7 @@ bool drive(net::io_context& ioc, CancellationToken const& cancel)
 class Socks5Handshake {
 public:
     Socks5Handshake(beast::tcp_stream& socket, Deadlines deadlines, ProxyEndpoint proxy,
-                    std::string origin_host, int origin_port, CancellationToken const& cancel,
+                    std::string origin_host, int origin_port, CancelGate cancel,
                     net::io_context& ioc)
         : m_socket(socket)
         , m_deadlines(deadlines)
@@ -2063,7 +2514,7 @@ private:
     std::string const m_origin_host;
     int const m_origin_port;
     std::string const m_label;
-    CancellationToken const& m_cancel;
+    CancelGate m_cancel;
     net::io_context& m_ioc;
     tcp::resolver m_resolver;
     net::ip::address m_address;
@@ -2081,7 +2532,7 @@ private:
 
 void open_tunnel(net::io_context& ioc, Settings const& settings, Deadlines deadlines,
                  ProxyEndpoint const& proxy, AbsoluteUrl const& absolute,
-                 beast::tcp_stream& socket, HopResult& hop, CancellationToken const& cancel)
+                 beast::tcp_stream& socket, HopResult& hop, CancelGate const& cancel)
 {
     std::string const proxy_label = "the proxy at " + proxy.host + ":" +
         std::to_string(proxy.port);
@@ -2129,7 +2580,7 @@ bool parse_absolute_url(std::string const& url, AbsoluteUrl& out, std::string& d
  */
 void run_hop(Settings const& settings, Deadlines deadlines, std::string const& url,
              std::int64_t body_limit, BodySink const& sink, HopResult& hop,
-             CancellationToken const& cancel)
+             CancelGate const& cancel, bool idle_body_timeout)
 {
     // A token that has already tripped must not cost a DNS lookup, a TCP
     // handshake or a request; the caller asked to stop before anything started.
@@ -2258,7 +2709,8 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
         // credentials: those were spent on the CONNECT and the proxy must not
         // be able to read the request it is merely relaying.
         auto exchange =
-            std::make_shared<Exchange<TlsStream>>(stream, settings, deadlines, body_limit, hop);
+            std::make_shared<Exchange<TlsStream>>(stream, settings, deadlines, body_limit, hop,
+                                                  idle_body_timeout);
         exchange->start(absolute.target, absolute.host_header, absolute.effective_url,
                         std::string(), sink);
         // The handshake and the body share this drive: both are places where a
@@ -2278,7 +2730,7 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
             via_http ? proxy_authorization_header(proxy.endpoint) : std::string();
         auto exchange =
             std::make_shared<Exchange<beast::tcp_stream>>(socket, settings, deadlines, body_limit,
-                                                          hop);
+                                                          hop, idle_body_timeout);
         exchange->start(target, absolute.host_header, absolute.effective_url, authorization, sink);
         if (!drive(ioc, cancel)) {
             hop.cancelled = true;
@@ -2293,6 +2745,7 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
 struct HttpClient::Impl {
     Settings settings;
     std::unique_ptr<ssl::context> tls;
+    std::atomic<bool> const* stop = nullptr;
 
     /** Filled in when the context is built; read by trustAnchors(). */
     TrustAnchorReport anchors;
@@ -2317,7 +2770,8 @@ struct HttpClient::Impl {
 
     /** Performs one hop with the client's settings, TLS context included. */
     void perform(std::string const& url, Deadlines const& deadlines, std::int64_t body_limit,
-                 BodySink const& sink, HopResult& hop, CancellationToken const& cancel)
+                 BodySink const& sink, HopResult& hop, CancelGate const& cancel,
+                 bool idle_body_timeout)
     {
         Settings local = settings;
         // run_hop dispatches on the scheme; the context is built here so a
@@ -2333,13 +2787,18 @@ struct HttpClient::Impl {
                 return;
             }
         }
-        run_hop(local, deadlines, url, body_limit, sink, hop, cancel);
+        run_hop(local, deadlines, url, body_limit, sink, hop, cancel, idle_body_timeout);
     }
 };
 
 HttpClient::HttpClient() : m_impl(new Impl) {}
 
 HttpClient::~HttpClient() = default;
+
+void HttpClient::set_stop_flag(std::atomic<bool> const* stop)
+{
+    m_impl->stop = stop;
+}
 
 TrustAnchorReport HttpClient::trustAnchors()
 {
@@ -2377,12 +2836,15 @@ void HttpClient::set_total_timeout_seconds(int seconds)
 
 HttpResponse HttpClient::get(std::string const& url, CancellationToken const& cancel)
 {
+    CancelGate const gate{cancel, m_impl->stop};
     std::string current = url;
     // One budget for the whole call: curl's CURLOPT_TIMEOUT also spanned the
     // redirect chain, not each hop.
-    Deadlines const deadlines = make_deadlines(m_impl->settings);
+    Deadlines deadlines = make_deadlines(m_impl->settings);
+    int retries = 0;
+    int redirects = 0;
 
-    for (int redirects = 0;; ++redirects) {
+    for (;;) {
         std::string body;
         BodySink sink;
         sink.on_data = [&body](char const* data, std::size_t size) {
@@ -2391,15 +2853,39 @@ HttpResponse HttpClient::get(std::string const& url, CancellationToken const& ca
         };
 
         HopResult hop;
-        m_impl->perform(current, deadlines, m_impl->settings.max_body_bytes, sink, hop, cancel);
+        m_impl->perform(current, deadlines, m_impl->settings.max_body_bytes, sink, hop, gate,
+                        false);
 
         // Either the sink refused the bytes or the token tripped mid-hop; both
         // mean "the caller asked to stop", and the partial body is discarded.
         if (hop.cancelled) throw Error(ErrorCode::Cancelled, "download cancelled: " + url);
-        if (hop.failed)
+        if (hop.failed) {
+            if (retries < kMaxRetries && retryable_transport(hop.detail)) {
+                auto const wait =
+                    wait_before_retry(gate, deadlines, retry_delay(-1, retries));
+                if (wait == RetryWait::Cancelled)
+                    throw Error(ErrorCode::Cancelled, "download cancelled: " + url);
+                if (wait == RetryWait::Ready) {
+                    ++retries;
+                    deadlines = renewed_connect_deadline(m_impl->settings, deadlines);
+                    continue;
+                }
+            }
             throw Error(ErrorCode::SourceUnreachable, "GET " + url + " failed: " + hop.detail);
+        }
 
         if (!hop.redirect) {
+            if (retries < kMaxRetries && retryable_status(hop.status)) {
+                auto const wait =
+                    wait_before_retry(gate, deadlines, retry_delay(hop.retry_after, retries));
+                if (wait == RetryWait::Cancelled)
+                    throw Error(ErrorCode::Cancelled, "download cancelled: " + url);
+                if (wait == RetryWait::Ready) {
+                    ++retries;
+                    deadlines = renewed_connect_deadline(m_impl->settings, deadlines);
+                    continue;
+                }
+            }
             HttpResponse out;
             out.status = static_cast<long>(hop.status);
             out.body = std::move(body);
@@ -2413,6 +2899,7 @@ HttpResponse HttpClient::get(std::string const& url, CancellationToken const& ca
                             ") redirects followed");
 
         current = resolve_location(current, hop.location);
+        ++redirects;
     }
 }
 
@@ -2421,15 +2908,20 @@ bool HttpClient::download_to_file(
     std::function<bool(std::int64_t, std::int64_t)> const& on_progress,
     CancellationToken const& cancel)
 {
+    CancelGate const gate{cancel, m_impl->stop};
     auto const directory = parent_path(target_path);
     if (!directory.empty()) make_directories(directory);
 
     // download next to the destination, then rename: an interrupted transfer
     // must never leave a truncated file that looks complete
     std::string const partial = target_path + ".part";
+    errno = 0;
     std::FILE* file = open_binary_for_write(partial);
-    if (file == nullptr)
-        throw Error(ErrorCode::StorageFailure, "cannot open for writing: " + partial);
+    if (file == nullptr) {
+        std::error_code const ec(errno != 0 ? errno : EIO, std::generic_category());
+        throw Error(is_no_space_error(ec) ? ErrorCode::DiskFull : ErrorCode::StorageFailure,
+                    "cannot open for writing: " + partial + ": " + describe(ec));
+    }
 
     struct FileState {
         std::FILE* file = nullptr;
@@ -2440,6 +2932,7 @@ bool HttpClient::download_to_file(
         // A failing fwrite is a storage problem, not a cancellation; curl
         // reported it as a transport error and so does this.
         bool write_failed = false;
+        int write_error = 0;
         // The body outran the length it announced, or the ceiling above: a
         // broken or hostile server, not a short read.
         bool oversized = false;
@@ -2452,6 +2945,7 @@ bool HttpClient::download_to_file(
     sink.on_data = [&state](char const* data, std::size_t size) {
         if (std::fwrite(data, 1, size, state.file) != size) {
             state.write_failed = true;
+            state.write_error = errno != 0 ? errno : EIO;
             return false;
         }
         state.written += static_cast<std::int64_t>(size);
@@ -2474,34 +2968,81 @@ bool HttpClient::download_to_file(
 
     std::string current = url;
     HopResult hop;
-    Deadlines const deadlines = make_deadlines(m_impl->settings);
-    for (int redirects = 0;; ++redirects) {
-        if (redirects > 0) {
-            // A redirect restarts the body: whatever the previous hop wrote is
-            // a landing page, not the file.
-            std::fseek(file, 0, SEEK_SET);
-            state.written = 0;
+    Deadlines deadlines = make_deadlines(m_impl->settings);
+    int retries = 0;
+    for (;;) {
+        for (int redirects = 0;; ++redirects) {
+            if (redirects > 0) {
+                // A redirect restarts the body: whatever the previous hop wrote is
+                // a landing page, not the file.
+                std::fseek(file, 0, SEEK_SET);
+                state.written = 0;
+            }
+
+            hop = HopResult{};
+            m_impl->perform(current, deadlines, -1, sink, hop, gate, true);
+
+            if (hop.failed || hop.cancelled) break;
+            if (!hop.redirect) break;
+
+            if (redirects >= kMaxRedirects) {
+                hop.failed = true;
+                hop.detail = "maximum (" + std::to_string(kMaxRedirects) + ") redirects followed";
+                break;
+            }
+            current = resolve_location(current, hop.location);
         }
 
-        hop = HopResult{};
-        m_impl->perform(current, deadlines, -1, sink, hop, cancel);
+        bool retry = false;
+        std::chrono::milliseconds delay{0};
+        if (retries < kMaxRetries && !state.write_failed && !state.oversized &&
+            !state.cancelled) {
+            if (hop.failed && !hop.cancelled && retryable_transport(hop.detail)) {
+                retry = true;
+                delay = retry_delay(-1, retries);
+            } else if (!hop.failed && !hop.cancelled && retryable_status(hop.status)) {
+                retry = true;
+                delay = retry_delay(hop.retry_after, retries);
+            }
+        }
+        if (!retry) break;
 
-        if (hop.failed || hop.cancelled) break;
-        if (!hop.redirect) break;
-
-        if (redirects >= kMaxRedirects) {
-            hop.failed = true;
-            hop.detail = "maximum (" + std::to_string(kMaxRedirects) + ") redirects followed";
+        auto const wait = wait_before_retry(gate, deadlines, delay);
+        if (wait == RetryWait::Cancelled) {
+            hop.cancelled = true;
+            hop.detail = "request cancelled";
             break;
         }
-        current = resolve_location(current, hop.location);
+        if (wait == RetryWait::NoBudget) break;
+
+        ++retries;
+        deadlines = renewed_connect_deadline(m_impl->settings, deadlines);
+        std::fclose(file);
+        errno = 0;
+        file = open_binary_for_write(partial);
+        if (file == nullptr) {
+            std::error_code const ec(errno != 0 ? errno : EIO, std::generic_category());
+            std::error_code ignored;
+            std::filesystem::remove(native(to_path(partial)), ignored);
+            throw Error(is_no_space_error(ec) ? ErrorCode::DiskFull : ErrorCode::StorageFailure,
+                        "cannot open for writing: " + partial + ": " + describe(ec));
+        }
+        state.file = file;
+        state.written = 0;
+        state.total = 0;
+        state.cancelled = false;
+        state.write_failed = false;
+        state.write_error = 0;
+        state.oversized = false;
+        current = url;
     }
 
-    std::fclose(file);
+    bool const close_failed = std::fclose(file) != 0;
+    int const close_error = close_failed ? (errno != 0 ? errno : EIO) : 0;
 
     if (state.oversized) {
         std::error_code ec;
-        std::filesystem::remove(partial, ec);
+        std::filesystem::remove(native(to_path(partial)), ec);
         throw Error(ErrorCode::SourceUnreachable,
                     "GET " + url + " sent more than the " +
                         (state.total > 0 ? "announced length" : "accepted maximum") +
@@ -2515,8 +3056,12 @@ bool HttpClient::download_to_file(
         // fwrite is a storage problem, `on_progress` returning false and a
         // tripped token are both cancellations. The `.part` file is already
         // gone, so a later retry starts clean instead of resuming a half file.
-        if (state.write_failed)
-            throw Error(ErrorCode::StorageFailure, "cannot write to: " + partial);
+        if (state.write_failed) {
+            std::error_code const write_ec(state.write_error, std::generic_category());
+            throw Error(is_no_space_error(write_ec) ? ErrorCode::DiskFull
+                                                     : ErrorCode::StorageFailure,
+                        "cannot write to: " + partial + ": " + describe(write_ec));
+        }
         if (state.cancelled || hop.cancelled)
             throw Error(ErrorCode::Cancelled, "download cancelled: " + url);
         throw Error(ErrorCode::SourceUnreachable, "GET " + url + " failed: " + hop.detail);
@@ -2533,15 +3078,31 @@ bool HttpClient::download_to_file(
     // hint that the connection ended early.
     if (state.total > 0 && state.written != state.total) {
         std::error_code short_ec;
-        std::filesystem::remove(partial, short_ec);
+        std::filesystem::remove(native(to_path(partial)), short_ec);
         throw Error(ErrorCode::SourceUnreachable,
                     "GET " + url + " ended after " + std::to_string(state.written) + " of " +
                         std::to_string(state.total) + " bytes");
     }
 
+    if (close_failed) {
+        std::error_code ignored;
+        std::filesystem::remove(native(to_path(partial)), ignored);
+        std::error_code const close_ec(close_error, std::generic_category());
+        throw Error(is_no_space_error(close_ec) ? ErrorCode::DiskFull : ErrorCode::StorageFailure,
+                    "cannot close " + partial + ": " + describe(close_ec));
+    }
+
     std::error_code ec;
     std::filesystem::path const staged = native(to_path(partial));
     std::filesystem::path const destination = native(to_path(target_path));
+    try {
+        sync_file(partial);
+    }
+    catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove(staged, ignored);
+        throw;
+    }
     std::filesystem::rename(staged, destination, ec);
     if (ec) {
         std::filesystem::remove(destination, ec);
@@ -2549,10 +3110,11 @@ bool HttpClient::download_to_file(
         if (ec) {
             std::error_code ignored;
             std::filesystem::remove(staged, ignored);
-            throw Error(ErrorCode::StorageFailure,
-                        "cannot move download into place: " + target_path);
+            throw Error(is_no_space_error(ec) ? ErrorCode::DiskFull : ErrorCode::StorageFailure,
+                        "cannot move download into place: " + target_path + ": " + describe(ec));
         }
     }
+    sync_parent_directory(target_path);
     return true;
 }
 

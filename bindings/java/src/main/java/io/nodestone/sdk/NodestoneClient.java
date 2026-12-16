@@ -480,9 +480,9 @@ public final class NodestoneClient implements AutoCloseable {
         }
     }
 
-    /** {@link #seedTorrent(String, String, String)} with {@code contentPath} only. */
-    public String seedTorrent(String torrentFile, String contentPath) {
-        return seedTorrent(torrentFile, null, contentPath);
+    /** {@link #seedTorrent(String, String, String)} with {@code savePath} only. */
+    public String seedTorrent(String torrentFile, String savePath) {
+        return seedTorrent(torrentFile, savePath, null);
     }
 
     /**
@@ -696,28 +696,32 @@ public final class NodestoneClient implements AutoCloseable {
     /**
      * Shuts the session down and releases the native handle.
      *
-     * <p>Idempotent. If a native call is still running on another thread the
-     * handle is freed when that call returns, so the caller never has to
-     * synchronise with a download it wants to abandon — although the download
-     * itself will still run to completion unless its progress listener returns
-     * false.
+     * <p>Idempotent. Cancels in-flight work by asking the native client to shut
+     * down, then frees the native handle once the last native call returns. A
+     * call already inside native code is interrupted rather than left to run to
+     * completion. Do not call this from a progress or log listener: waiting for
+     * the current call to unwind there would deadlock.
      */
     @Override
     public void close() {
+        long toShutDown;
         synchronized (lifecycle) {
             if (closeRequested) {
                 return;
             }
             closeRequested = true;
-            if (inFlight == 0) {
-                long toFree = handle;
-                handle = 0;
-                if (toFree != 0) {
-                    // Outside the lock would be nicer, but the pointer must not
-                    // be published again; destruction is quick (shutdown + free).
-                    nativeDestroy(toFree);
-                }
+            if (handle == 0) {
+                return;
             }
+            // Hold a lease so the handle cannot be destroyed before shutdown
+            // returns, even if every other in-flight call finishes meanwhile.
+            toShutDown = handle;
+            inFlight++;
+        }
+        try {
+            nativeShutdown(toShutDown);
+        } finally {
+            release();
         }
     }
 

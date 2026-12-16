@@ -21,15 +21,37 @@ public final class Progress {
     private final long bytesTotal;
     private final String currentNsfid;
     private final double rate;
+    private final double uploadRate;
+    private final double downloadRate;
+    private final int numPeers;
+    private final int numSeeds;
+    private final int torrentCount;
+    private final long totalUpload;
+    private final long totalDownload;
 
     public Progress(int filesDone, int filesTotal, long bytesDone, long bytesTotal,
                     String currentNsfid, double rate) {
+        this(filesDone, filesTotal, bytesDone, bytesTotal, currentNsfid, rate,
+                0.0, 0.0, 0, 0, 0, 0L, 0L);
+    }
+
+    public Progress(int filesDone, int filesTotal, long bytesDone, long bytesTotal,
+                    String currentNsfid, double rate, double uploadRate, double downloadRate,
+                    int numPeers, int numSeeds, int torrentCount, long totalUpload,
+                    long totalDownload) {
         this.filesDone = filesDone;
         this.filesTotal = filesTotal;
         this.bytesDone = bytesDone;
         this.bytesTotal = bytesTotal;
         this.currentNsfid = currentNsfid == null || currentNsfid.isEmpty() ? null : currentNsfid;
         this.rate = rate;
+        this.uploadRate = uploadRate;
+        this.downloadRate = downloadRate;
+        this.numPeers = numPeers;
+        this.numSeeds = numSeeds;
+        this.torrentCount = torrentCount;
+        this.totalUpload = totalUpload;
+        this.totalDownload = totalDownload;
     }
 
     /** Files completed so far. */
@@ -60,6 +82,41 @@ public final class Progress {
     /** Smoothed downloads per second. */
     public double rate() {
         return rate;
+    }
+
+    /** Smoothed upload rate across every torrent in the session, in bytes/s. */
+    public double uploadRate() {
+        return uploadRate;
+    }
+
+    /** Smoothed download rate across every torrent in the session, in bytes/s. */
+    public double downloadRate() {
+        return downloadRate;
+    }
+
+    /** Connected peers across every torrent in the session. */
+    public int numPeers() {
+        return numPeers;
+    }
+
+    /** Connected seeds across every torrent in the session. */
+    public int numSeeds() {
+        return numSeeds;
+    }
+
+    /** Torrents currently in the session. */
+    public int torrentCount() {
+        return torrentCount;
+    }
+
+    /** Payload bytes uploaded by the session so far. */
+    public long totalUpload() {
+        return totalUpload;
+    }
+
+    /** Payload bytes downloaded by the session so far. */
+    public long totalDownload() {
+        return totalDownload;
     }
 
     /**

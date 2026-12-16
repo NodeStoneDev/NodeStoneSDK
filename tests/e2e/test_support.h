@@ -26,6 +26,7 @@
 #define NODESTONE_TEST_SUPPORT_H
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -91,6 +92,21 @@ public:
      */
     void set_compression(Compression mode) { m_compress = mode; }
     Compression compression() const { return m_compress.load(); }
+    /**
+     * Trickles responses whose request path starts with `prefix`: the head is
+     * sent at once and each body chunk waits `delay` first. Other paths and a
+     * zero chunk size keep the normal whole-response behavior.
+     */
+    void set_chunked_response(std::string prefix, std::size_t chunk_bytes,
+                              std::chrono::milliseconds delay);
+    /**
+     * Answers the next `failures` requests whose path starts with `prefix`
+     * with `status` (and optional Retry-After) instead of serving the file.
+     * Used to prove transient HTTP failures are retried and permanent ones are
+     * not.
+     */
+    void set_transient_status(std::string prefix, int failures, unsigned status,
+                              std::string retry_after = {});
     /** The Accept-Encoding header of the last request, or "" when absent. */
     std::string last_accept_encoding() const;
 
@@ -108,6 +124,13 @@ private:
     std::vector<std::string> m_log;
     mutable std::mutex m_mutex;
     std::string m_last_accept_encoding;
+    std::string m_chunk_prefix;
+    std::size_t m_chunk_bytes = 0;
+    std::chrono::milliseconds m_chunk_delay{0};
+    std::string m_transient_prefix;
+    int m_transient_remaining = 0;
+    unsigned m_transient_status = 0;
+    std::string m_transient_retry_after;
 };
 
 /**

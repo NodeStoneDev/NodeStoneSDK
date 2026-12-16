@@ -119,7 +119,7 @@ NSTEST_CASE(c_api, options_init_writes_the_documented_defaults)
     NSTEST_CHECK_EQ(options.enable_lsd, NODESTONE_OFF);
     NSTEST_CHECK_EQ(options.fail_fast, NODESTONE_ON);
     NSTEST_CHECK_EQ(options.source_filter, NODESTONE_SOURCE_ORIGIN_AND_MIRRORS);
-    NSTEST_CHECK_EQ(options.metadata_verification, NODESTONE_VERIFY_DISABLED);
+    NSTEST_CHECK_EQ(options.metadata_verification, NODESTONE_VERIFY_AUTO);
 
     // The three negative-means-something fields start positive.
     NSTEST_CHECK(options.stall_timeout_seconds > 0);

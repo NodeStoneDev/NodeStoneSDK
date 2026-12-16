@@ -89,15 +89,41 @@ std::string trim(std::string_view s);
 
 /** Reads a whole file into a string. Throws Error(StorageFailure). */
 std::string read_file(std::string const& path);
-/** Writes a file atomically (tmp file + rename). Throws Error(StorageFailure). */
+/**
+ * Writes a file atomically (tmp file + rename). Throws Error(DiskFull) when
+ * the filesystem reports no space, otherwise Error(StorageFailure).
+ */
 void write_file_atomic(std::string const& path, std::string_view bytes);
+/**
+ * Flushes a file's bytes to stable storage (fsync / FlushFileBuffers).
+ * Throws Error(DiskFull) when the filesystem reports no space, otherwise
+ * Error(StorageFailure), when the file cannot be opened or synced.
+ */
+void sync_file(std::string const& path);
+/** True when `ec` means the filesystem or device ran out of space. */
+bool is_no_space_error(std::error_code const& ec) noexcept;
+/**
+ * Throws Error(DiskFull) when the filesystem holding `path` does not have
+ * room for `needed` additional bytes plus the safety margin. A filesystem
+ * that cannot report free space is left to the write path to reject.
+ */
+void require_free_space(std::string const& path, std::int64_t needed);
+/**
+ * Best-effort flush of the directory containing `path`, so a preceding rename
+ * is durable on POSIX. No-op on Windows.
+ */
+void sync_parent_directory(std::string const& path);
 /** Creates a directory and all missing parents. */
 void make_directories(std::string const& path);
 bool path_exists(std::string const& path);
 bool is_directory(std::string const& path);
+/** True when `path` names an existing regular file (not a directory or device). */
+bool is_regular_file(std::string const& path);
 std::int64_t file_size(std::string const& path);
 /** Seconds since a file was last written, or -1 when it does not exist. */
 std::int64_t file_age_seconds(std::string const& path);
+/** Opaque modification-time ticks for change detection, or -1 on error. */
+std::int64_t file_mtime_ticks(std::string const& path);
 std::vector<std::string> list_directory(std::string const& path);
 
 /** Joins path fragments with the platform separator. */
@@ -465,6 +491,37 @@ bool parse_proxy_endpoint(std::string const& value, std::string const& source,
 bool proxy_bypasses(std::string const& no_proxy_list, std::string const& host, int port);
 
 /**
+ * Reads one scheme out of a Windows `ProxyServer` registry value.
+ *
+ * The value is either a single `host:port` (the "same proxy for every
+ * protocol" checkbox) or a semicolon-separated `scheme=host:port` list.
+ * `out` is empty when the value does not configure `tls`; `detail` is filled
+ * when the value cannot be used at all (for example a `socks=` entry, which
+ * this build does not speak). Exposed for tests, like the parser above.
+ */
+bool parse_windows_proxy_server(std::string const& value, bool tls, std::string& out,
+                                std::string& detail);
+
+/**
+ * Whether a Windows `ProxyOverride` list bypasses `host:port`.
+ *
+ * The list is semicolon- or comma-separated. Entries are case-insensitive,
+ * `<local>` covers single-label host names, and `*` acts as a wildcard within
+ * an entry (`127.*`, `*.corp.example`), as the Windows proxy dialog uses it.
+ */
+bool windows_proxy_bypasses(std::string const& override_list, std::string const& host, int port);
+
+/**
+ * Translates a Windows `ProxyOverride` list into a `no_proxy` list understood
+ * by the libtorrent fork's `ns_no_proxy` setting.
+ *
+ * The fork understands `*`, bare domains (and their subdomains) and
+ * `host[:port]`, but not arbitrary wildcard patterns or `<local>`; those
+ * entries are dropped. The HTTP client applies the full Windows semantics.
+ */
+std::string windows_proxy_no_proxy(std::string const& override_list);
+
+/**
  * The proxy the environment would use, for `diagnostics()`.
  *
  * "none" when nothing is configured, otherwise
@@ -605,6 +662,13 @@ public:
     bool download_to_file(std::string const& url, std::string const& target_path,
                           std::function<bool(std::int64_t, std::int64_t)> const& on_progress,
                           CancellationToken const& cancel = CancellationToken{});
+
+    /**
+     * Makes every request observe a client-wide shutdown flag in addition to
+     * its cancellation token, so blocking calls return promptly on shutdown.
+     * The pointer must outlive this object.
+     */
+    void set_stop_flag(std::atomic<bool> const* stop);
 
 private:
     struct Impl;
@@ -939,6 +1003,13 @@ struct TorrentInspection {
 };
 
 /**
+ * Rejects file tree paths that cannot be stored safely on every supported
+ * platform, and paths that collide once case-folded. Throws TorrentInvalid.
+ */
+void validate_torrent_file_paths(std::string const& torrent_file,
+                                 std::vector<TorrentFileEntry> const& files);
+
+/**
  * Works out where a downloaded torrent's files are expected on disk and whether
  * they are all there.
  *
@@ -1155,7 +1226,8 @@ public:
              std::string const& save_path, std::vector<WantedFile> const& wanted);
 
     /** Adjusts which files of an already-added torrent are wanted. */
-    void prioritize(std::string const& torrenthash, std::vector<WantedFile> const& wanted);
+    void prioritize(std::string const& torrenthash, std::string const& save_path,
+                    std::vector<WantedFile> const& wanted);
 
     /**
      * Blocks until every wanted file of `torrenthash` is complete.
@@ -1196,6 +1268,9 @@ public:
                                           std::int64_t bytes_done_base, std::int64_t bytes_total,
                                           ProgressCallback const& on_progress,
                                           CancellationToken const& cancel);
+
+    /** Fills the aggregate swarm fields of `progress` from the session. */
+    void fill_aggregate(Progress& progress) const;
 
     /**
      * Resolves a magnet link into a complete `.torrent` and returns its bytes.
@@ -1246,7 +1321,7 @@ public:
      * name is assumed. Returns the v2 info-hash of the seeded torrent.
      */
     std::string seed(std::string const& torrent_file, std::string const& save_path,
-                     std::string const& content_path);
+                     std::string const& content_path, bool* resumed = nullptr);
 
     /**
      * Adds `torrent_file` as a seed whose files live where the caller says.
@@ -1264,7 +1339,7 @@ public:
      */
     std::string seed_mapped(std::string const& torrent_file, std::string const& save_path,
                             std::vector<WantedFile> const& present,
-                            std::vector<int> const& absent);
+                            std::vector<int> const& absent, bool* resumed = nullptr);
 
     /** A status snapshot for one seeded torrent. Unknown hashes throw. */
     TorrentSeedState seed_status(std::string const& torrenthash);
@@ -1302,6 +1377,9 @@ public:
      * by the caller instead.
      */
     void apply_options(ClientOptions const& options);
+
+    /** Makes blocking waits observe a client-wide shutdown flag as well. */
+    void set_stop_flag(std::atomic<bool> const* stop);
 
     UploadLimits upload_limits() const;
 

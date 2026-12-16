@@ -32,6 +32,7 @@
 | `NS_ERROR_CA_BUNDLE_MISSING` | 42 | 保留值；当前版本不再产生（TLS 默认使用系统信任库） |
 | `NS_ERROR_UPLOAD_DISABLED` | 43 | 计费链路策略禁止做种（见「计费网络」） |
 | `NS_ERROR_METADATA_UNAVAILABLE` | 44 | 清单发布不了该版本的任何文件（`seedVersion()` 的 `torrents_added == 0 && files_seeded == 0`） |
+| `NS_ERROR_DISK_FULL` | 45 | 目标盘空间不足（下载前预检或写入时遇到磁盘已满） |
 | `NS_ERROR_INTERNAL` | 99 | 意外的内部错误 |
 
 `nodestone_error_code_name(code)` 为上述任一代码返回一个静态字符串。
@@ -71,7 +72,7 @@ nodestone_client_destroy(client);   // 同时调用 shutdown()；NULL 是空操�
 
 整个结构只有一条规则：**数值字段 `0` = 未设置，字符串 / 数组 `NULL` = 未设置。** 对 `nodestone_client_create()` 来说“未设置”就是取文档里的默认值；对 `nodestone_client_set_options()` 来说“未设置”就是**保持当前运行值**——正是这一条让启动器只改一个旋钮而不必重述另外二十个。
 
-`nodestone_options_init()` 把这些默认值**显式**写进结构体：60 秒清单 TTL、10 秒连接 / 60 秒请求超时、30 秒停滞窗口、8 个并发种子、32 MiB 清单和种子上限、4 个源、端口 6881–6891、`max_web_seed_connections = 32`、切换成本四项 `15 / 1 / 8 / 24`、`metadata_timeout_seconds = 15`，以及 `enable_dht = NODESTONE_ON`、`enable_lsd = NODESTONE_OFF`、`fail_fast = NODESTONE_ON`、`source_filter = NODESTONE_SOURCE_ORIGIN_AND_MIRRORS`、`metadata_verification = NODESTONE_VERIFY_DISABLED`；`session_state_path` / `user_agent` / `client_id` / `metadata_base_url` / 数组留 `NULL`，由 SDK 按各自规则推导。用户代理是 `NodestoneSDK/<SDK 版本>`（`<SDK 版本>` 即 `project(... VERSION ...)` 的值）。
+`nodestone_options_init()` 把这些默认值**显式**写进结构体：60 秒清单 TTL、10 秒连接 / 60 秒请求超时、30 秒停滞窗口、8 个并发种子、32 MiB 清单和种子上限、4 个源、端口 6881–6891、`max_web_seed_connections = 32`、切换成本四项 `15 / 1 / 8 / 24`、`metadata_timeout_seconds = 15`，以及 `enable_dht = NODESTONE_ON`、`enable_lsd = NODESTONE_OFF`、`fail_fast = NODESTONE_ON`、`source_filter = NODESTONE_SOURCE_ORIGIN_AND_MIRRORS`、`metadata_verification = NODESTONE_VERIFY_AUTO`；`session_state_path` / `user_agent` / `client_id` / `metadata_base_url` / 数组留 `NULL`，由 SDK 按各自规则推导。用户代理是 `NodestoneSDK/<SDK 版本>`（`<SDK 版本>` 即 `project(... VERSION ...)` 的值）。
 
 “关掉恰好是 0”的旋钮因此用**命名常量**而不是 0/1：`NODESTONE_ON` / `NODESTONE_OFF`（`enable_dht` / `enable_lsd` / `fail_fast`）、`NODESTONE_SOURCE_*`（`source_filter`）、`NODESTONE_VERIFY_*`（`metadata_verification`）。例外只有三个需要表达“关闭 / 不限”的秒数字段：`stall_timeout_seconds`、`max_parallel_torrents`、`web_seed_stall_timeout_seconds`——`0` 是未设置，**负数**才是关闭 / 不限，正数是取值。逐字段的完整规则见「运行时配置」。
 
@@ -86,7 +87,7 @@ nodestone_client_destroy(client);   // 同时调用 shutdown()；NULL 是空操�
 | `source_filter` | `NODESTONE_SOURCE_ORIGIN_AND_MIRRORS` | 1 | 源站与镜像都试（`create()` 的默认） |
 | `source_filter` | `NODESTONE_SOURCE_MIRRORS_ONLY` | 2 | 只走镜像 |
 | `source_filter` | `NODESTONE_SOURCE_ORIGIN_ONLY` | 3 | 只走源站 |
-| `metadata_verification` | `NODESTONE_VERIFY_DISABLED` | 1 | 关闭（`nodestone_options_init()` 写的默认值） |
+| `metadata_verification` | `NODESTONE_VERIFY_AUTO` | 4 | 默认：先 Mojang，失败再 BMCLAPI（`nodestone_options_init()` 写的默认值） |
 | `metadata_verification` | `NODESTONE_VERIFY_MOJANG` | 2 | 用 Mojang 的元数据主机 |
 | `metadata_verification` | `NODESTONE_VERIFY_BMCLAPI` | 3 | 用 BMCLAPI（中国大陆常用镜像） |
 | `metadata_verification` | `NODESTONE_VERIFY_AUTO` | 4 | 先 Mojang，失败再 BMCLAPI |
@@ -244,7 +245,7 @@ nodestone_client_download_files(client, requests, 2, NULL, NULL, &cancel_flag, &
 nodestone_batch_result_free(&batch);
 ```
 
-`nsfid_or_url` 接受完整的 NSFID（`url:...` / `sha256:...`）或普通的源 URL。文件在内部按种子分组，仅选择所请求的文件；其余为 `dont_download`。最多 `max_parallel_torrents` 个种子同时传输，进度按整批聚合上报（`Progress.current_nsfid` 是当前第一个仍在等待的种子）。`nodestone_client_fetch_files()` 是同一机制上的一站式“解析 + 下载”包装。
+`nsfid_or_url` 接受完整的 NSFID（`url:...` / `sha256:...`）或普通的源 URL。文件在内部按种子分组，仅选择所请求的文件；其余为 `dont_download`。最多 `max_parallel_torrents` 个种子同时传输，进度按整批聚合上报（`Progress.current_nsfid` 是当前第一个仍在等待的项）。`nodestone_client_fetch_files()` 是同一机制上的一站式“解析 + 下载”包装。
 
 ### 进度
 
@@ -257,7 +258,11 @@ static int on_progress(const NodestoneProgress* p, void* user) {
 nodestone_client_download_files(client, requests, n, on_progress, NULL, NULL, &batch, &error);
 ```
 
-从进度回调返回非零（或设置 `*cancel_flag`）会以 `NS_ERROR_CANCELLED` 中止下载。取消不再只在一个种子结束处生效：它会在约 50 ms 内传到 HTTP 层，所以卡住的 DNS 查询、卡住的 TLS 握手、正在拉取清单或 `.torrent` 的请求都会被打断，而不用等整个 `request_timeout_seconds` 走完。已经取消的种子会被移出会话，未完成的 `.part` 文件会被删掉。
+从进度回调返回非零（或设置 `*cancel_flag`）会以 `NS_ERROR_CANCELLED` 中止下载。取消不再只在一个种子结束处生效：它会在约 50 ms 内传到 HTTP 层，所以卡住的 DNS 查询、卡住的 TLS 握手、正在拉取清单、`.torrent` 或直链文件的请求都会被打断，而不用等整个 `request_timeout_seconds` 走完。文件下载的请求超时按响应体空闲时间计，只要还有字节持续到达，慢速传输不会因总时长超过 `request_timeout_seconds` 被误杀。已经取消的种子会被移出会话，未完成的 `.part` 文件会被删掉。
+
+进度回调在该客户端的回调线程上执行，`nodestone_client_download_files()` / `nodestone_client_fetch_files()` 返回前会冲刷已排队的回调，因此它们返回后不会再收到属于这次调用的进度。传输结束（无论成功还是失败）会发出终帧：`files_done == files_total`、`current_nsfid == NULL`；整批结果仍以 `NodestoneBatchResult` 为准。`bytes_done` 和 `files_done` 在批内不回退；聚合字段（`upload_rate`、`download_rate`、`num_peers`、`num_seeds`、`torrent_count`、`total_upload`、`total_download`）来自当前会话中所有种子。
+
+落盘一致性：直链先写 `<target>.part`，同步（`fsync` / `FlushFileBuffers`）后再 rename 到目标；清单、元数据与校验缓存的原子写同样在 rename 前同步；种子文件在 libtorrent 报告磁盘缓存已刷新后、报告成功前逐个同步。POSIX 下 rename 后还会尽力 `fsync` 父目录。
 
 ### 额外校验：对照 Mojang / BMCLAPI 的官方哈希
 
@@ -279,7 +284,7 @@ printf("校验通过 %d，无法校验 %d，失败 %zu\n",
        batch.files_verified, batch.files_unverifiable, batch.failure_count);
 ```
 
-`metadata_verification` 用命名常量取值：`NODESTONE_VERIFY_MOJANG`（只用 Mojang 的元数据主机）、`NODESTONE_VERIFY_BMCLAPI`（只用 BMCLAPI，中国大陆常用镜像）、`NODESTONE_VERIFY_AUTO`（先 Mojang、失败再 BMCLAPI）；`0` 表示不改动，`nodestone_options_init()` 写的是 `NODESTONE_VERIFY_DISABLED`（关闭）。`metadata_base_url` 非空时**只**用它，上面三种的隐含主机全部让位——自建元数据镜像走这条路。
+`metadata_verification` 用命名常量取值：`NODESTONE_VERIFY_MOJANG`（只用 Mojang 的元数据主机）、`NODESTONE_VERIFY_BMCLAPI`（只用 BMCLAPI，中国大陆常用镜像）、`NODESTONE_VERIFY_AUTO`（先 Mojang、失败再 BMCLAPI）；`0` 表示不改动，`nodestone_options_init()` 写的是 `NODESTONE_VERIFY_AUTO`（默认开启）；要显式关闭用 `NODESTONE_VERIFY_DISABLED`。`metadata_base_url` 非空时**只**用它，上面三种的隐含主机全部让位——自建元数据镜像走这条路。
 
 语义上有四件事必须知道：
 
@@ -288,7 +293,9 @@ printf("校验通过 %d，无法校验 %d，失败 %zu\n",
 * **元数据没描述的文件不算失败。** 有些 URL 官方元数据根本不提（最典型的是只在 asset index 里出现的物件，以及任何不属于该版本的第三方文件），它们被计进 `files_unverifiable` 并**照常接受**。想区分“没核对”和“核对通过”，就看这两个计数。
 * **它需要版本 id。** `version_metadata_ids` 为空而 `metadata_verification` 开着时，SDK 记一条 `extra verification is enabled but no version id was given; files are checked against the torrent only` 然后什么也不校验；`downloadFiles()` / `fetchFiles()` 的第四个参数可以在单次调用上追加 id（C++ 才有，C ABI 只认 `NodestoneOptions` 里的列表）。
 
-开销：每个被校验的文件多一次版本元数据查找（第一次会取 `version_manifest_v2.json` 与该版本的 `.json`，之后按 `metadata_base_url` 的 host 缓存），加上一次本地 SHA-1 计算。一个完整版本是几万个文件，SHA-1 的开销是千兆字节级别的顺序读——想省掉它就保持默认的关闭状态。
+首次通过 SHA-1 校验后，SDK 在 `<download_dir>/.nsverify.json` 记录文件路径、大小、mtime 与 SHA-1；后续大小与 mtime 未变时直接命中缓存，不再重复读取大文件。要完全关闭额外校验，请显式设 `metadata_verification = Disabled` / `NODESTONE_VERIFY_DISABLED`；只设默认 `Auto` 但不提供 `version_metadata_ids` 时只记警告，不执行额外校验。
+
+开销：每个没有缓存命中的被校验文件多一次版本元数据查找（第一次会取 `version_manifest_v2.json` 与该版本的 `.json`，之后按 `metadata_base_url` 的 host 缓存），加上一次本地 SHA-1 计算。一个完整版本是几万个文件，SHA-1 的开销是千兆字节级别的顺序读——已有 `.nsverify.json` 记录的文件可避免重复开销。
 
 ## 做种
 
@@ -359,7 +366,7 @@ if (rc != NS_OK) {
 1. 读并解析 `version_json`。这是启动器自己的元数据（`client` 指向 `<id>.jar`，`libraries` 给 maven 坐标与路径，`assetIndex` 给资源索引），不需要联网。
 2. 定出三个根目录。`seed_dir` 优先；为 `NULL` 时用 version JSON 的**父目录**（也就是 `versions/<id>/`，标准布局）。`assets` / `libraries` 各自先看显式参数，再看版本目录下的同名子目录，再看版本目录**旁边**的同名目录——Minecraft 的标准布局里它们都在 `.minecraft/` 下，与 `versions/` 平级。原生库（natives）不需要单独指定目录：版本文档给它们的 URL 就是 Maven 布局，它们落在 `libraries_dir` 下，同一个 jar 既用于加载也用于做种（解压出来的 DLL 不在清单里，不参与做种）。
 3. 把版本文档里的每个 URL 换成 NSFID，用这些 NSFID 到本地清单里查对应的种子哈希（`nsci` 索引）。`<id>.json`、`<asset_index>.json` 这类**直接文件**（不是种子）会被跳过并计入 `unknown`。
-4. 每个命中的种子按“磁盘上已经有哪些文件”修剪：在的作为 `have_files` 交给引擎，不在的标成 `dont_download`。所以缺文件的版本也能做种，缺的部分不会让校验失败。
+4. 每个命中的种子按“磁盘上已经有哪些文件”修剪：只有**普通文件且大小与版本文档/资源索引一致**的才算在，作为 `have_files` 交给引擎；路径不存在、是目录/设备或大小不符的一律标成 `dont_download` 并计入 `files_missing`。所以缺文件或文件损坏的版本也能做种，缺的部分不会让校验失败，也不会被修复或下载。
 5. 用 `seed_dir` / `assets_dir` / `libraries_dir` 的公共前缀算出 `save_path`，一次性把整批种子加进会话。交给引擎的每个文件目标都是**相对 `save_path`** 的路径——引擎只把这份形如 `<相对路径> -> <目标>` 的映射直接拼到 `save_path` 后面，不做二次解析，所以启动器从哪个工作目录（CWD）去调这个接口都不影响结果；缺省 `seed_dir` 时相对基准就是 `versions/<id>/`。
 
 | 调用 | 效果 |
@@ -371,7 +378,7 @@ if (rc != NS_OK) {
 
 `fetch_missing_metadata` 为 `0` 时只认本地文件：版本文档里提到的资源索引文件（`assets/indexes/<id>.json`）不存在就直接跳过，不联网。为 `1` 时允许按版本文档里的 `assetIndex.url` 去取一份——注意那是个普通 HTTPS 请求，会走 SDK 的 HTTP 栈与代理设置，但**不**走 BT 引擎。想在完全离线的机器上做种就传 `0`。
 
-错误码：`version_json` 为空或文件不存在返回 `NS_ERROR_INVALID_ARGUMENT`（`message` 分别是 `version_json must name the version's JSON document` 与 `version document not found: <path>`）；JSON 解析失败同样是 `NS_ERROR_INVALID_ARGUMENT`（`message` 形如 `<path>: <细节>`）——这个接口不抛 `ParseError`，版本文档读不出来一律是参数错误；磁盘不可写返回 `NS_ERROR_STORAGE_FAILURE`。**清单发布不了这个版本的任何文件时返回 `NS_ERROR_METADATA_UNAVAILABLE`（43）**：判据是 `torrents_added == 0 && files_seeded == 0`，最常见的成因是清单覆盖的是另一种 Minecraft 发行版，其次是这份版本文档的文件全部继承自父版本。它不是“已经装完了”那种成功——前者要提示用户换源或换版本，后者只是没东西可做种，启动器必须能区分，所以 0.4.0 起改成了错误。取不到资源索引**不是**错误：`fetch_missing_metadata` 开着但取不到、或取回的文件解析不了，都会被静默忽略（唯一例外是取消，它会向上抛 `NS_ERROR_CANCELLED`；`client.h` 的 `@throws Error(SourceUnreachable)` 与实现不符，实际代码把这类失败吞掉了），代价是那些只被索引描述的资源被计入 `files_unknown`——这时做种仍然成立，只是少了资源对象那一批文件。
+错误码：`version_json` 为空或文件不存在返回 `NS_ERROR_INVALID_ARGUMENT`（`message` 分别是 `version_json must name the version's JSON document` 与 `version document not found: <path>`）；JSON 解析失败同样是 `NS_ERROR_INVALID_ARGUMENT`（`message` 形如 `<path>: <细节>`）——这个接口不抛 `ParseError`，版本文档读不出来一律是参数错误；磁盘不可写返回 `NS_ERROR_STORAGE_FAILURE`。**清单发布不了这个版本的任何文件时返回 `NS_ERROR_METADATA_UNAVAILABLE`（44）**：判据是 `torrents_added == 0 && files_seeded == 0`，最常见的成因是清单覆盖的是另一种 Minecraft 发行版，其次是这份版本文档的文件全部继承自父版本。它不是“已经装完了”那种成功——前者要提示用户换源或换版本，后者只是没东西可做种，启动器必须能区分，所以 0.4.0 起改成了错误。取不到资源索引**不是**错误：`fetch_missing_metadata` 开着但取不到、或取回的文件解析不了，都会被静默忽略（唯一例外是取消，它会向上抛 `NS_ERROR_CANCELLED`；`client.h` 的 `@throws Error(SourceUnreachable)` 与实现不符，实际代码把这类失败吞掉了），代价是那些只被索引描述的资源被计入 `files_unknown`——这时做种仍然成立，只是少了资源对象那一批文件。
 
 单个种子的失败不会让整个调用失败：加不进去的种子只记一条日志（`failed to seed <hash>: ...`），其余继续，返回值仍是 `NS_OK`。要确认“我以为都进去了”的话，比对 `torrents_added` 与 `torrent_hash_count` 同自己算出的期望值。
 
@@ -465,7 +472,7 @@ long long rev = nodestone_client_provider_revision(client, "minecraft");  /* 无
 | --- | --- |
 | `nodestone_client_prune` | 删除当前清单不再列出的缓存种子 |
 | `nodestone_client_cache_size` | `.nodestone/` 占用的字节数 |
-| `nodestone_client_shutdown` | 停止会话并刷新续传数据；句柄在 `_destroy` 前仍有效 |
+| `nodestone_client_shutdown` | 停止会话、取消进行中的操作并等待其退出；可重复调用，句柄在 `_destroy` 前仍有效 |
 | `nodestone_client_diagnostics` | 用于错误报告的多行快照（拥有的字符串） |
 | `nodestone_client_set_log_callback` | 安装/移除 `(level, message, user)` 接收器 |
 | `nodestone_client_set_options` | 在线套用一份配置补丁（见「运行时配置」） |

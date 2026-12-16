@@ -201,8 +201,10 @@ struct NS_API UploadPolicy {
  * `.json`/asset-index documents. Anything else is downloaded unverified and
  * counted in `Client::diagnostics()`.
  *
- * `Disabled` is the default: enabling costs one small metadata fetch per
- * version id and a SHA-1 pass over every downloaded byte.
+ * `Auto` is the default. Verification actually runs when at least one version
+ * id is supplied; it costs one small metadata fetch per version id and a one
+ * time SHA-1 pass per downloaded file (results are cached in
+ * `<download_dir>/.nsverify.json`).
  */
 enum class MetadataVerification {
     /** No extra verification. The manifest and the torrents are the only check. */
@@ -259,15 +261,22 @@ struct NS_API ClientOptions {
     /**
      * Directory holding the libtorrent session's own state.
      *
-     * What is stored is the session's settings and DHT state, not per-torrent
-     * resume data: a restarted client starts with an empty torrent list and
-     * re-checks whatever it downloads again. Callers that want a seed to
-     * survive a restart must re-add it (`seedTorrent()`) after constructing the
-     * client.
+     * The session's settings and DHT state live here, together with per-torrent
+     * fastresume data and a fingerprint of the files it covers. A restarted
+     * client reuses that completion state only while every covered file still
+     * has the recorded size and modification time; anything else forces a full
+     * hash check. Callers still re-add downloads and seeds after constructing
+     * the client, as before.
      */
     std::string session_state_path;
 
-    /** TCP port for the BitTorrent peer listener; 0 picks an ephemeral one. */
+    /**
+     * TCP port range for the BitTorrent peer listener: libtorrent tries
+     * `listen_port_start` first and then increments up to `listen_port_end`
+     * when a port is taken. 0 for `listen_port_start` picks an ephemeral port;
+     * 0 for `listen_port_end` (or an end below the start) means "do not try a
+     * range": only `listen_port_start` is used.
+     */
     int listen_port_start = 6881;
     int listen_port_end = 6891;
 
@@ -379,9 +388,10 @@ struct NS_API ClientOptions {
 
     /**
      * Whether to cross-check downloaded files against Mojang's or BMCLAPI's
-     * SHA-1 hashes. See `MetadataVerification`; off by default.
+     * SHA-1 hashes. See `MetadataVerification`; enabled by default when
+     * version metadata ids are supplied.
      */
-    MetadataVerification metadata_verification = MetadataVerification::Disabled;
+    MetadataVerification metadata_verification = MetadataVerification::Auto;
 
     /**
      * Base URL the version metadata is fetched from. Empty means "the endpoint
@@ -447,17 +457,24 @@ struct NS_API Progress {
     /** Files completed so far, and the total the batch asked for. */
     int files_done = 0;
     int files_total = 0;
-    /** Bytes downloaded so far, and the batch's total expected payload. */
+    /**
+     * Bytes downloaded so far, and the batch's total expected payload.
+     * `bytes_done` is monotonic across a batch; the terminal frame reports
+     * `files_done == files_total` and `current_nsfid` empty.
+     */
     std::int64_t bytes_done = 0;
     std::int64_t bytes_total = 0;
-    /** The file currently being transferred, for a status line. */
+    /**
+     * The first still-pending file, for a status line. Empty once the batch
+     * has finished (the terminal frame), including when every file failed.
+     */
     std::string current_nsfid;
     /** Downloads per second, smoothed. */
     double rate = 0.0;
 
     // -- aggregate swarm state (all torrents in this client's session) -----
     //
-    // Refreshed a few times per second by the transfer loop. These exist so a
+    // Filled from the session on every progress frame. These exist so a
     // launcher can show BitTorrent-specific detail (peers, seeds, upload rate)
     // without having to add a second, cross-thread query API: the download
     // holds the client's mutex for its whole duration, so anything that called
@@ -987,7 +1004,10 @@ public:
      * This turns the client into a seeder: the torrent is added with every file
      * wanted, the payload already on disk is hash-checked, and once complete the
      * session serves the torrent to peers over the BitTorrent v2 swarm (DHT,
-     * PEX and any trackers configured in `ClientOptions`).
+     * PEX and any trackers configured in `ClientOptions`). A clean shutdown
+     * saves libtorrent resume data plus a size/mtime fingerprint of every file
+     * under `session_state_path/fastresume/`; a later call reuses it, skipping
+     * the recheck, only while all those files are unchanged.
      *
      * @param torrent_file  the `.torrent` to seed (raw bytes, not a magnet).
      * @param save_path     the directory whose torrent-layout children are the
@@ -1022,7 +1042,8 @@ public:
      *
      * The call returns as soon as the torrents are added; hashing runs in the
      * session, so `seedStatus()` reports "checking" first and "seeding" once a
-     * torrent's data has been verified. A launcher typically calls
+     * torrent's data has been verified (unless a matching fastresume entry
+     * skips the check). A launcher typically calls
      * `seedVersion()` once after an install or on startup, then `serviceSeed()`
      * from its worker loop.
      *
@@ -1120,10 +1141,12 @@ public:
     std::int64_t cacheSize() const;
 
     /**
-     * Stops the libtorrent session and flushes resume data.
+     * Stops the libtorrent session and saves its session state.
      *
-     * After this call the client is unusable; the destructor calls it if
-     * needed.
+     * In-flight operations observe the shutdown and are cancelled, and this
+     * call waits for them to leave the client before returning. It may be
+     * called more than once and is also called by the destructor; after the
+     * first call the client is unusable.
      */
     void shutdown();
 

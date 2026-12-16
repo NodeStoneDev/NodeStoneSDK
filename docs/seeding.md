@@ -15,6 +15,8 @@ std::string hash = client->seedTorrent(
 
 `seedTorrent()` 返回种子的 v2 info-hash（64 位小写十六进制），并立刻返回——哈希校验在后台进行。第三个参数 `content_path` 指向**载荷本身**：单文件种子指向那个文件，多文件种子指向文件树所在的根目录。给了它，`save_path` 就不再参与，磁盘上的文件名以它为准。种子文件就在 SDK 自己的缓存里：`<cache>/.nodestone/torrents/<hash>.torrent`，用 `getTorrentForUrl()` 或 `getFiles()` 解析出哈希后即可找到。
 
+正常关闭客户端时，SDK 会在 `<session_state_path>/fastresume/` 下为每个会话内种子写入 `<hash>.resume`（libtorrent 的完成状态）和 `<hash>.fingerprint.json`（参与文件的大小与 mtime）。下次把同一个种子加入会话时，只要这些文件都还在且指纹完全一致，就复用完成状态、跳过全量哈希校验；文件缺失、大小/mtime 变化或 resume 文件损坏都会让缓存失效并退回完整校验。缓存不保存路径映射与优先级，这两项始终以本次 `seedTorrent()` / `seedVersion()` 调用为准；`stopSeed()` 会删除该种子的缓存。
+
 ## 第二步：推进
 
 ```cpp
@@ -82,7 +84,7 @@ client->seedTorrent(torrent_file, {}, "C:/launcher/game");
 
 ## 绑定里的入口
 
-Java 与 .NET 暴露同一组方法：`SeedTorrent` / `seedTorrent` 的三个重载（`(torrent)`、`(torrent, content)`、`(torrent, save, content)`）、`SeedStatus`、`PauseSeed`、`ResumeSeed`、`ServiceSeed`、`StopSeed`。异常/错误码语义与 C++ 一致；细节见 [`../bindings/java/README.md`](../bindings/java/README.md) 与 [`../bindings/dotnet/README.md`](../bindings/dotnet/README.md)。
+Java 与 .NET 暴露同一组方法：Java 有 `seedTorrent(torrent)`、`seedTorrent(torrent, savePath)`、`seedTorrent(torrent, savePath, contentPath)` 三个重载；.NET 是单个带可选参数的 `SeedTorrent(string torrentFile, string? savePath = null, string? contentPath = null)`。两者还有 `SeedStatus`、`PauseSeed`、`ResumeSeed`、`ServiceSeed`、`StopSeed`。异常/错误码语义与 C++ 一致；细节见 [`../bindings/java/README.md`](../bindings/java/README.md) 与 [`../bindings/dotnet/README.md`](../bindings/dotnet/README.md)。
 
 ---
 

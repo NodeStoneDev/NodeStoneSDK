@@ -94,22 +94,22 @@ try (NodestoneClient client = NodestoneClient.create(provider, cacheDir, downloa
 | `CANCELLED` | 33 | 监听器返回 `false`，或传输被取消 |
 | `STORAGE_FAILURE` | 40 | 缓存/目标目录不可写 |
 | `METADATA_UNAVAILABLE` | 44 | 清单里没有该版本的任何文件（`seedVersion`）；通常意味着清单覆盖的是另一套发行版 |
+| `DISK_FULL` | 45 | 目标盘空间不足（下载前预检或写入时遇到磁盘已满） |
 | `INTERNAL` | 99 | 未归类的内部错误 |
 
 `ErrorCode.fromCode(int)` 从不抛异常：不认识的数字返回 `UNKNOWN(-1)`，这是 Java 独有的常量。完整表见 [C API 文档](../../docs/c-api.md)。
 
 ## 5. 线程与生命周期
 
-* 进度与日志回调在 SDK 的 libtorrent 工作线程上触发，不在调用线程；不要直接碰 Swing/JavaFX/Android UI。
+* 进度与日志回调在 SDK 自己的回调线程上触发，不在调用线程；不要直接碰 Swing/JavaFX/Android UI。
 * 监听器里不要回调同一个客户端：批调用会串行化，重入会死锁。
 * `onProgress` 返回 `false` 中止传输，表现为 `CANCELLED`。
 * 监听器抛异常不会被静默吞掉：JNI 层先把它当作中止，再在调用 `downloadFiles()` 的线程上重新抛出。
-* `close()` 幂等，并用在飞调用计数延迟销毁：句柄在最后一个 native 调用返回后才释放。
-* `close()` 不会打断已开始的传输；要提前取消只能让监听器返回 `false`。`close()` 之后的新调用抛 `IllegalStateException`。
+* `close()` 幂等：取消正在进行的操作，并等待在飞 native 调用退出后释放句柄；之后的新调用抛 `IllegalStateException`。
 
 ## 6. 做种
 
-`seedTorrent(torrentFile, savePath?, contentPath?)` 加入种子并重新哈希磁盘上已有的数据，立即返回 v2 info-hash；`serviceSeed(hash, runForMs)` 推进它并返回快照（不调用就一直停在 `checking`）；`seedStatus` 只读；`pauseSeed` / `resumeSeed` 立即生效、不重新校验；`stopSeed` 把种子移出会话，文件留在磁盘。
+`seedTorrent(torrentFile, savePath?, contentPath?)` 加入种子，立即返回 v2 info-hash；首次加入或文件指纹失效时会重新哈希磁盘上已有的数据，客户端正常关闭后若文件大小/mtime 未变则复用 `<session_state_path>/fastresume/` 中的 resume 状态跳过校验。`serviceSeed(hash, runForMs)` 推进它并返回快照（不调用就一直停在 `checking`）；`seedStatus` 只读；`pauseSeed` / `resumeSeed` 立即生效、不重新校验；`stopSeed` 把种子移出会话并删除它的 fastresume 缓存，文件留在磁盘。
 
 `contentPath` 指向**载荷本身**：多文件种子给文件树的根目录，单文件种子给那个文件的绝对路径；重新做种自己下载过的数据时传 `downloadDir`。路径必须是规范化的绝对路径——含 `..` 时 libtorrent 根本不解析，表现为种子加入成功、`progress()` 一直为 `0`。
 
@@ -154,7 +154,7 @@ for (TorrentListing listing : client.listTorrents()) {
 Options options = Options.builder()
         .maxWebSeedConnections(32)                     // 0 = 默认（32）
         .sourceFilter(SourceFilter.ALL)                // ALL / MIRRORS_ONLY / ORIGIN_ONLY
-        .metadataVerification(Options.VERIFY_BMCLAPI)  // 省略 = 不启用
+        .metadataVerification(Options.VERIFY_BMCLAPI)  // 省略 = 默认 Auto（无 versionMetadataIds 时不执行）
         .metadataBaseUrl("https://bmclapi2.bangbang93.com")
         .metadataTimeoutSeconds(30)                    // 0 = 默认（15）
         .versionMetadataIds("1.21.4", "1.21.5")        // 省略 = 覆盖全部版本

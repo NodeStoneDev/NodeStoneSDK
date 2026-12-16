@@ -78,14 +78,8 @@ std::string path = client->getFile(
 std::string version_json = client->getFile(version_json_url);
 std::string asset_index  = client->getFile(asset_index_url);
 
-// 映射你需要的每个 URL，然后只下载缺失的部分。
-BatchResult mapped = client->getFiles(library_and_asset_urls);
-std::vector<std::string> missing;
-for (auto const& [nsfid, file] : mapped.files) {
-    if (!std::filesystem::exists(file.local_path))
-        missing.push_back(file.orig_url);
-}
-BatchResult downloaded = client->fetchFiles(missing);
+// 直接批量下载你需要的每个 URL；SDK 会跳过已通过校验的文件。
+BatchResult downloaded = client->fetchFiles(library_and_asset_urls);
 ```
 
 **始终使用批量调用。** 一个版本有数百到数万个 `libraries`/`assets` 文件，逐文件调用会使查找和调度成本成倍增加。`fetchFiles()` 一次性解析并下载，并按种子对文件分组，使每个种子的优先级只设置一次——仅选择你所请求的文件，其余均为 `dont_download`。不同种子之间是并行下载的（默认最多 8 个，见 `ClientOptions::max_parallel_torrents`），所以整批的墙钟时间取决于最慢的那个种子，而不是所有种子之和；进度回调也是按整批聚合上报的。
@@ -175,7 +169,7 @@ std::string seeded = client->seedDownloaded(hash);  // 用同一个客户端做�
 
 - `planSeed()` 把缓存 `.torrent` 的文件树按下载布局展开：每个文件给出**期望**落点（`files[i].expected_path`）、实际大小（`actual_size`，`-1` 表示磁盘上没有这个文件）以及是否匹配；`missing` / `size_mismatch` 是文件索引列表。没有缓存的 `.torrent` 时抛 `Error(NotFound)`——这说明该哈希从未下载过，不是布局问题。
 - `seedDownloaded()` 就是 `planSeed()` + `seedTorrent(torrent_file, {}, plan.content_path)`，并根据单文件/多文件自动选好根目录。
-- 两者都不读取文件内容、也不触发校验：真正的重哈希仍由加入会话后的第一次 recheck 完成，`seedStatus()` 会看到 `checking` → `seeding`。
+- 两者都不读取文件内容、也不触发校验：没有可复用的 fastresume 时，真正的重哈希由加入会话后的第一次 recheck 完成，`seedStatus()` 会看到 `checking` → `seeding`。正常关闭时引擎会把每个种子的 resume 与参与文件大小/mtime 指纹写到 `<session_state_path>/fastresume/`；下次启动指纹一致就跳过重哈希。
 - 文件缺失或大小不对时 `seedDownloaded()` 不会失败：种子照常加入，libtorrent 会去补缺失的分片，状态停在 `downloading`。想要“要么完整要么不做”，调用前先看 `planSeed().complete()`。
 
 C ABI 对应 `nodestone_client_plan_seed()` / `nodestone_seed_plan_free()` / `nodestone_client_seed_downloaded()`，见 `docs/c-api.md`。
@@ -236,7 +230,7 @@ long long minecraft_rev = client->providerRevision("minecraft");  // 无缓存�
 
 ```cpp
 ClientOptions options;
-options.metadata_verification = MetadataVerification::Auto;   // 默认是 Disabled
+options.metadata_verification = MetadataVerification::Auto;   // 默认就是 Auto
 options.version_metadata_ids  = { "1.21.4" };                 // version 清单里的 id
 client->setOptions(options);                                  // 或建客户端时直接给
 
@@ -251,7 +245,7 @@ printf("通过 %d，无法校验 %d，失败 %zu\n",
 - **不符就删。** 哈希不符时删掉文件、记进 `failures`（`ErrorCode::IntegrityFailure`）；`fail_fast = true`（默认）直接抛 `Error(IntegrityFailure)`，设成 `false` 则整批跑完再一起报。
 - **元数据没描述的文件不算失败**，计进 `files_unverifiable` 并照常接受。官方元数据只描述与版本相关的东西，第三方文件本来就不在里面。
 - 开着校验却没给 id 时，SDK 只记一条警告（`extra verification is enabled but no version id was given; files are checked against the torrent only`）然后什么也不做——别指望“打开开关就自动挑版本”。
-- 代价是每个文件一次本地 SHA-1：一个完整版本是几万个文件、几 GB 的顺序读。默认关闭是有意的。
+- 首次校验通过后会在 `<download_dir>/.nsverify.json` 缓存路径、大小、mtime 与 SHA-1，文件未变时后续不重复哈希；不提供 `version_metadata_ids` 时即使默认 `Auto` 也不执行额外校验。
 
 ## 13. 按版本做种
 
@@ -277,7 +271,7 @@ for (std::string const& hash : seeded.torrent_hashes) {
 
 - `assets` / `libraries` 两个目录默认从版本目录推出来：先看版本目录下的同名子目录，再看版本目录旁边的同名目录（Minecraft 的标准布局里它们与 `versions/` 平级）。布局不标准就显式给 `assets_dir` / `libraries_dir`——`SeedVersionOptions` 只有 `version_json` / `seed_dir` / `assets_dir` / `libraries_dir` / `fetch_missing_metadata` 这五个字段。
 - 交给引擎的每个文件目标都是**相对 `save_path`** 的路径（`save_path` 由三个根目录的公共前缀算出），引擎按 `save_path` 解析、不看进程 CWD，所以从哪个工作目录调 `seedVersion()` 都不影响结果。
-- 只对**磁盘上确实存在**的文件做种：不在的标成 `dont_download` 并计入 `files_missing`，所以“装了一半的版本”也能立刻开始做种，缺的部分不会让校验失败，也不会去下载。
+- 只对**磁盘上存在且是普通文件、大小与版本文档/资源索引一致**的文件做种：不满足的标成 `dont_download` 并计入 `files_missing`，所以“装了一半的版本”也能立刻开始做种，缺的部分或大小异常的条目不会让校验失败，也不会被修复或下载。
 - 原生库（natives）不需要单独指定目录：版本文档给它们的 URL 就是 Maven 布局，`libraries_dir` 下的同一个 jar 既用于加载也用于做种；解压出来的 DLL 不在清单里，SDK 不会去广告它们。
 - 单个种子加不进去只记日志，不影响其余；用 `torrents_added` 与 `torrent_hash_count` 判断“是不是都进去了”。
 - 错误契约：`version_json` 为空、文件不存在或版本文档读不出来，抛 `Error(InvalidArgument)`（**不会**抛 `ParseError`）；清单发布不了这个版本的任何文件时抛 `Error(MetadataUnavailable)`（44，`torrents_added == 0 && files_seeded == 0`）。后者不再表现为「返回一堆 0」——启动器要把它和「本来就装完了、没有可做种的文件」区分开：前者提示用户换源或换版本，后者是正常结果。

@@ -68,6 +68,14 @@ SDK 有两条完全独立的网络链路，两条都读同一套代理环境变�
 libtorrent 的 `settings_pack::proxy_*`——它是 **session 级**的，没有 per-torrent
 覆盖，也没有 `no_proxy`，所以豁免是在 fork 里按每条 web 种子单独判定的。
 
+环境变量优先。未设置代理环境变量时，Windows 上两条链路回退到当前用户的静态系统
+代理（注册表 `Internet Settings` 的 `ProxyEnable` / `ProxyServer` /
+`ProxyOverride`）；Linux 与 macOS 只用环境变量。`NODESTONE_SYSTEM_PROXY=off`
+可关闭 Windows 系统代理回退。`AutoConfigURL`（PAC）不评估，检测到就明确报错；
+静态 `ProxyServer` 支持全局 `host:port` 与 `http=...;https=...` 分 scheme 写法，
+`socks=` 明确报不支持；`ProxyOverride` 支持分号/逗号、`<local>`、`*` 通配、域名
+后缀与可选的端口。
+
 ### 变量与优先级
 
 | 目标 | 依次尝试 | 说明 |
@@ -86,9 +94,10 @@ libtorrent 的 `settings_pack::proxy_*`——它是 **session 级**的，没有 
   继续往下找。这样"临时清掉"不必 `unset`。
 * **`http://` 前缀可有可无**：`proxy.corp:3128` 与
   `http://proxy.corp:3128` 等价；省略端口时按 http 默认的 80。
-* **只支持 http 代理**。值是 `socks5://`、`https://` 或任何其他 scheme 时，
-  请求**直接失败**并说明原因，不会退回直连——绕过运维设定的代理把流量发到
-  外网，比失败更糟。
+* **支持的 scheme 是 `http://`（可省略）、`socks5://` 与 `socks5h://`**。
+  省略端口时 HTTP 按 80、SOCKS5 按 1080。值是 `socks4://`、`https://`（代理
+  自身走 TLS）或其他 scheme 时，请求**直接失败**并说明原因，不会退回直连——
+  绕过运维设定的代理把流量发到外网，比失败更糟。
 
 ### `no_proxy`
 
@@ -110,9 +119,9 @@ sidecar 都这么用），自动豁免会让那类部署静默失效。要在本
 `no_proxy=127.0.0.1,localhost`。
 
 这一条对 SDK 自己的端到端测试同样成立，所以 `tests/e2e/e2e_test.cpp` 在启动
-本地源之前会清掉全部八个代理变量（`clear_proxy_environment()`）。否则开发者
-shell 里导出的代理会让整套用例全部报"连不上代理"，看起来像是代理功能坏了，
-实际只是环境被污染。清变量的是测试，不是客户端——客户端保持与 curl 一致。
+本地源之前会清掉全部八个代理变量并设置 `NODESTONE_SYSTEM_PROXY=off`
+（`clear_proxy_environment()`）。否则开发者 shell 里导出的代理或 Windows 系统
+代理会让整套用例全部报"连不上代理"。
 
 ### 引擎侧的 `no_proxy`：一条种子一个判定
 
@@ -174,19 +183,19 @@ HTTP 源，不是 swarm 连通性。
 * **CONNECT 的时间算在连接预算里**（`connect_timeout`），不是总预算。一个
   接得住 TCP 却永不回应 CONNECT 的代理，算"连得慢"，不算"传得慢"。
 * **整条重定向链共用总预算**（`total_timeout`），代理路径不会让预算翻倍。
-* 512 B/s 低速中止、32 MiB 响应上限、最多 8 次重定向，全部不变。
+* 低速中止：响应体超过 5 MiB 时，`total_timeout` 窗口内的字节进展不足 `max(64 KiB, 16 KiB/s × 窗口)` 即失败；32 MiB 文档响应上限、最多 8 次重定向不变。连接/传输瞬时失败与 429/502/503/504 最多重试 2 次（遵循 `Retry-After`，上限 10 秒）。
 * 连不上代理时报的是"连不上代理 `host:port`"，不会误报目标源不可达。
 
 ### 没做的事
 
-* **SOCKS4/5**：要新写一套握手，且没有任何证据表明有部署在用；配了
-  `socks5://` 会明确报错，不会静默直连。引擎侧同理——`socks5://` 只会在诊断里
-  报错并直连，不会去猜。要加不难，但 libtorrent 的 SOCKS 路径与 HTTP 代理在
-  socket 形态上不同，值得单独一次改动。
-* **PAC / WPAD 自动配置**：要嵌一个 JS 引擎，代价远超收益。
-* **WinINET / 系统"Internet 选项"里的代理**：那是 IE/Edge 的设置，读它需要
-  WinHTTP API，且会让 SDK 的行为随用户桌面配置漂移，对服务端部署不友好。
-  要代理就设环境变量，这是可复现的。
+* **SOCKS4 / SOCKS4a**：只支持 SOCKS5（`socks5://` / `socks5h://`）；配了
+  `socks4://` 会明确报错。引擎侧仍使用 libtorrent 的 HTTP/HTTPS 代理设置，
+  无法配置 SOCKS5 web 种子代理，诊断中会说明配置未被采用。
+* **`https://` 形式的代理**：代理自身走 TLS 需要额外一层 TLS，当前不支持，会
+  明确报错。
+* **PAC / WPAD 自动配置**：要嵌一个 JS 引擎，代价远超收益；检测到
+  `AutoConfigURL` 会明确报错，不会静默直连。
+* **Linux / macOS 的系统代理**：只读环境变量；Windows 静态系统代理支持见上。
 
 ## HTTP 压缩（`Accept-Encoding`）
 
@@ -287,7 +296,8 @@ cmake -S . -B build -DZLIB_LIBRARY=/c/build/zlib-ns/libzns.a \
 | HTTPS Web 种子 `certificate verify failed` / `unable to get local issuer certificate`，但普通 https 请求正常 | libtorrent 那条腿的信任锚被替换掉了（受限账户下归零） | 没有可配置的 bundle：SDK 只从操作系统信任库取锚点。根因见 [`../libtorrent-patch.md`](../libtorrent-patch.md)「已知限制 / 3」；修复在 fork 的 `7e53019e7`，随 `cmake/libtorrent-ns.lock` 的 pin 进入构建 |
 | 响应解码失败，报 `cannot decode the gzip-encoded body` / `ended before the stream did` | 镜像给的压缩体坏了，或被中间层截断、篡改 | 不是客户端问题：重试或换源。这两条**故意**不让字节过关（见「拒绝不是自己请求的编码」） |
 | 请求失败并报 `the server sent a br-encoded body` | 中间层自作主张改了编码 | 把它关掉（SDK 只声明 `gzip, deflate`），或换源 |
-| 设了代理却仍然直连，或错误里出现 `socks5://` / `only http:// proxies are supported` | 只支持 http 代理；非 http scheme 是显式错误 | 把变量改成 `http://host:port`，或清掉它 |
+| 设了代理却仍然直连，或错误指向 `socks4://` / `https://` 代理 | 只支持 `http://`、`socks5://`、`socks5h://`；其他 scheme 是显式错误 | 把变量改成 `http://host:port` 或 `socks5(h)://host:port`，或清掉它 |
+| 未设代理变量却报 PAC / `AutoConfigURL` 相关错误 | Windows 系统代理配置了 PAC，SDK 不评估 PAC | 配置静态 `ProxyServer`、改用 `http_proxy`/`https_proxy`，或设 `NODESTONE_SYSTEM_PROXY=off` 忽略系统代理 |
 | 请求走了代理，但本应直连的内网主机 | `no_proxy` 没覆盖到该主机 | 补一条 `no_proxy`（`example.com` 已覆盖其子域） |
 | `the proxy at host:port refused the CONNECT ... (HTTP 407)` | 代理要认证，但变量里没有 userinfo | 写成 `http://user:pass@host:port` |
 | 本地开发时请求莫名发往代理，报「连不上代理」 | 设了代理而 `127.0.0.1`/`localhost` 不会自动绕过（curl 语义） | 加 `no_proxy=127.0.0.1,localhost`，或临时清掉代理变量 |

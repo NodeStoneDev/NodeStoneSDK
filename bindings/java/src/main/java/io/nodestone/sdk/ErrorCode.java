@@ -65,6 +65,8 @@ public enum ErrorCode {
      *  which usually means the manifest covers a different Minecraft
      *  distribution. */
     METADATA_UNAVAILABLE(44, "MetadataUnavailable"),
+    /** The filesystem ran out of space or the pre-download free-space check failed. */
+    DISK_FULL(45, "DiskFull"),
 
     /** Anything not covered above. */
     INTERNAL(99, "InternalError"),

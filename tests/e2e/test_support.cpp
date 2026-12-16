@@ -628,8 +628,7 @@ void HttpServer::handle_connection(std::uintptr_t socket_handle)
         if (request.size() > 65536) break;
     }
 
-    auto respond = [&](std::string const& head, std::string const& body) {
-        std::string payload = head + body;
+    auto send_all = [&](std::string const& payload) {
         std::size_t sent = 0;
         while (sent < payload.size())
         {
@@ -638,6 +637,9 @@ void HttpServer::handle_connection(std::uintptr_t socket_handle)
             if (wrote <= 0) break;
             sent += static_cast<std::size_t>(wrote);
         }
+    };
+    auto respond = [&](std::string const& head, std::string const& body) {
+        send_all(head + body);
     };
 
     if (request.compare(0, 3, "GET") != 0)
@@ -654,6 +656,37 @@ void HttpServer::handle_connection(std::uintptr_t socket_handle)
         request.substr(first_space + 1, second_space - first_space - 1);
 
     record(target);
+
+    bool scripted = false;
+    unsigned scripted_status = 0;
+    std::string scripted_retry_after;
+    {
+        std::lock_guard<std::mutex> guard(m_mutex);
+        if (m_transient_remaining > 0 && !m_transient_prefix.empty() &&
+            target.compare(0, m_transient_prefix.size(), m_transient_prefix) == 0)
+        {
+            --m_transient_remaining;
+            scripted = true;
+            scripted_status = m_transient_status;
+            scripted_retry_after = m_transient_retry_after;
+        }
+    }
+    if (scripted)
+    {
+        std::string reason = scripted_status == 429 ? "Too Many Requests"
+                           : scripted_status == 502 ? "Bad Gateway"
+                           : scripted_status == 503 ? "Service Unavailable"
+                           : scripted_status == 504 ? "Gateway Timeout"
+                           : scripted_status == 404 ? "Not Found"
+                                                     : "Error";
+        std::string head = "HTTP/1.1 " + std::to_string(scripted_status) + " " + reason + "\r\n";
+        if (!scripted_retry_after.empty())
+            head += "Retry-After: " + scripted_retry_after + "\r\n";
+        head += "Content-Length: 0\r\nConnection: close\r\n\r\n";
+        respond(head, {});
+        NS_CLOSE(client);
+        return;
+    }
 
     std::string relative;
     if (!decode_target(target, relative))
@@ -747,8 +780,49 @@ void HttpServer::handle_connection(std::uintptr_t socket_handle)
          << "Date: " << http_date() << "\r\n"
          << "Connection: close\r\n\r\n";
 
-    respond(head.str(), slice);
+    std::string chunk_prefix;
+    std::size_t chunk_bytes = 0;
+    std::chrono::milliseconds chunk_delay{0};
+    {
+        std::lock_guard<std::mutex> guard(m_mutex);
+        chunk_prefix = m_chunk_prefix;
+        chunk_bytes = m_chunk_bytes;
+        chunk_delay = m_chunk_delay;
+    }
+    if (!chunk_prefix.empty() && chunk_bytes > 0 &&
+        target.compare(0, chunk_prefix.size(), chunk_prefix) == 0)
+    {
+        send_all(head.str());
+        for (std::size_t offset = 0; offset < slice.size(); offset += chunk_bytes)
+        {
+            if (chunk_delay.count() > 0) std::this_thread::sleep_for(chunk_delay);
+            send_all(slice.substr(offset, chunk_bytes));
+        }
+    }
+    else
+    {
+        respond(head.str(), slice);
+    }
     NS_CLOSE(client);
+}
+
+void HttpServer::set_chunked_response(std::string prefix, std::size_t chunk_bytes,
+                                      std::chrono::milliseconds delay)
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    m_chunk_prefix = std::move(prefix);
+    m_chunk_bytes = chunk_bytes;
+    m_chunk_delay = delay;
+}
+
+void HttpServer::set_transient_status(std::string prefix, int failures, unsigned status,
+                                      std::string retry_after)
+{
+    std::lock_guard<std::mutex> guard(m_mutex);
+    m_transient_prefix = std::move(prefix);
+    m_transient_remaining = failures;
+    m_transient_status = status;
+    m_transient_retry_after = std::move(retry_after);
 }
 
 void HttpServer::record(std::string const& path)
