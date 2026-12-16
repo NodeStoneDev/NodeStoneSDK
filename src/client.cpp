@@ -4283,6 +4283,7 @@ SeedVersionResult Client::seedVersion(SeedVersionOptions const& options,
         std::string local_path;
         std::string torrenthash;
         std::string rel_path;
+        std::int64_t expected_size = -1;
     };
 
     auto url_rel_path = [](std::string const& url) {
@@ -4371,6 +4372,7 @@ SeedVersionResult Client::seedVersion(SeedVersionOptions const& options,
         candidate.local_path = local;
         candidate.torrenthash = row->torrenthash;
         candidate.rel_path = row->rel_path.empty() ? url_rel_path(file.url) : row->rel_path;
+        candidate.expected_size = file.size;
         if (candidate.rel_path.empty()) {
             ++unknown_total;
             if (unknown.size() < 32) unknown.push_back(file.path);
@@ -4441,7 +4443,14 @@ SeedVersionResult Client::seedVersion(SeedVersionOptions const& options,
             auto const index = index_of_rel_path.find(to_posix_path(candidate->rel_path));
             if (index == index_of_rel_path.end()) continue;
 
-            if (path_exists(candidate->local_path)) {
+            // Only a regular file of the size the document describes counts as
+            // installed. A directory or device with the same name, or a
+            // truncated/wrong-size file, must be reported missing: otherwise
+            // the engine checks something that cannot seed the torrent.
+            bool usable = is_regular_file(candidate->local_path);
+            if (usable && candidate->expected_size >= 0)
+                usable = file_size(candidate->local_path) == candidate->expected_size;
+            if (usable) {
                 WantedFile wanted;
                 wanted.file_index = index->second;
                 wanted.target_path = candidate->local_path;

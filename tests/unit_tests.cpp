@@ -1267,8 +1267,10 @@ NSTEST_CASE(util, path_helpers_behave_on_this_platform)
     NSTEST_CHECK_EQ(to_generic_path(nested), to_generic_path(to_generic_path(nested)));
     make_directories(nested);
     NSTEST_CHECK(is_directory(nested));
+    NSTEST_CHECK(!is_regular_file(nested));
     NSTEST_CHECK(!path_exists(join_path(nested, "nope")));
     write_file_atomic(join_path(nested, "f.txt"), "hello");
+    NSTEST_CHECK(is_regular_file(join_path(nested, "f.txt")));
     NSTEST_CHECK_EQ(read_file(join_path(nested, "f.txt")), std::string("hello"));
     NSTEST_CHECK_EQ(file_size(join_path(nested, "f.txt")), 5LL);
     sync_file(join_path(nested, "f.txt"));

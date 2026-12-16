@@ -176,7 +176,7 @@ opts.fetch_missing_metadata = true;   // 缺 assets/indexes/*.json 时允许取�
 
 `SeedVersionOptions` 只有这五个字段。原生库**没有**单独的目录参数：版本文档给 natives 的 URL 就是 Maven 布局，它们与普通 library 落在同一个 `libraries_dir` 下，同一个 jar 既用于加载也用于做种（解压出来的 DLL 不在清单里，不参与做种）。也没有「记录日志」之类的开关，诊断信息统一走 `setLogCallback()`。
 
-- 读版本文档 → 推出文件清单 → 用 NSFID 在清单里查种子 → 每个种子按磁盘现状修剪（有 = `have_files`，无 = `dont_download`）→ 用 `seed_dir` / `assets_dir` / `libraries_dir` 的公共前缀算出 `save_path` 一次性加入。
+- 读版本文档 → 推出文件清单 → 用 NSFID 在清单里查种子 → 每个种子按磁盘现状修剪（普通文件且大小与文档一致 = `have_files`，否则 = `dont_download` 并计入 `files_missing`）→ 用 `seed_dir` / `assets_dir` / `libraries_dir` 的公共前缀算出 `save_path` 一次性加入。
 - 交给引擎的文件目标是**相对 `save_path`** 的路径（引擎把映射直接拼上去，不再解析），所以调 `seedVersion()` 时进程的当前工作目录（CWD）不参与任何路径计算——从哪里启动都一样。
 - **不复制、不硬链接、不额外占盘。** 缺的文件计入 `files_missing`，做种照常成立。
 - `SeedVersionResult`：`version_id`、`torrents_added`、`files_seeded`、`files_missing`、`files_unknown`、`torrent_hashes`、`missing` / `unknown`（示例列表，**各最多 32 条**，总数看计数）。

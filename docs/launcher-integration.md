@@ -277,7 +277,7 @@ for (std::string const& hash : seeded.torrent_hashes) {
 
 - `assets` / `libraries` 两个目录默认从版本目录推出来：先看版本目录下的同名子目录，再看版本目录旁边的同名目录（Minecraft 的标准布局里它们与 `versions/` 平级）。布局不标准就显式给 `assets_dir` / `libraries_dir`——`SeedVersionOptions` 只有 `version_json` / `seed_dir` / `assets_dir` / `libraries_dir` / `fetch_missing_metadata` 这五个字段。
 - 交给引擎的每个文件目标都是**相对 `save_path`** 的路径（`save_path` 由三个根目录的公共前缀算出），引擎按 `save_path` 解析、不看进程 CWD，所以从哪个工作目录调 `seedVersion()` 都不影响结果。
-- 只对**磁盘上确实存在**的文件做种：不在的标成 `dont_download` 并计入 `files_missing`，所以“装了一半的版本”也能立刻开始做种，缺的部分不会让校验失败，也不会去下载。
+- 只对**磁盘上存在且是普通文件、大小与版本文档/资源索引一致**的文件做种：不满足的标成 `dont_download` 并计入 `files_missing`，所以“装了一半的版本”也能立刻开始做种，缺的部分或大小异常的条目不会让校验失败，也不会被修复或下载。
 - 原生库（natives）不需要单独指定目录：版本文档给它们的 URL 就是 Maven 布局，`libraries_dir` 下的同一个 jar 既用于加载也用于做种；解压出来的 DLL 不在清单里，SDK 不会去广告它们。
 - 单个种子加不进去只记日志，不影响其余；用 `torrents_added` 与 `torrent_hash_count` 判断“是不是都进去了”。
 - 错误契约：`version_json` 为空、文件不存在或版本文档读不出来，抛 `Error(InvalidArgument)`（**不会**抛 `ParseError`）；清单发布不了这个版本的任何文件时抛 `Error(MetadataUnavailable)`（44，`torrents_added == 0 && files_seeded == 0`）。后者不再表现为「返回一堆 0」——启动器要把它和「本来就装完了、没有可做种的文件」区分开：前者提示用户换源或换版本，后者是正常结果。

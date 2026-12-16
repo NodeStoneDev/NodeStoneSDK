@@ -105,6 +105,8 @@ void sync_parent_directory(std::string const& path);
 void make_directories(std::string const& path);
 bool path_exists(std::string const& path);
 bool is_directory(std::string const& path);
+/** True when `path` names an existing regular file (not a directory or device). */
+bool is_regular_file(std::string const& path);
 std::int64_t file_size(std::string const& path);
 /** Seconds since a file was last written, or -1 when it does not exist. */
 std::int64_t file_age_seconds(std::string const& path);

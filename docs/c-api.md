@@ -363,7 +363,7 @@ if (rc != NS_OK) {
 1. 读并解析 `version_json`。这是启动器自己的元数据（`client` 指向 `<id>.jar`，`libraries` 给 maven 坐标与路径，`assetIndex` 给资源索引），不需要联网。
 2. 定出三个根目录。`seed_dir` 优先；为 `NULL` 时用 version JSON 的**父目录**（也就是 `versions/<id>/`，标准布局）。`assets` / `libraries` 各自先看显式参数，再看版本目录下的同名子目录，再看版本目录**旁边**的同名目录——Minecraft 的标准布局里它们都在 `.minecraft/` 下，与 `versions/` 平级。原生库（natives）不需要单独指定目录：版本文档给它们的 URL 就是 Maven 布局，它们落在 `libraries_dir` 下，同一个 jar 既用于加载也用于做种（解压出来的 DLL 不在清单里，不参与做种）。
 3. 把版本文档里的每个 URL 换成 NSFID，用这些 NSFID 到本地清单里查对应的种子哈希（`nsci` 索引）。`<id>.json`、`<asset_index>.json` 这类**直接文件**（不是种子）会被跳过并计入 `unknown`。
-4. 每个命中的种子按“磁盘上已经有哪些文件”修剪：在的作为 `have_files` 交给引擎，不在的标成 `dont_download`。所以缺文件的版本也能做种，缺的部分不会让校验失败。
+4. 每个命中的种子按“磁盘上已经有哪些文件”修剪：只有**普通文件且大小与版本文档/资源索引一致**的才算在，作为 `have_files` 交给引擎；路径不存在、是目录/设备或大小不符的一律标成 `dont_download` 并计入 `files_missing`。所以缺文件或文件损坏的版本也能做种，缺的部分不会让校验失败，也不会被修复或下载。
 5. 用 `seed_dir` / `assets_dir` / `libraries_dir` 的公共前缀算出 `save_path`，一次性把整批种子加进会话。交给引擎的每个文件目标都是**相对 `save_path`** 的路径——引擎只把这份形如 `<相对路径> -> <目标>` 的映射直接拼到 `save_path` 后面，不做二次解析，所以启动器从哪个工作目录（CWD）去调这个接口都不影响结果；缺省 `seed_dir` 时相对基准就是 `versions/<id>/`。
 
 | 调用 | 效果 |

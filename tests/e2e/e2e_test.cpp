@@ -3089,6 +3089,56 @@ NSTEST_CASE(e2e, seed_version_reports_installed_files_that_are_missing)
     sandbox.client->stopSeed(fixture.torrent.torrenthash);
 }
 
+NSTEST_CASE(e2e, seed_version_does_not_count_directories_or_wrong_sized_files)
+{
+    World& w = world();
+    SeedVersionFixture fixture("seed-version-wrong-shape");
+
+    // A directory in place of a library and a truncated asset object: both
+    // names exist, but neither is the regular file of the documented size.
+    std::error_code ec;
+    NSTEST_CHECK(std::filesystem::remove(fixture.library_path, ec));
+    nodestone_test::make_dirs(fixture.library_path);
+    NSTEST_CHECK(std::filesystem::is_directory(fixture.library_path));
+    nodestone_test::write_file(fixture.asset_path, "too short");
+
+    Sandbox sandbox("seed-version-wrong-shape",
+                    w.publish("seed-version-wrong-shape",
+                              seed_version_manifest(fixture, 1), w.trusted_comment(1)));
+    sandbox.client->refreshManifest();
+    sandbox.client->getTorrentForUrl(fixture.jar_url);
+
+    SeedVersionOptions options;
+    options.version_json = fixture.version_json;
+    options.seed_dir = fixture.version_dir;
+    options.assets_dir = fixture.assets_root;
+    options.libraries_dir = fixture.libraries_root;
+
+    SeedVersionResult const result = sandbox.client->seedVersion(options);
+
+    NSTEST_CHECK_EQ(result.torrents_added, std::size_t(1));
+    NSTEST_CHECK_EQ(result.files_seeded, std::size_t(1));
+    NSTEST_CHECK_EQ(result.files_missing, std::size_t(2));
+    NSTEST_CHECK_EQ(result.files_unknown, std::size_t(0));
+    NSTEST_CHECK_EQ(result.missing.size(), std::size_t(2));
+    NSTEST_CHECK(std::find(result.missing.begin(), result.missing.end(),
+                           fixture.library_rel_path) != result.missing.end());
+    NSTEST_CHECK(std::find(result.missing.begin(), result.missing.end(),
+                           fixture.asset_rel_path) != result.missing.end());
+
+    // Only the JAR is wanted; neither malformed path is repaired or downloaded.
+    SeedStatus const status =
+        service_until(*sandbox.client, fixture.torrent.torrenthash, "finished");
+    std::int64_t const jar_size = static_cast<std::int64_t>(fixture.jar_body.size());
+    NSTEST_CHECK_EQ(status.total_size, jar_size);
+    NSTEST_CHECK_EQ(status.total_done, jar_size);
+    NSTEST_CHECK_EQ(status.total_download, std::int64_t(0));
+    NSTEST_CHECK(std::filesystem::is_directory(fixture.library_path));
+    NSTEST_CHECK_EQ(nodestone_test::read_file(fixture.asset_path), std::string("too short"));
+
+    sandbox.client->stopSeed(fixture.torrent.torrenthash);
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------

@@ -629,6 +629,12 @@ bool is_directory(std::string const& path)
     return fs::is_directory(native(to_path(path)), ec);
 }
 
+bool is_regular_file(std::string const& path)
+{
+    std::error_code ec;
+    return fs::is_regular_file(native(to_path(path)), ec);
+}
+
 std::int64_t file_size(std::string const& path)
 {
     std::error_code ec;
