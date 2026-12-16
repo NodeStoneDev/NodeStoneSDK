@@ -43,7 +43,7 @@ struct Provider
 | --- | --- | --- |
 | `manifest_ttl_seconds` | 60 | 未命中后多久允许重新拉清单 |
 | `connect_timeout_seconds` | 10 | HTTP 连接超时 |
-| `request_timeout_seconds` | 60 | 单次请求总超时 |
+| `request_timeout_seconds` | 60 | 单次请求总超时；文件下载的响应体按空闲超时计，每收到一块字节重新计时 |
 | `stall_timeout_seconds` | 30 | 按**载荷字节进展**判停滞的窗口；`0` 关闭 |
 | `max_manifest_bytes` / `max_torrent_bytes` | 32 MiB | 单个响应体上限 |
 | `max_sources_to_try` | 4 | 一次刷新最多试几个源就放弃 |

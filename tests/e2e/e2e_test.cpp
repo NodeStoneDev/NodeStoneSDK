@@ -545,6 +545,25 @@ private:
     }
 };
 
+/** A client with an explicit request timeout, for timeout-behavior cases. */
+std::unique_ptr<Client> direct_client_with_timeout(std::string const& source_base,
+                                                   std::string const& label,
+                                                   int request_timeout_seconds)
+{
+    std::string const cache_dir = world().temp.sub("cache-" + label);
+    std::string const download_dir = world().temp.sub("download-" + label);
+    nodestone_test::make_dirs(cache_dir);
+    nodestone_test::make_dirs(download_dir);
+
+    ClientOptions options;
+    options.enable_dht = false;
+    options.enable_lsd = false;
+    options.connect_timeout_seconds = 10;
+    options.request_timeout_seconds = request_timeout_seconds;
+    options.manifest_ttl_seconds = 3600;
+    return Client::create(provider_for(source_base), cache_dir, download_dir, options);
+}
+
 /** Defined with the other delivery builders, below. */
 nlohmann::json integrated_delivery(std::string const& payload);
 
@@ -1262,6 +1281,153 @@ NSTEST_CASE(e2e, a_cancelled_download_reports_cancelled)
     {
         NSTEST_CHECK_EQ(error.code(), ErrorCode::Cancelled);
     }
+}
+
+NSTEST_CASE(e2e, a_trickling_direct_download_keeps_an_idle_timeout_and_reports_progress)
+{
+    World& w = world();
+
+    // 160 KiB in 16 KiB chunks, one chunk every 350 ms: the complete transfer
+    // takes far longer than the one-second request timeout, but no gap between
+    // body chunks does. A total transfer deadline would fail it; an idle body
+    // timeout must let it finish.
+    std::string const body = nodestone_test::make_blob(0xD1EC7, 160 * 1024 + 17);
+    std::string const rel = "slow/trickle.bin";
+    nodestone_test::make_dirs(join(w.origin_root, "slow"));
+    nodestone_test::write_file(join(w.origin_root, rel), body);
+    w.origin.set_chunked_response("/" + rel, 16 * 1024, std::chrono::milliseconds(350));
+
+    std::string const url =
+        "http://127.0.0.1:" + std::to_string(w.origin.port()) + "/" + rel;
+    std::string const hash =
+        nodestone::detail::to_hex(nodestone::detail::sha256(body));
+    std::string const nsfid = "url:" + nodestone_test::base64_encode(url);
+    std::string const manifest =
+        make_manifest(1, {}, {{nsfid, hash}}, {{hash, url_delivery({url})}});
+    std::string const source = w.publish("slow-direct", manifest, w.trusted_comment(1));
+
+    std::unique_ptr<Client> const client = direct_client_with_timeout(source, "slow-direct", 1);
+    NSTEST_CHECK_EQ(client->refreshManifest(), 1LL);
+
+    std::vector<Progress> progress;
+    BatchResult const result = client->fetchFiles(
+        {url}, [&](Progress const& p) { progress.push_back(p); });
+    NSTEST_CHECK(result.failures.empty());
+    NSTEST_CHECK_EQ(result.files.size(), std::size_t(1));
+    if (!result.files.empty())
+        NSTEST_CHECK_EQ(nodestone_test::read_file(result.files.begin()->second.local_path),
+                        body);
+
+    NSTEST_CHECK(!progress.empty());
+    std::int64_t last_bytes = -1;
+    bool saw_partial = false;
+    for (Progress const& p : progress)
+    {
+        NSTEST_CHECK(p.bytes_done >= last_bytes);
+        last_bytes = p.bytes_done;
+        if (p.bytes_done > 0 && p.bytes_done < static_cast<std::int64_t>(body.size()))
+            saw_partial = true;
+    }
+    NSTEST_CHECK(saw_partial);
+    if (!progress.empty())
+    {
+        NSTEST_CHECK_EQ(progress.back().bytes_done, static_cast<std::int64_t>(body.size()));
+        NSTEST_CHECK_EQ(progress.back().bytes_total, static_cast<std::int64_t>(body.size()));
+        NSTEST_CHECK_EQ(progress.back().files_done, 1LL);
+    }
+}
+
+NSTEST_CASE(e2e, a_stalled_direct_body_still_times_out)
+{
+    World& w = world();
+
+    // Headers arrive immediately, then the first body chunk is held for longer
+    // than the request timeout. The idle deadline must still fire while nothing
+    // is arriving, instead of turning the timeout into "unlimited".
+    std::string const body = nodestone_test::make_blob(0x57A11, 8 * 1024 + 3);
+    std::string const rel = "slow/stalled.bin";
+    nodestone_test::make_dirs(join(w.origin_root, "slow"));
+    nodestone_test::write_file(join(w.origin_root, rel), body);
+    w.origin.set_chunked_response("/" + rel, 4 * 1024, std::chrono::milliseconds(1500));
+
+    std::string const url =
+        "http://127.0.0.1:" + std::to_string(w.origin.port()) + "/" + rel;
+    std::string const hash =
+        nodestone::detail::to_hex(nodestone::detail::sha256(body));
+    std::string const nsfid = "url:" + nodestone_test::base64_encode(url);
+    std::string const manifest =
+        make_manifest(1, {}, {{nsfid, hash}}, {{hash, url_delivery({url})}});
+    std::string const source = w.publish("stalled-direct", manifest, w.trusted_comment(1));
+
+    std::unique_ptr<Client> const client =
+        direct_client_with_timeout(source, "stalled-direct", 1);
+    NSTEST_CHECK_EQ(client->refreshManifest(), 1LL);
+
+    auto const started = std::chrono::steady_clock::now();
+    bool failed = false;
+    try
+    {
+        client->fetchFiles({url});
+    }
+    catch (Error const& error)
+    {
+        failed = error.code() == ErrorCode::DownloadFailed;
+    }
+    auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started);
+
+    NSTEST_CHECK(failed);
+    NSTEST_CHECK(elapsed.count() >= 900);
+    NSTEST_CHECK(elapsed.count() < 4000);
+}
+
+NSTEST_CASE(e2e, cancelling_a_direct_download_interrupts_the_transfer)
+{
+    World& w = world();
+
+    // Slow enough that cancellation has to interrupt an in-flight body, not
+    // merely meet an already-finished download.
+    std::string const body = nodestone_test::make_blob(0xCA11CE, 256 * 1024 + 5);
+    std::string const rel = "slow/cancel.bin";
+    nodestone_test::make_dirs(join(w.origin_root, "slow"));
+    nodestone_test::write_file(join(w.origin_root, rel), body);
+    w.origin.set_chunked_response("/" + rel, 8 * 1024, std::chrono::milliseconds(150));
+
+    std::string const url =
+        "http://127.0.0.1:" + std::to_string(w.origin.port()) + "/" + rel;
+    std::string const hash =
+        nodestone::detail::to_hex(nodestone::detail::sha256(body));
+    std::string const nsfid = "url:" + nodestone_test::base64_encode(url);
+    std::string const manifest =
+        make_manifest(1, {}, {{nsfid, hash}}, {{hash, url_delivery({url})}});
+    std::string const source = w.publish("cancel-direct", manifest, w.trusted_comment(1));
+
+    std::unique_ptr<Client> const client =
+        direct_client_with_timeout(source, "cancel-direct", 5);
+    NSTEST_CHECK_EQ(client->refreshManifest(), 1LL);
+
+    CancellationToken token;
+    std::thread canceller([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        token.cancel();
+    });
+
+    auto const started = std::chrono::steady_clock::now();
+    bool cancelled = false;
+    try
+    {
+        client->fetchFiles({url}, {}, token);
+    }
+    catch (Error const& error)
+    {
+        cancelled = error.code() == ErrorCode::Cancelled;
+    }
+    auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started);
+    canceller.join();
+
+    NSTEST_CHECK(cancelled);
+    NSTEST_CHECK(elapsed.count() < 2500);
 }
 
 // ---------------------------------------------------------------------------

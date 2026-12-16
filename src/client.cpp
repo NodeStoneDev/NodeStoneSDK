@@ -693,11 +693,13 @@ struct Client::Impl {
     NsciRow resolve(std::string const& nsfid, CancellationToken const& cancel);
 
     Obtained obtain(Target const& target, std::string const& target_path,
-                    CancellationToken const& cancel);
+                    CancellationToken const& cancel,
+                    std::function<void(std::int64_t, std::int64_t)> const& on_progress = {});
     Obtained obtain_torrent(std::size_t provider_index, Target const& target,
                             CancellationToken const& cancel);
     Obtained obtain_direct(std::size_t provider_index, Target const& target,
-                           std::string const& target_path, CancellationToken const& cancel);
+                           std::string const& target_path, CancellationToken const& cancel,
+                           std::function<void(std::int64_t, std::int64_t)> const& on_progress = {});
 
     /** The delivery for one whole-file payload, or null when it is gone. */
     Delivery const* direct_delivery(std::size_t provider_index, std::string const& sha);
@@ -708,7 +710,7 @@ struct Client::Impl {
                            std::string const& kind, std::string const& orig_url);
     void record_direct_file(std::string const& sha, std::string const& path);
     /** The status a URL answers with, or 0 when the request cannot be made. */
-    long probe_status(std::string const& url);
+    long probe_status(std::string const& url, CancellationToken const& cancel);
 
     void expand_pending_torrents();
     void delete_dropped(std::vector<std::string> const& hashes);
@@ -1662,7 +1664,8 @@ void Client::Impl::delete_dropped(std::vector<std::string> const& hashes)
 }
 
 Obtained Client::Impl::obtain(Target const& target, std::string const& target_path,
-                              CancellationToken const& cancel)
+                              CancellationToken const& cancel,
+                              std::function<void(std::int64_t, std::int64_t)> const& on_progress)
 {
     std::string const path = store->torrent_path(target.hash);
 
@@ -1685,7 +1688,7 @@ Obtained Client::Impl::obtain(Target const& target, std::string const& target_pa
         if (!state.has_manifest) continue;
 
         if (state.manifest.direct_files.find(target.hash) != state.manifest.direct_files.end())
-            return obtain_direct(i, target, target_path, cancel);
+            return obtain_direct(i, target, target_path, cancel, on_progress);
 
         auto const entry = state.manifest.torrents.find(target.hash);
         if (entry == state.manifest.torrents.end()) continue;
@@ -1696,7 +1699,7 @@ Obtained Client::Impl::obtain(Target const& target, std::string const& target_pa
         Delivery const& delivery = entry->second.delivery;
         if (delivery.kind == Delivery::Kind::Integrated &&
             delivery.integrated_type == "raw_file")
-            return obtain_direct(i, target, target_path, cancel);
+            return obtain_direct(i, target, target_path, cancel, on_progress);
 
         return obtain_torrent(i, target, cancel);
     }
@@ -1905,7 +1908,7 @@ void Client::Impl::record_direct_file(std::string const& sha, std::string const&
     store->set_direct_file_state(state);
 }
 
-long Client::Impl::probe_status(std::string const& url)
+long Client::Impl::probe_status(std::string const& url, CancellationToken const& cancel)
 {
     // `download_to_file()` reports success or failure only, so a caller that
     // has to tell "this signed link expired" from "the mirror is down" needs
@@ -1913,10 +1916,11 @@ long Client::Impl::probe_status(std::string const& url)
     // request costs nothing on the happy path.
     try
     {
-        return http.get(url).status;
+        return http.get(url, cancel).status;
     }
-    catch (Error const&)
+    catch (Error const& error)
     {
+        if (error.code() == ErrorCode::Cancelled) throw;
         return 0;
     }
 }
@@ -2252,11 +2256,24 @@ Client::Impl::VerifyOutcome Client::Impl::verify_file(std::vector<std::string> c
 }
 Obtained Client::Impl::obtain_direct(std::size_t provider_index, Target const& target,
                                      std::string const& target_path,
-                                     CancellationToken const& cancel)
+                                     CancellationToken const& cancel,
+                                     std::function<void(std::int64_t, std::int64_t)> const& on_progress)
 {
     std::string const destination = direct_target_path(target, target_path);
     std::string const parent = parent_path(destination);
     if (!parent.empty()) make_directories(parent);
+
+    std::int64_t expected_size = -1;
+    auto const& direct_files = providers[provider_index].manifest.direct_files;
+    if (auto const entry = direct_files.find(target.hash); entry != direct_files.end())
+        expected_size = entry->second.size;
+
+    std::function<bool(std::int64_t, std::int64_t)> progress_sink;
+    if (on_progress)
+        progress_sink = [&on_progress](std::int64_t done, std::int64_t total) {
+            on_progress(done, total);
+            return true;
+        };
 
     // A verified copy already on disk is the whole point of a content-addressed
     // store: no network work, and no chance of serving a truncated file.
@@ -2310,16 +2327,17 @@ Obtained Client::Impl::obtain_direct(std::size_t provider_index, Target const& t
 
         if (delivery->kind == Delivery::Kind::Url)
         {
+            if (on_progress && expected_size > 0) on_progress(0, expected_size);
             bool expired = false;
             last_error.clear();
             for (std::string const& candidate : delivery->urls)
             {
                 try
                 {
-                    if (http.download_to_file(candidate, destination, nullptr))
+                    if (http.download_to_file(candidate, destination, progress_sink, cancel))
                         return finish_direct(target.hash, destination, "url", target.orig_url);
 
-                    long const status = probe_status(candidate);
+                    long const status = probe_status(candidate, cancel);
                     last_error = "HTTP " + std::to_string(status) + " from " + candidate;
                     if (is_expired_link_status(status)) expired = true;
                 }
@@ -2755,6 +2773,29 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
 
         if (cancel.cancelled()) throw Error(ErrorCode::Cancelled, "download cancelled");
 
+        std::int64_t const bytes_done_base = bytes_done;
+        std::int64_t const bytes_total_base = bytes_total;
+        std::int64_t direct_total = 0;
+        std::int64_t direct_high = 0;
+        std::int64_t direct_reported = -1;
+        std::string const current_nsfid = items[indexes.front()].nsfid;
+        auto direct_progress = [&](std::int64_t done, std::int64_t total) {
+            if (total > 0 && direct_total == 0) {
+                direct_total = total;
+                bytes_total += total;
+            }
+            if (done < 0) done = 0;
+            if (total > 0 && done > total) done = total;
+            if (done < direct_high) done = direct_high;
+            direct_high = done;
+            bytes_done = bytes_done_base + done;
+            if (bytes_total < bytes_done) bytes_total = bytes_done;
+            bool const final = total > 0 && done >= total;
+            if (!final && direct_reported >= 0 && done - direct_reported < 64 * 1024) return;
+            direct_reported = done;
+            report(current_nsfid);
+        };
+
         Obtained obtained;
         try
         {
@@ -2764,11 +2805,13 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
             target.nsfid = first.nsfid;
             target.rel_path = first.row.rel_path;
             target.orig_url = first.orig_url;
-            obtained = d.obtain(target, {}, cancel);
+            obtained = d.obtain(target, {}, cancel, direct_progress);
         }
         catch (Error const& error)
         {
             if (error.code() == ErrorCode::Cancelled) throw;
+            bytes_done = bytes_done_base;
+            bytes_total = bytes_total_base;
             for (std::size_t const index : indexes)
             {
                 result.failures[items[index].nsfid] = error.code();
@@ -2780,6 +2823,20 @@ BatchResult Client::downloadFiles(std::vector<FileRequest> const& requests,
 
         if (obtained.direct_file)
         {
+            std::int64_t const delivered_size = file_size(obtained.local_path);
+            if (delivered_size >= 0) {
+                if (direct_total == 0) {
+                    if (delivered_size > 0) bytes_total += delivered_size;
+                } else if (delivered_size != direct_total) {
+                    bytes_total += delivered_size - direct_total;
+                }
+                direct_total = delivered_size;
+                direct_high = std::max(direct_high, delivered_size);
+                bytes_done = bytes_done_base + direct_high;
+                if (bytes_total < bytes_done) bytes_total = bytes_done;
+                report(current_nsfid);
+            }
+
             // A direct_file payload is one whole file, so it is checked once
             // even when several requests resolved to the same NSFID.
             bool const direct_ok = accept(items[indexes.front()], obtained.local_path);

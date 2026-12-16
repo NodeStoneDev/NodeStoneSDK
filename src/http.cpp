@@ -837,9 +837,10 @@ bool prepare_tls(TlsStream& stream, std::string const& host, std::string& detail
  * The two deadlines one hop runs under.
  *
  * Curl kept them apart too: CURLOPT_CONNECTTIMEOUT bounded name resolution plus
- * the TCP/TLS setup, and CURLOPT_TIMEOUT bounded the whole request. Both are
- * absolute instants counted from the moment the hop starts, so a transfer that
- * keeps trickling cannot push its own deadline out.
+ * the TCP/TLS setup, and CURLOPT_TIMEOUT bounded the whole request. The total
+ * budget normally stays an absolute instant counted from the moment the call
+ * starts. File downloads instead move it forward whenever body bytes arrive,
+ * so it becomes an idle limit and a slow but progressing download can finish.
  */
 struct Deadlines {
     bool total_limited = false;
@@ -1048,12 +1049,13 @@ template <class Stream>
 class Exchange : public std::enable_shared_from_this<Exchange<Stream>> {
 public:
     Exchange(Stream& stream, Settings const& settings, Deadlines deadlines,
-             std::int64_t body_limit, HopResult& hop)
+             std::int64_t body_limit, HopResult& hop, bool idle_body_timeout)
         : m_stream(stream)
         , m_settings(settings)
         , m_deadlines(deadlines)
         , m_body_limit(body_limit)
         , m_hop(hop)
+        , m_idle_body_timeout(idle_body_timeout)
     {
     }
 
@@ -1216,6 +1218,11 @@ private:
             close();
             return;
         }
+        // A download's total budget is an idle timeout while the body is read:
+        // headers arriving, then every body chunk, restart it. Ordinary
+        // requests keep the absolute budget documented on Deadlines.
+        if (m_idle_body_timeout && m_deadlines.total_limited)
+            m_deadlines.total = Clock::now() + std::chrono::seconds(m_settings.total_timeout);
         m_window_start = Clock::now();
         read_body();
     }
@@ -1248,6 +1255,8 @@ private:
             bool const delivered = m_decoder.active() ? push_decoded(produced) : deliver(m_chunk.data(), produced);
             if (!delivered) return;
             if (!speed_is_acceptable()) return;
+            if (m_idle_body_timeout && m_deadlines.total_limited)
+                m_deadlines.total = Clock::now() + std::chrono::seconds(m_settings.total_timeout);
         }
 
         if (ec) {
@@ -1388,6 +1397,7 @@ private:
     Deadlines m_deadlines;
     std::int64_t m_body_limit;
     HopResult& m_hop;
+    bool m_idle_body_timeout = false;
 
     http::request<http::empty_body> m_request;
     http::response_parser<http::buffer_body> m_parser;
@@ -2129,7 +2139,7 @@ bool parse_absolute_url(std::string const& url, AbsoluteUrl& out, std::string& d
  */
 void run_hop(Settings const& settings, Deadlines deadlines, std::string const& url,
              std::int64_t body_limit, BodySink const& sink, HopResult& hop,
-             CancellationToken const& cancel)
+             CancellationToken const& cancel, bool idle_body_timeout)
 {
     // A token that has already tripped must not cost a DNS lookup, a TCP
     // handshake or a request; the caller asked to stop before anything started.
@@ -2258,7 +2268,8 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
         // credentials: those were spent on the CONNECT and the proxy must not
         // be able to read the request it is merely relaying.
         auto exchange =
-            std::make_shared<Exchange<TlsStream>>(stream, settings, deadlines, body_limit, hop);
+            std::make_shared<Exchange<TlsStream>>(stream, settings, deadlines, body_limit, hop,
+                                                  idle_body_timeout);
         exchange->start(absolute.target, absolute.host_header, absolute.effective_url,
                         std::string(), sink);
         // The handshake and the body share this drive: both are places where a
@@ -2278,7 +2289,7 @@ void run_hop(Settings const& settings, Deadlines deadlines, std::string const& u
             via_http ? proxy_authorization_header(proxy.endpoint) : std::string();
         auto exchange =
             std::make_shared<Exchange<beast::tcp_stream>>(socket, settings, deadlines, body_limit,
-                                                          hop);
+                                                          hop, idle_body_timeout);
         exchange->start(target, absolute.host_header, absolute.effective_url, authorization, sink);
         if (!drive(ioc, cancel)) {
             hop.cancelled = true;
@@ -2317,7 +2328,8 @@ struct HttpClient::Impl {
 
     /** Performs one hop with the client's settings, TLS context included. */
     void perform(std::string const& url, Deadlines const& deadlines, std::int64_t body_limit,
-                 BodySink const& sink, HopResult& hop, CancellationToken const& cancel)
+                 BodySink const& sink, HopResult& hop, CancellationToken const& cancel,
+                 bool idle_body_timeout)
     {
         Settings local = settings;
         // run_hop dispatches on the scheme; the context is built here so a
@@ -2333,7 +2345,7 @@ struct HttpClient::Impl {
                 return;
             }
         }
-        run_hop(local, deadlines, url, body_limit, sink, hop, cancel);
+        run_hop(local, deadlines, url, body_limit, sink, hop, cancel, idle_body_timeout);
     }
 };
 
@@ -2391,7 +2403,8 @@ HttpResponse HttpClient::get(std::string const& url, CancellationToken const& ca
         };
 
         HopResult hop;
-        m_impl->perform(current, deadlines, m_impl->settings.max_body_bytes, sink, hop, cancel);
+        m_impl->perform(current, deadlines, m_impl->settings.max_body_bytes, sink, hop, cancel,
+                        false);
 
         // Either the sink refused the bytes or the token tripped mid-hop; both
         // mean "the caller asked to stop", and the partial body is discarded.
@@ -2484,7 +2497,7 @@ bool HttpClient::download_to_file(
         }
 
         hop = HopResult{};
-        m_impl->perform(current, deadlines, -1, sink, hop, cancel);
+        m_impl->perform(current, deadlines, -1, sink, hop, cancel, true);
 
         if (hop.failed || hop.cancelled) break;
         if (!hop.redirect) break;
@@ -2501,7 +2514,7 @@ bool HttpClient::download_to_file(
 
     if (state.oversized) {
         std::error_code ec;
-        std::filesystem::remove(partial, ec);
+        std::filesystem::remove(native(to_path(partial)), ec);
         throw Error(ErrorCode::SourceUnreachable,
                     "GET " + url + " sent more than the " +
                         (state.total > 0 ? "announced length" : "accepted maximum") +
@@ -2533,7 +2546,7 @@ bool HttpClient::download_to_file(
     // hint that the connection ended early.
     if (state.total > 0 && state.written != state.total) {
         std::error_code short_ec;
-        std::filesystem::remove(partial, short_ec);
+        std::filesystem::remove(native(to_path(partial)), short_ec);
         throw Error(ErrorCode::SourceUnreachable,
                     "GET " + url + " ended after " + std::to_string(state.written) + " of " +
                         std::to_string(state.total) + " bytes");

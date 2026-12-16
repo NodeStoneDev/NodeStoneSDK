@@ -257,7 +257,7 @@ static int on_progress(const NodestoneProgress* p, void* user) {
 nodestone_client_download_files(client, requests, n, on_progress, NULL, NULL, &batch, &error);
 ```
 
-从进度回调返回非零（或设置 `*cancel_flag`）会以 `NS_ERROR_CANCELLED` 中止下载。取消不再只在一个种子结束处生效：它会在约 50 ms 内传到 HTTP 层，所以卡住的 DNS 查询、卡住的 TLS 握手、正在拉取清单或 `.torrent` 的请求都会被打断，而不用等整个 `request_timeout_seconds` 走完。已经取消的种子会被移出会话，未完成的 `.part` 文件会被删掉。
+从进度回调返回非零（或设置 `*cancel_flag`）会以 `NS_ERROR_CANCELLED` 中止下载。取消不再只在一个种子结束处生效：它会在约 50 ms 内传到 HTTP 层，所以卡住的 DNS 查询、卡住的 TLS 握手、正在拉取清单、`.torrent` 或直链文件的请求都会被打断，而不用等整个 `request_timeout_seconds` 走完。文件下载的请求超时按响应体空闲时间计，只要还有字节持续到达，慢速传输不会因总时长超过 `request_timeout_seconds` 被误杀。已经取消的种子会被移出会话，未完成的 `.part` 文件会被删掉。
 
 ### 额外校验：对照 Mojang / BMCLAPI 的官方哈希
 
