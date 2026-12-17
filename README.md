@@ -100,7 +100,7 @@ if (!client) { /* 看 error.code 与 error.message */ }
 | Windows arm64 | `nodestone-native-windows-arm64.zip` | MSYS2 CLANGARM64（Clang），自包含 `nodestone.dll` |
 | Linux x64 | `nodestone-native-linux-x64.tar.gz` | glibc 2.35 基线（`ubuntu-22.04`），`libnodestone.so` |
 | Linux arm64 | `nodestone-native-linux-arm64.tar.gz` | glibc 2.35 基线（`ubuntu-22.04`），`libnodestone.so` |
-| macOS universal2 | `nodestone-native-macos-universal2.tar.gz` | x86_64 + arm64 单文件 `libnodestone.dylib`，最低 macOS 11.0；未签名、未公证 |
+| macOS universal2 | `nodestone-native-macos-universal2.tar.gz` | x86_64 + arm64 单文件 `libnodestone.dylib`，最低 macOS 11.0；仅 ad-hoc 签名，不使用 Developer ID、未公证 |
 
 原生包由 `native-v*` tag 触发的 `native-release.yml` 一体构建；源码构建在 macOS 上同样可行，步骤见 [`docs/building.md`](docs/building.md)。
 

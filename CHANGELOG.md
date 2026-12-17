@@ -16,6 +16,7 @@
 - **`include/nodestone/defaults.h`**：把官方主机名收成一组 `inline constexpr` 常量，`Provider::minecraft()` 与元数据主机选择都从这里取值。
 - `NodestoneOptions::web_seed_stall_*` / `metadata_*` / `version_metadata_ids` 等字段（追加在末尾，见下方 ABI 一节）。
 - 文档：新增 `docs/client-guide.md`（C++ 头文件参考），`docs/c-api.md` 增「运行时配置」「额外校验」「按版本做种」三节并重写「结构体尺寸与 ABI」，`docs/launcher-integration.md` 增第 10–12 节与三条自检项，`docs/building.md` / `docs/libtorrent-patch.md` 补切换成本的配置探测与 fork 实现。
+- **跨平台原生包与 Rust 绑定**：`native-release.yml` 在 tag 上并行构建 Windows x64/arm64、Linux x64/arm64 与 macOS universal2（x86_64+arm64，最低 macOS 11.0，仅 ad-hoc 签名、未公证）五个原生包（7 个 matrix 任务），五平台共用一份中文发布说明；`platform-tests.yml` 提供 macOS arm64/x86_64、Linux arm64、Windows arm64 的手动发版形状构建与 `ctest`。Rust 绑定（`nodestone-sys` + `nodestone-core`，对齐 0.4.0 ABI）迁入 `bindings/rust/`，由 SDK CI 在 Windows/Linux x64 上运行 fmt/clippy/test。
 
 ### Changed
 

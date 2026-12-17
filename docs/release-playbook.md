@@ -25,10 +25,10 @@ NodeStoneDev/libtorrent-ns            NodeStoneDev/NodeStoneSDK             Node
 | --- | --- | --- | --- | --- |
 | libtorrent-ns | push 到 `NS` | `.github/workflows/nodestone.yml` | Linux + Windows(UCRT64) 各一次 `asserts=ON` + `build_tests=ON` 构建；跑 `test_nodestone`（NCP 扩展的回归测试）与 `test_torrent_info`、`test_create_torrent` | 无 |
 | NodeStoneSDK | push/PR 到 `main` | `.github/workflows/ci.yml` | 从源码编 libtorrent NS + SDK，`ctest`（单元 + e2e，不重试：崩溃即失败） | 无 |
-| NodeStoneSDK | push tag `native-v*`（或任意分支 `workflow_dispatch`） | `.github/workflows/native-release.yml` | 四个 job 并发：`bundle`（`windows-latest` 的 x64 与 `windows-11-arm` 的 arm64 矩阵）、`bundle-linux`（`ubuntu-22.04` 的 x64 与 arm64 矩阵）、`bundle-macos-slice`（`macos-15-intel` 的 x86_64 与 `macos-15` 的 arm64 矩阵）、`bundle-macos`（合并 universal2）；每个 job 各自编 libtorrent + SDK 并组包。tag 上发布 release 资产，分支上只上传 workflow artifact | release `native-v*` 下的五平台原生包 + `.sha256`；分支 dispatch 下的同名 workflow artifact |
+| NodeStoneSDK | push tag `native-v*`（或任意分支 `workflow_dispatch`） | `.github/workflows/native-release.yml` | 四组 job（7 个 matrix 任务）并发：`bundle`（`windows-latest` 的 x64 与 `windows-11-arm` 的 arm64 矩阵）、`bundle-linux`（`ubuntu-22.04` 的 x64 与 arm64 矩阵）、`bundle-macos-slice`（`macos-15-intel` 的 x86_64 与 `macos-15` 的 arm64 矩阵）、`bundle-macos`（合并 universal2）；每个 job 各自编 libtorrent + SDK 并组包。tag 上发布 release 资产，分支上只上传 workflow artifact | release `native-v*` 下的五平台原生包 + `.sha256`；分支 dispatch 下的同名 workflow artifact |
 | NodeStoneSDK | 手动 `workflow_dispatch` | `.github/workflows/platform-tests.yml` | 只覆盖非常规 CI 的四个平台：`macos-15`（macOS arm64）、`macos-15-intel`（macOS x86_64）、`ubuntu-22.04-arm`（Linux arm64 原生）、`windows-11-arm`（Windows arm64 MSYS2 CLANGARM64）。按发版形状（自包含、裁减 libtorrent、LTO）从源码构建并跑 `ctest`；`platforms` 输入可挑选单个平台，默认 `all`。**没有 push/PR 自动触发** | 无（测试工作流） |
 | NodeStoneClient | push/PR 到 `main` | `.github/workflows/ci.yml` | 下载原生包并校验 sha256，跑 `fmt` / `clippy -D warnings` / `build` / `test` / 真源冒烟；Linux 额外校验 `$ORIGIN` 的 `DT_RPATH` 并按发布布局补 SONAME 后做运行时冒烟 | 无 |
-| NodeStoneClient | push tag `v*` | `.github/workflows/release.yml` | 同上取包与校验，编 release 二进制并组包 | release `v*` 下的双平台客户端包 + `.sha256` |
+| NodeStoneClient | push tag `v*` | `.github/workflows/release.yml` | 同上取包与校验，编 release 二进制并组包 | release `v*` 下的四平台客户端包 + `.sha256` |
 
 fork 里的上游继承工作流（`linux.yml` / `windows.yml` / `macos.yml` / `abi-check.yml` 等 15 个）触发条件都限定在 `RC_2_1` / `master`，在只有 `NS` 分支的 fork 上**永远不会触发**，不要指望它们。`nodestone.yml` 是唯一真正跑的。
 
@@ -94,7 +94,7 @@ git push origin native-v0.4.0
 > `project(... VERSION ...)`。漏改这一步，包会自称旧版本——这正是 0.1.0
 > 那次事故的成因。
 
-tag 触发 `native-release.yml`：四个平台 job 并发编译打包，发布步骤只在
+tag 触发 `native-release.yml`：四组 job（7 个 matrix 任务）并发编译打包，发布步骤只在
 `refs/tags/native-v*` 上执行：先 `gh release view || gh release create --title
 "Nodestone native bundle $GITHUB_REF_NAME" --notes "$RELEASE_NOTES" || true`
 确保 release 存在（兄弟 job 先创建时 `create` 失败被吞掉，不影响下一步），再用
@@ -114,8 +114,8 @@ tag 触发 `native-release.yml`：四个平台 job 并发编译打包，发布�
 `sbom.cdx.json`、`THIRD-PARTY-NOTICES.txt`、`licenses/` 与 `sha256sums.txt`。
 macOS 包的 `lib/` 里是 `libnodestone.<sdk_version>.dylib`（`x86_64` + `arm64`
 两个 slice 的 universal2 文件，安装名 `@rpath/libnodestone.<major>.dylib`）与
-`libnodestone.<major>.dylib`、`libnodestone.dylib` 两个软链。macOS 包**不签名、
-不公证**，最低 macOS 11.0。
+`libnodestone.<major>.dylib`、`libnodestone.dylib` 两个软链。macOS 包只做 ad-hoc
+签名（`codesign --force --sign -`），不使用 Developer ID、不公证，最低 macOS 11.0。
 
 发布说明对所有平台共用同一份中文模板，定义在 `native-release.yml` 顶层的
 `env.RELEASE_NOTES`（各 job 只引用这一个变量，不重复写文本）：
@@ -138,7 +138,7 @@ release 标题固定为 `Nodestone native bundle $GITHUB_REF_NAME`。
 
 发版前先用 `gh workflow run platform-tests.yml --ref <branch>` 在新增平台上验证
 （四个平台串行/并行跑完约 15–40 分钟，libtorrent 从 pin 编译是主要耗时）；也可
-先 `gh workflow run native-release.yml --ref <branch>` 看四个打包 job 的构建与
+先 `gh workflow run native-release.yml --ref <branch>` 看七项打包构建的
 artifact 形状。`platform-tests.yml` 在进入默认分支之前无法从 `main` 上
 `gh workflow run`（工作流必须已经在 ref 上），需要先在特性分支上验证。
 
@@ -233,7 +233,7 @@ printf 'native-v0.4.0\n' > .github/native-tag
 
 `ci.yml` 与 `release.yml` 都从这个文件读 tag（它们的 `Fetch prebuilt native bundle` 步骤），所以两个工作流不可能再出现「CI 用一个版本、release 用另一个版本」的情况。不要往工作流里重新引入 `NATIVE_TAG` 环境变量。
 
-下载后两个平台都会先比对 release 上的 `.sha256` 再解包，不一致直接失败。这层校验的意义在于：原生包里的 `.dll` / `.so` 会被链接进最终产物并随客户端分发，一个被截断或被替换的下载必须在解包前就炸掉，而不是变成后面莫名其妙的链接错误或运行时崩溃。
+下载后每个平台都会先比对 release 上的 `.sha256` 再解包，不一致直接失败。这层校验的意义在于：原生包里的 `.dll` / `.so` / `.dylib` 会被链接进最终产物并随客户端分发，一个被截断或被替换的下载必须在解包前就炸掉，而不是变成后面莫名其妙的链接错误或运行时崩溃。
 
 改完 `.github/native-tag` 之后：push 到 `main`，等 `ci.yml` 绿。要发版时：
 
@@ -245,7 +245,7 @@ git push origin main
 git push origin v0.4.0
 ```
 
-tag 的说明里写上配套的 `native-v*`，这是发布记录里唯一能把两者对起来的地方。资产是 `nodestone-<ver>-windows-x64.zip` 与 `nodestone-<ver>-linux-x64.tar.gz`，各带 `.sha256`。
+tag 的说明里写上配套的 `native-v*`，这是发布记录里唯一能把两者对起来的地方。资产是 `nodestone-<ver>-windows-x64.zip`、`nodestone-<ver>-linux-x64.tar.gz`、`nodestone-<ver>-linux-arm64.tar.gz` 与 `nodestone-<ver>-macos-universal2.tar.gz`，各带 `.sha256`。
 
 ## 3. 版本号写在哪
 
@@ -326,7 +326,7 @@ release 里五个平台的资产齐全（`windows-x64.zip`、`windows-arm64.zip`
 `linux-x64.tar.gz`、`linux-arm64.tar.gz`、`macos-universal2.tar.gz` 及各自的
 `.sha256`），并记录 macOS 包的最低系统（**11.0**）、Linux 的 glibc 底线（**2.35**，
 因为 Linux job 固定 `ubuntu-22.04`）、以及本次对应的 `libtorrent_commit`。
-macOS 包未签名、未公证，首次运行被 Gatekeeper 拦截时提示使用者
+macOS 包只做 ad-hoc 签名（不使用 Developer ID、未公证），首次运行被 Gatekeeper 拦截时提示使用者
 `xattr -d com.apple.quarantine libnodestone.dylib`。
 
 ## 5. 常见故障
@@ -334,14 +334,14 @@ macOS 包未签名、未公证，首次运行被 Gatekeeper 拦截时提示使�
 | 症状 | 原因 | 处理 |
 | --- | --- | --- |
 | 客户端 CI 报 `native bundle sha256 mismatch` | release 上的资产与其 `.sha256` 不是同一次上传，或下载被中间层改写 | 重新打一次 `native-v*`（`upload --clobber` 会覆盖），或核对 `.github/native-tag` 指向 |
-| 客户端 CI 报 `curl: (22) ... 404` | `.github/native-tag` 指向的 tag 还没发布，或两个平台的资产只传上来一个 | 等 SDK 的 `native-release.yml` 两个 job 都完成 |
+| 客户端 CI 报 `curl: (22) ... 404` | `.github/native-tag` 指向的 tag 还没发布，或某个平台的资产还没传完 | 等 SDK 的 `native-release.yml` 所有平台任务都完成 |
 | Linux 产物的 `.so` 找不到 | 原生包里的闭包 `.so` 只带版本化文件名（`libstdc++.so.6.0.30`），SONAME 链接要现场补 | 工作流里的 `Link bundle SONAMEs` / Python 补链步骤已处理；手工验证时用 `readelf -d` |
 | 客户端二进制在别的机器上 `GLIBC_2.3x not found` | 目标机 glibc 低于 2.35 | 不要动 Linux job 的 `ubuntu-22.04`，降低底线需要同时重编 SDK 原生包 |
 | fork 的 `test_nodestone` 只在 Windows 上过 | 两个平台都跑同一份测试，差异通常是断言依赖了平台相关的路径/大小写 | 以 CI 为准，本地只跑一个平台不能算过 |
 | `nodestone.yml` 没被触发 | 上游继承的工作流不覆盖 `NS` 分支；确认 push 的是 `NS` 而不是别的分支 | `gh run list --repo NodeStoneDev/libtorrent-ns` 看是否有 `Nodestone` 记录 |
 | 启动器在建客户端时崩溃，或 `upload_limits` 读出垃圾值 | 启动器是用 0.2.x 的头文件编的（`NodestoneProvider` 40 字节、`NodestoneOptions` 112 字节），换上的 0.3.0 DLL 按 48 / 144 字节读 | 用 0.3.0 的头文件重编启动器再链接；只换 `.dll` 不行 |
 | 换了 0.4.0 的 DLL，界面上的额外校验与 `web_seed_stall_*` 设置全都不生效 | 启动器是用 0.3.0 的头文件编的（`NodestoneOptions` 144 字节），0.4.0 的库只写到偏移 144 就停手——不崩，但新字段永远是默认值 | 用 0.4.0 的头文件重编；`nodestone_client_options_json()` 会显示实际生效值，可用来确认 |
-| macOS 加载 `libnodestone.dylib` 被 Gatekeeper 拒绝（`code signature invalid` / 已损坏） | 发版包按约定未签名、未公证，下载后被加上 quarantine 属性 | `xattr -d com.apple.quarantine libnodestone.dylib`；或自行 `codesign --force --sign -` 做 ad-hoc 签名 |
+| macOS 加载 `libnodestone.dylib` 被 Gatekeeper 拒绝（`code signature invalid` / 已损坏） | 发版包只做 ad-hoc 签名，未使用 Developer ID 且未公证，下载后被加上 quarantine 属性 | `xattr -d com.apple.quarantine libnodestone.dylib` |
 | macOS 上 `dlopen`/链接报找不到 `libnodestone.0.dylib` | dylib 的安装名是 `@rpath/libnodestone.0.dylib`，使用方没有把 rpath 指到包内 `lib/` | 在链接命令或可执行文件的 `LC_RPATH` 里加入包内 `lib/` 目录；`otool -L` 可确认引用的是 `@rpath/libnodestone.0.dylib` |
 
 ## 6. 约定
