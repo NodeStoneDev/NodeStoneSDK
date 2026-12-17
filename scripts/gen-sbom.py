@@ -86,7 +86,7 @@ KNOWLEDGE_BASE = [
     # --- the SDK and its immediate dependency -----------------------------
     (r"^nodestone\.(dll|so|dylib)$", "NodestoneSDK", "Apache-2.0",
      "https://github.com/NodeStoneDev/NodeStoneSDK", "nodestone"),
-    (r"^libnodestone\.so", "NodestoneSDK", "Apache-2.0",
+    (r"^libnodestone\.", "NodestoneSDK", "Apache-2.0",
      "https://github.com/NodeStoneDev/NodeStoneSDK", "nodestone"),
     (r"^libtorrent-rasterbar\.", "libtorrent", "BSD-3-Clause",
      "https://github.com/NodeStoneDev/libtorrent-ns", "libtorrent"),
@@ -507,6 +507,92 @@ def elf_dynamic(data):
 
 
 # ---------------------------------------------------------------------------
+# Mach-O (macOS .dylib) parsing: LC_ID_DYLIB, LC_LOAD_DYLIB (and friends).
+# ---------------------------------------------------------------------------
+
+_MACHO_CPU_NAMES = {
+    0x01000007: "x86_64",
+    0x0100000C: "arm64",
+    7: "i386",
+    12: "arm",
+}
+
+
+def _macho_slice(data, base):
+    """Parse one thin Mach-O image at base -> (needed[], install_name, cputype)."""
+    if base + 28 > len(data):
+        return [], None, None
+    magic = struct.unpack_from("<I", data, base)[0]
+    if magic not in (0xFEEDFACF, 0xFEEDFACE):
+        return [], None, None
+    is64 = magic == 0xFEEDFACF
+    cputype = struct.unpack_from("<I", data, base + 4)[0]
+    ncmds = struct.unpack_from("<I", data, base + 16)[0]
+    off = base + (32 if is64 else 28)
+    needed, install_name = [], None
+    for _ in range(ncmds):
+        if off + 8 > len(data):
+            break
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmdsize < 8:
+            break
+        if cmd in (0x0C, 0x18, 0x1F):   # LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB
+            name_off = struct.unpack_from("<I", data, off + 8)[0]
+            end = data.find(b"\0", off + name_off)
+            if end > 0:
+                needed.append(data[off + name_off:end].decode("utf-8", "replace"))
+        elif cmd == 0x0D:               # LC_ID_DYLIB
+            name_off = struct.unpack_from("<I", data, off + 8)[0]
+            end = data.find(b"\0", off + name_off)
+            if end > 0:
+                install_name = data[off + name_off:end].decode("utf-8", "replace")
+        off += cmdsize
+    return needed, install_name, cputype
+
+
+def macho_dynamic(data):
+    """Return (needed_basenames[], install_name|None, archs[]) from a Mach-O dylib.
+
+    Handles a thin image (one arch) and a fat/universal file written by lipo.
+    Needed entries carry @rpath/@loader_path prefixes; the dependency graph is
+    matched on the basename, the same way the ELF and PE paths do it.
+    """
+    if len(data) < 8:
+        return [], None, []
+    magic_be = struct.unpack_from(">I", data, 0)[0]
+    slices = []
+    if magic_be == 0xCAFEBABE:          # FAT_MAGIC: big-endian arch table
+        nfat = struct.unpack_from(">I", data, 4)[0]
+        for i in range(nfat):
+            rec = 8 + i * 20
+            if rec + 20 > len(data):
+                break
+            cputype, _sub, offset, _size, _align = struct.unpack_from(">IIIII", data, rec)
+            slices.append((offset, cputype))
+    else:
+        slices.append((0, None))
+
+    needed, install_name, archs = [], None, []
+    for offset, fat_cpu in slices:
+        try:
+            n, ident, cpu = _macho_slice(data, offset)
+        except (struct.error, IndexError, ValueError):
+            continue
+        if cpu is None:
+            cpu = fat_cpu
+        arch = _MACHO_CPU_NAMES.get(cpu)
+        if arch and arch not in archs:
+            archs.append(arch)
+        for item in n:
+            dep = item.rsplit("/", 1)[-1]
+            if dep not in needed:
+                needed.append(dep)
+        if install_name is None and ident:
+            install_name = ident
+    return sorted(needed), install_name, archs
+
+
+# ---------------------------------------------------------------------------
 # Component classification
 # ---------------------------------------------------------------------------
 
@@ -618,6 +704,23 @@ def version_from_soname(basename, soname):
     return best
 
 
+def version_from_dylib(basename, install_name):
+    """macOS dylibs carry their release in the file name: libfoo.0.4.0.dylib.
+
+    The install name only has the major (libfoo.0.dylib), so like the Linux
+    SONAME path the candidate with the longer version wins.
+    """
+    best = None
+    for candidate in (install_name or "", basename):
+        m = re.match(r"^.*?\.([0-9][0-9.]*)\.dylib$", candidate)
+        if not m:
+            continue
+        found = m.group(1).rstrip(".")
+        if best is None or found.count(".") > best.count("."):
+            best = found
+    return best
+
+
 def sha256_of(path):
     h = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -628,7 +731,7 @@ def sha256_of(path):
 
 def is_binary_object(name):
     low = name.lower()
-    return low.endswith(".dll") or ".so" in low
+    return low.endswith(".dll") or ".so" in low or low.endswith(".dylib")
 
 
 # ---------------------------------------------------------------------------
@@ -687,9 +790,15 @@ def build_bom(args):
             version_hint = pe_version(data)
             needed = pe_imports(data)
             soname = None
+            macho_archs = []
+        elif data[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe",
+                          b"\xca\xfe\xba\xbe"):
+            needed, soname, macho_archs = macho_dynamic(data)
+            version_hint = version_from_dylib(basename, soname)
         else:
             needed, soname = elf_dynamic(data)
             version_hint = version_from_soname(basename, soname)
+            macho_archs = []
 
         ident, version = classify(basename, version_hint, overrides,
                                   component_versions)
@@ -723,6 +832,11 @@ def build_bom(args):
             component["externalReferences"] = [{"type": "website", "url": upstream}]
         if soname and soname != basename:
             component["properties"].append({"name": "nodestone:soname", "value": soname})
+        if macho_archs:
+            component["properties"].append({
+                "name": "nodestone:architectures",
+                "value": ", ".join(macho_archs),
+            })
         if version == "unknown":
             component["properties"].append({
                 "name": "nodestone:version_source",
@@ -845,8 +959,9 @@ def build_bom(args):
     # The bundle itself, and the SDK object as the root.
     sdk_ref = None
     for c in components:
-        if c["name"] == "NodestoneSDK" and "so" in c["bom-ref"] or \
-           c["name"] == "NodestoneSDK" and c["bom-ref"].lower().endswith(".dll"):
+        ref_l = c["bom-ref"].lower()
+        if c["name"] == "NodestoneSDK" and (
+                "so" in ref_l or ref_l.endswith(".dll") or ref_l.endswith(".dylib")):
             sdk_ref = c["bom-ref"]
             break
     if sdk_ref is None:

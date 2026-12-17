@@ -309,6 +309,27 @@ def dpkg_packages(names):
     return found or None
 
 
+def brew_packages():
+    """{'openssl@3': '3.6.2', 'boost': '1.88.0', ...} from Homebrew, if present.
+
+    macOS runners have no pacman/dpkg; Homebrew is the package database the
+    image's build tools come from, so record every installed formula with its
+    version string (Homebrew is already a pinned toolchain on the runner).
+    """
+    exe = shutil.which("brew")
+    if not exe:
+        return None
+    out = run([exe, "list", "--versions"])
+    if not out:
+        return None
+    found = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            found[parts[0]] = " ".join(parts[1:])
+    return found or None
+
+
 # ---------------------------------------------------------------------------
 # Object-level versions, for the SBOM overrides
 # ---------------------------------------------------------------------------
@@ -337,7 +358,7 @@ def file_versions(bundle_dir):
     for root, _dirs, files in os.walk(bundle_dir):
         for f in files:
             low = f.lower()
-            if not (low.endswith(".dll") or ".so" in low):
+            if not (low.endswith(".dll") or ".so" in low or low.endswith(".dylib")):
                 continue
             p = os.path.join(root, f)
             if os.path.islink(p):
@@ -434,10 +455,14 @@ def main(argv=None):
         dk = dpkg_packages(DPKG_PACKAGES)
         if dk:
             packages, packages_db = dk, "dpkg"
+        else:
+            br = brew_packages()
+            if br:
+                packages, packages_db = br, "homebrew"
 
     if packages is None:
-        unresolved["packages"] = ("no pacman/dpkg; dependency package revisions are "
-                                  "not recorded, so a rebuild cannot prove it used "
+        unresolved["packages"] = ("no pacman/dpkg/brew; dependency package revisions "
+                                  "are not recorded, so a rebuild cannot prove it used "
                                   "the same image")
 
     # Cross-check: where a package database entry and a header disagree, say so
