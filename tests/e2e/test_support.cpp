@@ -161,7 +161,10 @@ namespace {
  */
 std::filesystem::path readable_path(std::string const& utf8)
 {
-    std::filesystem::path path(utf8);
+    // Every caller passes UTF-8 bytes. `path(const char*)` reads the system
+    // ANSI code page on Windows instead (libc++ does), which turns a Chinese
+    // name into mojibake before the prefix rewrite below even sees it.
+    std::filesystem::path path = std::filesystem::u8path(utf8);
 #if defined(_WIN32)
     std::wstring text = path.native();
     bool const prefixed = text.size() >= 4 && text[0] == L'\\' && text[1] == L'\\' &&
@@ -2200,7 +2203,7 @@ void make_dirs(std::string const& path)
 {
     if (path.empty()) return;
     std::error_code ec;
-    std::filesystem::create_directories(path, ec);
+    std::filesystem::create_directories(readable_path(path), ec);
 }
 
 std::string make_blob(std::uint32_t seed, std::size_t size)
