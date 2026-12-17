@@ -1481,13 +1481,11 @@ jobs:
           set -euo pipefail
           command -v cmake >/dev/null 2>&1 || brew install cmake
           command -v ninja >/dev/null 2>&1 || brew install ninja
-          # boost is a Homebrew formula; its headers are what both the SDK and
-          # libtorrent need (Boost.Beast is header-only, nothing links libboost).
-          brew list --versions boost >/dev/null 2>&1 || brew install boost
-          BOOST_PREFIX="$(brew --prefix boost)"
-          echo "BOOST_PREFIX=$BOOST_PREFIX" >> "$GITHUB_ENV"
+          # Boost headers come from the pinned tarball: the Homebrew formula has
+          # no x86_64 macOS bottle, and both the SDK and libtorrent only need
+          # Boost.Beast's header-only headers.
+          scripts/fetch-boost.sh "$RUNNER_TEMP/boost-ns"
           echo "brew prefix: $(brew --prefix)"
-          echo "boost: $(brew list --versions boost)"
           echo "cmake: $(cmake --version | head -n 1)"
           echo "ninja: $(ninja --version)"
           echo "clang: $(clang --version | head -n 1)"
@@ -1636,6 +1634,7 @@ jobs:
           cp "$OPENSSL_ROOT_DIR/include/openssl/opensslv.h" "$STAGE/version-headers/opensslv.h"
           cp "$SQLITE_INCLUDE_DIR/sqlite3.h" "$STAGE/version-headers/sqlite3.h"
           cp "$ZLIB_INCLUDE_DIR/zlib.h" "$STAGE/version-headers/zlib.h"
+          cp "$BOOST_PREFIX/include/boost/version.hpp" "$STAGE/version-headers/boost_version.hpp"
           cp "$SDK_BUILD/include/nodestone/nodestone_version.h" "$STAGE/version-headers/nodestone_version.h"
           cp "$OPENSSL_LICENSE" "$STAGE/openssl-LICENSE.txt"
           python3 - "$STAGE/slice.json" <<'PY'
@@ -1679,6 +1678,7 @@ jobs:
               "libtorrent_version": value(pin, "libtorrent_version"),
               "sqlite_version": os.environ.get("SQLITE_VERSION"),
               "zlib_version": os.environ.get("ZLIB_VERSION"),
+              "boost_version": os.environ.get("BOOST_VERSION"),
           }
           with open(out, "w", encoding="utf-8", newline="\n") as fh:
               json.dump(doc, fh, indent=2, sort_keys=True)
@@ -1714,17 +1714,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Install packaging dependencies
-        run: |
-          set -euo pipefail
-          # Only the Boost version header and the Homebrew package table are
-          # read here, for sbom/native.json; nothing is compiled in this job.
-          brew list --versions boost >/dev/null 2>&1 || brew install boost
-          BOOST_PREFIX="$(brew --prefix boost)"
-          echo "BOOST_PREFIX=$BOOST_PREFIX" >> "$GITHUB_ENV"
-          echo "brew prefix: $(brew --prefix)"
-          echo "boost: $(brew list --versions boost)"
 
       - name: Determine build epoch and version
         run: |
@@ -1781,7 +1770,7 @@ jobs:
           b = json.load(open(sys.argv[2]))
           keys = ("sdk_commit", "sdk_version_project", "openssl_version",
                   "libtorrent_commit", "libtorrent_version",
-                  "sqlite_version", "zlib_version", "deployment_target")
+                  "sqlite_version", "zlib_version", "boost_version", "deployment_target")
           bad = [k for k in keys if a.get(k) != b.get(k)]
           if bad:
               for k in bad:
@@ -1789,7 +1778,7 @@ jobs:
               sys.exit(1)
           print("slices agree on: " + ", ".join("%s=%s" % (k, a.get(k)) for k in keys))
           PY
-          for f in opensslv.h sqlite3.h zlib.h nodestone_version.h; do
+          for f in opensslv.h sqlite3.h zlib.h boost_version.hpp nodestone_version.h; do
             cmp "$SX/version-headers/$f" "$SA/version-headers/$f" \
               || { echo "version header mismatch between slices: $f" >&2; exit 1; }
           done
@@ -1825,10 +1814,11 @@ jobs:
           # Version headers for the SBOM probes: collect-deps reads
           # <prefix>/include/..., the built trees have other layouts.
           DEPS_PREFIX="$RUNNER_TEMP/deps-prefix"
-          mkdir -p "$DEPS_PREFIX/include/openssl"
+          mkdir -p "$DEPS_PREFIX/include/openssl" "$DEPS_PREFIX/include/boost"
           cp "$SX/version-headers/opensslv.h" "$DEPS_PREFIX/include/openssl/opensslv.h"
           cp "$SX/version-headers/sqlite3.h" "$DEPS_PREFIX/include/sqlite3.h"
           cp "$SX/version-headers/zlib.h" "$DEPS_PREFIX/include/zlib.h"
+          cp "$SX/version-headers/boost_version.hpp" "$DEPS_PREFIX/include/boost/version.hpp"
 
           # Combine the slices. lipo refuses mismatched architectures; check the
           # inputs anyway so a mislabelled artifact fails with a clear message.
@@ -1929,12 +1919,11 @@ jobs:
           OUT="$RUNNER_TEMP/build-deps.json"
           DEPS_PREFIX="$RUNNER_TEMP/deps-prefix"
 
-          # Version headers come from the staged slice headers; Homebrew
-          # supplies Boost's version.hpp and the package table. clang is the
+          # Version headers (including Boost's) come from the staged slice
+          # headers; Homebrew supplies only the package table. clang is the
           # compiler the slices were built with.
           python3 scripts/collect-deps.py \
             --prefix "$DEPS_PREFIX" \
-            --prefix "$BOOST_PREFIX" \
             --prefix "$(brew --prefix)" \
             --bundle-dir "$DEST" \
             --out "$OUT" \

@@ -274,27 +274,30 @@ SQLite 与 zlib 来自各自 `cmake/*-ns.lock` 的 pin，全部静态、带 `-fP
 OpenSSL 没有在 macOS runner 上可用的静态 Homebrew 归档，因此由
 `scripts/fetch-openssl.sh` 按 `cmake/openssl-ns.lock` 现编静态
 `libcrypto.a`/`libssl.a`（`no-shared no-tests no-docs`，`darwin64-arm64-cc` /
-`darwin64-x86_64-cc`）。Boost 只要头文件与 CMake 配置，用
-`brew install boost`（`CMAKE_PREFIX_PATH="$(brew --prefix)"`）。libc++ 与
+`darwin64-x86_64-cc`）。Boost 只要头文件与一个最小的 CMake 配置：Homebrew
+的 boost formula 没有 x86_64 macOS bottle（Intel runner 只能源码编译几十分钟），
+因此由 `scripts/fetch-boost.sh` 按 `cmake/boost-ns.lock` 解包固定版本的 Boost
+头文件并生成只含 `Boost::headers` 的 `BoostConfig.cmake`。libc++ 与
 libSystem 动态链接（系统自带），其余全部进 dylib。
 
 本地单架构（`arch` 取 `arm64` 或 `x86_64`）：
 
 ```bash
-brew install cmake ninja boost
+brew install cmake ninja
 export MACOSX_DEPLOYMENT_TARGET=11.0
 export CC=clang CXX=clang++
 
-# 1) 静态 OpenSSL（pin）与静态 SQLite/zlib
+# 1) 静态 OpenSSL（pin）、静态 SQLite/zlib 与 Boost 头文件（pin）
 scripts/fetch-openssl.sh "$PWD/deps/openssl-ns"
 EXTRA_CFLAGS=-fPIC scripts/fetch-sqlite.sh "$PWD/deps/sqlite-ns"
 EXTRA_CFLAGS=-fPIC scripts/fetch-zlib.sh "$PWD/deps/zlib-ns"
+scripts/fetch-boost.sh "$PWD/deps/boost-ns"
 # 2) libtorrent（pin，静态 + trim + LTO）
 scripts/fetch-libtorrent.sh "$PWD/deps/libtorrent-ns"
 cmake -S deps/libtorrent-ns -B deps/lt-build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 -DCMAKE_OSX_ARCHITECTURES=$arch \
-  -DCMAKE_PREFIX_PATH="$(brew --prefix)" -DBoost_ROOT="$(brew --prefix boost)" \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix)" -DBoost_ROOT="$PWD/deps/boost-ns" \
   -DOPENSSL_ROOT_DIR="$PWD/deps/openssl-ns" \
   -DBUILD_SHARED_LIBS=OFF -Dwebtorrent=OFF -Dlogging=OFF \
   -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF \
@@ -305,7 +308,7 @@ cmake -S . -B deps/sdk-build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 -DCMAKE_OSX_ARCHITECTURES=$arch \
   -DCMAKE_BUILD_WITH_INSTALL_NAME_DIR=ON \
-  -DCMAKE_PREFIX_PATH="$(brew --prefix)" -DBoost_ROOT="$(brew --prefix boost)" \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix)" -DBoost_ROOT="$PWD/deps/boost-ns" \
   -DOPENSSL_ROOT_DIR="$PWD/deps/openssl-ns" \
   -DNODESTONE_LIBTORRENT_ROOT="$PWD/deps/lt-build" \
   -DNODESTONE_LIBTORRENT_LIBRARY="$PWD/deps/lt-build/libtorrent-rasterbar.a" \
