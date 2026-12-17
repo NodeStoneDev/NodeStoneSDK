@@ -225,7 +225,14 @@ jobs:
           REPRO_FLAGS="-ffile-prefix-map=$WS_M=."
           REPRO_FLAGS="$REPRO_FLAGS -ffile-prefix-map=C:/build=."
           REPRO_FLAGS="$REPRO_FLAGS -ffile-prefix-map=$PREFIX=/toolchain"
-          REPRO_FLAGS="$REPRO_FLAGS -Wl,--no-insert-timestamp -frandom-seed=nodestone"
+          REPRO_FLAGS="$REPRO_FLAGS -frandom-seed=nodestone"
+          # Linker-only flag, kept out of the compile flags: clang treats
+          # -Wl,... in a compile step as an unused-input warning and
+          # fetch-zlib refuses a compiler that warns. CMake's linker flags
+          # reach both gcc and llvm-mingw link steps unchanged.
+          REPRO_LINK_FLAGS="-Wl,--no-insert-timestamp"
+          echo "REPRO_LINK_FLAGS=$REPRO_LINK_FLAGS" >> "$GITHUB_ENV"
+          echo "reproducible link flags: $REPRO_LINK_FLAGS"
           # __DATE__ and __TIME__ need no -D: GCC and Clang already read
           # SOURCE_DATE_EPOCH and are verified to do so here ("Nov 30 2025" for
           # epoch 1764500000). Overriding them with -D__DATE__="Jan  1 1970"
@@ -295,7 +302,9 @@ jobs:
             -DCMAKE_PREFIX_PATH="$PREFIX" \
             -DOPENSSL_ROOT_DIR="$PREFIX" \
             -DCMAKE_C_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections" \
-            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections"
+            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections" \
+            -DCMAKE_SHARED_LINKER_FLAGS="$REPRO_LINK_FLAGS" \
+            -DCMAKE_EXE_LINKER_FLAGS="$REPRO_LINK_FLAGS"
           cmake --build /c/build/lt-$NS_ARCH
 
       - name: Build pinned SQLite
@@ -344,6 +353,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_FLAGS="$REPRO_FLAGS" \
             -DCMAKE_CXX_FLAGS="$REPRO_FLAGS" \
+            -DCMAKE_SHARED_LINKER_FLAGS="$REPRO_LINK_FLAGS" \
+            -DCMAKE_EXE_LINKER_FLAGS="$REPRO_LINK_FLAGS" \
             -DCMAKE_C_COMPILER="$PREFIX/bin/$NS_CC.exe" \
             -DCMAKE_CXX_COMPILER="$PREFIX/bin/$NS_CXX.exe" \
             -DNODESTONE_LIBTORRENT_ROOT=C:/build/lt-$NS_ARCH \
