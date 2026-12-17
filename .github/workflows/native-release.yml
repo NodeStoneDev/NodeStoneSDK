@@ -1666,7 +1666,7 @@ jobs:
               "sdk_version": first_line(["xcrun", "--show-sdk-version"]),
               "sdk_commit": os.environ["SDK_COMMIT"],
               "sdk_version_project": os.environ["SDK_VERSION"],
-              "openssl_version": value(pin, "openssl_version"),
+              "openssl_version": os.environ.get("OPENSSL_VERSION"),
               "libtorrent_commit": value(pin, "libtorrent_commit"),
               "libtorrent_version": value(pin, "libtorrent_version"),
               "sqlite_version": os.environ.get("SQLITE_VERSION"),
@@ -2002,7 +2002,7 @@ jobs:
             --abi darwin \
             --ncp-version v0.11 \
             --cmake-version "$SDK_VERSION" \
-            "${EXPECT_ARGS[@]}" \
+            ${EXPECT_ARGS[@]+"${EXPECT_ARGS[@]}"} \
             --sdk-commit "$SDK_COMMIT" \
             --sdk-tree-dirty "$SDK_TREE_DIRTY" \
             --pin-json "$SX/lt-pin.json" \
