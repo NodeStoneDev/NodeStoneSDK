@@ -41,7 +41,7 @@ jobs:
     if: >-
       github.event.inputs.platforms == '' ||
       github.event.inputs.platforms == 'all' ||
-      contains(format(',%s,', github.event.inputs.platforms), ',macos-arm64,')
+      contains(format(',{0},', github.event.inputs.platforms), ',macos-arm64,')
     uses: ./.github/workflows/platform-tests-macos.yml
     with:
       arch: arm64
@@ -52,7 +52,7 @@ jobs:
     if: >-
       github.event.inputs.platforms == '' ||
       github.event.inputs.platforms == 'all' ||
-      contains(format(',%s,', github.event.inputs.platforms), ',macos-x86_64,')
+      contains(format(',{0},', github.event.inputs.platforms), ',macos-x86_64,')
     uses: ./.github/workflows/platform-tests-macos.yml
     with:
       arch: x86_64
@@ -63,7 +63,7 @@ jobs:
     if: >-
       github.event.inputs.platforms == '' ||
       github.event.inputs.platforms == 'all' ||
-      contains(format(',%s,', github.event.inputs.platforms), ',linux-arm64,')
+      contains(format(',{0},', github.event.inputs.platforms), ',linux-arm64,')
     runs-on: ubuntu-22.04-arm
     defaults:
       run:
@@ -161,7 +161,7 @@ jobs:
     if: >-
       github.event.inputs.platforms == '' ||
       github.event.inputs.platforms == 'all' ||
-      contains(format(',%s,', github.event.inputs.platforms), ',windows-arm64,')
+      contains(format(',{0},', github.event.inputs.platforms), ',windows-arm64,')
     runs-on: windows-11-arm
     defaults:
       run:
