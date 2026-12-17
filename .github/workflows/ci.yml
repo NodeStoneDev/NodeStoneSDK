@@ -232,7 +232,7 @@ jobs:
           export NODESTONE_SDK_DIR="$STAGE"
           # CI builds a non-self-contained libnodestone.so, so keep the
           # libtorrent build dir on the loader path for test binaries.
-          export LD_LIBRARY_PATH="$LT_BUILD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export LD_LIBRARY_PATH="$STAGE/lib:$LT_BUILD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
@@ -261,7 +261,9 @@ jobs:
           export NODESTONE_SDK_DIR="$STAGE"
           # CI builds a non-self-contained nodestone.dll (libtorrent/OpenSSL/...
           # are separate DLLs); keep their directories on PATH for test binaries.
-          export PATH="$LT_BUILD:$PATH"
+          # cargo 1.100 runs test executables from target/<triple>/<profile>/build/...
+          # rather than deps/, so the staged nodestone.dll has to be on PATH too.
+          export PATH="$STAGE/bin:$LT_BUILD:$PATH"
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
           cargo test --workspace --target x86_64-pc-windows-gnu

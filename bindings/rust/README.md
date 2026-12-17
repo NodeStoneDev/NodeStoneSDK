@@ -4,7 +4,7 @@
 
 Rust 绑定位于 SDK 仓库的 `bindings/rust/` 下，根目录的 `Cargo.toml` 把它们组成一个 Cargo workspace：
 
-* `bindings/rust/nodestone-sys` — 手写的 FFI 镜像，逐字段对应 `include/nodestone/c_api.h`（不依赖 bindgen/libclang）。`build.rs` 负责定位 native SDK、链接 `nodestone` 并把运行时库（`nodestone.dll` 及其依赖闭包、`libnodestone.so*`、`libnodestone.dylib*`）复制到目标目录的 `deps/`。`tests/layout.rs` 固定 64 位平台上各结构体的大小与字段偏移。
+* `bindings/rust/nodestone-sys` — 手写的 FFI 镜像，逐字段对应 `include/nodestone/c_api.h`（不依赖 bindgen/libclang）。`build.rs` 负责定位 native SDK、链接 `nodestone` 并把运行时库（`nodestone.dll` 及其依赖闭包、`libnodestone.so*`、`libnodestone.dylib*`）复制到目标目录的 `target/<profile>` 及其 `deps/`（`cargo test` 只把前者放进运行时搜索路径）。`tests/layout.rs` 固定 64 位平台上各结构体的大小与字段偏移。
 * `bindings/rust/nodestone-core` — 安全封装（`Config`、`Options`、`Provider`、`Client`、`Progress` 等）。0.4.0 只更新了 ABI 语义和构造路径，公开 API 与默认值保持不变。
 
 两个 crate 的版本号跟随 SDK 的 `[workspace.package]`，当前为 `0.4.0`，与 C ABI 0.4.0 对齐。
@@ -26,6 +26,14 @@ Windows 使用 MinGW gnu 工具链构建时加 `--target x86_64-pc-windows-gnu`�
 cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 cargo test --workspace --target x86_64-pc-windows-gnu
 ```
+
+在 Cargo 1.100 及之后，测试可执行文件位于 `target/<triple>/<profile>/build/<crate>/<hash>/out/` 而不是 `deps/`；此时需要把运行时库目录加入加载器搜索路径：
+
+* Windows：把 `<bundle>/bin`（非自包含构建时再加 libtorrent 构建目录）加入 `PATH`。
+* Linux：把 `<bundle>/lib`（非自包含构建时再加 libtorrent 构建目录）加入 `LD_LIBRARY_PATH`。
+* macOS：把 `<bundle>/lib`（非自包含构建时再加 libtorrent 构建目录）加入 `DYLD_LIBRARY_PATH`。
+
+发布 bundle 是自包含的（Windows 只有 `nodestone.dll`，Linux 只有 `libnodestone.so*`，macOS 只有 `libnodestone.dylib*`），CI 会自动把 staging 目录的 `bin/` 或 `lib/` 加入搜索路径。
 
 发布 bundle 的目录布局：
 
