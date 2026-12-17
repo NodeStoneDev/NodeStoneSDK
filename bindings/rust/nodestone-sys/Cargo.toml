@@ -1,0 +1,15 @@
+[package]
+name = "nodestone-sys"
+description = "Raw FFI bindings to the Nodestone Client SDK C ABI (nodestone.dll)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+links = "nodestone"
+
+[lib]
+# The bindings are hand-written against include/nodestone/c_api.h; there is no
+# build-time code generation, so no clang/libclang dependency.
+path = "src/lib.rs"
