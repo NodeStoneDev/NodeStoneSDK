@@ -134,6 +134,8 @@ jobs:
           fetch-depth: 0
 
       - name: Record the matrix entry
+        # Runs before setup-msys2 installs the job's default `msys2 {0}` shell.
+        shell: bash
         run: |
           set -euo pipefail
           echo "NS_ARCH=${{ matrix.arch }}" >> "$GITHUB_ENV"
@@ -758,15 +760,22 @@ jobs:
   # ---------------------------------------------------------------------------
   bundle-linux:
     name: linux-${{ matrix.arch }}
-    runs-on: ubuntu-22.04
+    # aarch64 runs natively on the arm64 variant of the same ubuntu-22.04
+    # image (glibc 2.35, the baseline this bundle promises). Cross-compiling
+    # on the x86_64 runner is not viable: adding the arm64 architecture makes
+    # apt query security.ubuntu.com for binary-arm64 packages, which only
+    # ports.ubuntu.com serves, and the update fails with 404.
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x64
             target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
           - arch: arm64
             target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
     steps:
       - name: Checkout SDK
         uses: actions/checkout@v4
@@ -780,12 +789,11 @@ jobs:
           echo "NS_TARGET=${{ matrix.target }}" >> "$GITHUB_ENV"
           echo "architecture: ${{ matrix.arch }} (${{ matrix.target }})"
 
-      # aarch64 is cross-compiled on the x86_64 runner rather than built on an
-      # arm64 one: ubuntu-22.04 is the glibc baseline this bundle promises, and
-      # an arm64 runner would pin whatever glibc its image happens to ship. The
-      # cross toolchain comes from the same distribution, so gcc and libstdc++
-      # are the versions the x64 job uses. Built binaries never run: the
-      # closure scan parses ELF instead of calling ldd.
+      # Both entries install the same distribution packages: the arm64 entry
+      # runs on the arm64 flavour of the same ubuntu-22.04 image, so gcc,
+      # libstdc++ and the system headers stay the versions the x64 job uses.
+      # The closure scan still parses ELF instead of calling ldd, which keeps
+      # the check identical across the two architectures.
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
@@ -793,14 +801,6 @@ jobs:
             build-essential cmake ninja-build libssl-dev libboost-dev \
             libsqlite3-dev libz-dev pkg-config ca-certificates \
             patchelf
-          if [[ "${{ matrix.arch }}" == arm64 ]]; then
-            sudo dpkg --add-architecture arm64
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends \
-              gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-              libssl-dev:arm64 libboost-dev:arm64 libsqlite3-dev:arm64 \
-              libz-dev:arm64
-          fi
 
       - name: Determine build epoch, version and reproducible flags
         run: |
@@ -847,35 +847,10 @@ jobs:
           echo "REPRO_FLAGS=$REPRO_FLAGS" >> "$GITHUB_ENV"
           echo "reproducible flags: $REPRO_FLAGS"
 
-          # Cross-compilation is expressed entirely through CMake: the target
-          # toolchain, the aarch64 sysroot the :arm64 packages live in, and the
-          # pkg-config search path for them. All of it is empty on x64, where
-          # the native compiler and the host sysroot are already correct.
-          CROSS=()
-          if [[ "${{ matrix.arch }}" == arm64 ]]; then
-            CROSS=(
-              -DCMAKE_SYSTEM_NAME=Linux
-              -DCMAKE_SYSTEM_PROCESSOR=aarch64
-              -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc
-              -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++
-              -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER
-              -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY
-              -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY
-            )
-            NS_CC=aarch64-linux-gnu-gcc
-            NS_CXX=aarch64-linux-gnu-g++
-            # dpkg puts the :arm64 headers under the multiarch sysroot and the
-            # .pc files under the multiarch library dir; the native pkg-config
-            # path would otherwise answer for x64 packages that are installed too.
-            PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
-            export PKG_CONFIG_LIBDIR
-            echo "PKG_CONFIG_LIBDIR=$PKG_CONFIG_LIBDIR" >> "$GITHUB_ENV"
-            echo "PKG_CONFIG_ALLOW_CROSS=1" >> "$GITHUB_ENV"
-            export PKG_CONFIG_ALLOW_CROSS=1
-          else
-            NS_CC=gcc
-            NS_CXX=g++
-          fi
+          # Both entries build natively, so the host compiler and sysroot are
+          # already the right ones; no CMake toolchain arguments are needed.
+          NS_CC=gcc
+          NS_CXX=g++
           echo "NS_CC=$NS_CC" >> "$GITHUB_ENV"
           echo "NS_CXX=$NS_CXX" >> "$GITHUB_ENV"
 
@@ -905,8 +880,7 @@ jobs:
             -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF \
             -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
             -DCMAKE_C_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections -fPIC" \
-            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections -fPIC" \
-            "${CROSS[@]}"
+            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections -fPIC"
           cmake --build "$LT_BUILD"
 
       - name: Build pinned SQLite
@@ -968,8 +942,7 @@ jobs:
             -DZLIB_LIBRARY="$ZLIB_LIBRARY" \
             -DZLIB_INCLUDE_DIR="$ZLIB_INCLUDE_DIR" \
             -DNODESTONE_BUILD_TESTS=OFF \
-            -DNODESTONE_BUILD_BINDINGS=OFF \
-            "${CROSS[@]}"
+            -DNODESTONE_BUILD_BINDINGS=OFF
           cmake --build "$SDK_BUILD"
 
       - name: Assemble native bundle
@@ -1002,7 +975,7 @@ jobs:
           # (Neither can glibc's loader open them, hence the search below rather
           # than LD_LIBRARY_PATH.)
           python3 - "$DEST/lib" "$LT_BUILD:$SDK_BUILD" "${{ matrix.arch }}" <<'PY'
-          import subprocess, os, sys, shutil
+          import subprocess, os, sys, shutil, re
           dest = sys.argv[1]
           extra = [d for d in sys.argv[2].split(":") if d]
           arch = sys.argv[3]

@@ -47,6 +47,7 @@
 #include <filesystem>
 #include <functional>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <openssl/pem.h>
 
@@ -1508,7 +1509,12 @@ public:
         if (m_body_limit > 0) {
             m_parser.body_limit(static_cast<std::uint64_t>(m_body_limit));
         } else {
-            m_parser.body_limit(boost::optional<std::uint64_t>());
+            // Boost.Beast 1.74 (the Boost shipped by Ubuntu 22.04) compares the
+            // declared Content-Length against a disengaged body_limit as
+            // "greater than none" and reports http::error::body_limit. Cap at
+            // the largest representable value instead of boost::none so
+            // "unlimited" behaves the same with every Boost version.
+            m_parser.body_limit((std::numeric_limits<std::uint64_t>::max)());
         }
 
         arm_deadline();
