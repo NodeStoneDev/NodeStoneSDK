@@ -274,7 +274,11 @@ SQLite 与 zlib 来自各自 `cmake/*-ns.lock` 的 pin，全部静态、带 `-fP
 OpenSSL 没有在 macOS runner 上可用的静态 Homebrew 归档，因此由
 `scripts/fetch-openssl.sh` 按 `cmake/openssl-ns.lock` 现编静态
 `libcrypto.a`/`libssl.a`（`no-shared no-tests no-docs`，`darwin64-arm64-cc` /
-`darwin64-x86_64-cc`）。Boost 只要头文件与一个最小的 CMake 配置：Homebrew
+`darwin64-x86_64-cc`）。静态 OpenSSL 以 `--openssldir=/etc/ssl` 配置，编码进
+`libcrypto.a` 的默认 CA 路径因此是 macOS 系统信任包
+`/etc/ssl/cert.pem`；`HttpClient` 与 libtorrent 的 HTTPS web 种子都靠它装载
+信任锚，不要改回构建前缀内的 `ssl/` 目录，那样编译期临时目录里的证书为空，
+所有 HTTPS 校验都会失败。Boost 只要头文件与一个最小的 CMake 配置：Homebrew
 的 boost formula 没有 x86_64 macOS bottle（Intel runner 只能源码编译几十分钟），
 因此由 `scripts/fetch-boost.sh` 按 `cmake/boost-ns.lock` 解包固定版本的 Boost
 头文件并生成只含 `Boost::headers` 的 `BoostConfig.cmake`。libc++ 与
@@ -463,7 +467,9 @@ SDK 有**两条独立的 TLS 链路**，两边都以操作系统自己的信任�
 任何一步失败都不影响已装载的部分：
 
 1. OpenSSL 编译期默认路径（`set_default_verify_paths()`）。Unix 上这通常
-   就够了；Windows 上一般找不到东西。
+   就够了：Linux 用发行版 OpenSSL 的默认路径，macOS 上由
+   `--openssldir=/etc/ssl` 指向系统 `/etc/ssl/cert.pem`（见 2.2）；Windows 上
+   一般找不到东西。
 2. Windows **ROOT 证书库**：用 `CertOpenSystemStoreA(0, "ROOT")` 枚举，每张
    证书经 `d2i_X509()` 后 `X509_STORE_add_cert()` 加进
    `SSL_CTX_get_cert_store()` 返回的那一个 store。**不调用

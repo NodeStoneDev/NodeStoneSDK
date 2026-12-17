@@ -74,6 +74,11 @@ case "$(uname -s)-$(uname -m)" in
     *) die "unsupported host $(uname -s)/$(uname -m); fetch-openssl.sh builds macOS static archives only" ;;
 esac
 
+# X509_STORE_set_default_paths() (HttpClient and libtorrent's HTTPS web seeds)
+# reads $OPENSSLDIR/cert.pem. On macOS that system bundle is /etc/ssl/cert.pem;
+# fail early instead of publishing a bundle that cannot verify HTTPS.
+[[ -f /etc/ssl/cert.pem ]] || die "macOS system CA bundle /etc/ssl/cert.pem not found"
+
 command -v cc >/dev/null 2>&1 || die "no C compiler (cc) on PATH"
 command -v make >/dev/null 2>&1 || die "no make on PATH"
 
@@ -109,11 +114,15 @@ rm -f "$BUILD_LOG"
 # no-tests / no-docs: nothing that is not compiled into the bundle.
 # install_dev skips apps and man pages; the archives and headers land in the
 # prefix-shaped layout scripts/collect-deps.py already knows how to probe.
+# --openssldir=/etc/ssl: point OpenSSL's compiled-in default verify path at the
+# macOS system trust bundle. Using a directory under $DEST would leave the
+# temporary build prefix with no certificates, so every HTTPS request would fail
+# certificate verification (the macOS runner has no other CA source here).
 note "configuring OpenSSL $NS_OPENSSL_VERSION ($OS_TARGET)"
 if ! (
     cd "$SRCDIR"
     ./Configure "$OS_TARGET" no-shared no-tests no-docs \
-        --prefix="$DEST" --openssldir="$DEST/ssl" \
+        --prefix="$DEST" --openssldir=/etc/ssl \
         && make -j"$JOBS" build_libs \
         && make install_dev
 ) >"$BUILD_LOG" 2>&1; then

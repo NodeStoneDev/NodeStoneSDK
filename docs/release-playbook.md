@@ -143,9 +143,10 @@ artifact 形状。`platform-tests.yml` 在进入默认分支之前无法从 `mai
 `gh workflow run`（工作流必须已经在 ref 上），需要先在特性分支上验证。
 
 包里没有 CA 证书：TLS 信任锚取自操作系统的信任库（Windows 用 ROOT 存储，
-其他平台用 OpenSSL 的默认路径），没有 `NODESTONE_CA_BUNDLE` 可设，也没有
-任何需要打包或校验的 `ca-bundle.crt`。`NS_ERROR_CA_BUNDLE_MISSING`（42）
-留在枚举里只为 ABI 兼容，没有代码路径会返回它。
+Linux 用发行版 OpenSSL 的默认路径，macOS 用静态 OpenSSL 编译期指向的系统
+`/etc/ssl/cert.pem`），没有 `NODESTONE_CA_BUNDLE` 可设，也没有任何需要打包或
+校验的 `ca-bundle.crt`。`NS_ERROR_CA_BUNDLE_MISSING`（42）留在枚举里只为 ABI
+兼容，没有代码路径会返回它。
 
 > **0.2.x → 0.3.0 的 C ABI 变大了。** `NodestoneProvider` 从 40 字节涨到 48
 > （末尾追加 `allow_legacy_signatures`），`NodestoneOptions` 从 112 涨到 144

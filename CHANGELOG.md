@@ -20,6 +20,7 @@
 
 ### Changed
 
+- **macOS 信任锚路径**：macOS 原生包的静态 OpenSSL 改用 `--openssldir=/etc/ssl`，使 `HttpClient` 与 libtorrent 的 HTTPS web 种子从系统 `/etc/ssl/cert.pem` 装载信任锚；此前编译期默认路径落在临时构建目录，macOS 上所有 HTTPS 请求都会以 `certificate verify failed` 失败。
 - **HTTP 瞬时失败重试与低速判定**：连接/传输瞬时失败及 429/502/503/504 最多重试 2 次（遵循 `Retry-After`，最多等 10 秒）；响应体大于 5 MiB 时，低速中止按 60 秒窗口的 `max(64 KiB, 16 KiB/s × 窗口)` 字节进展判定，不超过 5 MiB 的响应豁免。重试仍受总超时预算约束，每次重试前重置连接超时。
 - **磁盘空间预检与 `DiskFull`**：下载前按 `需求 + 10% + 512 MiB` 预检目标盘可用空间（空间查询失败不拦截），写入路径遇到 ENOSPC 映射为新增错误码 `DiskFull`（45，C ABI `NS_ERROR_DISK_FULL`）；Java 与 .NET 同步新增 `DISK_FULL` / `DiskFull`。
 - **停滞自动重连**：种子停滞窗口首次触发时调用 `force_reannounce(0)` 一次并重置窗口，第二次停滞才按 `DownloadFailed` 失败；`cache_flushed_alert` 保留底层错误码，磁盘已满也会归为 `DiskFull`。
