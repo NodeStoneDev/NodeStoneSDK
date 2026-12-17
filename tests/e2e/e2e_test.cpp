@@ -964,8 +964,27 @@ NSTEST_CASE(e2e, downloads_through_the_mirror_web_seeds)
 
     // The documented launcher flow: the version manifest first, which is what
     // makes the big torrent get fetched and expanded, then the payloads.
-    BatchResult const first =
-        sandbox.client->fetchFiles({w.client_json_url});
+    BatchResult first;
+    try
+    {
+        first = sandbox.client->fetchFiles({w.client_json_url});
+    }
+    catch (std::exception const& e)
+    {
+        // Which hosts were reached, and what the client logged, is what
+        // separates "the mirror never got the request" from "the wrong path
+        // was asked for" when this routing case fails.
+        std::string text = e.what();
+        text += "\n  origin requests:";
+        for (std::string const& path : w.origin.request_log()) text += "\n    " + path;
+        text += "\n  data requests:";
+        for (std::string const& path : w.data.request_log()) text += "\n    " + path;
+        std::size_t const begin = sandbox.log.size() > 40 ? sandbox.log.size() - 40 : 0;
+        text += "\n  client log:";
+        for (std::size_t i = begin; i < sandbox.log.size(); ++i)
+            text += "\n    " + sandbox.log[i];
+        NSTEST_FAIL(text);
+    }
     NSTEST_CHECK(first.failures.empty());
     std::string const client_json_path = first.files.at(w.nsfid_by_url[w.client_json_url]).local_path;
     NSTEST_CHECK(nodestone_test::file_exists(client_json_path));
