@@ -47,11 +47,11 @@ jobs:
           set -euo pipefail
           command -v cmake >/dev/null 2>&1 || brew install cmake
           command -v ninja >/dev/null 2>&1 || brew install ninja
-          brew list --versions boost >/dev/null 2>&1 || brew install boost
-          BOOST_PREFIX="$(brew --prefix boost)"
-          echo "BOOST_PREFIX=$BOOST_PREFIX" >> "$GITHUB_ENV"
+          # Boost headers come from the pinned tarball: the Homebrew formula has
+          # no x86_64 macOS bottle, and both the SDK and libtorrent only need
+          # Boost.Beast's header-only headers.
+          scripts/fetch-boost.sh "$RUNNER_TEMP/boost-ns"
           echo "brew prefix: $(brew --prefix)"
-          echo "boost: $(brew list --versions boost)"
           echo "clang: $(clang --version | head -n 1)"
 
       - name: Determine build epoch, version and reproducible flags
