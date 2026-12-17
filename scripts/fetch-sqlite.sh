@@ -23,7 +23,7 @@
 #   sqlite_archive_sha256=<hex>
 #
 # Environment:
-#   CC          compiler to use (default: gcc on PATH)
+#   CC          compiler to use (default: gcc on PATH, else clang)
 #   EXTRA_CFLAGS  appended after the lock's NS_SQLITE_CFLAGS. This is where
 #               -fPIC goes on ELF platforms, where the archive is linked into a
 #               shared library; it cannot live in the lock because the same lock
@@ -58,8 +58,27 @@ for v in NS_SQLITE_VERSION NS_SQLITE_URL NS_SQLITE_SHA256 NS_SQLITE_DIRNAME NS_S
     [[ -n "${!v}" ]] || die "$v is not set by $LOCK"
 done
 
-CC="${CC:-gcc}"
+if [[ -z "${CC:-}" ]]; then
+    if command -v gcc >/dev/null 2>&1; then
+        CC=gcc
+    else
+        # CLANGARM64 (Windows arm64) ships clang without a gcc.
+        CC=clang
+    fi
+fi
 command -v "$CC" >/dev/null 2>&1 || die "no C compiler: $CC"
+
+# sha256sum is GNU coreutils; macOS only ships shasum (Perl). Prefer the former
+# so existing Linux/Windows builds keep the same tool, fall back to the latter.
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        openssl dgst -sha256 "$1" | awk '{print $NF}'
+    fi
+}
 
 mkdir -p "$DEST"
 DEST="$(cd "$DEST" && pwd)"
@@ -75,7 +94,7 @@ note "downloading $NS_SQLITE_URL"
 curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "$ZIP" "$NS_SQLITE_URL" \
     || die "download failed: $NS_SQLITE_URL"
 
-ACTUAL="$(sha256sum "$ZIP" | awk '{print $1}')"
+ACTUAL="$(sha256_of "$ZIP")"
 [[ "$ACTUAL" == "$NS_SQLITE_SHA256" ]] \
     || die "checksum mismatch for $NS_SQLITE_URL: expected $NS_SQLITE_SHA256, got $ACTUAL"
 
@@ -106,7 +125,19 @@ note "extra cflags: ${EXTRA_CFLAGS:-<none>}"
 # nothing to split. ar is used rather than `ld -r` to keep the archive format the
 # platform's linker expects.
 rm -f "$DEST/libsqlite3ns.a"
-ar rcs "$DEST/libsqlite3ns.a" "$SRCDIR/sqlite3-ns.o" || die "ar failed"
+# CLANGARM64 (Windows arm64) may ship llvm-ar without a plain `ar`; accept
+# either, preferring `ar` (and $AR when the caller set it) so existing builds
+# are unchanged.
+if [[ -n "${AR:-}" ]]; then
+    command -v "$AR" >/dev/null 2>&1 || die "no archiver: $AR"
+elif command -v ar >/dev/null 2>&1; then
+    AR=ar
+elif command -v llvm-ar >/dev/null 2>&1; then
+    AR=llvm-ar
+else
+    die "no archiver: ar"
+fi
+"$AR" rcs "$DEST/libsqlite3ns.a" "$SRCDIR/sqlite3-ns.o" || die "ar failed"
 cp "$SRCDIR/sqlite3.h" "$DEST/sqlite3.h"
 
 BYTES="$(stat -c%s "$ZIP" 2>/dev/null || wc -c < "$ZIP")"

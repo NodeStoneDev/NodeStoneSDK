@@ -43,6 +43,14 @@ project(NodestoneSDK
     DESCRIPTION "Nodestone Compass Protocol (NCP) client SDK for Minecraft launchers"
     LANGUAGES CXX)
 
+# macOS bundles are universal2 (x86_64 + arm64) with a floor of macOS 11.0,
+# the first release that runs arm64. Both slices must use the same target or
+# lipo -create refuses to combine them. An explicit -DCMAKE_OSX_DEPLOYMENT_TARGET
+# from the caller still wins.
+if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS deployment target" FORCE)
+endif()
+
 # ---------------------------------------------------------------------------
 # SDK version — single source of truth
 # ---------------------------------------------------------------------------
@@ -163,6 +171,13 @@ if(NODESTONE_SELF_CONTAINED AND WIN32 AND NOT MSVC)
         set(CMAKE_SHARED_LINKER_FLAGS
             "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--gc-sections -static-libgcc -static-libstdc++")
     endif()
+elseif(NODESTONE_SELF_CONTAINED AND APPLE)
+    # macOS keeps the system libc++ dynamic: the OS ships it and plugins are
+    # meant to share the one copy. Everything else (libtorrent, OpenSSL,
+    # SQLite, zlib) is a static archive linked into the single dylib. Apple's
+    # ld64 has no --gc-sections; the equivalent is -dead_strip.
+    set(CMAKE_SHARED_LINKER_FLAGS
+        "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-dead_strip")
 elseif(NODESTONE_SELF_CONTAINED)
     # glibc stays dynamic (a static libc breaks NSS and dlopen); the C++ runtime
     # can be folded in, provided every consumer links with the same libstdc++.
@@ -348,7 +363,7 @@ endif()
 # scripts/fetch-zlib.sh builds the pinned zlib with -fPIC for callers that have
 # no suitable archive (Ubuntu's runner has none), and the workflow passes its
 # output in through -DZLIB_LIBRARY.
-if(NODESTONE_SELF_CONTAINED AND UNIX AND NOT APPLE)
+if(NODESTONE_SELF_CONTAINED AND UNIX)
     get_filename_component(_zlib_library_name "${ZLIB_LIBRARY}" NAME)
     if(NOT _zlib_library_name MATCHES "\\.a$")
         message(FATAL_ERROR
@@ -814,6 +829,14 @@ if(WIN32)
     target_link_libraries(nodestone PRIVATE ws2_32 crypt32 iphlpapi mswsock bcrypt ole32 oleaut32
         advapi32)
 endif()
+if(APPLE)
+    # libtorrent's ip_change_notifier on macOS is built on SystemConfiguration
+    # and CoreFoundation. They reach the static archive through its CMake link
+    # interface, which is lost when the archive is linked by file path, so the
+    # frameworks have to be named here too.
+    target_link_libraries(nodestone PRIVATE
+        "-framework CoreFoundation" "-framework SystemConfiguration")
+endif()
 target_link_libraries(nodestone PRIVATE Boost::headers)
 
 if(MSVC)
@@ -840,6 +863,18 @@ set_target_properties(nodestone PROPERTIES
 # produce `nodestone.dll` and match what [DllImport("nodestone")] looks for.
 if(WIN32)
     set_target_properties(nodestone PROPERTIES PREFIX "")
+endif()
+
+# On macOS the dylib is loaded from wherever the consumer places it next to
+# its own binary, so its install name is @rpath/libnodestone.0.dylib (same
+# versioned symlink layout as the Linux SONAME: libnodestone.0.4.0.dylib,
+# libnodestone.0.dylib, libnodestone.dylib). The build tree additionally gets
+# an rpath to the build directory so the tests link and run against the
+# freshly built library without an install step.
+if(APPLE)
+    set_target_properties(nodestone PROPERTIES
+        INSTALL_NAME_DIR "@rpath"
+        MACOSX_RPATH ON)
 endif()
 
 # ---------------------------------------------------------------------------

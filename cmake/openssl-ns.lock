@@ -1,0 +1,24 @@
+# Pinned build input: the OpenSSL static libraries the macOS bundles link.
+#
+# Why a pinned source tree instead of Homebrew's openssl@3: the bundle is
+# self-contained (libcrypto.a / libssl.a are linked into libnodestone.dylib), and
+# Homebrew's bottle writes absolute install-name paths into its dylibs and its
+# version follows whatever the runner image happened to brew that week. Building
+# from this pin makes the linked OpenSSL the same bytes for both slices and a
+# function of this file alone, the same way cmake/sqlite-ns.lock and
+# cmake/zlib-ns.lock work for the other two dependencies.
+#
+# Windows and Linux take OpenSSL from their package managers (MSYS2 and apt), so
+# this lock is consumed only by scripts/fetch-openssl.sh, which the macOS job of
+# native-release.yml and the macOS entries of platform-tests.yml call.
+#
+# Format: plain POSIX-shell assignments, so a workflow can do
+#     set -a; . cmake/openssl-ns.lock; set +a
+#
+# To move the pin: pick a release from https://github.com/openssl/openssl/releases,
+# update all three lines, and rebuild both macOS slices.
+
+NS_OPENSSL_VERSION=3.5.4
+NS_OPENSSL_URL=https://github.com/openssl/openssl/releases/download/openssl-3.5.4/openssl-3.5.4.tar.gz
+NS_OPENSSL_SHA256=967311f84955316969bdb1d8d4b983718ef42338639c621ec4c34fddef355e99
+NS_OPENSSL_DIRNAME=openssl-3.5.4

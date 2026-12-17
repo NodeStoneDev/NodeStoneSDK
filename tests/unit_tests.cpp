@@ -1443,6 +1443,11 @@ NSTEST_CASE(paths, round_trips_a_long_path)
 {
 #if defined(_WIN32)
     std::size_t const target_length = 300; // past MAX_PATH
+#elif defined(__APPLE__)
+    // macOS PATH_MAX is 1024: a path longer than that cannot be handed to
+    // posix_stat/posix_open at all, so stay under the limit while still
+    // covering a deeply nested path.
+    std::size_t const target_length = 900;
 #else
     std::size_t const target_length = 3000; // past PATH_MAX on most systems
 #endif

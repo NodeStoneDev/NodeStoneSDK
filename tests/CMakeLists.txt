@@ -81,8 +81,21 @@ if(WIN32)
     # need listing here because the test core links libtorrent statically; when
     # libtorrent is a DLL it imports them itself. The real target in
     # CMakeLists.txt lists them for the same reason.
+    #
+    # bcrypt is the same story one layer down: OpenSSL's Windows RNG calls
+    # BCryptGenRandom, and with a static libcrypto those references land in
+    # the test executable. The real target in CMakeLists.txt lists it already;
+    # llvm-mingw (Windows arm64) needs it here too.
     target_link_libraries(nodestone_test_core PUBLIC ws2_32 crypt32 iphlpapi mswsock
-        ole32 oleaut32 advapi32)
+        bcrypt ole32 oleaut32 advapi32)
+endif()
+if(APPLE)
+    # Same reason as the WIN32 block: the test core links the libtorrent
+    # archive directly, and libtorrent's ip_change_notifier on macOS is built
+    # on SystemConfiguration and CoreFoundation. Every test executable links
+    # nodestone_test_core, so listing them here covers unit, e2e and c_api.
+    target_link_libraries(nodestone_test_core PUBLIC
+        "-framework CoreFoundation" "-framework SystemConfiguration")
 endif()
 
 # --- shared bits -----------------------------------------------------------

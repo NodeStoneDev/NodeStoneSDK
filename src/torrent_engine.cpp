@@ -1116,7 +1116,7 @@ void TorrentEngine::add(std::string const& torrenthash, std::string const& torre
     // Only the requested files are fetched; everything else stays at
     // `dont_download` so no bandwidth is spent on content nobody asked for.
     std::vector<lt::download_priority_t> priorities(
-        std::size_t(num_files), lt::download_priority_t(lt::dont_download));
+        static_cast<std::size_t>(num_files), lt::download_priority_t(lt::dont_download));
     for (WantedFile const& file : wanted)
     {
         if (file.file_index < 0 || file.file_index >= num_files) continue;
@@ -1165,7 +1165,7 @@ void TorrentEngine::prioritize(std::string const& torrenthash, std::string const
 
     int const num_files = ti->num_files();
     std::vector<lt::download_priority_t> priorities(
-        std::size_t(num_files), lt::download_priority_t(lt::dont_download));
+        static_cast<std::size_t>(num_files), lt::download_priority_t(lt::dont_download));
     for (WantedFile const& file : wanted)
     {
         if (file.file_index < 0 || file.file_index >= num_files) continue;

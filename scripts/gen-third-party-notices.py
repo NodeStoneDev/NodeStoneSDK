@@ -68,6 +68,11 @@ PACKAGE_ALIASES = {
     "GCC libatomic": ["libatomic", "gcc-libs", "libatomic1"],
     "GCC libgomp": ["libgomp", "gcc-libs", "libgomp1"],
     "mingw-w64 winpthreads": ["crt", "mingw-w64-common"],
+    # Windows arm64 links MSYS2's CLANGARM64 LLVM runtime instead of GCC's.
+    "LLVM libc++": ["libc++"],
+    "LLVM compiler-rt": ["compiler-rt"],
+    "LLVM libunwind": ["libunwind"],
+    "LLVM libc++abi": ["libc++abi"],
     "Boost": ["boost", "libboost-dev"],
     "nlohmann/json": ["nlohmann-json", "nlohmann-json3-dev"],
     "GnuTLS": ["gnutls", "libgnutls30"],

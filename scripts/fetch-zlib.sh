@@ -34,7 +34,7 @@
 #   zlib_archive_sha256=<hex>
 #
 # Environment:
-#   CC            compiler to use (default: gcc on PATH)
+#   CC            compiler to use (default: gcc on PATH, else clang)
 #   EXTRA_CFLAGS  appended after the lock's NS_ZLIB_CFLAGS. The release workflow
 #                 also passes its reproducibility flags through here so that zlib
 #                 carries the same -ffile-prefix-map as everything else.
@@ -68,10 +68,29 @@ for v in NS_ZLIB_VERSION NS_ZLIB_URL NS_ZLIB_SHA256 NS_ZLIB_DIRNAME NS_ZLIB_CFLA
     [[ -n "${!v}" ]] || die "$v is not set by $LOCK"
 done
 
-CC="${CC:-gcc}"
+if [[ -z "${CC:-}" ]]; then
+    if command -v gcc >/dev/null 2>&1; then
+        CC=gcc
+    else
+        # CLANGARM64 (Windows arm64) ships clang without a gcc.
+        CC=clang
+    fi
+fi
 command -v "$CC" >/dev/null 2>&1 || die "no C compiler: $CC"
 AR="${AR:-ar}"
 command -v "$AR" >/dev/null 2>&1 || die "no archiver: $AR"
+
+# sha256sum is GNU coreutils; macOS only ships shasum (Perl). Prefer the former
+# so existing Linux/Windows builds keep the same tool, fall back to the latter.
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        openssl dgst -sha256 "$1" | awk '{print $NF}'
+    fi
+}
 
 mkdir -p "$DEST"
 DEST="$(cd "$DEST" && pwd)"
@@ -87,7 +106,7 @@ note "downloading $NS_ZLIB_URL"
 curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "$TARBALL" "$NS_ZLIB_URL" \
     || die "download failed: $NS_ZLIB_URL"
 
-ACTUAL="$(sha256sum "$TARBALL" | awk '{print $1}')"
+ACTUAL="$(sha256_of "$TARBALL")"
 [[ "$ACTUAL" == "$NS_ZLIB_SHA256" ]] \
     || die "checksum mismatch for $NS_ZLIB_URL: expected $NS_ZLIB_SHA256, got $ACTUAL"
 

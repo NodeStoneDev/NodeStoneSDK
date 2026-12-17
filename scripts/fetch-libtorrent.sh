@@ -127,8 +127,13 @@ fi
 if (( ${#PATCH_FILES[@]} > 1 )); then
     # sort(1) under LC_ALL=C, not the shell's locale collation: the apply order
     # has to be identical on every machine, including ones where "ä" sorts
-    # differently from "z".
-    mapfile -t PATCH_FILES < <(printf '%s\n' "${PATCH_FILES[@]}" | LC_ALL=C sort)
+    # differently from "z". Read back line by line instead of mapfile(1):
+    # macOS ships bash 3.2, which has no mapfile.
+    _sorted_patches=()
+    while IFS= read -r p; do _sorted_patches+=("$p"); done \
+        < <(printf '%s\n' "${PATCH_FILES[@]}" | LC_ALL=C sort)
+    PATCH_FILES=("${_sorted_patches[@]}")
+    unset _sorted_patches
 fi
 
 if (( ${#PATCH_FILES[@]} == 0 )); then

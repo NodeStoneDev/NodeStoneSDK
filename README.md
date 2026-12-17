@@ -92,6 +92,18 @@ if (!client) { /* 看 error.code 与 error.message */ }
 | [`docs/building.md`](docs/building.md) | 从源码构建、跑测试 |
 | [`docs/design/`](docs/design/) | 维护者：清单、Web 种子、HTTP 栈等设计细节 |
 
+## 平台
+
+| 平台 | 预编译原生包 | 说明 |
+| --- | --- | --- |
+| Windows x64 | `nodestone-native-windows-x64.zip` | MSYS2 UCRT64（GCC），自包含 `nodestone.dll` |
+| Windows arm64 | `nodestone-native-windows-arm64.zip` | MSYS2 CLANGARM64（Clang），自包含 `nodestone.dll` |
+| Linux x64 | `nodestone-native-linux-x64.tar.gz` | glibc 2.35 基线（`ubuntu-22.04`），`libnodestone.so` |
+| Linux arm64 | `nodestone-native-linux-arm64.tar.gz` | glibc 2.35 基线（`ubuntu-22.04`），`libnodestone.so` |
+| macOS universal2 | `nodestone-native-macos-universal2.tar.gz` | x86_64 + arm64 单文件 `libnodestone.dylib`，最低 macOS 11.0；未签名、未公证 |
+
+原生包由 `native-v*` tag 触发的 `native-release.yml` 一体构建；源码构建在 macOS 上同样可行，步骤见 [`docs/building.md`](docs/building.md)。
+
 ## 构建与测试
 
 ```bash

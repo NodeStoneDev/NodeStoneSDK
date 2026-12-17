@@ -1,0 +1,258 @@
+name: platform-tests
+
+# Manual from-source build + ctest for the platforms that are NOT covered by the
+# regular push/PR CI (.github/workflows/ci.yml stays Windows x64 + Linux x64).
+#
+# Deliberately workflow_dispatch ONLY: no push and no pull_request trigger.
+# These runners are scarce (macos-15-intel, ubuntu-22.04-arm, windows-11-arm),
+# each job compiles libtorrent from the lock file, and they exist to prove the
+# new release platforms before a native-v* tag is pushed -- not to gate every
+# commit. Run it by hand:
+#
+#   gh workflow run platform-tests.yml --ref <branch>
+#   gh workflow run platform-tests.yml --ref <branch> -f platforms=macos-arm64,linux-arm64
+#
+# Platforms (comma-separated in the `platforms` input; default `all`):
+#   macos-arm64     macos-15         Apple Silicon, Mach-O arm64
+#   macos-x86_64    macos-15-intel   Intel, Mach-O x86_64
+#   linux-arm64     ubuntu-22.04-arm native aarch64, gcc
+#   windows-arm64   windows-11-arm   MSYS2 CLANGARM64 (clang, llvm-mingw)
+#
+# Every entry builds with the same shape as the native release (self-contained
+# static libtorrent/OpenSSL/SQLite/zlib, trimmed libtorrent, LTO) so a green run
+# here is a statement about what a tag release will do -- but with
+# NODESTONE_BUILD_TESTS=ON and ctest run against the build tree.
+
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Comma-separated platforms (all, macos-arm64, macos-x86_64, linux-arm64, windows-arm64)"
+        required: false
+        default: all
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    name: macos-arm64
+    if: >-
+      github.event.inputs.platforms == '' ||
+      github.event.inputs.platforms == 'all' ||
+      contains(format(',{0},', github.event.inputs.platforms), ',macos-arm64,')
+    uses: ./.github/workflows/platform-tests-macos.yml
+    with:
+      arch: arm64
+      runner: macos-15
+
+  macos-x86_64:
+    name: macos-x86_64
+    if: >-
+      github.event.inputs.platforms == '' ||
+      github.event.inputs.platforms == 'all' ||
+      contains(format(',{0},', github.event.inputs.platforms), ',macos-x86_64,')
+    uses: ./.github/workflows/platform-tests-macos.yml
+    with:
+      arch: x86_64
+      runner: macos-15-intel
+
+  linux-arm64:
+    name: linux-arm64
+    if: >-
+      github.event.inputs.platforms == '' ||
+      github.event.inputs.platforms == 'all' ||
+      contains(format(',{0},', github.event.inputs.platforms), ',linux-arm64,')
+    runs-on: ubuntu-22.04-arm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify the build inputs are pinned
+        run: |
+          set -euo pipefail
+          test -f cmake/libtorrent-ns.lock
+          set -a; . cmake/libtorrent-ns.lock; set +a
+          echo "pinned libtorrent commit: $NS_LIBTORRENT_COMMIT"
+          [[ "$NS_LIBTORRENT_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
+            || { echo "NS_LIBTORRENT_COMMIT is not a full 40-hex sha" >&2; exit 1; }
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Determine version and reproducible flags
+        run: |
+          set -euo pipefail
+          SDK_VERSION="$(scripts/project-version.sh)"
+          [[ -n "$SDK_VERSION" ]] || { echo "cannot determine SDK version" >&2; exit 1; }
+          echo "SDK_VERSION=$SDK_VERSION" >> "$GITHUB_ENV"
+          echo "SDK version: $SDK_VERSION"
+          REPRO_FLAGS="-ffile-prefix-map=$GITHUB_WORKSPACE=. -ffile-prefix-map=$RUNNER_TEMP=."
+          echo "REPRO_FLAGS=$REPRO_FLAGS" >> "$GITHUB_ENV"
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build libssl-dev libboost-dev \
+            libsqlite3-dev libz-dev pkg-config ca-certificates
+
+      - name: Build libtorrent from pin (static, trim, LTO)
+        run: |
+          set -euo pipefail
+          LT_SRC="$RUNNER_TEMP/libtorrent-ns"
+          LT_BUILD="$RUNNER_TEMP/lt-build"
+          echo "LT_SRC=$LT_SRC" >> "$GITHUB_ENV"
+          echo "LT_BUILD=$LT_BUILD" >> "$GITHUB_ENV"
+          scripts/fetch-libtorrent.sh "$LT_SRC"
+          cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -Dwebtorrent=OFF -Dlogging=OFF -Dmutable-torrents=OFF -Dshare-mode=OFF \
+            -Dstreaming=OFF -Dsuper-seeding=OFF -Di2p=OFF -Dmmap-disk-io=OFF \
+            -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF \
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
+            -DCMAKE_C_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections" \
+            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections"
+          cmake --build "$LT_BUILD"
+
+      - name: Build pinned SQLite (static, PIC)
+        run: |
+          set -euo pipefail
+          EXTRA_CFLAGS=-fPIC scripts/fetch-sqlite.sh "$RUNNER_TEMP/sqlite-ns"
+
+      - name: Build pinned zlib (static, PIC)
+        run: |
+          set -euo pipefail
+          EXTRA_CFLAGS="$REPRO_FLAGS" scripts/fetch-zlib.sh "$RUNNER_TEMP/zlib-ns"
+
+      - name: Build SDK and run ctest
+        run: |
+          set -euo pipefail
+          SDK_BUILD="$RUNNER_TEMP/sdk-build"
+          LT_LIB="$(find "$LT_BUILD" -maxdepth 2 -name 'libtorrent-rasterbar.a' -type f | head -n 1)"
+          [[ -n "$LT_LIB" ]] || { echo "cannot find the built libtorrent static archive" >&2; exit 1; }
+          echo "libtorrent static library: $LT_LIB"
+          cmake -S "$PWD" -B "$SDK_BUILD" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="$REPRO_FLAGS" \
+            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS" \
+            -DNODESTONE_LIBTORRENT_ROOT="$LT_BUILD" \
+            -DNODESTONE_LIBTORRENT_LIBRARY="$LT_LIB" \
+            -DNODESTONE_LIBTORRENT_INCLUDE_DIR="$LT_SRC/include" \
+            -DNODESTONE_SELF_CONTAINED=ON \
+            -DNODESTONE_TRIM_LIBTORRENT=ON \
+            -DNODESTONE_LTO=ON \
+            -DSQLite3_LIBRARY="$SQLITE_LIBRARY" \
+            -DSQLite3_INCLUDE_DIR="$SQLITE_INCLUDE_DIR" \
+            -DZLIB_LIBRARY="$ZLIB_LIBRARY" \
+            -DZLIB_INCLUDE_DIR="$ZLIB_INCLUDE_DIR" \
+            -DNODESTONE_BUILD_TESTS=ON \
+            -DNODESTONE_BUILD_BINDINGS=OFF
+          cmake --build "$SDK_BUILD"
+          ctest --test-dir "$SDK_BUILD" --output-on-failure
+
+  windows-arm64:
+    name: windows-arm64
+    if: >-
+      github.event.inputs.platforms == '' ||
+      github.event.inputs.platforms == 'all' ||
+      contains(format(',{0},', github.event.inputs.platforms), ',windows-arm64,')
+    runs-on: windows-11-arm
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up MSYS2 (CLANGARM64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANGARM64
+          update: true
+          # The same CLANGARM64 toolchain the release workflow's arm64 Windows
+          # leg uses (llvm-mingw clang), with the distribution's Boost and
+          # OpenSSL headers; sqlite and zlib are built from the pins below.
+          install: >-
+            mingw-w64-clang-aarch64-clang
+            mingw-w64-clang-aarch64-cmake
+            mingw-w64-clang-aarch64-ninja
+            mingw-w64-clang-aarch64-openssl
+            mingw-w64-clang-aarch64-sqlite3
+            mingw-w64-clang-aarch64-zlib
+            mingw-w64-clang-aarch64-boost
+            git
+            unzip
+            python
+
+      - name: Build libtorrent from pin (static, trim, LTO)
+        run: |
+          set -euo pipefail
+          export PATH="$MINGW_PREFIX/bin:${PREFIX:+$PREFIX/bin:}$PATH"
+          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v clang)")")")"
+          EPOCH="$(git log -1 --format=%ct)"
+          echo "SOURCE_DATE_EPOCH=$EPOCH" >> "$GITHUB_ENV"
+          REPRO_FLAGS="-ffile-prefix-map=$(cygpath -m "$GITHUB_WORKSPACE")=. -ffile-prefix-map=$(cygpath -m "$RUNNER_TEMP")=."
+          echo "REPRO_FLAGS=$REPRO_FLAGS" >> "$GITHUB_ENV"
+          scripts/fetch-libtorrent.sh /c/build/libtorrent-ns
+          cmake -S /c/build/libtorrent-ns -B /c/build/lt-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$PREFIX/bin/clang.exe" \
+            -DCMAKE_CXX_COMPILER="$PREFIX/bin/clang++.exe" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -Dwebtorrent=OFF -Dlogging=OFF -Dmutable-torrents=OFF -Dshare-mode=OFF \
+            -Dstreaming=OFF -Dsuper-seeding=OFF -Di2p=OFF -Dmmap-disk-io=OFF \
+            -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF \
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
+            -DCMAKE_PREFIX_PATH="$PREFIX" \
+            -DOPENSSL_ROOT_DIR="$PREFIX" \
+            -DCMAKE_C_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections" \
+            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections"
+          cmake --build /c/build/lt-arm64
+
+      - name: Build pinned SQLite (static)
+        run: |
+          set -euo pipefail
+          export PATH="$MINGW_PREFIX/bin:${PREFIX:+$PREFIX/bin:}$PATH"
+          CC=clang scripts/fetch-sqlite.sh /c/build/sqlite-ns
+
+      - name: Build pinned zlib (static, PIC)
+        run: |
+          set -euo pipefail
+          export PATH="$MINGW_PREFIX/bin:${PREFIX:+$PREFIX/bin:}$PATH"
+          CC=clang EXTRA_CFLAGS="$REPRO_FLAGS" scripts/fetch-zlib.sh /c/build/zlib-ns
+
+      - name: Build SDK and run ctest
+        run: |
+          set -euo pipefail
+          export PATH="$MINGW_PREFIX/bin:${PREFIX:+$PREFIX/bin:}$PATH"
+          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v clang)")")")"
+          cmake -S . -B /c/build/nodestone-sdk-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="$REPRO_FLAGS" \
+            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS" \
+            -DCMAKE_C_COMPILER="$PREFIX/bin/clang.exe" \
+            -DCMAKE_CXX_COMPILER="$PREFIX/bin/clang++.exe" \
+            -DNODESTONE_LIBTORRENT_ROOT=C:/build/lt-arm64 \
+            -DNODESTONE_LIBTORRENT_LIBRARY=C:/build/lt-arm64/libtorrent-rasterbar.a \
+            -DNODESTONE_LIBTORRENT_INCLUDE_DIR=C:/build/libtorrent-ns/include \
+            -DNODESTONE_SELF_CONTAINED=ON \
+            -DNODESTONE_TRIM_LIBTORRENT=ON \
+            -DNODESTONE_LTO=ON \
+            -DSQLite3_LIBRARY="$(cygpath -m "$SQLITE_LIBRARY")" \
+            -DSQLite3_INCLUDE_DIR="$(cygpath -m "$SQLITE_INCLUDE_DIR")" \
+            -DZLIB_LIBRARY="$(cygpath -m "$ZLIB_LIBRARY")" \
+            -DZLIB_INCLUDE_DIR="$(cygpath -m "$ZLIB_INCLUDE_DIR")" \
+            -DNODESTONE_BUILD_TESTS=ON \
+            -DNODESTONE_BUILD_BINDINGS=OFF \
+            -DCMAKE_PREFIX_PATH="$PREFIX" \
+            -DOPENSSL_ROOT_DIR="$PREFIX"
+          cmake --build /c/build/nodestone-sdk-arm64
+          ctest --test-dir /c/build/nodestone-sdk-arm64 --output-on-failure
