@@ -23,7 +23,7 @@
 #   sqlite_archive_sha256=<hex>
 #
 # Environment:
-#   CC          compiler to use (default: gcc on PATH)
+#   CC          compiler to use (default: gcc on PATH, else clang)
 #   EXTRA_CFLAGS  appended after the lock's NS_SQLITE_CFLAGS. This is where
 #               -fPIC goes on ELF platforms, where the archive is linked into a
 #               shared library; it cannot live in the lock because the same lock
@@ -58,7 +58,14 @@ for v in NS_SQLITE_VERSION NS_SQLITE_URL NS_SQLITE_SHA256 NS_SQLITE_DIRNAME NS_S
     [[ -n "${!v}" ]] || die "$v is not set by $LOCK"
 done
 
-CC="${CC:-gcc}"
+if [[ -z "${CC:-}" ]]; then
+    if command -v gcc >/dev/null 2>&1; then
+        CC=gcc
+    else
+        # CLANGARM64 (Windows arm64) ships clang without a gcc.
+        CC=clang
+    fi
+fi
 command -v "$CC" >/dev/null 2>&1 || die "no C compiler: $CC"
 
 # sha256sum is GNU coreutils; macOS only ships shasum (Perl). Prefer the former

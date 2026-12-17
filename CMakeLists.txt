@@ -829,6 +829,14 @@ if(WIN32)
     target_link_libraries(nodestone PRIVATE ws2_32 crypt32 iphlpapi mswsock bcrypt ole32 oleaut32
         advapi32)
 endif()
+if(APPLE)
+    # libtorrent's ip_change_notifier on macOS is built on SystemConfiguration
+    # and CoreFoundation. They reach the static archive through its CMake link
+    # interface, which is lost when the archive is linked by file path, so the
+    # frameworks have to be named here too.
+    target_link_libraries(nodestone PRIVATE
+        "-framework CoreFoundation" "-framework SystemConfiguration")
+endif()
 target_link_libraries(nodestone PRIVATE Boost::headers)
 
 if(MSVC)
