@@ -11,6 +11,8 @@ name: ci
 #   2. build libtorrent from source
 #   3. configure + build the SDK from source
 #   4. run the SDK test suite with ctest
+#   5. check the Rust bindings workspace (bindings/rust) against the freshly
+#      built native SDK: cargo fmt, clippy and the layout/unit tests
 #
 # The commit comes from the lock file, not from the tip of the fork's NS branch:
 # CI has to test what releases are built from, and a branch tip can move without
@@ -195,3 +197,71 @@ jobs:
           # No retry: see the note in the Linux job. A retried crash is a crash
           # that was not diagnosed.
           ctest --test-dir "$SDK_BUILD" --output-on-failure
+
+      # ------------------------------------------------------------------
+      # Rust bindings (bindings/rust Cargo workspace)
+      # ------------------------------------------------------------------
+      - name: Install Rust toolchain (Linux)
+        if: matrix.platform == 'linux'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Rust toolchain (Windows)
+        if: matrix.platform == 'windows'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+          components: rustfmt, clippy
+
+      - name: Rust fmt, clippy and tests (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          set -euo pipefail
+          SDK_BUILD="$RUNNER_TEMP/sdk-build"
+          LT_BUILD="$RUNNER_TEMP/lt-build"
+          STAGE="$RUNNER_TEMP/rust-sdk"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/include/nodestone" "$STAGE/lib"
+          # Same layout as the release bundle: public headers + the generated
+          # version header, and the library under lib/.
+          cp include/nodestone/*.h "$STAGE/include/nodestone/"
+          cp "$SDK_BUILD/include/nodestone/nodestone_version.h" \
+             "$STAGE/include/nodestone/"
+          cp -a "$SDK_BUILD"/libnodestone.so* "$STAGE/lib/"
+          export NODESTONE_SDK_DIR="$STAGE"
+          # CI builds a non-self-contained libnodestone.so, so keep the
+          # libtorrent build dir on the loader path for test binaries.
+          export LD_LIBRARY_PATH="$LT_BUILD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Rust fmt, clippy and tests (Windows)
+        if: matrix.platform == 'windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
+          # cargo/rustup were installed by the toolchain step into the Windows
+          # user profile; make sure the MSYS2 shell can see them.
+          USER_HOME="$(cygpath -u "${USERPROFILE:-$HOME}")"
+          export PATH="$USER_HOME/.cargo/bin:$PATH"
+          TMP_M="$(cygpath -m "$RUNNER_TEMP")"
+          SDK_BUILD="$TMP_M/sdk-build"
+          LT_BUILD="$TMP_M/lt-build"
+          STAGE="$TMP_M/rust-sdk"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/include/nodestone" "$STAGE/lib" "$STAGE/bin"
+          cp include/nodestone/*.h "$STAGE/include/nodestone/"
+          cp "$SDK_BUILD/include/nodestone/nodestone_version.h" \
+             "$STAGE/include/nodestone/"
+          cp "$SDK_BUILD/libnodestone.dll.a" "$STAGE/lib/"
+          cp "$SDK_BUILD/nodestone.dll" "$STAGE/bin/"
+          export NODESTONE_SDK_DIR="$STAGE"
+          # CI builds a non-self-contained nodestone.dll (libtorrent/OpenSSL/...
+          # are separate DLLs); keep their directories on PATH for test binaries.
+          export PATH="$LT_BUILD:$PATH"
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+          cargo test --workspace --target x86_64-pc-windows-gnu
