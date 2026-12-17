@@ -96,7 +96,7 @@ def tree_files(bundle, exclude):
 
 def is_runtime_object(rel):
     low = rel.lower()
-    return low.endswith(".dll") or ".so" in low
+    return low.endswith(".dll") or ".so" in low or low.endswith(".dylib")
 
 
 def components_from_sbom(path):
@@ -163,11 +163,28 @@ def linker_version(cxx):
     if not prog:
         return None
     prog = prog.strip()
+    if os.sep not in prog and "/" not in prog:
+        # Apple clang prints the bare tool name ("ld"); xcrun resolves the
+        # actual linker binary inside the active toolchain.
+        resolved = run(["xcrun", "-f", prog])
+        if resolved:
+            prog = resolved.strip()
     try:
         with open(prog, "rb") as fh:
             blob = fh.read()
     except OSError:
         return prog
+    # Apple's ld64 identifies itself as "PROJECT:ld64-<version>" in the
+    # binary; it has none of the GNU/LLD markers below.
+    idx = blob.find(b"PROJECT:ld")
+    if idx >= 0:
+        tail = blob[idx:idx + 64]
+        end = 0
+        while end < len(tail) and 32 <= tail[end] < 127:
+            end += 1
+        text = tail[:end].decode("ascii", "replace").strip()
+        if text:
+            return "%s (%s)" % (text, prog)
     # Prefer the most specific marker, then fall back to the generic one.
     for marker in (b"(GNU Binutils)", b"GNU ld", b"LLD "):
         idx = blob.find(marker)
@@ -322,7 +339,7 @@ def main(argv=None):
         if is_runtime_object(rel):
             has_runtime = True
     if not has_runtime:
-        die("bundle contains no .dll/.so objects: %s" % bundle)
+        die("bundle contains no .dll/.so/.dylib objects: %s" % bundle)
 
     # ---- SBOM / notices sidecars -------------------------------------------
     sbom = None

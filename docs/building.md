@@ -3,7 +3,7 @@
 本文档涵盖从干净检出开始的完整构建过程：先从 fork 构建 libtorrent，然后构建
 SDK、其测试和绑定。
 
-参考平台是 Windows 10 搭配 MSYS2/MinGW-w64，因为 SDK 正是在该平台上开发和测试的。CMake 是平台中立的，代码仅使用可移植的 C++17——只要 libtorrent 来自 Nodestone 的 fork（第 1 节），Linux 构建以发行版的 libtorrent/OpenSSL/Boost/sqlite 包即可同样工作。
+参考平台是 Windows 10 搭配 MSYS2/MinGW-w64，因为 SDK 正是在该平台上开发和测试的。CMake 是平台中立的，代码仅使用可移植的 C++17——只要 libtorrent 来自 Nodestone 的 fork（第 1 节），Linux 构建以发行版的 libtorrent/OpenSSL/Boost/sqlite 包即可同样工作；macOS（x86_64 与 arm64，最低 macOS 11.0，发版为 universal2）见 2.2。
 
 ## 0. 先决条件
 
@@ -14,6 +14,7 @@ SDK、其测试和绑定。
 | MinGW-w64 GCC | 编译器 | 16.2.0（MSYS2 **`ucrt64`** 环境） |
 | MinGW-w64 Clang（可选） | Windows arm64 的编译器 | MSYS2 **`clangarm64`** 环境，见 2.1 |
 | GCC aarch64 交叉工具链（可选） | Linux arm64 的交叉编译 | `gcc-aarch64-linux-gnu`，见 2.1 |
+| Apple Clang（可选） | macOS（x86_64 / arm64）的编译器 | Xcode Command Line Tools，见 2.2 |
 | Boost 头文件 | 公共头文件要用 Boost.Asio，HTTP 走 Boost.Beast | 1.92.0 |
 | OpenSSL | SHA-256、Ed25519、BLAKE2b、TLS | 3.6.2（`libcrypto`；`mingw64` 线为 4.1.0） |
 | zlib | 解 gzip/deflate 响应体（`src/inflate.cpp`） | 1.3.2（要求 `>= 1.2.3`）；发版从 `cmake/zlib-ns.lock` 的 pin 现编，见 [`design/http-stack.md`](design/http-stack.md) |
@@ -209,8 +210,8 @@ CMake 自动找到了头文件和库，没有任何 `LIBRARY`/`INCLUDE_DIR` 参�
 
 ### 2.1 其他架构
 
-发布矩阵覆盖 `windows-x64`、`windows-arm64`、`linux-x64`、`linux-arm64`，
-命名、目标三元组与 ABI 见 `native-release.yml` 的矩阵：
+发布矩阵覆盖 `windows-x64`、`windows-arm64`、`linux-x64`、`linux-arm64`、
+`macos-universal2`，命名、目标三元组与 ABI 见 `native-release.yml` 的矩阵：
 
 | 产物 | 目标三元组 | ABI | 工具链 |
 | --- | --- | --- | --- |
@@ -218,6 +219,7 @@ CMake 自动找到了头文件和库，没有任何 `LIBRARY`/`INCLUDE_DIR` 参�
 | `nodestone-native-windows-arm64` | `aarch64-w64-mingw32` | `clang-clangarm64` | MSYS2 `clangarm64`（Clang），链接 libc++/libc++abi/compiler-rt |
 | `nodestone-native-linux-x64` | `x86_64-unknown-linux-gnu` | `gnu` | `ubuntu-22.04` 原生 GCC |
 | `nodestone-native-linux-arm64` | `aarch64-unknown-linux-gnu` | `gnu` | `ubuntu-22.04` + `gcc-aarch64-linux-gnu` 交叉，glibc 基线同 x64 |
+| `nodestone-native-macos-universal2` | `universal2-apple-darwin` | `darwin` | `macos-15-intel` + `macos-15` 各编一 slice，`lipo -create` 合并，最低 macOS 11.0 |
 
 Windows arm64 跑在 `windows-11-arm` 上原生构建：`windows-latest` 是 x86_64，而且
 没有 `aarch64-w64-mingw32` 的 sysroot，在上面交叉不出 MSYS2 的 arm64 包。Linux
@@ -252,6 +254,91 @@ cmake -S . -B build-arm64 -G Ninja \
 构建、MSYS2 `mingw32`/`clang32` 环境里的一套 Boost 与 OpenSSL，以及至少一个
 跑得起来的 x86 启动器或 e2e 宿主——最后这条目前不存在。
 
+新增的四个平台（`macos-arm64`、`macos-x86_64`、`linux-arm64`、`windows-arm64`）的
+从源码构建 + `ctest` 由手动工作流 `.github/workflows/platform-tests.yml` 覆盖：
+只有 `workflow_dispatch` 触发（没有 push/PR 自动触发），可用 `platforms` 输入选择
+单个平台或 `all`。它按发版配置（自包含静态依赖、裁减 libtorrent、LTO）构建，
+但打开测试并运行 `ctest`。常规 push/PR CI 仍然只有 `windows-latest` 与
+`ubuntu-latest`。
+
+### 2.2 macOS（universal2）
+
+macOS 上 SDK 以 dylib 形式发布，目标是一个同时含 `x86_64` 与 `arm64` 两个 slice
+的 `libnodestone.dylib`（`lipo -create` 合并），最低部署目标 **macOS 11.0**。
+发版包**不签名、不公证**；首次运行被 Gatekeeper 拦住时由使用者去掉 quarantine
+属性（`xattr -d com.apple.quarantine /path/to/libnodestone.dylib`，或签名后
+`codesign --force --sign - libnodestone.dylib` 做 ad-hoc 签名）。
+
+依赖与 Windows/Linux 同源：libtorrent 来自 `cmake/libtorrent-ns.lock` 的 pin，
+SQLite 与 zlib 来自各自 `cmake/*-ns.lock` 的 pin，全部静态、带 `-fPIC`；
+OpenSSL 没有在 macOS runner 上可用的静态 Homebrew 归档，因此由
+`scripts/fetch-openssl.sh` 按 `cmake/openssl-ns.lock` 现编静态
+`libcrypto.a`/`libssl.a`（`no-shared no-tests no-docs`，`darwin64-arm64-cc` /
+`darwin64-x86_64-cc`）。Boost 只要头文件与 CMake 配置，用
+`brew install boost`（`CMAKE_PREFIX_PATH="$(brew --prefix)"`）。libc++ 与
+libSystem 动态链接（系统自带），其余全部进 dylib。
+
+本地单架构（`arch` 取 `arm64` 或 `x86_64`）：
+
+```bash
+brew install cmake ninja boost
+export MACOSX_DEPLOYMENT_TARGET=11.0
+export CC=clang CXX=clang++
+
+# 1) 静态 OpenSSL（pin）与静态 SQLite/zlib
+scripts/fetch-openssl.sh "$PWD/deps/openssl-ns"
+EXTRA_CFLAGS=-fPIC scripts/fetch-sqlite.sh "$PWD/deps/sqlite-ns"
+EXTRA_CFLAGS=-fPIC scripts/fetch-zlib.sh "$PWD/deps/zlib-ns"
+# 2) libtorrent（pin，静态 + trim + LTO）
+scripts/fetch-libtorrent.sh "$PWD/deps/libtorrent-ns"
+cmake -S deps/libtorrent-ns -B deps/lt-build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 -DCMAKE_OSX_ARCHITECTURES=$arch \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix)" -DBoost_ROOT="$(brew --prefix boost)" \
+  -DOPENSSL_ROOT_DIR="$PWD/deps/openssl-ns" \
+  -DBUILD_SHARED_LIBS=OFF -Dwebtorrent=OFF -Dlogging=OFF \
+  -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF \
+  -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
+cmake --build deps/lt-build
+# 3) SDK（自包含 + trim + LTO）
+cmake -S . -B deps/sdk-build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 -DCMAKE_OSX_ARCHITECTURES=$arch \
+  -DCMAKE_BUILD_WITH_INSTALL_NAME_DIR=ON \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix)" -DBoost_ROOT="$(brew --prefix boost)" \
+  -DOPENSSL_ROOT_DIR="$PWD/deps/openssl-ns" \
+  -DNODESTONE_LIBTORRENT_ROOT="$PWD/deps/lt-build" \
+  -DNODESTONE_LIBTORRENT_LIBRARY="$PWD/deps/lt-build/libtorrent-rasterbar.a" \
+  -DNODESTONE_LIBTORRENT_INCLUDE_DIR="$PWD/deps/libtorrent-ns/include" \
+  -DNODESTONE_SELF_CONTAINED=ON -DNODESTONE_TRIM_LIBTORRENT=ON -DNODESTONE_LTO=ON \
+  -DSQLite3_LIBRARY="$PWD/deps/sqlite-ns/libsqlite3ns.a" \
+  -DSQLite3_INCLUDE_DIR="$PWD/deps/sqlite-ns" \
+  -DZLIB_LIBRARY="$PWD/deps/zlib-ns/libzns.a" \
+  -DZLIB_INCLUDE_DIR="$PWD/deps/zlib-ns/include" \
+  -DNODESTONE_BUILD_TESTS=ON -DNODESTONE_BUILD_BINDINGS=OFF
+cmake --build deps/sdk-build
+ctest --test-dir deps/sdk-build --output-on-failure
+```
+
+universal2 就是把这个流程在 `x86_64` 与 `arm64` 上各跑一遍
+（`native-release.yml` 的 `bundle-macos-slice` 矩阵：`macos-15-intel` 出
+`x86_64`、`macos-15` 出 `arm64`），然后在 `bundle-macos` 里
+`lipo -create` 合并两个 slice 为 `libnodestone.0.4.0.dylib`，再建
+`libnodestone.0.dylib`、`libnodestone.dylib` 两个软链（与 Linux 的 SONAME 版本
+链同形），strip 并 ad-hoc `codesign --force --sign -`，最后用 `otool -arch`
+逐 slice 校验 `LC_ID_DYLIB` = `@rpath/libnodestone.0.dylib`、最高 `minos` 为
+11.0。CMake 侧在 Apple 上：`INSTALL_NAME_DIR` 为 `@rpath`、`MACOSX_RPATH=ON`，
+自包含开关加 `-Wl,-dead_strip`（对应 GNU ld 的 `--gc-sections`），不加
+`-static-libstdc++`/`-static-libgcc`（Apple 平台没有这两个库，libc++ 与
+libSystem 走系统动态）。
+
+要在 GitHub Actions 上验证 macOS 测试（以及 Linux arm64、Windows arm64）：
+
+```bash
+gh workflow run platform-tests.yml --ref <branch>
+gh workflow run platform-tests.yml --ref <branch> -f platforms=macos-arm64,macos-x86_64
+```
+
 ## 3. 运行测试
 
 ```bash
@@ -259,6 +346,12 @@ ctest --test-dir /c/build/nodestone-sdk --output-on-failure
 ```
 
 预期：全部单元、端到端与 C ABI 用例通过；用例矩阵、夹具与那次 Boost.Asio ODR 崩溃的完整记录见 [`design/testing.md`](design/testing.md)。
+
+macOS（以及 Linux arm64、Windows arm64）上的 `ctest` 由手动工作流
+`.github/workflows/platform-tests.yml` 覆盖（见 2.1、2.2）；本地在 2.2 的
+`cmake --build` 之后同样跑 `ctest --test-dir deps/sdk-build --output-on-failure`。
+macOS 的测试可执行文件通过 `@rpath` 运行时查找构建树里的 `libnodestone.dylib`，
+不需要额外设置 `DYLD_LIBRARY_PATH`。
 
 ### 在 Windows 上运行测试
 
@@ -306,6 +399,12 @@ cmake --install /c/build/nodestone-sdk --prefix /some/prefix
 `include/nodestone/` 下的五个公共头文件（其中 `nodestone_version.h` 是 CMake
 从 `project(NodestoneSDK VERSION ...)` 生成的，`export.h` 包含它），以及
 `lib/cmake/NodestoneSDK/` 下的 CMake 包配置。
+
+macOS 上的安装产物是 `lib/libnodestone.<sdk_version>.dylib`（安装名
+`@rpath/libnodestone.<major>.dylib`，与发版包一致）及 CMake 生成的
+`libnodestone.<major>.dylib`、`libnodestone.dylib` 软链，外加同一组头文件与
+`lib/cmake/NodestoneSDK/` 包配置；使用方链接 `-lnodestone` 并把 rpath 指到
+安装前缀的 `lib/` 即可。
 
 下游项目随后只需：
 

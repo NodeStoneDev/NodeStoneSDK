@@ -73,6 +73,18 @@ command -v "$CC" >/dev/null 2>&1 || die "no C compiler: $CC"
 AR="${AR:-ar}"
 command -v "$AR" >/dev/null 2>&1 || die "no archiver: $AR"
 
+# sha256sum is GNU coreutils; macOS only ships shasum (Perl). Prefer the former
+# so existing Linux/Windows builds keep the same tool, fall back to the latter.
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        openssl dgst -sha256 "$1" | awk '{print $NF}'
+    fi
+}
+
 mkdir -p "$DEST"
 DEST="$(cd "$DEST" && pwd)"
 
@@ -87,7 +99,7 @@ note "downloading $NS_ZLIB_URL"
 curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "$TARBALL" "$NS_ZLIB_URL" \
     || die "download failed: $NS_ZLIB_URL"
 
-ACTUAL="$(sha256sum "$TARBALL" | awk '{print $1}')"
+ACTUAL="$(sha256_of "$TARBALL")"
 [[ "$ACTUAL" == "$NS_ZLIB_SHA256" ]] \
     || die "checksum mismatch for $NS_ZLIB_URL: expected $NS_ZLIB_SHA256, got $ACTUAL"
 

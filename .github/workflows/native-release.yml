@@ -9,6 +9,8 @@ name: native-release
 #   Linux x86_64   (nodestone-native-linux-x64.tar.gz)
 #   Linux aarch64  (nodestone-native-linux-arm64.tar.gz)
 #     libnodestone.so + .so closure + headers
+#   macOS universal2 (nodestone-native-macos-universal2.tar.gz)
+#     libnodestone.dylib with x86_64 + arm64 slices (lipo) + headers
 #
 # 32-bit hosts are not built. libtorrent, OpenSSL and SQLite are carried as
 # 64-bit builds everywhere in this ecosystem, and no launcher ships an x86
@@ -69,6 +71,23 @@ on:
 
 permissions:
   contents: write
+
+# Release notes shared by every platform job. Defined once here so the three
+# parallel publish steps cannot drift apart; kept in Chinese because the
+# releases are read by NodeStoneClient users.
+env:
+  RELEASE_NOTES: |
+    此为 NodeStoneClient 预构建的原生层
+
+    - Windows x64 / arm64：一个自包含的 nodestone.dll，外加头文件和导入库
+    - Linux x64 / arm64：libnodestone.so 外加头文件
+    - macOS universal2：libnodestone.dylib 外加头文件
+
+    每个包都包含：
+    - native.json（包含完整的构建溯源信息：SDK 提交、libtorrent 提交及补丁、工具链、逐文件 SHA-256）
+    - sbom.cdx.json（CycloneDX 1.5）
+    - THIRD-PARTY-NOTICES.txt
+    - licenses
 
 jobs:
   bundle:
@@ -695,14 +714,14 @@ jobs:
           # gh lives at C:/Program Files/GitHub CLI on hosted runners; the minimal
           # msys2 PATH does not include it.
           export PATH="/c/Program Files/GitHub CLI:$MINGW_PREFIX/bin:$PATH"
-          # The Windows and Linux jobs run concurrently on the same tag, so the
+          # The Windows, Linux and macOS jobs run concurrently on the same tag, so the
           # release may or may not exist yet. Ensure it exists (tolerate the
           # sibling creating it first), then upload --clobber our own assets.
           gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
             || gh release create "$GITHUB_REF_NAME" \
                  --title "Nodestone native bundle $GITHUB_REF_NAME" \
                  --repo "$GITHUB_REPOSITORY" \
-                 --notes "Prebuilt native layer for NodeStoneClient. Windows x64: one self-contained nodestone.dll plus headers and import library. Linux x64: libnodestone.so plus headers. Each archive carries native.json (full build provenance: SDK commit, libtorrent commit and patches, toolchain, per-file sha256), sbom.cdx.json (CycloneDX 1.5), THIRD-PARTY-NOTICES.txt and licenses/." \
+                 --notes "$RELEASE_NOTES" \
                  || true
           gh release upload "$GITHUB_REF_NAME" \
             "$GITHUB_WORKSPACE/dist/nodestone-native-windows-$NS_ARCH.zip" \
@@ -1396,14 +1415,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # The Windows and Linux jobs run concurrently on the same tag, so the
+          # The Windows, Linux and macOS jobs run concurrently on the same tag, so the
           # release may or may not exist yet. Ensure it exists (tolerate the
           # sibling creating it first), then upload --clobber our own assets.
           gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
             || gh release create "$GITHUB_REF_NAME" \
                  --title "Nodestone native bundle $GITHUB_REF_NAME" \
                  --repo "$GITHUB_REPOSITORY" \
-                 --notes "Prebuilt native layer for NodeStoneClient. Windows x64: one self-contained nodestone.dll plus headers and import library. Linux x64: libnodestone.so plus headers. Each archive carries native.json (full build provenance: SDK commit, libtorrent commit and patches, toolchain, per-file sha256), sbom.cdx.json (CycloneDX 1.5), THIRD-PARTY-NOTICES.txt and licenses/." \
+                 --notes "$RELEASE_NOTES" \
                  || true
           gh release upload "$GITHUB_REF_NAME" \
             "$GITHUB_WORKSPACE/dist/nodestone-native-linux-$NS_ARCH.tar.gz" \
@@ -1417,3 +1436,714 @@ jobs:
           path: |
             dist/nodestone-native-linux-$NS_ARCH.tar.gz
             dist/nodestone-native-linux-$NS_ARCH.tar.gz.sha256
+
+  # ---------------------------------------------------------------------------
+  # macOS universal2 bundle (x86_64 + arm64), published to the SAME native-v*
+  # release.
+  #
+  # Universal2 is not a cross-build. Each slice is compiled natively on its own
+  # runner (macos-15-intel -> x86_64, macos-15 -> arm64) from the same pins and
+  # flags with CMAKE_OSX_DEPLOYMENT_TARGET=11.0, with OpenSSL, SQLite, zlib and
+  # libtorrent linked statically; only the system libc++ stays dynamic. The two
+  # slices are then combined with lipo into one libnodestone.dylib whose install
+  # name is @rpath/libnodestone.0.dylib. The bundle is unsigned and un-notarized
+  # (ad-hoc signed only, which arm64 requires to load).
+  #
+  # Self-contained dependencies on macOS:
+  #   OpenSSL  pinned source (cmake/openssl-ns.lock), no-shared
+  #   SQLite   pinned amalgamation (cmake/sqlite-ns.lock), -fPIC
+  #   zlib     pinned source (cmake/zlib-ns.lock), -fPIC
+  #   Boost    Homebrew formula, headers only (Boost.Beast is header-only);
+  #            its version is recorded from include/boost/version.hpp
+  # ---------------------------------------------------------------------------
+  bundle-macos-slice:
+    name: macos-${{ matrix.arch }}-slice
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: macos-15-intel
+            slice: x86_64
+            target: x86_64-apple-darwin
+          - arch: arm64
+            runner: macos-15
+            slice: arm64
+            target: arm64-apple-darwin
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      CC: clang
+      CXX: clang++
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Record slice
+        run: |
+          echo "NS_ARCH=${{ matrix.arch }}" >> "$GITHUB_ENV"
+          echo "NS_SLICE_ARCH=${{ matrix.slice }}" >> "$GITHUB_ENV"
+          echo "NS_TARGET=${{ matrix.target }}" >> "$GITHUB_ENV"
+          echo "slice: ${{ matrix.slice }}  runner: ${{ matrix.runner }}"
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          command -v ninja >/dev/null 2>&1 || brew install ninja
+          # boost is a Homebrew formula; its headers are what both the SDK and
+          # libtorrent need (Boost.Beast is header-only, nothing links libboost).
+          brew list --versions boost >/dev/null 2>&1 || brew install boost
+          BOOST_PREFIX="$(brew --prefix boost)"
+          echo "BOOST_PREFIX=$BOOST_PREFIX" >> "$GITHUB_ENV"
+          echo "brew prefix: $(brew --prefix)"
+          echo "boost: $(brew list --versions boost)"
+          echo "cmake: $(cmake --version | head -n 1)"
+          echo "ninja: $(ninja --version)"
+          echo "clang: $(clang --version | head -n 1)"
+
+      - name: Determine build epoch, version and reproducible flags
+        run: |
+          set -euo pipefail
+          EPOCH="$(git log -1 --format=%ct)"
+          [[ "$EPOCH" =~ ^[0-9]+$ ]] || { echo "cannot read commit timestamp" >&2; exit 1; }
+          echo "SOURCE_DATE_EPOCH=$EPOCH" >> "$GITHUB_ENV"
+          echo "build epoch (from commit): $EPOCH"
+
+          SDK_VERSION="$(scripts/project-version.sh)"
+          [[ -n "$SDK_VERSION" ]] || { echo "cannot determine SDK version" >&2; exit 1; }
+          echo "SDK_VERSION=$SDK_VERSION" >> "$GITHUB_ENV"
+          echo "SDK version (from CMakeLists.txt): $SDK_VERSION"
+
+          if [[ "$GITHUB_REF_NAME" == native-v* ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#native-v}"
+            if [[ "$TAG_VERSION" != "$SDK_VERSION" ]]; then
+              echo "ERROR: tag $GITHUB_REF_NAME implies version $TAG_VERSION but" >&2
+              echo "ERROR: CMakeLists.txt configures $SDK_VERSION." >&2
+              exit 1
+            fi
+          fi
+
+          echo "SDK_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          if [[ -n "$(git status --porcelain)" ]]; then
+            echo "SDK_TREE_DIRTY=true" >> "$GITHUB_ENV"
+          else
+            echo "SDK_TREE_DIRTY=false" >> "$GITHUB_ENV"
+          fi
+
+          REPRO_FLAGS="-ffile-prefix-map=$GITHUB_WORKSPACE=. -ffile-prefix-map=$RUNNER_TEMP=."
+          echo "REPRO_FLAGS=$REPRO_FLAGS" >> "$GITHUB_ENV"
+
+      - name: Build OpenSSL from pin (static, for the slice architecture)
+        run: |
+          set -euo pipefail
+          # OpenSSL's Configure picks darwin64-<host arch>-cc from uname, which
+          # is why each slice builds its own static libcrypto.a/libssl.a on its
+          # own runner. Appends OPENSSL_VERSION/OPENSSL_ROOT_DIR/OPENSSL_LICENSE
+          # to $GITHUB_ENV.
+          scripts/fetch-openssl.sh "$RUNNER_TEMP/openssl-ns"
+
+      - name: Build libtorrent from pin (static, LTO)
+        run: |
+          set -euo pipefail
+          LT_SRC="$RUNNER_TEMP/libtorrent-ns"
+          LT_BUILD="$RUNNER_TEMP/lt-build"
+          echo "LT_SRC=$LT_SRC" >> "$GITHUB_ENV"
+          echo "LT_BUILD=$LT_BUILD" >> "$GITHUB_ENV"
+          # Same lock file, same script, same assertion as Windows and Linux.
+          scripts/fetch-libtorrent.sh "$LT_SRC"
+          cp "$LT_SRC/.pin.json" "$RUNNER_TEMP/lt-pin.json"
+          # Static archive with the feature set NODESTONE_TRIM_LIBTORRENT
+          # declares, section granularity so dead_strip can drop what the SDK
+          # never reaches, and LTO as on the other platforms. -fPIC is the
+          # default on Apple clang; no flag needed.
+          cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+            -DCMAKE_OSX_ARCHITECTURES="$NS_SLICE_ARCH" \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix)" \
+            -DBoost_ROOT="$BOOST_PREFIX" \
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -Dwebtorrent=OFF -Dlogging=OFF -Dmutable-torrents=OFF -Dshare-mode=OFF \
+            -Dstreaming=OFF -Dsuper-seeding=OFF -Di2p=OFF -Dmmap-disk-io=OFF \
+            -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF \
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
+            -DCMAKE_C_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections" \
+            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS -ffunction-sections -fdata-sections"
+          cmake --build "$LT_BUILD"
+
+      - name: Build pinned SQLite (static)
+        run: |
+          set -euo pipefail
+          # Same pinned amalgamation as Windows/Linux, position independent
+          # because it is linked into the dylib.
+          EXTRA_CFLAGS=-fPIC scripts/fetch-sqlite.sh "$RUNNER_TEMP/sqlite-ns"
+
+      - name: Build pinned zlib (static, PIC)
+        run: |
+          set -euo pipefail
+          EXTRA_CFLAGS="$REPRO_FLAGS" scripts/fetch-zlib.sh "$RUNNER_TEMP/zlib-ns"
+
+      - name: Build SDK (self-contained, trimmed, LTO)
+        run: |
+          set -euo pipefail
+          SDK_BUILD="$RUNNER_TEMP/sdk-build"
+          echo "SDK_BUILD=$SDK_BUILD" >> "$GITHUB_ENV"
+          LT_LIB="$(find "$LT_BUILD" -maxdepth 2 -name 'libtorrent-rasterbar.a' -type f | head -n 1)"
+          [[ -n "$LT_LIB" ]] || { echo "cannot find the built libtorrent static archive" >&2; exit 1; }
+          echo "libtorrent static library: $LT_LIB"
+          # SELF_CONTAINED folds libtorrent, OpenSSL, SQLite and zlib into
+          # libnodestone.dylib. libc++ and libSystem stay dynamic: the OS ships
+          # them and a plugin should share the one copy.
+          #
+          # CMAKE_BUILD_WITH_INSTALL_NAME_DIR=ON makes the build-tree dylib
+          # carry the final install name (@rpath/libnodestone.0.dylib) from the
+          # moment it is linked, so the lipo output needs no install_name_tool
+          # pass and the tests link against the right id.
+          cmake -S "$PWD" -B "$SDK_BUILD" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+            -DCMAKE_OSX_ARCHITECTURES="$NS_SLICE_ARCH" \
+            -DCMAKE_BUILD_WITH_INSTALL_NAME_DIR=ON \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix)" \
+            -DBoost_ROOT="$BOOST_PREFIX" \
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR" \
+            -DCMAKE_C_FLAGS="$REPRO_FLAGS" \
+            -DCMAKE_CXX_FLAGS="$REPRO_FLAGS" \
+            -DNODESTONE_LIBTORRENT_ROOT="$LT_BUILD" \
+            -DNODESTONE_LIBTORRENT_LIBRARY="$LT_LIB" \
+            -DNODESTONE_LIBTORRENT_INCLUDE_DIR="$LT_SRC/include" \
+            -DNODESTONE_SELF_CONTAINED=ON \
+            -DNODESTONE_TRIM_LIBTORRENT=ON \
+            -DNODESTONE_LTO=ON \
+            -DSQLite3_LIBRARY="$SQLITE_LIBRARY" \
+            -DSQLite3_INCLUDE_DIR="$SQLITE_INCLUDE_DIR" \
+            -DZLIB_LIBRARY="$ZLIB_LIBRARY" \
+            -DZLIB_INCLUDE_DIR="$ZLIB_INCLUDE_DIR" \
+            -DNODESTONE_BUILD_TESTS=OFF \
+            -DNODESTONE_BUILD_BINDINGS=OFF
+          cmake --build "$SDK_BUILD" --target nodestone
+
+      - name: Stage the architecture slice
+        run: |
+          set -euo pipefail
+          DYLIB="$SDK_BUILD/libnodestone.$SDK_VERSION.dylib"
+          test -f "$DYLIB"
+          STAGE="$GITHUB_WORKSPACE/dist/macos-slice-$NS_ARCH"
+          mkdir -p "$STAGE/version-headers"
+          # Only the real versioned dylib travels: the arm64 and x86_64 files are
+          # combined with lipo in the bundle job, and the symlinks are created
+          # once there.
+          cp "$DYLIB" "$STAGE/"
+          cp "$RUNNER_TEMP/lt-pin.json" "$STAGE/"
+          LT_LIB="$(find "$LT_BUILD" -maxdepth 2 -name 'libtorrent-rasterbar.a' -type f | sort | tail -n 1)"
+          [[ -n "$LT_LIB" ]] || { echo "cannot find the built libtorrent static archive" >&2; exit 1; }
+          python3 scripts/hash-artifacts.py --out "$STAGE/lt-artifacts.json" --tag "libtorrent=$LT_LIB"
+          # The version headers the SBOM/notices are derived from, plus the
+          # CMake-generated public header. The universal job has no build tree,
+          # so these travel with the slice and are cross-checked there.
+          cp "$OPENSSL_ROOT_DIR/include/openssl/opensslv.h" "$STAGE/version-headers/opensslv.h"
+          cp "$SQLITE_INCLUDE_DIR/sqlite3.h" "$STAGE/version-headers/sqlite3.h"
+          cp "$ZLIB_INCLUDE_DIR/zlib.h" "$STAGE/version-headers/zlib.h"
+          cp "$SDK_BUILD/include/nodestone/nodestone_version.h" "$STAGE/version-headers/nodestone_version.h"
+          cp "$OPENSSL_LICENSE" "$STAGE/openssl-LICENSE.txt"
+          python3 - "$STAGE/slice.json" <<'PY'
+          import json, os, subprocess, sys
+          out = sys.argv[1]
+
+          def first_line(cmd):
+              try:
+                  p = subprocess.run(cmd, capture_output=True, text=True)
+              except OSError:
+                  return None
+              lines = (p.stdout or p.stderr).strip().splitlines()
+              return lines[0].strip() if lines else None
+
+          def value(path, key):
+              try:
+                  with open(path, "r", encoding="utf-8") as fh:
+                      return json.load(fh).get(key)
+              except (OSError, ValueError):
+                  return None
+
+          pin = os.path.join(os.environ["RUNNER_TEMP"], "lt-pin.json")
+          doc = {
+              "arch": os.environ["NS_ARCH"],
+              "slice": os.environ["NS_SLICE_ARCH"],
+              "target": os.environ["NS_TARGET"],
+              "deployment_target": os.environ["MACOSX_DEPLOYMENT_TARGET"],
+              "runner_os": os.environ.get("RUNNER_OS"),
+              "runner_arch": os.environ.get("RUNNER_ARCH"),
+              "runner_image": "%s-%s" % (os.environ.get("ImageOS"), os.environ.get("ImageVersion")),
+              "cc": first_line(["clang", "--version"]),
+              "cxx": first_line(["clang++", "--version"]),
+              "ld": first_line(["ld", "-v"]),
+              "cmake": first_line(["cmake", "--version"]),
+              "ninja": first_line(["ninja", "--version"]),
+              "sdk_version": first_line(["xcrun", "--show-sdk-version"]),
+              "sdk_commit": os.environ["SDK_COMMIT"],
+              "sdk_version_project": os.environ["SDK_VERSION"],
+              "openssl_version": value(pin, "openssl_version"),
+              "libtorrent_commit": value(pin, "libtorrent_commit"),
+              "libtorrent_version": value(pin, "libtorrent_version"),
+              "sqlite_version": os.environ.get("SQLITE_VERSION"),
+              "zlib_version": os.environ.get("ZLIB_VERSION"),
+          }
+          with open(out, "w", encoding="utf-8", newline="\n") as fh:
+              json.dump(doc, fh, indent=2, sort_keys=True)
+              fh.write("\n")
+          PY
+          cat "$STAGE/slice.json"
+          ls -l "$STAGE" "$STAGE/version-headers"
+
+      - name: Upload slice
+        uses: actions/upload-artifact@v4
+        with:
+          name: nodestone-native-macos-slice-${{ matrix.arch }}
+          path: dist/macos-slice-${{ matrix.arch }}
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Combine the two macOS slices into nodestone-native-macos-universal2.tar.gz:
+  #   include/nodestone/*.h; lib/libnodestone.0.4.0.dylib + symlinks;
+  #   VERSION; native.json; sbom.cdx.json; THIRD-PARTY-NOTICES.txt; licenses/;
+  #   sha256sums.txt
+  # Runs on an arm64 runner and needs no compiler of its own: lipo, otool,
+  # vtool, strip and codesign are all that is used here.
+  # ---------------------------------------------------------------------------
+  bundle-macos:
+    name: macos-universal2
+    runs-on: macos-15
+    needs: bundle-macos-slice
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install packaging dependencies
+        run: |
+          set -euo pipefail
+          # Only the Boost version header and the Homebrew package table are
+          # read here, for sbom/native.json; nothing is compiled in this job.
+          brew list --versions boost >/dev/null 2>&1 || brew install boost
+          BOOST_PREFIX="$(brew --prefix boost)"
+          echo "BOOST_PREFIX=$BOOST_PREFIX" >> "$GITHUB_ENV"
+          echo "brew prefix: $(brew --prefix)"
+          echo "boost: $(brew list --versions boost)"
+
+      - name: Determine build epoch and version
+        run: |
+          set -euo pipefail
+          echo "MACOS_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
+          EPOCH="$(git log -1 --format=%ct)"
+          [[ "$EPOCH" =~ ^[0-9]+$ ]] || { echo "cannot read commit timestamp" >&2; exit 1; }
+          echo "SOURCE_DATE_EPOCH=$EPOCH" >> "$GITHUB_ENV"
+          SDK_VERSION="$(scripts/project-version.sh)"
+          [[ -n "$SDK_VERSION" ]] || { echo "cannot determine SDK version" >&2; exit 1; }
+          echo "SDK_VERSION=$SDK_VERSION" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF_NAME" == native-v* ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#native-v}"
+            if [[ "$TAG_VERSION" != "$SDK_VERSION" ]]; then
+              echo "ERROR: tag $GITHUB_REF_NAME implies version $TAG_VERSION but" >&2
+              echo "ERROR: CMakeLists.txt configures $SDK_VERSION." >&2
+              exit 1
+            fi
+          fi
+          echo "SDK_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          if [[ -n "$(git status --porcelain)" ]]; then
+            echo "SDK_TREE_DIRTY=true" >> "$GITHUB_ENV"
+          else
+            echo "SDK_TREE_DIRTY=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Download x86_64 slice
+        uses: actions/download-artifact@v4
+        with:
+          name: nodestone-native-macos-slice-x64
+          path: ${{ runner.temp }}/slice-x64
+
+      - name: Download arm64 slice
+        uses: actions/download-artifact@v4
+        with:
+          name: nodestone-native-macos-slice-arm64
+          path: ${{ runner.temp }}/slice-arm64
+
+      - name: Assemble universal2 bundle
+        run: |
+          set -euo pipefail
+          SX="$RUNNER_TEMP/slice-x64"
+          SA="$RUNNER_TEMP/slice-arm64"
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-macos-universal2"
+          DYLIB_REAL="libnodestone.$SDK_VERSION.dylib"
+          echo "--- x86_64 slice ---"; cat "$SX/slice.json"
+          echo "--- arm64 slice ---"; cat "$SA/slice.json"
+
+          # The two slices must come from the same sources and pins; anything
+          # else would make a universal dylib out of two different libraries.
+          python3 - "$SX/slice.json" "$SA/slice.json" <<'PY'
+          import json, sys
+          a = json.load(open(sys.argv[1]))
+          b = json.load(open(sys.argv[2]))
+          keys = ("sdk_commit", "sdk_version_project", "openssl_version",
+                  "libtorrent_commit", "libtorrent_version",
+                  "sqlite_version", "zlib_version", "deployment_target")
+          bad = [k for k in keys if a.get(k) != b.get(k)]
+          if bad:
+              for k in bad:
+                  print("slice mismatch %s: x64=%r arm64=%r" % (k, a.get(k), b.get(k)))
+              sys.exit(1)
+          print("slices agree on: " + ", ".join("%s=%s" % (k, a.get(k)) for k in keys))
+          PY
+          for f in opensslv.h sqlite3.h zlib.h nodestone_version.h; do
+            cmp "$SX/version-headers/$f" "$SA/version-headers/$f" \
+              || { echo "version header mismatch between slices: $f" >&2; exit 1; }
+          done
+          cmp "$SX/lt-pin.json" "$SA/lt-pin.json" \
+            || { echo "libtorrent pin differs between slices" >&2; exit 1; }
+
+          # Expose the shared slice facts to the later steps (SBOM, native.json).
+          python3 - "$SX/slice.json" "$SA/slice.json" "$SX/lt-pin.json" <<'PY' >> "$GITHUB_ENV"
+          import json, sys
+          x64 = json.load(open(sys.argv[1]))
+          arm64 = json.load(open(sys.argv[2]))
+          pin = json.load(open(sys.argv[3]))
+          rows = [
+              ("OPENSSL_VERSION", x64.get("openssl_version")),
+              ("SQLITE_VERSION", x64.get("sqlite_version")),
+              ("ZLIB_VERSION", x64.get("zlib_version")),
+              ("LIBTORRENT_VERSION", x64.get("libtorrent_version")),
+              ("LIBTORRENT_COMMIT", x64.get("libtorrent_commit")),
+              ("LIBTORRENT_VERSION_REVISION", pin.get("libtorrent_version_revision") or ""),
+              ("MACOS_DEPLOYMENT_TARGET", x64.get("deployment_target")),
+          ]
+          for k, v in rows:
+              print("%s=%s" % (k, v))
+          for prefix, doc in (("X64", x64), ("ARM64", arm64)):
+              for key in ("cc", "cxx", "ld", "cmake", "ninja", "sdk_version", "runner_image"):
+                  print("%s_%s=%s" % (prefix, key.upper(), doc.get(key) or ""))
+          PY
+
+          mkdir -p "$DEST/include/nodestone" "$DEST/lib"
+          cp include/nodestone/*.h "$DEST/include/nodestone/"
+          cp "$SX/version-headers/nodestone_version.h" "$DEST/include/nodestone/nodestone_version.h"
+
+          # Version headers for the SBOM probes: collect-deps reads
+          # <prefix>/include/..., the built trees have other layouts.
+          DEPS_PREFIX="$RUNNER_TEMP/deps-prefix"
+          mkdir -p "$DEPS_PREFIX/include/openssl"
+          cp "$SX/version-headers/opensslv.h" "$DEPS_PREFIX/include/openssl/opensslv.h"
+          cp "$SX/version-headers/sqlite3.h" "$DEPS_PREFIX/include/sqlite3.h"
+          cp "$SX/version-headers/zlib.h" "$DEPS_PREFIX/include/zlib.h"
+
+          # Combine the slices. lipo refuses mismatched architectures; check the
+          # inputs anyway so a mislabelled artifact fails with a clear message.
+          [[ "$(lipo -archs "$SX/$DYLIB_REAL")" == "x86_64" ]] \
+            || { echo "x86_64 slice is not x86_64: $(lipo -archs "$SX/$DYLIB_REAL")" >&2; exit 1; }
+          [[ "$(lipo -archs "$SA/$DYLIB_REAL")" == "arm64" ]] \
+            || { echo "arm64 slice is not arm64: $(lipo -archs "$SA/$DYLIB_REAL")" >&2; exit 1; }
+          lipo -create "$SX/$DYLIB_REAL" "$SA/$DYLIB_REAL" -output "$DEST/lib/$DYLIB_REAL"
+          ( cd "$DEST/lib" \
+            && ln -sf "$DYLIB_REAL" "libnodestone.0.dylib" \
+            && ln -sf "libnodestone.0.dylib" "libnodestone.dylib" )
+
+          # Mach-O structural gate, independent of whatever is on the runner:
+          # universal archs, @rpath install name, only system libraries, and
+          # the 11.0 deployment floor for both slices.
+          cat > "$RUNNER_TEMP/macho-gate.py" <<'PY'
+          import re, subprocess, sys
+          lib, minos = sys.argv[1], sys.argv[2]
+          archs = sorted(subprocess.run(["lipo", "-archs", lib], check=True,
+                                        capture_output=True, text=True).stdout.split())
+          problems = []
+          if archs != ["arm64", "x86_64"]:
+              problems.append("universal archs %r, expected ['arm64', 'x86_64']" % archs)
+          for arch in ("x86_64", "arm64"):
+              def run(cmd):
+                  return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+              idents = [l.strip() for l in run(["otool", "-arch", arch, "-D", lib]).splitlines()[1:] if l.strip()]
+              if idents != ["@rpath/libnodestone.0.dylib"]:
+                  problems.append("%s: LC_ID_DYLIB %r, expected ['@rpath/libnodestone.0.dylib']" % (arch, idents))
+              links = [l.strip() for l in run(["otool", "-arch", arch, "-L", lib]).splitlines()[1:] if l.strip()]
+              if not links:
+                  problems.append("%s: otool -L returned nothing" % arch)
+              for i, line in enumerate(links):
+                  name = line.split(" (compatibility")[0].strip()
+                  if i == 0:
+                      if name != "@rpath/libnodestone.0.dylib":
+                          problems.append("%s: first otool -L entry %r is not the install name" % (arch, name))
+                      continue
+                  if not (name.startswith("/usr/lib/") or name.startswith("/System/Library/")):
+                      problems.append("%s: non-system dependency %r" % (arch, name))
+              build = run(["vtool", "-arch", arch, "-show-build", lib])
+              found = re.findall(r"^\s*minos\s+(\S+)", build, re.MULTILINE)
+              if found != [minos]:
+                  problems.append("%s: minimum OS %r, expected [%r]" % (arch, found, minos))
+          if problems:
+              print("MACH-O GATE ERRORS:")
+              for p in problems:
+                  print("  " + p)
+              sys.exit(1)
+          print("mach-o gate OK: archs=%s id=@rpath/libnodestone.0.dylib minos=%s" % (archs, minos))
+          PY
+          python3 "$RUNNER_TEMP/macho-gate.py" "$DEST/lib/$DYLIB_REAL" "$MACOS_DEPLOYMENT_TARGET"
+
+          echo "--- linkage sanity (should name only system libraries) ---"
+          otool -arch arm64 -L "$DEST/lib/$DYLIB_REAL"
+          otool -arch x86_64 -L "$DEST/lib/$DYLIB_REAL"
+
+          printf '%s\n' "$SDK_VERSION" > "$DEST/VERSION"
+
+          # Same check as Windows/Linux: the bundle's headers must compile on
+          # their own, including the generated version header export.h pulls in.
+          cat > "$RUNNER_TEMP/header_check.cpp" <<'CPP'
+          #include "nodestone/client.h"
+          #include "nodestone/types.h"
+          #include "nodestone/export.h"
+          int main() { return NODESTONE_SDK_VERSION_MAJOR; }
+          CPP
+          clang++ -std=c++17 -fsyntax-only -I "$DEST/include" "$RUNNER_TEMP/header_check.cpp"
+          echo "bundle headers compile against $DEST/include"
+
+      - name: Strip and re-sign the universal dylib
+        run: |
+          set -euo pipefail
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-macos-universal2"
+          REAL="$DEST/lib/libnodestone.$SDK_VERSION.dylib"
+          [[ -n "${SOURCE_DATE_EPOCH:-}" ]] || { echo "SOURCE_DATE_EPOCH must be set before stripping" >&2; exit 1; }
+          before="$(stat -f%z "$REAL")"
+          # cctools strip understands universal files and strips every slice;
+          # -x removes local symbols while keeping the exported interface.
+          strip -x "$REAL"
+          # On arm64 every page must carry a valid code signature. strip (and
+          # any edit of load commands) leaves the linker's ad-hoc signature
+          # stale, so sign both slices ad-hoc again. This is not a Developer ID
+          # signature and not notarized: the bundle is unsigned in the release
+          # sense, exactly like the Windows and Linux ones.
+          codesign --force --sign - "$REAL"
+          codesign --verify --verbose=2 "$REAL"
+          after="$(stat -f%z "$REAL")"
+          echo "stripped $(basename "$REAL"): $before -> $after bytes"
+          # Stripping must not have touched the install name, dependencies or
+          # the deployment floor; check rather than assume.
+          python3 "$RUNNER_TEMP/macho-gate.py" "$REAL" "$MACOS_DEPLOYMENT_TARGET"
+
+      - name: Generate SBOM
+        run: |
+          set -euo pipefail
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-macos-universal2"
+          OUT="$RUNNER_TEMP/build-deps.json"
+          DEPS_PREFIX="$RUNNER_TEMP/deps-prefix"
+
+          # Version headers come from the staged slice headers; Homebrew
+          # supplies Boost's version.hpp and the package table. clang is the
+          # compiler the slices were built with.
+          python3 scripts/collect-deps.py \
+            --prefix "$DEPS_PREFIX" \
+            --prefix "$BOOST_PREFIX" \
+            --prefix "$(brew --prefix)" \
+            --bundle-dir "$DEST" \
+            --out "$OUT" \
+            --cc clang
+
+          python3 scripts/gen-sbom.py \
+            --bundle-dir "$DEST" \
+            --out "$DEST/sbom.cdx.json" \
+            --deps-json "$OUT" \
+            --name nodestone-native-macos-universal2 \
+            --sdk-version "$SDK_VERSION" \
+            --sdk-commit "$SDK_COMMIT" \
+            --libtorrent-commit "$LIBTORRENT_COMMIT" \
+            --libtorrent-version "$LIBTORRENT_VERSION" \
+            --libtorrent-version-revision "${LIBTORRENT_VERSION_REVISION:-}" \
+            --target "universal2-apple-darwin" \
+            --abi darwin \
+            --ncp-version v0.11 \
+            --linked-static "libtorrent@$LIBTORRENT_VERSION" \
+            --linked-static "OpenSSL@$OPENSSL_VERSION" \
+            --linked-static "SQLite@$SQLITE_VERSION" \
+            --linked-static "zlib@$ZLIB_VERSION" \
+            --workflow-ref "$GITHUB_REPOSITORY/.github/workflows/native-release.yml@$SDK_COMMIT" \
+            --runner-image "$ImageOS-$ImageVersion" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH"
+
+      - name: Generate third-party notices
+        run: |
+          set -euo pipefail
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-macos-universal2"
+          python3 scripts/gen-third-party-notices.py \
+            --sbom "$DEST/sbom.cdx.json" \
+            --out "$DEST/THIRD-PARTY-NOTICES.txt" \
+            --licenses-dir "$DEST/licenses" \
+            --license-root third_party/licenses \
+            --license-file libtorrent=third_party/licenses/libtorrent-LICENSE.txt \
+            --license-file "nlohmann/json=third_party/licenses/nlohmann-json-LICENSE.txt" \
+            --license-file Boost=third_party/licenses/boost-LICENSE.txt \
+            --license-file OpenSSL="$RUNNER_TEMP/slice-x64/openssl-LICENSE.txt" \
+            --license-file SQLite=third_party/licenses/sqlite-LICENSE.txt \
+            --license-file zlib=third_party/licenses/zlib-LICENSE.txt \
+            --license-file NodestoneSDK=LICENSE \
+            --product "NodestoneSDK native bundle" \
+            --version "$SDK_VERSION" \
+            --commit "$SDK_COMMIT" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH"
+
+      - name: Write native.json
+        run: |
+          set -euo pipefail
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-macos-universal2"
+          SX="$RUNNER_TEMP/slice-x64"
+          SA="$RUNNER_TEMP/slice-arm64"
+
+          # Hash both slice dylibs. They share the file name (that is the point
+          # of universal2), so rows are tagged with the source architecture.
+          python3 scripts/hash-artifacts.py --out "$RUNNER_TEMP/lt-x64.json" \
+            --tag "libtorrent=$SX/libnodestone.$SDK_VERSION.dylib"
+          python3 scripts/hash-artifacts.py --out "$RUNNER_TEMP/lt-arm64.json" \
+            --tag "libtorrent=$SA/libnodestone.$SDK_VERSION.dylib"
+          python3 - "$RUNNER_TEMP/lt-x64.json" "$RUNNER_TEMP/lt-arm64.json" "$RUNNER_TEMP/lt-artifacts.json" <<'PY'
+          import json, sys
+          rows = []
+          for path, arch in ((sys.argv[1], "x86_64"), (sys.argv[2], "arm64")):
+              for row in json.load(open(path)):
+                  row["arch"] = arch
+                  rows.append(row)
+          with open(sys.argv[3], "w", encoding="utf-8", newline="\n") as fh:
+              json.dump(rows, fh, indent=2, sort_keys=True)
+              fh.write("\n")
+          PY
+
+          EXPECT_ARGS=()
+          if [[ "$GITHUB_REF_NAME" == native-v* ]]; then
+            EXPECT_ARGS=(--expected-sdk-version "${GITHUB_REF_NAME#native-v}")
+          fi
+
+          python3 scripts/gen-native-json.py \
+            --bundle-dir "$DEST" \
+            --out "$DEST/native.json" \
+            --name nodestone-native-macos-universal2 \
+            --target "universal2-apple-darwin" \
+            --abi darwin \
+            --ncp-version v0.11 \
+            --cmake-version "$SDK_VERSION" \
+            "${EXPECT_ARGS[@]}" \
+            --sdk-commit "$SDK_COMMIT" \
+            --sdk-tree-dirty "$SDK_TREE_DIRTY" \
+            --pin-json "$SX/lt-pin.json" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --libtorrent-artifacts "$RUNNER_TEMP/lt-artifacts.json" \
+            --deps-json "$RUNNER_TEMP/build-deps.json" \
+            --sbom "$DEST/sbom.cdx.json" \
+            --notices "$DEST/THIRD-PARTY-NOTICES.txt" \
+            --toolchain cc=clang \
+            --toolchain cxx=clang++ \
+            --toolchain "compiler=$ARM64_CXX" \
+            --toolchain "cc_version=$ARM64_CC" \
+            --toolchain "linker=$ARM64_LD" \
+            --toolchain "cmake=$X64_CMAKE" \
+            --toolchain "ninja=$X64_NINJA" \
+            --toolchain "deployment_target=$MACOS_DEPLOYMENT_TARGET" \
+            --toolchain "universal_archs=arm64 x86_64" \
+            --toolchain "cc_x86_64=$X64_CC" \
+            --toolchain "cxx_x86_64=$X64_CXX" \
+            --toolchain "ld_x86_64=$X64_LD" \
+            --toolchain "cmake_x86_64=$X64_CMAKE" \
+            --toolchain "ninja_x86_64=$X64_NINJA" \
+            --toolchain "sdk_x86_64=$X64_SDK_VERSION" \
+            --toolchain "cc_arm64=$ARM64_CC" \
+            --toolchain "cxx_arm64=$ARM64_CXX" \
+            --toolchain "ld_arm64=$ARM64_LD" \
+            --toolchain "cmake_arm64=$ARM64_CMAKE" \
+            --toolchain "ninja_arm64=$ARM64_NINJA" \
+            --toolchain "sdk_arm64=$ARM64_SDK_VERSION" \
+            --builder ci="GitHub Actions" \
+            --builder runner_os="$RUNNER_OS" \
+            --builder runner_arch="$RUNNER_ARCH" \
+            --builder runner_image="$ImageOS-$ImageVersion" \
+            --builder universal=lipo \
+            --builder x86_64_runner_image="$X64_RUNNER_IMAGE" \
+            --builder arm64_runner_image="$ARM64_RUNNER_IMAGE" \
+            --builder workflow="$GITHUB_REPOSITORY/.github/workflows/native-release.yml" \
+            --linkage static_libtorrent=lto \
+            --linkage static_openssl=yes \
+            --linkage static_sqlite=pinned-amalgamation \
+            --linkage static_zlib=pinned-source \
+            --linkage static_cxx_runtime=no \
+            --linkage trimmed_libtorrent=yes
+
+          cat "$DEST/native.json"
+
+      - name: Write checksums and pack
+        run: |
+          set -euo pipefail
+          DEST="$GITHUB_WORKSPACE/dist/nodestone-native-macos-universal2"
+
+          # Follow symlinks when hashing, as on Linux: the SONAME links point at
+          # the one real dylib and carry no content of their own.
+          python3 - "$DEST" <<'PY'
+          import hashlib, os, sys
+          dest = sys.argv[1]
+          rows = []
+          for root, dirs, files in os.walk(dest):
+              dirs.sort()
+              for f in sorted(files):
+                  p = os.path.join(root, f)
+                  rel = os.path.relpath(p, dest).replace(os.sep, "/")
+                  if rel == "sha256sums.txt":
+                      continue
+                  h = hashlib.sha256()
+                  with open(p, "rb") as fh:
+                      for chunk in iter(lambda: fh.read(1 << 20), b""):
+                          h.update(chunk)
+                  rows.append("%s  %s" % (h.hexdigest(), rel))
+          rows.sort(key=lambda r: r.split("  ", 1)[1])
+          with open(os.path.join(dest, "sha256sums.txt"), "w", newline="\n") as fh:
+              fh.write("\n".join(rows) + "\n")
+          print("wrote sha256sums.txt with %d entries" % len(rows))
+          PY
+
+          cd "$GITHUB_WORKSPACE/dist"
+          python3 ../scripts/pack.py \
+            --root nodestone-native-macos-universal2 \
+            --prefix nodestone-native-macos-universal2 \
+            --out nodestone-native-macos-universal2.tar.gz \
+            --format tar.gz \
+            --epoch "$SOURCE_DATE_EPOCH"
+          shasum -a 256 nodestone-native-macos-universal2.tar.gz > nodestone-native-macos-universal2.tar.gz.sha256
+          cat nodestone-native-macos-universal2.tar.gz.sha256
+          echo "size: $(stat -f %z nodestone-native-macos-universal2.tar.gz) bytes"
+
+      - name: Publish release asset
+        if: startsWith(github.ref, 'refs/tags/native-v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The Windows, Linux and macOS jobs run concurrently on the same tag, so the
+          # release may or may not exist yet. Ensure it exists (tolerate the
+          # sibling creating it first), then upload --clobber our own assets.
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" \
+                 --title "Nodestone native bundle $GITHUB_REF_NAME" \
+                 --repo "$GITHUB_REPOSITORY" \
+                 --notes "$RELEASE_NOTES" \
+                 || true
+          gh release upload "$GITHUB_REF_NAME" \
+            "$GITHUB_WORKSPACE/dist/nodestone-native-macos-universal2.tar.gz" \
+            "$GITHUB_WORKSPACE/dist/nodestone-native-macos-universal2.tar.gz.sha256" \
+            --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nodestone-native-macos-universal2
+          path: |
+            dist/nodestone-native-macos-universal2.tar.gz
+            dist/nodestone-native-macos-universal2.tar.gz.sha256
