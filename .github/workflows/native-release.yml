@@ -536,16 +536,9 @@ jobs:
           python scripts/collect-deps.py --prefix "$PREFIX" --bundle-dir "$DEST" --out "$OUT"
 
           # UCRT64 links GNU libstdc++ and libgcc; CLANGARM64 links LLVM's
-          # libc++, libc++abi and compiler-rt, so the runtime named in the SBOM
-          # follows the job. libc++abi has no GNU counterpart, so its argument
-          # is assembled here and left empty for UCRT64: an unquoted empty
-          # expansion vanishes, and the backslash on its line vanishes with it
-          # rather than continuing the next line into the middle of the call.
-          GEN_STATIC=""
-          if [ "$NS_ARCH" = arm64 ]; then
-            GEN_STATIC="--linked-static \"LLVM libc++abi@$(pacman -Q ${NS_MSYSARCH}-libc++abi | awk '{print $2}')\""
-          fi
-
+          # libc++ (which ships libc++abi inside the same package since LLVM 15;
+          # MSYS2's separate libc++abi package stopped at 14.x) and compiler-rt,
+          # so the runtime named in the SBOM follows the job.
           python scripts/gen-sbom.py \
             --bundle-dir "$DEST" \
             --out "$DEST/sbom.cdx.json" \
@@ -568,7 +561,7 @@ jobs:
             --linked-static "${{ matrix.msystem == 'UCRT64' && 'GCC libgcc' || 'LLVM compiler-rt' }}@$(test "$NS_ARCH" = arm64 && pacman -Q ${NS_MSYSARCH}-compiler-rt 2>/dev/null || "$PREFIX/bin/$NS_CC.exe" -dumpversion)" \
             --workflow-ref "$GITHUB_REPOSITORY/.github/workflows/native-release.yml@$SDK_COMMIT" \
             --runner-image "$ImageOS-$ImageVersion" \
-            --source-date-epoch "$SOURCE_DATE_EPOCH" ${GEN_STATIC}
+            --source-date-epoch "$SOURCE_DATE_EPOCH"
 
       - name: Generate third-party notices
         run: |
