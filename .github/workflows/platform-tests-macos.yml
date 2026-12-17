@@ -107,6 +107,13 @@ jobs:
           set -euo pipefail
           EXTRA_CFLAGS="$REPRO_FLAGS" scripts/fetch-zlib.sh "$RUNNER_TEMP/zlib-ns"
 
+      - name: Add the e2e data-host loopback alias
+        run: |
+          set -euo pipefail
+          # macOS configures only 127.0.0.1 on lo0 by default; the e2e fixture's
+          # data host 127.0.0.2 needs an explicit alias to be reachable.
+          sudo ifconfig lo0 alias 127.0.0.2 up
+
       - name: Build SDK and run ctest
         run: |
           set -euo pipefail
