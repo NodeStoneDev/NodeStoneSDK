@@ -263,7 +263,11 @@ jobs:
           # are separate DLLs); keep their directories on PATH for test binaries.
           # cargo 1.100 runs test executables from target/<triple>/<profile>/build/...
           # rather than deps/, so the staged nodestone.dll has to be on PATH too.
-          export PATH="$STAGE/bin:$LT_BUILD:$PATH"
+          # MSYS2 splits PATH at ':', so Windows-form entries like D:/... would
+          # become "D" and "/..." and be ignored by native test binaries. Keep
+          # NODESTONE_SDK_DIR in Windows form (read by build.rs) but expose
+          # POSIX paths on PATH.
+          export PATH="$(cygpath -u "$STAGE/bin"):$(cygpath -u "$LT_BUILD"):$PATH"
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
           cargo test --workspace --target x86_64-pc-windows-gnu
