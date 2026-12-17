@@ -609,7 +609,9 @@ jobs:
           # The archive is now the input the SDK links, so it is the thing whose
           # hash identifies libtorrent in this build; the DLL the archive is also
           # built into is no longer shipped.
-          LT_BUILD_M="$(cygpath -m /c/build/lt-ucrt)"
+          # The archive was built into /c/build/lt-$NS_ARCH (lt-x64 or
+          # lt-arm64); the old hard-coded lt-ucrt directory no longer exists.
+          LT_BUILD_M="$(cygpath -m "/c/build/lt-$NS_ARCH")"
           python scripts/hash-artifacts.py --out "$RUNNER_TEMP/lt-artifacts.json" \
             --tag "libtorrent=$LT_BUILD_M/libtorrent-rasterbar.a"
 
