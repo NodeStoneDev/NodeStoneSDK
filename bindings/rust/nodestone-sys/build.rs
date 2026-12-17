@@ -2,14 +2,16 @@
 //! binary.
 //!
 //! * Windows: stages every `.dll` the bundle ships in `bin/` into the target
-//!   `deps` dir so `cargo run`/`cargo test` work without a manual PATH edit.
+//!   profile dir and its `deps` dir so `cargo run`/`cargo test` work without a
+//!   manual PATH edit.
 //! * Linux: links `libnodestone.so` from the bundle's `lib/` dir and stages the
-//!   bundle's `.so` closure into the target `deps` dir; at release time the
-//!   closure also sits beside the executable (rpath `$ORIGIN`, set on the CLI
-//!   binary) or is reachable via `LD_LIBRARY_PATH=<bundle>/lib`. No Windows DLLs
-//!   are touched.
+//!   bundle's `.so` closure into the target profile dir and its `deps` dir; at
+//!   release time the closure also sits beside the executable (rpath `$ORIGIN`,
+//!   set on the CLI binary) or is reachable via `LD_LIBRARY_PATH=<bundle>/lib`.
+//!   No Windows DLLs are touched.
 //! * macOS: links `libnodestone.dylib` from the bundle's `lib/` dir and stages
-//!   the `.dylib` closure (symlinks preserved) into the target `deps` dir.
+//!   the `.dylib` closure (symlinks preserved) into the target profile dir and
+//!   its `deps` dir.
 //!
 //! The runtime set is *whatever the bundle contains* — see `stage_runtime_libs`.
 //! No library names are enumerated here: the SDK's dependency closure changes
@@ -28,10 +30,10 @@
 //!
 //! From the SDK dir we look for the import library under `build/`, `lib/`, or the
 //! dir itself. On Windows the runtime is `nodestone.dll` plus its dependency DLL
-//! closure (libtorrent, libstdc++, openssl, ...). Those are copied beside the
-//! test/example executables by writing `cargo:rustc-link-search` for the SDK and
-//! its dependency directories, and by staging DLLs into `OUT_DIR/../deps` so
-//! `cargo run`/`cargo test` can load them without a manual PATH edit.
+//! closure (libtorrent, libstdc++, openssl, ...). `cargo:rustc-link-search` feeds
+//! the link step, and the DLLs are staged into `target/<profile>` (which Cargo
+//! puts on the runtime search path) and `target/<profile>/deps` (the older
+//! layout) so `cargo run`/`cargo test` can load them without a manual PATH edit.
 //!
 //! `ca-bundle.crt` is no longer part of the contract: the SDK verifies TLS
 //! against the system trust store by default and only uses a bundle when one is
@@ -130,9 +132,9 @@ fn main() {
                 sdk_dir.display()
             );
         }
-        // Stage the bundle's `.so` closure into target/<profile>/deps so
-        // `cargo test`/`cargo run` can load it. The shipped layout still resolves
-        // the closure next to the executable (rpath `$ORIGIN`) or via
+        // Stage the bundle's `.so` closure into target/<profile> and its deps
+        // dir so `cargo test`/`cargo run` can load it. The shipped layout still
+        // resolves the closure next to the executable (rpath `$ORIGIN`) or via
         // LD_LIBRARY_PATH=<bundle>/lib.
         let lib_candidates = sdk_runtime_candidates(&sdk_dir);
         stage_runtime_libs(&sdk_dir, &lib_candidates, LibraryKind::Unix);
@@ -382,9 +384,10 @@ impl LibraryKind {
     }
 }
 
-/// Copy the bundle's runtime libraries into `target/<profile>/deps` so
-/// `cargo run` / `cargo test` load the bundle's copies instead of whatever the
-/// ambient PATH / LD_LIBRARY_PATH happens to resolve.
+/// Copy the bundle's runtime libraries into `target/<profile>` and
+/// `target/<profile>/deps` so `cargo run` / `cargo test` load the bundle's
+/// copies instead of whatever the ambient PATH / LD_LIBRARY_PATH happens to
+/// resolve.
 ///
 /// The set is defined by *what the bundle contains*, never by a name list. The
 /// SDK's dependency closure changes with its internals — 0.2.0 drops libcurl and
@@ -399,10 +402,9 @@ fn stage_runtime_libs(sdk_dir: &Path, candidates: &[PathBuf], kind: LibraryKind)
     let Ok(out_dir) = std::env::var("OUT_DIR") else {
         return;
     };
-    // OUT_DIR = target/<profile>/build/<pkg>-<hash>/out. The binaries that load
-    // these libraries live in target/<profile>/deps, a sibling of `build`, so walk
-    // up to `build` and take its parent rather than counting ancestors: counting
-    // is what put them in build/deps, where only PATH could have saved us.
+    // OUT_DIR = target/<profile>/build/<pkg>-<hash>/out. Walk up to `build` and
+    // take its parent rather than counting ancestors: counting is what put the
+    // staged files in build/deps in the first place.
     let Some(profile_dir) = PathBuf::from(&out_dir)
         .ancestors()
         .find(|p| p.file_name().is_some_and(|n| n == "build"))
@@ -413,6 +415,12 @@ fn stage_runtime_libs(sdk_dir: &Path, candidates: &[PathBuf], kind: LibraryKind)
     };
     let target_deps = profile_dir.join("deps");
     let _ = std::fs::create_dir_all(&target_deps);
+    // Current Cargo runs test executables from target/<profile>/build/<pkg>/<hash>/out
+    // and puts target/<profile> on the runtime search path; older toolchains put
+    // deps/ on it. Stage into both: a non-incremental build (as in CI) imports the
+    // native library from every test executable and fails to start at all when the
+    // only copy lives in deps/.
+    let dest_dirs = [profile_dir.clone(), target_deps.clone()];
 
     let (lib_dir, names) = match pick_runtime_dir(candidates, kind) {
         Some(found) => found,
@@ -440,56 +448,66 @@ fn stage_runtime_libs(sdk_dir: &Path, candidates: &[PathBuf], kind: LibraryKind)
     let mut refreshed = 0usize;
     for name in &names {
         let src = lib_dir.join(name);
-        let dest = target_deps.join(name);
         // `symlink_metadata` rather than `metadata`: a bundle `.so` is usually a
         // symlink to its versioned file, and `fs::copy` would follow it and
         // flatten the link the loader needs by name.
         let Ok(meta) = std::fs::symlink_metadata(&src) else {
             continue;
         };
-        // An existing copy is kept only when it is demonstrably the same file.
-        // "Already exists, skip" is what let a 0.2.x `nodestone.dll` sit in
-        // `deps/` across a pin change while the headers moved to 0.3.0 -- the
-        // one combination the layout guards exist to prevent, and one that
-        // corrupts memory rather than failing to link.
-        if dest.exists() && same_contents(&src, &dest) {
-            continue;
-        }
-        let replace = dest.exists();
-        let copied = if meta.file_type().is_symlink() {
-            copy_symlink(&src, &dest).is_ok()
-        } else if meta.is_file() {
-            std::fs::copy(&src, &dest).is_ok()
-        } else {
-            false
-        };
-        if copied {
-            if replace {
-                refreshed += 1;
-            } else {
-                staged += 1;
+        let mut did_copy = false;
+        let mut did_refresh = false;
+        for dest_dir in &dest_dirs {
+            let dest = dest_dir.join(name);
+            if dest.exists() && same_contents(&src, &dest) {
+                continue;
             }
+            let replace = dest.exists();
+            // An existing copy is kept only when it is demonstrably the same file.
+            // "Already exists, skip" is what let a 0.2.x `nodestone.dll` sit in
+            // `deps/` across a pin change while the headers moved to 0.3.0 -- the
+            // one combination the layout guards exist to prevent, and one that
+            // corrupts memory rather than failing to link.
+            let copied = if meta.file_type().is_symlink() {
+                copy_symlink(&src, &dest).is_ok()
+            } else if meta.is_file() {
+                std::fs::copy(&src, &dest).is_ok()
+            } else {
+                false
+            };
+            if copied {
+                if replace {
+                    did_refresh = true;
+                } else {
+                    did_copy = true;
+                }
+            }
+        }
+        if did_refresh {
+            refreshed += 1;
+        }
+        if did_copy {
+            staged += 1;
         }
     }
 
     if refreshed > 0 {
         println!(
-            "cargo:warning=refreshed {} of {} {} file(s) from {} into {} (the copy there was stale)",
+            "cargo:warning=refreshed {} of {} {} file(s) from {} into {} (and deps/; the copy there was stale)",
             refreshed,
             names.len(),
             kind.describe(),
             lib_dir.display(),
-            target_deps.display()
+            profile_dir.display()
         );
     }
 
     println!(
-        "cargo:warning=staged {} of {} {} file(s) from {} into {}",
+        "cargo:warning=staged {} of {} {} file(s) from {} into {} (and deps/)",
         staged,
         names.len(),
         kind.describe(),
         lib_dir.display(),
-        target_deps.display()
+        profile_dir.display()
     );
 
     // The CA bundle is optional by design: 0.2.0 verifies TLS against the system
@@ -499,8 +517,14 @@ fn stage_runtime_libs(sdk_dir: &Path, candidates: &[PathBuf], kind: LibraryKind)
         if !ca.is_file() {
             continue;
         }
-        let dest = target_deps.join("ca-bundle.crt");
-        if !dest.is_file() && std::fs::copy(&ca, &dest).is_ok() {
+        let mut copied = false;
+        for dest_dir in &dest_dirs {
+            let dest = dest_dir.join("ca-bundle.crt");
+            if !dest.is_file() && std::fs::copy(&ca, &dest).is_ok() {
+                copied = true;
+            }
+        }
+        if copied {
             println!("cargo:warning=staged ca-bundle.crt from {}", ca.display());
         }
         break;
