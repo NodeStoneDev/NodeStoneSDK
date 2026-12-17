@@ -125,7 +125,19 @@ note "extra cflags: ${EXTRA_CFLAGS:-<none>}"
 # nothing to split. ar is used rather than `ld -r` to keep the archive format the
 # platform's linker expects.
 rm -f "$DEST/libsqlite3ns.a"
-ar rcs "$DEST/libsqlite3ns.a" "$SRCDIR/sqlite3-ns.o" || die "ar failed"
+# CLANGARM64 (Windows arm64) may ship llvm-ar without a plain `ar`; accept
+# either, preferring `ar` (and $AR when the caller set it) so existing builds
+# are unchanged.
+if [[ -n "${AR:-}" ]]; then
+    command -v "$AR" >/dev/null 2>&1 || die "no archiver: $AR"
+elif command -v ar >/dev/null 2>&1; then
+    AR=ar
+elif command -v llvm-ar >/dev/null 2>&1; then
+    AR=llvm-ar
+else
+    die "no archiver: ar"
+fi
+"$AR" rcs "$DEST/libsqlite3ns.a" "$SRCDIR/sqlite3-ns.o" || die "ar failed"
 cp "$SRCDIR/sqlite3.h" "$DEST/sqlite3.h"
 
 BYTES="$(stat -c%s "$ZIP" 2>/dev/null || wc -c < "$ZIP")"

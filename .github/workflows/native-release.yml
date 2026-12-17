@@ -309,7 +309,7 @@ jobs:
           #
           # Appends SQLITE_VERSION/SQLITE_LIBRARY/SQLITE_INCLUDE_DIR to
           # $GITHUB_ENV for the SDK configure step below.
-          scripts/fetch-sqlite.sh /c/build/sqlite-ns
+          CC="$NS_CC" scripts/fetch-sqlite.sh /c/build/sqlite-ns
 
       - name: Build pinned zlib
         run: |
@@ -327,7 +327,7 @@ jobs:
           # differently in one launcher.
           #
           # Appends ZLIB_VERSION/ZLIB_LIBRARY/ZLIB_INCLUDE_DIR to $GITHUB_ENV.
-          EXTRA_CFLAGS="$REPRO_FLAGS" scripts/fetch-zlib.sh /c/build/zlib-ns
+          CC="$NS_CC" EXTRA_CFLAGS="$REPRO_FLAGS" scripts/fetch-zlib.sh /c/build/zlib-ns
 
       - name: Build SDK
         run: |
@@ -554,7 +554,7 @@ jobs:
             --linked-static "zlib@${ZLIB_VERSION:-unknown}" \
             --linked-static "${{ matrix.msystem == 'UCRT64' && 'GCC libstdc++' || 'LLVM libc++' }}@$("$PREFIX/bin/$NS_CXX.exe" -dumpversion)" \
             --linked-static "mingw-w64 winpthreads@$(pacman -Q ${NS_MSYSARCH}-winpthreads 2>/dev/null | awk '{print $2}' || true)" \
-            --linked-static "${{ matrix.msystem == 'UCRT64' && 'GCC libgcc' || 'LLVM compiler-rt' }}@$(@test "$NS_ARCH" = arm64 && pacman -Q ${NS_MSYSARCH}-compiler-rt 2>/dev/null || "$PREFIX/bin/$NS_CC.exe" -dumpversion)" \
+            --linked-static "${{ matrix.msystem == 'UCRT64' && 'GCC libgcc' || 'LLVM compiler-rt' }}@$(test "$NS_ARCH" = arm64 && pacman -Q ${NS_MSYSARCH}-compiler-rt 2>/dev/null || "$PREFIX/bin/$NS_CC.exe" -dumpversion)" \
             --workflow-ref "$GITHUB_REPOSITORY/.github/workflows/native-release.yml@$SDK_COMMIT" \
             --runner-image "$ImageOS-$ImageVersion" \
             --source-date-epoch "$SOURCE_DATE_EPOCH" ${GEN_STATIC}

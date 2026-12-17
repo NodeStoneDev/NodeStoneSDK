@@ -221,13 +221,13 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$MINGW_PREFIX/bin:${PREFIX:+$PREFIX/bin:}$PATH"
-          scripts/fetch-sqlite.sh /c/build/sqlite-ns
+          CC=clang scripts/fetch-sqlite.sh /c/build/sqlite-ns
 
       - name: Build pinned zlib (static, PIC)
         run: |
           set -euo pipefail
           export PATH="$MINGW_PREFIX/bin:${PREFIX:+$PREFIX/bin:}$PATH"
-          EXTRA_CFLAGS="$REPRO_FLAGS" scripts/fetch-zlib.sh /c/build/zlib-ns
+          CC=clang EXTRA_CFLAGS="$REPRO_FLAGS" scripts/fetch-zlib.sh /c/build/zlib-ns
 
       - name: Build SDK and run ctest
         run: |

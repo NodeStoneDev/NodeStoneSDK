@@ -84,6 +84,14 @@ if(WIN32)
     target_link_libraries(nodestone_test_core PUBLIC ws2_32 crypt32 iphlpapi mswsock
         ole32 oleaut32 advapi32)
 endif()
+if(APPLE)
+    # Same reason as the WIN32 block: the test core links the libtorrent
+    # archive directly, and libtorrent's ip_change_notifier on macOS is built
+    # on SystemConfiguration and CoreFoundation. Every test executable links
+    # nodestone_test_core, so listing them here covers unit, e2e and c_api.
+    target_link_libraries(nodestone_test_core PUBLIC
+        "-framework CoreFoundation" "-framework SystemConfiguration")
+endif()
 
 # --- shared bits -----------------------------------------------------------
 
