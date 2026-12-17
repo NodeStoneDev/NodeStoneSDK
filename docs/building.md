@@ -354,7 +354,9 @@ macOS（以及 Linux arm64、Windows arm64）上的 `ctest` 由手动工作流
 `.github/workflows/platform-tests.yml` 覆盖（见 2.1、2.2）；本地在 2.2 的
 `cmake --build` 之后同样跑 `ctest --test-dir deps/sdk-build --output-on-failure`。
 macOS 的测试可执行文件通过 `@rpath` 运行时查找构建树里的 `libnodestone.dylib`，
-不需要额外设置 `DYLD_LIBRARY_PATH`。
+不需要额外设置 `DYLD_LIBRARY_PATH`。macOS 默认只在 `lo0` 上配置 `127.0.0.1`，
+端到端夹具的 data host `127.0.0.2` 需要先加回环别名：
+`sudo ifconfig lo0 alias 127.0.0.2 up`（`platform-tests-macos.yml` 已这样做）。
 
 ### 在 Windows 上运行测试
 
@@ -370,7 +372,7 @@ ctest --test-dir /c/build/nodestone-sdk --output-on-failure
 
 端到端套件在 `127.0.0.1` 和
 `127.0.0.2`（两者都在 `127.0.0.0/8` 内）上绑定回环 HTTP 监听器，因此不需要网络访问，也不需要
-防火墙例外。
+防火墙例外（macOS 默认未配置 `127.0.0.2`，见 2.2 的回环别名说明）。
 
 ## 4. 构建绑定
 
