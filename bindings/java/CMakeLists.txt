@@ -75,6 +75,11 @@ endif()
 add_library(nodestone_jni SHARED
     src/main/native/nodestone_jni.cpp)
 
+set_target_properties(nodestone_jni PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF)
+
 set(NODESTONE5_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 set(NODESTONE5_RUNTIME_DIR "")
 find_library(NODESTONE5_LIBRARY
