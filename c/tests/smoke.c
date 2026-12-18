@@ -27,6 +27,45 @@ static int failures = 0;
         }                                                                     \
     } while (0)
 
+/* Escape a filesystem path for embedding in a JSON string.  Windows paths
+ * contain backslashes, which must be escaped; control characters get the
+ * usual \u00XX form.  The input is expected to be UTF-8. */
+static int json_escape(const char *in, char *out, size_t cap)
+{
+    size_t used = 0;
+
+    if (!in || !out || cap == 0) {
+        return 0;
+    }
+    for (; *in; ++in) {
+        unsigned char c = (unsigned char)*in;
+        char escaped[8];
+        size_t len;
+
+        if (c == '"' || c == '\\') {
+            escaped[0] = '\\';
+            escaped[1] = (char)c;
+            len = 2;
+        } else if (c < 0x20) {
+            int n = snprintf(escaped, sizeof(escaped), "\\u%04x", (unsigned)c);
+            if (n < 0) {
+                return 0;
+            }
+            len = (size_t)n;
+        } else {
+            escaped[0] = (char)c;
+            len = 1;
+        }
+        if (used + len >= cap) {
+            return 0;
+        }
+        memcpy(out + used, escaped, len);
+        used += len;
+    }
+    out[used] = '\0';
+    return 1;
+}
+
 struct progress_state {
     int calls;
     int terminal_seen;
@@ -72,14 +111,25 @@ static int call_ok(ns5_client *client, const char *op_json, const char *expected
 int main(int argc, char **argv)
 {
     const char *root = argc > 1 ? argv[1] : ".";
-    char config[4096];
+    char escaped_root[4096];
+    char config[8192];
     char *error_json = NULL;
     ns5_client *client;
+    int config_len;
 
-    snprintf(config, sizeof(config),
-             "{\"cache_dir\":\"%s/cache\",\"download_dir\":\"%s/downloads\","
-             "\"providers\":[]}",
-             root, root);
+    if (!json_escape(root, escaped_root, sizeof(escaped_root))) {
+        fprintf(stderr, "FAIL: root path is too long or invalid\n");
+        return 1;
+    }
+    config_len = snprintf(config, sizeof(config),
+                          "{\"cache_dir\":\"%s/cache\","
+                          "\"download_dir\":\"%s/downloads\","
+                          "\"providers\":[]}",
+                          escaped_root, escaped_root);
+    if (config_len < 0 || (size_t)config_len >= sizeof(config)) {
+        fprintf(stderr, "FAIL: config JSON is too long\n");
+        return 1;
+    }
 
     printf("nodestone5 C smoke test\n");
     CHECK(ns5_abi_version() == NS5_ABI_VERSION, "ns5_abi_version matches header");

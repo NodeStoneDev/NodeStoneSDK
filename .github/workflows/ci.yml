@@ -31,6 +31,10 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -85,6 +89,21 @@ jobs:
             nodestone_jni nodestone_java_classes nodestone_java_test_classes
           LD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
             ctest --test-dir "$RUNNER_TEMP/build-java" --output-on-failure
+
+      - name: .NET binding smoke
+        run: |
+          set -euo pipefail
+          SDK="bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj"
+          SMOKE="bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj"
+          SEED="bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj"
+          FIXTURE="bindings/test-fixtures/seeding"
+          dotnet build "$SDK" -p:NodestoneSdkVersion=0.5.0-pre.1
+          dotnet build "$SMOKE" -p:NodestoneSdkVersion=0.5.0-pre.1
+          LD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            dotnet run --project "$SMOKE" --no-build
+          dotnet build "$SEED" -p:NodestoneSdkVersion=0.5.0-pre.1
+          LD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            dotnet run --project "$SEED" --no-build -- "$FIXTURE"
 
   windows:
     name: windows-x64
