@@ -117,9 +117,29 @@ fn write_content(dir: &Path) {
 }
 
 fn read_content(dir: &Path) {
-    let hello = fs::read(dir.join(FIXTURE_NAME).join("docs").join("hello.txt")).unwrap();
+    let hello_path = dir.join(FIXTURE_NAME).join("docs").join("hello.txt");
+    let blob_path = dir.join(FIXTURE_NAME).join("data").join("blob.bin");
+    // libtorrent reports completion before its disk thread necessarily has
+    // materialised every file, especially on Windows. Wait for both files at
+    // their final sizes instead of only checking hello.txt first.
+    let materialised = wait_until(Duration::from_secs(10), || {
+        let hello_ready = fs::metadata(&hello_path)
+            .map(|m| m.is_file() && m.len() == HELLO.len() as u64)
+            .unwrap_or(false);
+        let blob_ready = fs::metadata(&blob_path)
+            .map(|m| m.is_file() && m.len() == BLOB_LEN as u64)
+            .unwrap_or(false);
+        hello_ready && blob_ready
+    });
+    assert!(
+        materialised,
+        "leecher files never materialised: hello={:?} blob={:?}",
+        fs::metadata(&hello_path).ok().map(|m| m.len()),
+        fs::metadata(&blob_path).ok().map(|m| m.len())
+    );
+    let hello = fs::read(&hello_path).unwrap();
     assert_eq!(hello, HELLO, "hello.txt content");
-    let blob = fs::read(dir.join(FIXTURE_NAME).join("data").join("blob.bin")).unwrap();
+    let blob = fs::read(&blob_path).unwrap();
     assert_eq!(blob.len(), BLOB_LEN, "blob.bin length");
     assert!(
         blob.iter().enumerate().all(|(i, &b)| b == blob_byte(i)),
