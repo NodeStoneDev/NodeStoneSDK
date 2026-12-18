@@ -117,7 +117,7 @@ Nodestone 种子是纯 HTTP 的，每个文件常见好几个 URL 种子。一�
 | `web_seed_dwell_seconds` | 8 | 被降级的源在这段时间里排到后面，先让没被判过的源拿槽位 |
 | `web_seed_stall_limit` | 24 | 同一个源被降级这么多次后不再连它。这一项的 C 侧只认 `> 0`，`0` 是「未设置」——想让某个源永不被永久放弃得给一个大数，C 层表达不了「不限次数」（C++ 的 `0` = 不限） |
 
-四项都落在 fork 的 `settings_pack` 上（见 [`libtorrent-patch.md`](libtorrent-patch.md)「切换成本」），并且**只在构建时探测到 fork 有它们时才编译通过**——拿早于 `856f367c3` 的头文件构建会在配置阶段就失败。
+四项都落在 fork 的 `settings_pack` 上（见 [`libtorrent-patch.md`](libtorrent-patch.md)「切换成本」），并且**只在构建时探测到 fork 有它们时才编译通过**——拿早于 `fc9e4963c` 的头文件构建会在配置阶段就失败。
 
 三个必须知道的边界：
 

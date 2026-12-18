@@ -61,13 +61,13 @@ pin 是 `f61b2fbf0`）：
 ```
 
 > **这张表是 `f61b2fbf0` 时的快照，不是当前 pin 的。** 0.4.0 把 pin 推到了
-> `856f367c3`（"feat(web_seed): switch away from a source that stops
+> `fc9e4963c`（"feat(web_seed): switch away from a source that stops
 > delivering"）。那一个提交**没有引入新文件**——它只在已经列在下表中的三个
 > 文件里加东西：`settings_pack.hpp` / `src/settings_pack.cpp`（四个
 > `ns_web_seed_stall_*` 枚举项与默认值）、`aux_/torrent.hpp`（`web_seed_t` 的
 > 逐源停滞状态）、`src/torrent.cpp`（`check_web_seed_stalls()` 的扫描与降级
 > 辅助函数）。所以上表的**文件清单仍然准确，行数是下界**；要精确数字就在
-> `856f367c3` 上重跑这条命令。
+> `fc9e4963c` 上重跑这条命令。
 
 其中 **12 个是 `include/` 和 `src/` 下的源码文件，合计 690 行插入、34 行删除**
 （下面「变基触点清单」说的就是这 12 个）；另外四处是 fork 自己的构建接线与
@@ -78,7 +78,7 @@ pin 是 `f61b2fbf0`）：
 * 五个负责 Web 种子路径拼接（`aux_/torrent.hpp`、`torrent_info.hpp`、
   `src/torrent.cpp`、`src/torrent_info.cpp`、`src/web_peer_connection.cpp`），
   其中 `have_files` 掩码那条修复（`f61b2fbf0`）与 0.4.0 的停滞扫描
-  （`856f367c3`）都在 `src/torrent.cpp`；
+  （`fc9e4963c`）都在 `src/torrent.cpp`；
 * 四个实现 `ns_source_filter`、`ns_no_proxy` 与 `ns_web_seed_stall_*` 三组
   session 设置（`settings_pack.hpp`、`src/settings_pack.cpp`，以及 `ns_no_proxy`
   的匹配器所在的 `aux_/parse_url.hpp`、`src/parse_url.cpp`）；
@@ -152,7 +152,7 @@ SET(ns_source_filter, 0, nullptr)
 这一项是**被删掉的 patch 里完全没有的**，也是"probe 通过但编译失败"的来源：
 旧探测只检查 `torrent_info` 上的四个访问器，而这一项在 `settings_pack` 里。
 
-#### 切换成本：`ns_web_seed_stall_*` 四项（`856f367c3`）
+#### 切换成本：`ns_web_seed_stall_*` 四项（`fc9e4963c`）
 
 libtorrent 的 `settings_pack::request_timeout` 只作用于 BitTorrent 对等体：
 `web_peer_connection` 从来不查它。于是一个接上 TCP、然后一个字节都不发的
@@ -239,7 +239,7 @@ URI 并带上代理凭据。所以 `web_connection_base` 保存了自己的一�
 * 四个辅助函数规范化种子的元数据：`ns_normalize_scheme`（修剪、去掉尾部 `:`/`/`、转小写、回退到 `https`）、`ns_normalize_prefix`（修剪、去掉尾部 `/`）、`ns_normalize_host`（修剪 + 转小写）和 `ns_escape_subpath`（跳过主机段，然后对每个剩余段执行 `escape_path()` 并用 `/` 连接）。
 * `torrent::add_ns_web_seeds()` 读取 `ns_source_filter` 决定要不要注入源站、要不要注入镜像，然后遍历每个真实（非 pad）文件，为每个不同的 `(host, scheme)` 和 `(host, mirror-prefix)` 对添加一个**临时** Web 种子，其基础 URL 为 `<scheme>://<host>/` 或 `<prefix>/`。它记录 `web->ns_paths[file] = <escaped subpath>`，以便请求构建器知道确切路径，并设置 `web->have_files`，使该种子只被请求它能提供的文件。pad 被跳过，密集的 `ns_file_paths` 向量用其自己的游标遍历，而不是按 `file_index_t` 索引（pad 会使两者错位）。
 * `torrent::init()` 在元数据完成后调用 `add_ns_web_seeds()`。这涵盖了"种子文件预先提供"和"元数据从 swarm 到达"（磁力链接）两条路径，因为 `set_metadata()` 会重新运行 `init()`。
-* `torrent::check_web_seed_stalls()`（`856f367c3`）在种子的 `second_tick` 上跑一遍已连接的 web 种子：某个源在当前这次连接里既没交付到 `ns_web_seed_stall_rate` 字节、又已经空了 `ns_web_seed_stall_timeout` 秒，就断开它并降级——`ns_web_seed_demote()` 抬高它的排序罚分（让 `maybe_connect_web_seeds()` 先连别的源）、把 `dwell` 记在这次连接上，累计降级次数到 `ns_web_seed_stall_limit` 才把它标成不再尝试。判停滞只认**载荷字节**，不认"连接还活着"。
+* `torrent::check_web_seed_stalls()`（`fc9e4963c`）在种子的 `second_tick` 上跑一遍已连接的 web 种子：某个源在当前这次连接里既没交付到 `ns_web_seed_stall_rate` 字节、又已经空了 `ns_web_seed_stall_timeout` 秒，就断开它并降级——`ns_web_seed_demote()` 抬高它的排序罚分（让 `maybe_connect_web_seeds()` 先连别的源）、把 `dwell` 记在这次连接上，累计降级次数到 `ns_web_seed_stall_limit` 才把它标成不再尝试。判停滞只认**载荷字节**，不认"连接还活着"。
 
 ### `src/web_peer_connection.cpp`
 
@@ -329,7 +329,7 @@ libtorrent 在 `session_impl::start_session()` 里做两件事来决定 HTTPS We
 | --- | --- | --- |
 | `NODESTONE_LIBTORRENT_HAS_NS_METADATA` | `torrent_info::ns_schemes()` / `ns_mirrors()` / `ns_file_paths()` / `has_ns_metadata()` | 原版 libtorrent |
 | `NODESTONE_LIBTORRENT_HAS_NS_SOURCE_FILTER` | `settings_pack::ns_source_filter` 枚举项 | 比 SDK 要求更旧的打过补丁的树（例如用被删掉的那份 patch 打出来的） |
-| `NODESTONE_LIBTORRENT_HAS_NS_WEB_SEED_STALL` | `settings_pack::ns_web_seed_stall_timeout` / `ns_web_seed_dwell` | 早于 `856f367c3` 的 fork 树：有前两组、可编译旧代码，但没有"放弃不发数据的源"这层行为 |
+| `NODESTONE_LIBTORRENT_HAS_NS_WEB_SEED_STALL` | `settings_pack::ns_web_seed_stall_timeout` / `ns_web_seed_dwell` | 早于 `fc9e4963c` 的 fork 树：有前两组、可编译旧代码，但没有"放弃不发数据的源"这层行为 |
 
 三项都通过才算就绪（`NODESTONE_LIBTORRENT_IS_PATCHED` 是三项的与）。**探测失败
 是 `FATAL_ERROR`，不是 `WARNING`**，因为 SDK 真的编译不过：
