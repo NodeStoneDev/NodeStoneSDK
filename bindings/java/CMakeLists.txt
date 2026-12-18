@@ -225,10 +225,15 @@ if(Java_JAVAC_EXECUTABLE)
         # PATH carries the directories of every DLL the loader must resolve
         # transitively: nodestone_jni's own dependencies (libstdc++/libwinpthread
         # live in the MinGW bin directory) and nodestone.dll's (libtorrent).
+        if(WIN32)
+            set(_nodestone_java_sep ";")
+        else()
+            set(_nodestone_java_sep ":")
+        endif()
         set(_nodestone_java_test_path
-            "$<TARGET_FILE_DIR:nodestone_jni>;${NODESTONE5_RUNTIME_DIR};${NODESTONE_LIBTORRENT_RUNTIME_DIR};$ENV{PATH}")
+            "$<TARGET_FILE_DIR:nodestone_jni>${_nodestone_java_sep}${NODESTONE5_RUNTIME_DIR}${_nodestone_java_sep}${NODESTONE_LIBTORRENT_RUNTIME_DIR}${_nodestone_java_sep}$ENV{PATH}")
         set(_nodestone_java_test_cp
-            "${NODESTONE_JAVA_TEST_CLASSES_DIR};${NODESTONE_JAVA_CLASSES_DIR}")
+            "${NODESTONE_JAVA_TEST_CLASSES_DIR}${_nodestone_java_sep}${NODESTONE_JAVA_CLASSES_DIR}")
 
         # Canonical path: this one is built with a ".." in it, and a path that
         # libtorrent cannot resolve makes seeding silently fail to re-check.
