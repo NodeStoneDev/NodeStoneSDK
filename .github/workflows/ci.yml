@@ -127,7 +127,7 @@ jobs:
       - name: Build pinned libtorrent (shared)
         run: |
           set -euo pipefail
-          export PATH="$HOME/.cargo/bin:$PATH"
+          export PATH="$(cygpath -u "$CARGO_HOME")/bin:$PATH"
           LT_SRC="$RUNNER_TEMP/libtorrent-ns"
           LT_BUILD="$RUNNER_TEMP/libtorrent-build"
           LT_PREFIX_WIN="$(cygpath -m "$RUNNER_TEMP")/lt-install"
@@ -149,7 +149,7 @@ jobs:
       - name: Rust fmt / clippy / tests
         run: |
           set -euo pipefail
-          export PATH="$HOME/.cargo/bin:$PATH"
+          export PATH="$(cygpath -u "$CARGO_HOME")/bin:$PATH"
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
@@ -157,7 +157,7 @@ jobs:
       - name: C ABI smoke
         run: |
           set -euo pipefail
-          export PATH="$HOME/.cargo/bin:/ucrt64/bin:$PATH"
+          export PATH="$(cygpath -u "$CARGO_HOME")/bin:/ucrt64/bin:$PATH"
           cargo build -p nodestone-capi
           mkdir -p "$RUNNER_TEMP/smoke-root"
           gcc -std=c11 -Wall -Wextra -Werror c/tests/smoke.c -Iinclude \
@@ -169,6 +169,7 @@ jobs:
         run: |
           set -euo pipefail
           export JAVA_HOME="$(cygpath -m "$JAVA_HOME")"
+          export PATH="$PWD/target/debug:$LT_PREFIX_WIN/bin:/ucrt64/bin:$PATH"
           cmake -S bindings/java -B "$(cygpath -m "$RUNNER_TEMP/build-java")" -G Ninja \
             -DNODESTONE5_LIBRARY="$(cygpath -m "$PWD/target/debug/libnodestone5.dll.a")"
           cmake --build "$(cygpath -m "$RUNNER_TEMP/build-java")" --target \
