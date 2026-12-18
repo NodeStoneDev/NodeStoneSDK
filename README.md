@@ -2,7 +2,7 @@
 
 **状态：`0.5.0-pre.1` 预发布，尚不稳定。** 0.5 系列把核心改写为 Rust：`nodestone-core` 负责协议、清单、HTTP、存储、解析、做种状态与客户端门面；`nodestone-engine` 通过一层极薄的 C++ shim（`native/engine`，基于 libtorrent）提供 BitTorrent 会话；对外保留一个窄的 JSON C ABI（`nodestone5`，generation 5）。清单签名、NSFID 归一化、NCP 协议与文件解析语义保持不变，0.4 的 C++ 实现与旧 ABI 冻结在仓库中，仅作历史参考。
 
-0.4 的 C++ 核心、C ABI（`nodestone`）与旧文档仍在仓库中，但 0.5 的构建、测试与发布不再使用它们。Java 与 .NET 绑定均已迁移到 `nodestone5` 并完成 Windows 本地验证：Java 通过本地编译与 smoke；.NET 在 .NET SDK 10.0.405 下编译通过，`Nodestone.Sdk.Smoke` 与 `Nodestone.Sdk.SeedingSmoke` 均以退出码 0 通过。两者尚未纳入 0.5 CI，跨平台构建未验证。
+0.4 的 C++ 核心、C ABI（`nodestone`）与旧文档仍在仓库中，但 0.5 的构建、测试与发布不再使用它们。Java 与 .NET 绑定均已迁移到 `nodestone5`；Linux x64 与 Windows x64 CI 会构建并运行 C、Java、.NET 冒烟，macOS arm64 CI 运行 Rust 与 C 冒烟，三平台发布流水线另会构建并打包 Java 与 .NET 绑定。Windows 本地也已在 .NET SDK 10.0.405 下验证 `Nodestone.Sdk.Smoke` 与 `Nodestone.Sdk.SeedingSmoke`。
 
 ## 已实现能力
 
@@ -22,7 +22,7 @@
 - 磁力链接投递暂不支持：整文件若只以磁力链接提供会返回明确错误，`get_torrent` 对仅有磁力链接的种子返回 `MetadataUnavailable`。
 - HTTP 层不做自动重试与退避，只标记 `retryable`。
 - `detect_network_cost` 尚未实现自动探测；网络计费状态默认 `unknown`，需通过 `set_network_cost` 手动设置。
-- BitTorrent 引擎当前只支持 Windows GNU（MinGW）构建；Linux/macOS 的引擎构建与 0.5 CI/发布流水线尚未落地。
+- BitTorrent 引擎与运行时已在 Linux x64、Windows x64、macOS arm64 的 0.5 CI/发布流水线中构建并通过测试；其他目标架构未发布。
 
 ## 工作区布局
 
@@ -39,7 +39,7 @@
 
 ## 构建与测试
 
-环境要求：Windows + MinGW（MSYS2 UCRT64 工具链），Rust 1.74 及以上；libtorrent 安装、Boost 头文件与 OpenSSL 库来自工具链根目录（默认值为 `_toolchain`，可用 `NODESTONE_TOOLCHAIN_ROOT` 覆盖，C++ 编译器可用 `CXX` 指定）。当前仅支持 `*-windows-gnu` 目标。
+环境要求：Rust 1.74 及以上、CMake/Ninja、C++17 工具链，以及 libtorrent（`torrent-rasterbar`）、Boost、OpenSSL、SQLite、zlib。Linux、macOS、Windows 的准确依赖安装与构建命令见 `.github/workflows/ci.yml` 与 `.github/workflows/native-release.yml`。Windows 本地开发使用 MSYS2 UCRT64 + MinGW，工具链根目录默认 `_toolchain`（可用 `NODESTONE_TOOLCHAIN_ROOT` 覆盖，C++ 编译器可用 `CXX` 指定）；也可用 `NODESTONE_LIBTORRENT_PREFIX`、`NODESTONE_BOOST_PREFIX`、`NODESTONE_OPENSSL_PREFIX` 分别指定库路径。
 
 ```bash
 export NODESTONE_TOOLCHAIN_ROOT="C:/path/to/toolchain"
@@ -48,6 +48,12 @@ cargo test --workspace
 ```
 
 当前工作区的 Rust 测试全部通过。`cargo test --workspace` 覆盖 `nodestone-core` 的单元与集成测试、`nodestone-engine` 集成测试、`nodestone-capi` 测试；测试细节与真实网络矩阵见[测试说明](docs/testing.md)。
+
+## CI 与发布
+
+- `.github/workflows/ci.yml`：Linux x64 与 Windows x64 构建固定版本的 libtorrent、运行 fmt/clippy/全部 Rust 测试、C ABI 冒烟、Java 与 .NET 绑定冒烟；macOS arm64 运行构建、fmt/clippy、全部 Rust 测试与 C ABI 冒烟。
+- `.github/workflows/native-release.yml`：推送 `native-v*` 标签时在三平台构建 Release 测试与打包产物，并由 `publish-github-release` 发布 GitHub Release；`workflow_dispatch` 无 `release_tag` 时仅做 dry-run，不上传发布物。
+- 2026-12-19 的三平台 CI 与 release dry-run 均通过。0.5 流水线不依赖 0.4 的 `NODESTONE_BUILD_BINDINGS` 开关。
 
 ## 文档
 

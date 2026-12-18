@@ -451,7 +451,8 @@ jobs:
           - This is a pre-release; C ABI 5 is not yet guaranteed stable.
           - Linux arm64 and Intel macOS packages are not built yet.
           - \`fail_fast\`, \`max_parallel_torrents\`, \`detect_network_cost\`, \`set_options\`, magnet-only downloads and HTTP automatic retry/backoff are not implemented in this pre-release.
-          - The main test matrix is Linux x64 / Windows x64 CI; real-network Minecraft download + 30-minute seeding soak are tracked separately.
+          - CI and release packaging passed on Linux x64, Windows x64 and macOS arm64.
+          - Real-network validation on Windows passed: Minecraft 1.0 full download (487 files, 53,782,490 bytes) and a 30-minute local seeding soak with verified peer transfer; cross-Internet peers and non-Windows real-network runs remain untested.
           EOF
           args=()
           case "$VERSION" in *-*) args+=(--prerelease);; esac

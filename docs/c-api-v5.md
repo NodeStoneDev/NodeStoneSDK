@@ -264,15 +264,15 @@ Delivery 对象：
 - 配置与操作路径字符串会原样传给核心；配置中的 `cache_dir`、`download_dir` 要求非空且不含 NUL。JSON 字符串可使用 `\u0000` 表示 NUL 字符。
 - `max_web_seed_connections` 与 `upload_limits` 的负值在 ABI 解析层被拒绝为 `InvalidArgument`（parse）；其他选项组合由核心打开时校验。
 - 当前批处理按顺序逐项执行，`fail_fast` 与 `max_parallel_torrents` 尚未生效；`client_id` 与 `detect_network_cost` 尚未被核心使用。`set_options` 不受支持。
-- 当前构建的引擎只支持 Windows GNU（MinGW），Linux/macOS 引擎构建与发布流水线尚未提供。
+- 当前引擎与发布流水线覆盖 Linux x64、Windows x64 与 macOS arm64；其他目标架构未发布。
 
 ## Java 与 .NET 如何使用
 
 Java 与 .NET 绑定都只通过本 JSON C ABI 访问客户端，不直接调用 Rust 或 libtorrent 接口：
 
-- **Java**：`bindings/java` 已迁移到 `nodestone5`，并在 Windows 本地通过编译与 smoke 验证（本地已验证；尚未纳入 0.5 CI，Linux/macOS 未验证）。JNI 桥接 `nodestone_jni.cpp` 包含 `nodestone5/ns5.h`，调用 `ns5_client_open`、`ns5_client_call`、`ns5_cancel_new`、`ns5_cancel_cancel`、`ns5_cancel_free`、`ns5_string_free` 与 `ns5_version`，并在 UTF-16 与 UTF-8 之间显式转换。`NodestoneClient` 按缓存目录持有一个客户端；每个操作都是 JSON 请求/响应信封；进度与日志回调在调用线程同步执行。`close()` 是幂等的：它会通过 `ns5_cancel_cancel` 取消在途操作，在最后一次在途调用返回后释放本地句柄，关闭后的调用抛出 `IllegalStateException`。`Options` 负责构造传给 `ns5_client_open` 的配置 JSON，`Json` 提供 JSON 编解码。
-- **.NET**：`bindings/dotnet` 已迁移到 `ns5_*` JSON C ABI；在 .NET SDK 10.0.405 下本地编译通过，`Nodestone.Sdk.Smoke` 与 `Nodestone.Sdk.SeedingSmoke` 均以退出码 0 通过（本地已验证；尚未纳入 0.5 CI，Linux/macOS 未验证）。迁移后的绑定遵循相同的所有权规则：只用 `ns5_string_free` 释放返回字符串，不释放静态版本字符串，回调只在调用期间有效且不保留指向回调数据的指针，并在 `ns5_client_call` 返回后不再访问回调字符串。
+- **Java**：`bindings/java` 已迁移到 `nodestone5`，在 Linux x64 与 Windows x64 CI 以及三平台 release 流水线中完成编译与 smoke 验证（Windows 本地同样验证）。JNI 桥接 `nodestone_jni.cpp` 包含 `nodestone5/ns5.h`，调用 `ns5_client_open`、`ns5_client_call`、`ns5_cancel_new`、`ns5_cancel_cancel`、`ns5_cancel_free`、`ns5_string_free` 与 `ns5_version`，并在 UTF-16 与 UTF-8 之间显式转换。`NodestoneClient` 按缓存目录持有一个客户端；每个操作都是 JSON 请求/响应信封；进度与日志回调在调用线程同步执行。`close()` 是幂等的：它会通过 `ns5_cancel_cancel` 取消在途操作，在最后一次在途调用返回后释放本地句柄，关闭后的调用抛出 `IllegalStateException`。`Options` 负责构造传给 `ns5_client_open` 的配置 JSON，`Json` 提供 JSON 编解码。
+- **.NET**：`bindings/dotnet` 已迁移到 `ns5_*` JSON C ABI；Linux x64 与 Windows x64 CI 以及三平台 release 流水线均完成构建与 smoke，Windows 本地还在 .NET SDK 10.0.405 下验证 `Nodestone.Sdk.Smoke` 与 `Nodestone.Sdk.SeedingSmoke` 均以退出码 0 通过。迁移后的绑定遵循相同的所有权规则：只用 `ns5_string_free` 释放返回字符串，不释放静态版本字符串，回调只在调用期间有效且不保留指向回调数据的指针，并在 `ns5_client_call` 返回后不再访问回调字符串。
 
-两侧绑定均已在本地验证，但尚未纳入 0.5 CI；具体状态与剩余项见 [0.5 重写路线与状态](rewrite-0.5.md)。
+两侧绑定均已纳入 0.5 三平台验证；具体状态与剩余项见 [0.5 重写路线与状态](rewrite-0.5.md)。
 
 适用 SDK 0.5.0-pre.1 · 最后核对 2026-12-19

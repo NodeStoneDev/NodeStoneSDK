@@ -49,7 +49,7 @@ crates/nodestone-engine ── native/engine（C++ libtorrent 会话 shim）
 
 `ns5e` 是私有 ABI（当前 generation 1）：没有回调参数、没有异常穿过 C ABI，每个操作同步返回，状态通过后续轮询读取。shim 只负责 libtorrent 会话的机械操作；下载与做种调度、元数据解析、会话状态与快速恢复文件的原生读写都由 libtorrent 完成。
 
-构建方面，`crates/nodestone-engine/build.rs` 在 `*-windows-gnu` 目标上用 C++ 编译器编译 `native/engine/ns5e_engine.cpp`，并链接 libtorrent（`torrent-rasterbar`）、OpenSSL 与系统库，同时把运行时 DLL 放到可执行文件旁。工具链根目录默认指向 `_toolchain`，可通过 `NODESTONE_TOOLCHAIN_ROOT` 覆盖，C++ 编译器可通过 `CXX` 指定；目录内需要 libtorrent 安装与依赖、Boost 与 OpenSSL。当前其他目标平台尚未支持。
+构建方面，`crates/nodestone-engine/build.rs` 用 C++ 编译器编译 `native/engine/ns5e_engine.cpp`，并链接 libtorrent（`torrent-rasterbar`）、OpenSSL、SQLite、zlib 与系统库。Windows GNU 目标使用 `NODESTONE_TOOLCHAIN_ROOT`（默认 `_toolchain`）查找工具链，可通过 `CXX` 指定编译器，并把运行时 DLL 放到可执行文件旁；Linux 与 macOS 通过 `NODESTONE_LIBTORRENT_PREFIX`、`NODESTONE_BOOST_PREFIX`、`NODESTONE_OPENSSL_PREFIX` 指定依赖路径。三平台的依赖安装、libtorrent 固定版本构建和测试命令由 `.github/workflows/ci.yml` 与 `.github/workflows/native-release.yml` 给出。
 
 ## 存储
 
@@ -119,7 +119,7 @@ crates/nodestone-engine ── native/engine（C++ libtorrent 会话 shim）
 
 ## 预发布已知边界
 
-- 引擎构建当前只支持 Windows GNU（MinGW）；Linux 与 macOS 的引擎构建、CI 与发布流水线尚未完成。
+- 引擎已在 Linux x64、Windows x64、macOS arm64 的 0.5 CI 中构建并通过测试；三平台发布流水线亦已验证打包。其他目标架构未发布。
 - 磁力链接投递尚未启用：整文件若以磁力形式投递会返回明确错误，`get_torrent` 对只有磁力链接的种子返回 `MetadataUnavailable`；客户端尚未调用引擎的磁力添加路径。
 - `set_options` 返回不支持的结构化错误；运行期只能通过专用操作修改上传限额、上传策略与网络计费状态，其余选项在打开客户端时确定。
-- 成功路径的真实网络下载/做种验收与离线端到端矩阵尚未纳入自动测试；详见[测试说明](testing.md)。
+- 真实网络完整下载、回环做种/回取与 30 分钟做种稳定性已手动验收（见[测试说明](testing.md)）；这些真实网络门槛尚未纳入自动化测试，离线端到端矩阵仍不完整。
