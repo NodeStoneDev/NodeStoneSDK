@@ -1,9 +1,18 @@
 [workspace]
-members = ["bindings/rust/nodestone-sys", "bindings/rust/nodestone-core"]
+# 0.5 replaces the old C ABI wrapper with a Rust core. The 0.4 Rust wrappers
+# remain in bindings/rust for the frozen 0.4.x branch and are deliberately not
+# workspace members: their package names (`nodestone-core` in particular) now
+# belong to the real core crate.
+members = [
+    "crates/nodestone-core",
+    "crates/nodestone-engine",
+    "crates/nodestone-capi",
+]
+exclude = ["bindings/rust"]
 resolver = "2"
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0-pre.1"
 edition = "2021"
 rust-version = "1.74"
 license = "Apache-2.0"
@@ -11,6 +20,13 @@ repository = "https://github.com/NodeStoneDev/NodeStoneSDK"
 authors = ["Nodestone contributors"]
 
 [workspace.dependencies]
+base64 = "0.22"
+blake2 = "0.10"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "socks", "json", "system-proxy"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }

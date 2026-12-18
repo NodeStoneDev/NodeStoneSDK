@@ -1,119 +1,64 @@
-# Nodestone 客户端 SDK
+# Nodestone 客户端 SDK（Rust 核心预发布）
 
-**Nodestone 指南针协议（NCP）v0.11** 的客户端实现，面向 Minecraft：Java 版启动器。你交给它 Mojang 的**原始** URL，它按一份已签名的清单决定每个文件落在哪个 BitTorrent v2 种子里，只通过该种子的 HTTP Web 种子（源站加打包者声明的镜像）取回你要的分片，并按种子的 Merkle 树逐字节校验。
+**状态：`0.5.0-pre.1` 预发布，尚不稳定。** 0.5 系列把核心改写为 Rust：`nodestone-core` 负责协议、清单、HTTP、存储、解析、做种状态与客户端门面；`nodestone-engine` 通过一层极薄的 C++ shim（`native/engine`，基于 libtorrent）提供 BitTorrent 会话；对外保留一个窄的 JSON C ABI（`nodestone5`，generation 5）。清单签名、NSFID 归一化、NCP 协议与文件解析语义保持不变，0.4 的 C++ 实现与旧 ABI 冻结在仓库中，仅作历史参考。
 
-C++17 库，带稳定的 C ABI，另有 Java（JNI）与 .NET（P/Invoke）绑定。除下载外，它也能把磁盘上已有的载荷校验后作为 BT v2 种子对外做种，让客户端成为「下载即做种」的分发节点。
+0.4 的 C++ 核心、C ABI（`nodestone`）与旧文档仍在仓库中，但 0.5 的构建、测试与发布不再使用它们。Java 与 .NET 绑定均已迁移到 `nodestone5` 并完成 Windows 本地验证：Java 通过本地编译与 smoke；.NET 在 .NET SDK 10.0.405 下编译通过，`Nodestone.Sdk.Smoke` 与 `Nodestone.Sdk.SeedingSmoke` 均以退出码 0 通过。两者尚未纳入 0.5 CI，跨平台构建未验证。
 
-## 能力
+## 已实现能力
 
-- 用 Mojang 原始 URL 取任意文件，落点、镜像与校验由 SDK 决定；批量解析与下载：先映射几百条 URL，只下缺的那部分。
-- 清单签名验证、防回滚、多源回退；多个 Provider（命名空间）可共存于一个客户端。
-- 做种：`seedTorrent` 加入并校验，`serviceSeed` 循环推进，可暂停/恢复/停止；上传带宽与每日额度由 SDK 执行（`UploadLimits`）。
-- TLS 信任锚只取操作系统信任库，发行包里没有 CA 证书。
+- 清单与防回滚：多 Provider 命名空间合并，minisign/Ed25519 验签后才解析，带修订号下限与本地缓存；`refresh_manifest`。
+- 文件解析与下载：按已签名清单把 Mojang 原始 URL 解析为文件落点；支持整文件（直链、内嵌、URL 形式）与 BitTorrent v2 种子；批量请求按输入顺序返回逐项结果，单项失败不终止整批。
+- BitTorrent 引擎：窄 shim 只负责 libtorrent 会话的机械操作，Rust 侧轮询状态，跨 C ABI 无回调、不保留传入指针。
+- 做种：`seed_torrent`、`seed_version`、`service_seed`；快速恢复（fastresume）带指纹校验；按日上传额度、全局限速、计费网络准入策略；`pause_seed`/`resume_seed`/`stop_seed` 与状态查询。
+- HTTP：reqwest + rustls 系统根证书；系统代理或显式 HTTP/SOCKS5 代理；额外 PEM 根证书；连接与静默读取超时；取消可中断连接与读取。
+- 取消与进度：所有阻塞调用在调用线程同步执行，回调也在调用线程同步触发、返回后不再回调；取消通过 `CancelHandle` 协作式生效，进度最终以 `terminal:true` 帧收尾。
+- 存储：SQLite 缓存（`<cache_dir>/.nodestone/cache/nsci.db`）与种子缓存目录沿用 0.4 布局；记录修订号、每日上传量与展开结果。
+- C ABI：`include/nodestone5/ns5.h` 暴露 JSON 操作与 JSON 结果，供 C、Java（JNI）、.NET 等绑定使用。
 
-## 快速开始（C++）
+## 预发布已知限制
 
-```cpp
-#include <nodestone/client.h>
-#include <filesystem>
+- 批处理当前按顺序逐项执行；`fail_fast` 与 `max_parallel_torrents` 会被配置解析接受，但尚未生效。
+- `set_options` 操作返回 `InvalidArgument`（不支持）；代理、上传策略等需在启动配置或对应操作中设置。
+- 磁力链接投递暂不支持：整文件若只以磁力链接提供会返回明确错误，`get_torrent` 对仅有磁力链接的种子返回 `MetadataUnavailable`。
+- HTTP 层不做自动重试与退避，只标记 `retryable`。
+- `detect_network_cost` 尚未实现自动探测；网络计费状态默认 `unknown`，需通过 `set_network_cost` 手动设置。
+- BitTorrent 引擎当前只支持 Windows GNU（MinGW）构建；Linux/macOS 的引擎构建与 0.5 CI/发布流水线尚未落地。
 
-using namespace nodestone;
+## 工作区布局
 
-int main() {
-    auto client = Client::create(Provider::minecraft(),
-                                 "/path/to/cache",    // 缓存，<cache>/.nodestone/
-                                 "/path/to/game");    // 文件落点
-    try {
-        // 一次清单刷新；查找未命中时 SDK 也会按需刷新。
-        client->refreshManifest();
-
-        // 先取清单本身；这个固定地址是真实的。
-        client->getFile("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json");
-
-        // 其余地址由启动器从清单解析：版本 json 是 versions[i].url，资源索引是
-        // 版本 json 的 assetIndex.url，形如 /v1/packages/<sha1>/<id>.json
-        std::string version_json_url = "https://piston-meta.mojang.com/v1/packages/<sha1>/1.21.4.json";
-        std::string asset_index_url = "https://piston-meta.mojang.com/v1/packages/<sha1>/<asset_index_id>.json";
-        std::string client_jar_url = "https://piston-meta.mojang.com/v1/packages/<sha1>/client.jar";
-
-        // 必须先请求这两个，才会展开该版本的种子。
-        client->getFile(version_json_url);
-        client->getFile(asset_index_url);
-
-        // 直接交给 fetchFiles：SDK 会按清单、哈希与元数据校验缺失或损坏的文件。
-        BatchResult got = client->fetchFiles({version_json_url, client_jar_url});
-        client->shutdown();
-    } catch (Error const& e) {
-        // e.code() 用来分支，e.message() 只写日志。
-        return static_cast<int>(e.code());
-    }
-}
-```
-
-## 快速开始（C）
-
-```c
-#include <nodestone/c_api.h>
-
-NodestoneProvider provider = {
-    .namespace_id  = "minecraft",
-    .urls          = (const char*[]){ "https://compass.nodest.one" },
-    .url_count     = 1,
-    .minisign_keys = (const char*[]){ "RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk" },
-    .key_count     = 1,
-};
-
-NodestoneOptions options;
-nodestone_options_init(&options);
-
-NodestoneError error;
-NodestoneClient* client = nodestone_client_create(&provider, "/path/to/cache",
-                                                  "/path/to/game", &options, &error);
-if (!client) { /* 看 error.code 与 error.message */ }
-```
-
-每个入口点返回 `0` 或一个 `NS_ERROR_*` 码，失败时填充 `NodestoneError`；返回的字符串用 `nodestone_string_free()` 释放。
-
-## 语言绑定
-
-| 绑定 | 产物 | 入口 |
-| --- | --- | --- |
-| Java | `nodestone_jni` 原生库 + `nodestone-sdk.jar` | [`bindings/java/README.md`](bindings/java/README.md) |
-| .NET | `Nodestone.Sdk.dll`（netstandard2.0） | [`bindings/dotnet/README.md`](bindings/dotnet/README.md) |
-
-## 文档
-
-| 文档 | 读者 |
+| 路径 | 说明 |
 | --- | --- |
-| [`docs/README.md`](docs/README.md) | 全部文档的索引，按角色选入口 |
-| [`docs/launcher-integration.md`](docs/launcher-integration.md) | 启动器开发者：从常量到首次下载 |
-| [`docs/c-api.md`](docs/c-api.md) | C ABI 参考与错误码全表 |
-| [`docs/seeding.md`](docs/seeding.md) | 做种契约与 `content_path` 语义 |
-| [`docs/building.md`](docs/building.md) | 从源码构建、跑测试 |
-| [`docs/design/`](docs/design/) | 维护者：清单、Web 种子、HTTP 栈等设计细节 |
-
-## 平台
-
-| 平台 | 预编译原生包 | 说明 |
-| --- | --- | --- |
-| Windows x64 | `nodestone-native-windows-x64.zip` | MSYS2 UCRT64（GCC），自包含 `nodestone.dll` |
-| Windows arm64 | `nodestone-native-windows-arm64.zip` | MSYS2 CLANGARM64（Clang），自包含 `nodestone.dll` |
-| Linux x64 | `nodestone-native-linux-x64.tar.gz` | glibc 2.35 基线（`ubuntu-22.04`），`libnodestone.so` |
-| Linux arm64 | `nodestone-native-linux-arm64.tar.gz` | glibc 2.35 基线（`ubuntu-22.04`），`libnodestone.so` |
-| macOS universal2 | `nodestone-native-macos-universal2.tar.gz` | x86_64 + arm64 单文件 `libnodestone.dylib`，最低 macOS 11.0；仅 ad-hoc 签名，不使用 Developer ID、未公证 |
-
-原生包由 `native-v*` tag 触发的 `native-release.yml` 一体构建；源码构建在 macOS 上同样可行，步骤见 [`docs/building.md`](docs/building.md)。
+| `crates/nodestone-core` | Rust 核心库：协议清单/签名/版本/URL/种子、HTTP、SQLite 存储、注册表、客户端 |
+| `crates/nodestone-engine` | libtorrent 的私有 `ns5e` C ABI 安全封装（唯一链接 libtorrent 的 crate） |
+| `crates/nodestone-capi` | `nodestone5` C ABI 动态库与静态库（JSON 操作分发） |
+| `native/engine` | C++ libtorrent 会话 shim 与私有头文件 `ns5e.h` |
+| `include/nodestone5/ns5.h` | 对外 C ABI 头文件（generation 5） |
+| `bindings/` | Java、.NET 绑定（均已迁移到 `nodestone5` 并在 Windows 本地验证）；`bindings/rust` 是 0.4 包装，已排除在 0.5 workspace 之外 |
+| `src/`、`CMakeLists.txt`、`include/nodestone/` | 冻结的 0.4 C++ 核心、旧 ABI、旧 CMake 构建 |
+| `docs/` | 文档索引；0.5 新文档与 0.4 遗留文档并列 |
 
 ## 构建与测试
 
+环境要求：Windows + MinGW（MSYS2 UCRT64 工具链），Rust 1.74 及以上；libtorrent 安装、Boost 头文件与 OpenSSL 库来自工具链根目录（默认值为 `_toolchain`，可用 `NODESTONE_TOOLCHAIN_ROOT` 覆盖，C++ 编译器可用 `CXX` 指定）。当前仅支持 `*-windows-gnu` 目标。
+
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-ctest --test-dir build --output-on-failure
+export NODESTONE_TOOLCHAIN_ROOT="C:/path/to/toolchain"
+cargo build --workspace
+cargo test --workspace
 ```
 
-依赖、libtorrent fork 的取用与各平台注意事项见 [`docs/building.md`](docs/building.md)。
+当前工作区的 Rust 测试全部通过。`cargo test --workspace` 覆盖 `nodestone-core` 的单元与集成测试、`nodestone-engine` 集成测试、`nodestone-capi` 测试；测试细节与真实网络矩阵见[测试说明](docs/testing.md)。
+
+## 文档
+
+- [架构说明](docs/architecture.md)
+- [测试说明](docs/testing.md)
+- [C ABI v5 参考](docs/c-api-v5.md)
+- [0.5 重写路线与状态](docs/rewrite-0.5.md)
+- [文档索引（含 0.4 遗留文档）](docs/README.md)
 
 ## 许可证
 
-见 [`LICENSE`](LICENSE)。
+Apache-2.0。
+
+适用 SDK 0.5.0-pre.1 · 最后核对 2026-12-19

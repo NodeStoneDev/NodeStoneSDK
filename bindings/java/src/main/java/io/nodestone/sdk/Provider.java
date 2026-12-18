@@ -112,6 +112,14 @@ public final class Provider {
         return allowLegacySignatures;
     }
 
+    /** The JSON object used in the client config and the {@code add_provider} op. */
+    String toJson() {
+        return "{\"namespace\":" + Json.quote(namespaceId)
+                + ",\"urls\":" + Json.array(urls)
+                + ",\"keys\":" + Json.array(minisignKeys)
+                + ",\"allow_legacy_signatures\":" + allowLegacySignatures + "}";
+    }
+
     @Override
     public String toString() {
         return "Provider[" + namespaceId + ", urls=" + urls + ", keys=" + minisignKeys.size() + "]";

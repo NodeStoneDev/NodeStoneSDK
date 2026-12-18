@@ -26,8 +26,9 @@
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Version)' != ''">
-    <AssemblyVersion>$(Version).0</AssemblyVersion>
-    <FileVersion>$(Version).0</FileVersion>
+    <_NodestoneNumericVersion>$([System.Text.RegularExpressions.Regex]::Match('$(Version)', '^[0-9]+(\.[0-9]+){1,2}').Value)</_NodestoneNumericVersion>
+    <AssemblyVersion>$(_NodestoneNumericVersion).0</AssemblyVersion>
+    <FileVersion>$(_NodestoneNumericVersion).0</FileVersion>
   </PropertyGroup>
 
   <Target Name="NodestoneVersionCheck" BeforeTargets="BeforeBuild">

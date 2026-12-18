@@ -1,49 +1,28 @@
-# 文档索引
+# NodeStone SDK 文档索引
 
-按「你是谁」选入口，不要从头读。
+本仓库同时保存 0.5 预发布的新文档与 0.4 时期的遗留文档。0.5 状态以 `2026-12-19` 为准；0.5 的构建、测试与发布不使用 0.4 的 C++ 核心、旧 C ABI（`nodestone`）与旧 CMake 构建，遗留文档仅作历史参考。
 
-| 你的角色 | 先读 | 想深入时 |
-| --- | --- | --- |
-| 启动器开发者 | [`launcher-integration.md`](launcher-integration.md) | [`c-api.md`](c-api.md)、[`design/`](design/) |
-| 做种节点运营者 | [`seeding.md`](seeding.md) | [`launcher-integration.md`](launcher-integration.md) §7 |
-| Java 绑定使用者 | [`../bindings/java/README.md`](../bindings/java/README.md) | [`c-api.md`](c-api.md) |
-| .NET 绑定使用者 | [`../bindings/dotnet/README.md`](../bindings/dotnet/README.md) | [`c-api.md`](c-api.md) |
-| 维护者 | [`building.md`](building.md) | [`design/`](design/)、[`libtorrent-patch.md`](libtorrent-patch.md) |
-| 发版负责人 | [`release-playbook.md`](release-playbook.md) | [`reproducible-build.md`](reproducible-build.md) |
+## 0.5 文档（`0.5.0-pre.1` 预发布）
 
-## 用户文档
+- [架构说明](architecture.md)：Rust 核心边界、libtorrent 引擎 shim、存储、HTTP、清单/签名/版本、线程与回调契约、取消、批量结果、做种与快速恢复。
+- [测试说明](testing.md)：测试分层、环境准备、真实命令、当前覆盖范围与已知缺口。
+- [C ABI v5 参考](c-api-v5.md)：`nodestone5` 的 ABI/版本、通用 JSON 操作、配置/选项 schema、回调生命周期、操作表、错误码、限制及 Java/.NET 接入方式。
+- [0.5 重写路线与状态](rewrite-0.5.md)：阶段状态、已完成与剩余工作、已知缺口。
+- [项目首页](../README.md)：0.5 预发布概览、已实现能力、工作区布局与快速构建/测试。
 
-* [`launcher-integration.md`](launcher-integration.md)——接入指南：从三个常量到首次成功下载，10 节。
-* [`seeding.md`](seeding.md)——做种契约：`content_path` 的语义、状态机、上传额度。
-* [`c-api.md`](c-api.md)——`extern "C"` 接口的完整参考，Java / .NET 绑定之下就是它。
+## 0.4 遗留文档
 
-## 维护者文档
+以下内容描述冻结的 0.4 C++ 实现，其中提到的 C++ 源码、`nodestone` C ABI、CMake 构建与旧绑定命令行均不代表 0.5 行为。
 
-* [`building.md`](building.md)——构建 libtorrent fork 与 SDK、运行测试、构建绑定、安装、故障排除。
-* [`libtorrent-patch.md`](libtorrent-patch.md)——fork 相对上游改了什么，为什么必须用 fork。
-* [`release-playbook.md`](release-playbook.md)——三个仓库如何串起来发版，版本号写在哪。
-* [`reproducible-build.md`](reproducible-build.md)——可复现构建的证据与校验方式。
+- 用户文档：[launcher-integration.md](launcher-integration.md)、[seeding.md](seeding.md)、[c-api.md](c-api.md)、[client-guide.md](client-guide.md)。
+- 维护者文档：[building.md](building.md)、[libtorrent-patch.md](libtorrent-patch.md)、[release-playbook.md](release-playbook.md)、[reproducible-build.md](reproducible-build.md)。
+- 设计文档：[design/](design/) 目录下的清单、Web 种子、HTTP 栈、解析、多提供方、协议映射与测试说明。
 
-## 设计文档
+## 编写约定
 
-[`design/`](design/) 记录协议细节与实现理由，面向维护者，可以比用户文档长。
+- 中文正文，API 标识符与代码保留英文，中英文之间留半角空格；文件使用相对链接，本地目标必须可解析。
+- 代码围栏只使用 `cpp`、`c`、`csharp`、`java`、`bash`、`cmake`、`json`、`text`、`markdown`。
+- 文档末尾使用页脚 `适用 SDK <版本> · 最后核对 YYYY-MM-DD`。
+- 提交前运行 `python3 scripts/docs-lint.py` 检查行数预算、围栏语言、链接、英文段落、版本字面量与页脚。
 
-* [`design/manifest.md`](design/manifest.md)——清单的签名、五项检查、`nsci` 指针与清理。
-* [`design/webseed.md`](design/webseed.md)——Web 种子 URL 的构造，以及为什么必须用 fork。
-* [`design/http-stack.md`](design/http-stack.md)——TLS 信任锚、HTTP 代理、`Accept-Encoding`。
-* [`design/resolution.md`](design/resolution.md)——URL 如何解析到种子，未命中的恢复路径，停滞、取消与并发。
-* [`design/multi-provider.md`](design/multi-provider.md)——一个客户端承载多个命名空间。
-* [`design/protocol-mapping.md`](design/protocol-mapping.md)——与协议参考 API（`nsGetFile` 等）的对应关系。
-* [`design/testing.md`](design/testing.md)——单元与端到端测试的形状，如何加用例。
-
-## 文档约定
-
-* 正文中文；API 名、类型名、错误码保持英文。
-* 中英文之间一个半角空格，中文标点用全角。
-* 代码围栏必须带语言，允许 `cpp`、`c`、`csharp`、`java`、`bash`、`cmake`、`json`、`text`、`markdown`。
-* 链接用相对路径；每页页脚一行 `适用 SDK <SDK 版本> · 最后核对 YYYY-MM-DD`。
-* 改完文档跑一次 `python3 scripts/docs-lint.py`。
-
----
-
-适用 SDK <SDK 版本> · 最后核对 2026-12-07
+适用 SDK 0.5.0-pre.1 · 最后核对 2026-12-19

@@ -1,0 +1,731 @@
+//! Durable client state: the SQLite schema shared with the 0.4 cache format.
+//!
+//! The path is `<cache_dir>/.nodestone/cache/nsci.db` and cached torrents
+//! live in `<cache_dir>/.nodestone/torrents`. Keeping the layout and the
+//! table names stable lets an upgraded launcher reuse existing state.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+
+use crate::error::{Error, ErrorCode, ErrorPhase, Result};
+use crate::protocol::manifest::Manifest;
+
+fn storage_error(context: &str, error: impl std::fmt::Display) -> Error {
+    Error::new(ErrorCode::StorageFailure, format!("{context}: {error}")).with_phase(ErrorPhase::Io)
+}
+
+fn now_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn io_error(context: &str, error: std::io::Error) -> Error {
+    storage_error(context, error)
+}
+
+/// One NSFID mapping row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NsciRow {
+    pub nsfid: String,
+    pub torrenthash: String,
+    pub rel_path: Option<String>,
+    pub orig_url: Option<String>,
+}
+
+/// A verified direct file remembered on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectFileState {
+    pub sha256: String,
+    pub size: i64,
+    pub local_path: String,
+    pub last_used_at: i64,
+}
+
+/// SQLite-backed cache store.
+pub struct Store {
+    conn: Mutex<Connection>,
+    root: PathBuf,
+}
+
+impl Store {
+    /// Opens (creating if needed) `<root>/cache/nsci.db`.
+    pub fn open(root: impl AsRef<Path>) -> Result<Store> {
+        let root = root.as_ref().to_path_buf();
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&cache_dir)
+            .map_err(|error| io_error("cannot create the cache directory", error))?;
+        std::fs::create_dir_all(root.join("torrents"))
+            .map_err(|error| io_error("cannot create the torrent cache directory", error))?;
+
+        let db_path = cache_dir.join("nsci.db");
+        let conn = Connection::open(&db_path).map_err(|error| {
+            storage_error(
+                &format!("cannot open the cache database at {}", db_path.display()),
+                error,
+            )
+        })?;
+
+        // A concurrent reader (a second launcher instance, an antivirus scan)
+        // must not turn into a hard failure, and WAL keeps readers off the
+        // writer's back.
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|error| storage_error("cannot set the sqlite busy timeout", error))?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(|error| storage_error("cannot enable WAL", error))?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(|error| storage_error("cannot set synchronous mode", error))?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|error| storage_error("cannot enable foreign keys", error))?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS meta_state (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS torrents_state (
+                torrenthash TEXT PRIMARY KEY,
+                is_expanded INTEGER NOT NULL DEFAULT 0,
+                updated_at  INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS nsci_cache (
+                nsfid       TEXT PRIMARY KEY,
+                torrenthash TEXT NOT NULL,
+                rel_path    TEXT,
+                orig_url    TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_nsci_torrenthash ON nsci_cache(torrenthash);
+            CREATE TABLE IF NOT EXISTS entry_index_documents (
+                sha256 TEXT PRIMARY KEY,
+                bytes  BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS direct_files_state (
+                sha256       TEXT PRIMARY KEY,
+                size         INTEGER NOT NULL,
+                local_path   TEXT NOT NULL,
+                last_used_at INTEGER NOT NULL
+            );
+            "#,
+        )
+        .map_err(|error| storage_error("cannot create the cache schema", error))?;
+
+        Ok(Store {
+            conn: Mutex::new(conn),
+            root,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn torrents_dir(&self) -> PathBuf {
+        self.root.join("torrents")
+    }
+
+    pub fn torrent_path(&self, torrenthash: &str) -> PathBuf {
+        self.torrents_dir().join(format!("{torrenthash}.torrent"))
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| Error::new(ErrorCode::StorageFailure, "cache database lock poisoned"))
+    }
+
+    fn transaction<T>(&self, body: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction()
+            .map_err(|error| storage_error("cannot start a transaction", error))?;
+        let value = body(&tx)?;
+        tx.commit()
+            .map_err(|error| storage_error("cannot commit a transaction", error))?;
+        Ok(value)
+    }
+
+    // ------------------------------------------------------------------
+    // meta_state
+    // ------------------------------------------------------------------
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT value FROM meta_state WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| storage_error("cannot read cache metadata", error))
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.transaction(|tx| set_meta_tx(tx, key, value))
+    }
+
+    pub fn get_revision(&self) -> Result<i64> {
+        match self.get_meta("revision")? {
+            Some(value) => Ok(value.parse::<i64>().unwrap_or(-1)),
+            None => Ok(-1),
+        }
+    }
+
+    pub fn get_revision_fetched_at(&self) -> Result<i64> {
+        match self.get_meta("revision_fetched_at")? {
+            Some(value) => Ok(value.parse::<i64>().unwrap_or(0)),
+            None => Ok(0),
+        }
+    }
+
+    /// Payload bytes already uploaded on one UTC day number.
+    pub fn uploaded_bytes(&self, utc_day: i64) -> Result<i64> {
+        let key = format!("upload_used:{utc_day}");
+        match self.get_meta(&key)? {
+            Some(value) => Ok(value.parse::<i64>().unwrap_or(0).max(0)),
+            None => Ok(0),
+        }
+    }
+
+    /// Adds a measured upload delta to one UTC day, returning the new total.
+    pub fn add_uploaded_bytes(&self, utc_day: i64, delta: u64) -> Result<i64> {
+        let key = format!("upload_used:{utc_day}");
+        if delta == 0 {
+            return self.uploaded_bytes(utc_day);
+        }
+        self.transaction(|tx| {
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM meta_state WHERE key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| storage_error("cannot read upload usage", error))?;
+            let total = current
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(0)
+                .max(0)
+                .saturating_add(i64::try_from(delta).unwrap_or(i64::MAX));
+            set_meta_tx(tx, &key, &total.to_string())?;
+            Ok(total)
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // torrents_state
+    // ------------------------------------------------------------------
+
+    pub fn is_expanded(&self, torrenthash: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let value: Option<i64> = conn
+            .query_row(
+                "SELECT is_expanded FROM torrents_state WHERE torrenthash = ?1",
+                params![torrenthash],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| storage_error("cannot read torrent state", error))?;
+        Ok(value.unwrap_or(0) != 0)
+    }
+
+    pub fn mark_expanded(&self, torrenthash: &str) -> Result<()> {
+        self.transaction(|tx| mark_expanded_tx(tx, torrenthash))
+    }
+
+    pub fn unexpanded_torrents(&self) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT torrenthash FROM torrents_state WHERE is_expanded = 0 \
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|error| storage_error("cannot query unexpanded torrents", error))?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| storage_error("cannot query unexpanded torrents", error))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|error| storage_error("cannot read torrent state", error))?);
+        }
+        Ok(out)
+    }
+
+    pub fn torrent_hashes(&self) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut hashes = BTreeSet::new();
+        {
+            let mut statement = conn
+                .prepare("SELECT torrenthash FROM torrents_state")
+                .map_err(|error| storage_error("cannot query torrent state", error))?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|error| storage_error("cannot query torrent state", error))?;
+            for row in rows {
+                hashes.insert(
+                    row.map_err(|error| storage_error("cannot read torrent state", error))?,
+                );
+            }
+        }
+        {
+            let mut statement = conn
+                .prepare("SELECT DISTINCT torrenthash FROM nsci_cache")
+                .map_err(|error| storage_error("cannot query nsci state", error))?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|error| storage_error("cannot query nsci state", error))?;
+            for row in rows {
+                hashes.insert(row.map_err(|error| storage_error("cannot read nsci state", error))?);
+            }
+        }
+        Ok(hashes.into_iter().collect())
+    }
+
+    // ------------------------------------------------------------------
+    // nsci_cache
+    // ------------------------------------------------------------------
+
+    pub fn lookup(&self, nsfid: &str) -> Result<Option<NsciRow>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT nsfid, torrenthash, rel_path, orig_url FROM nsci_cache WHERE nsfid = ?1",
+            params![nsfid],
+            |row| {
+                Ok(NsciRow {
+                    nsfid: row.get(0)?,
+                    torrenthash: row.get(1)?,
+                    rel_path: row.get(2)?,
+                    orig_url: row.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|error| storage_error("cannot read the nsci cache", error))
+    }
+
+    /// Replaces the NSFID map with the authoritative v0.11 entry index,
+    /// preserving rel_path/orig_url discovered for rows that survive.
+    pub fn replace_nsci(&self, kv: &BTreeMap<String, String>) -> Result<()> {
+        self.transaction(|tx| {
+            let mut stale = Vec::new();
+            {
+                let mut statement = tx
+                    .prepare("SELECT nsfid FROM nsci_cache")
+                    .map_err(|error| storage_error("cannot query nsci state", error))?;
+                let rows = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|error| storage_error("cannot query nsci state", error))?;
+                for row in rows {
+                    let nsfid =
+                        row.map_err(|error| storage_error("cannot read nsci state", error))?;
+                    if !kv.contains_key(&nsfid) {
+                        stale.push(nsfid);
+                    }
+                }
+            }
+            for nsfid in stale {
+                tx.execute("DELETE FROM nsci_cache WHERE nsfid = ?1", params![nsfid])
+                    .map_err(|error| storage_error("cannot delete stale nsci rows", error))?;
+            }
+            {
+                let mut statement = tx
+                    .prepare(
+                        "INSERT INTO nsci_cache(nsfid, torrenthash, rel_path, orig_url) \
+                         VALUES(?1, ?2, NULL, NULL) \
+                         ON CONFLICT(nsfid) DO UPDATE SET torrenthash = excluded.torrenthash",
+                    )
+                    .map_err(|error| storage_error("cannot prepare the nsci upsert", error))?;
+                for (nsfid, hash) in kv {
+                    statement
+                        .execute(params![nsfid, hash])
+                        .map_err(|error| storage_error("cannot update the nsci cache", error))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Records torrent metadata expansion (NSFID -> content path) and marks
+    /// the torrent as expanded.
+    pub fn record_expansion(&self, torrenthash: &str, rows: &[NsciRow]) -> Result<()> {
+        self.transaction(|tx| {
+            {
+                let mut statement = tx
+                    .prepare(
+                        "INSERT INTO nsci_cache(nsfid, torrenthash, rel_path, orig_url) \
+                         VALUES(?1, ?2, ?3, ?4) \
+                         ON CONFLICT(nsfid) DO UPDATE SET \
+                           torrenthash = excluded.torrenthash, \
+                           rel_path = excluded.rel_path, \
+                           orig_url = excluded.orig_url",
+                    )
+                    .map_err(|error| storage_error("cannot prepare the nsci upsert", error))?;
+                for row in rows {
+                    let hash = if row.torrenthash.is_empty() {
+                        torrenthash
+                    } else {
+                        row.torrenthash.as_str()
+                    };
+                    statement
+                        .execute(params![
+                            row.nsfid.as_str(),
+                            hash,
+                            row.rel_path.as_deref(),
+                            row.orig_url.as_deref()
+                        ])
+                        .map_err(|error| storage_error("cannot record an nsci row", error))?;
+                }
+            }
+            mark_expanded_tx(tx, torrenthash)
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // entry_index_documents
+    // ------------------------------------------------------------------
+
+    pub fn nsci_document(&self, sha256: &str) -> Result<Option<Vec<u8>>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT bytes FROM entry_index_documents WHERE sha256 = ?1",
+            params![sha256],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| storage_error("cannot read the entry index cache", error))
+    }
+
+    pub fn cache_nsci_document(&self, sha256: &str, bytes: &[u8]) -> Result<()> {
+        self.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO entry_index_documents(sha256, bytes) VALUES(?1, ?2) \
+                 ON CONFLICT(sha256) DO UPDATE SET bytes = excluded.bytes",
+                params![sha256, bytes],
+            )
+            .map_err(|error| storage_error("cannot cache the entry index document", error))?;
+            Ok(())
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // direct_files_state
+    // ------------------------------------------------------------------
+
+    pub fn direct_file_state(&self, sha256: &str) -> Result<Option<DirectFileState>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT sha256, size, local_path, last_used_at FROM direct_files_state \
+             WHERE sha256 = ?1",
+            params![sha256],
+            |row| {
+                Ok(DirectFileState {
+                    sha256: row.get(0)?,
+                    size: row.get(1)?,
+                    local_path: row.get(2)?,
+                    last_used_at: row.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|error| storage_error("cannot read direct file state", error))
+    }
+
+    pub fn set_direct_file_state(&self, state: &DirectFileState) -> Result<()> {
+        self.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO direct_files_state(sha256, size, local_path, last_used_at) \
+                 VALUES(?1, ?2, ?3, ?4) \
+                 ON CONFLICT(sha256) DO UPDATE SET \
+                   size = excluded.size, \
+                   local_path = excluded.local_path, \
+                   last_used_at = excluded.last_used_at",
+                params![
+                    state.sha256,
+                    state.size,
+                    state.local_path,
+                    state.last_used_at
+                ],
+            )
+            .map_err(|error| storage_error("cannot update direct file state", error))?;
+            Ok(())
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // manifest application
+    // ------------------------------------------------------------------
+
+    /// Applies a freshly accepted manifest to the cache. Returns torrents
+    /// whose state rows and NSFID mappings were swept because the manifest no
+    /// longer publishes them.
+    pub fn apply_manifest(&self, manifest: &Manifest) -> Result<Vec<String>> {
+        self.transaction(|tx| {
+            let previous = {
+                let mut set = BTreeSet::new();
+                {
+                    let mut statement = tx
+                        .prepare("SELECT torrenthash FROM torrents_state")
+                        .map_err(|error| storage_error("cannot query torrent state", error))?;
+                    let rows = statement
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .map_err(|error| storage_error("cannot query torrent state", error))?;
+                    for row in rows {
+                        set.insert(
+                            row.map_err(|error| storage_error("cannot read torrent state", error))?,
+                        );
+                    }
+                }
+                {
+                    let mut statement =
+                        tx.prepare("SELECT DISTINCT torrenthash FROM nsci_cache")
+                            .map_err(|error| storage_error("cannot query nsci state", error))?;
+                    let rows = statement
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .map_err(|error| storage_error("cannot query nsci state", error))?;
+                    for row in rows {
+                        set.insert(
+                            row.map_err(|error| storage_error("cannot read nsci state", error))?,
+                        );
+                    }
+                }
+                set
+            };
+
+            let mut dropped = Vec::new();
+            for hash in previous {
+                if manifest.torrents.contains_key(&hash)
+                    || manifest.direct_files.contains_key(&hash)
+                {
+                    continue;
+                }
+                tx.execute(
+                    "DELETE FROM nsci_cache WHERE torrenthash = ?1",
+                    params![hash],
+                )
+                .map_err(|error| storage_error("cannot sweep the nsci cache", error))?;
+                tx.execute(
+                    "DELETE FROM torrents_state WHERE torrenthash = ?1",
+                    params![hash],
+                )
+                .map_err(|error| storage_error("cannot sweep torrent state", error))?;
+                dropped.push(hash);
+            }
+
+            {
+                let mut statement = tx
+                    .prepare(
+                        "INSERT INTO nsci_cache(nsfid, torrenthash, rel_path, orig_url) \
+                         VALUES(?1, ?2, NULL, NULL) \
+                         ON CONFLICT(nsfid) DO UPDATE SET torrenthash = excluded.torrenthash",
+                    )
+                    .map_err(|error| storage_error("cannot prepare the nsci upsert", error))?;
+                for (nsfid, hash) in &manifest.raw_kv {
+                    statement
+                        .execute(params![nsfid, hash])
+                        .map_err(|error| storage_error("cannot update the nsci cache", error))?;
+                }
+            }
+
+            {
+                let mut statement = tx
+                    .prepare(
+                        "INSERT INTO torrents_state(torrenthash, is_expanded, updated_at) \
+                         VALUES(?1, 0, ?2) \
+                         ON CONFLICT(torrenthash) DO NOTHING",
+                    )
+                    .map_err(|error| storage_error("cannot prepare the torrent upsert", error))?;
+                let now = now_seconds();
+                for hash in manifest.torrents.keys() {
+                    statement
+                        .execute(params![hash, now])
+                        .map_err(|error| storage_error("cannot update torrent state", error))?;
+                }
+            }
+
+            set_meta_tx(tx, "revision", &manifest.revision.to_string())?;
+            set_meta_tx(tx, "revision_fetched_at", &now_seconds().to_string())?;
+            set_meta_tx(tx, "namespace", &manifest.namespace_id)?;
+            set_meta_tx(tx, "source_url", &manifest.source_url)?;
+            set_meta_tx(tx, "generate_date", &manifest.generate_date)?;
+            Ok(dropped)
+        })
+    }
+}
+
+fn set_meta_tx(tx: &Transaction<'_>, key: &str, value: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO meta_state(key, value) VALUES(?1, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map_err(|error| storage_error("cannot update cache metadata", error))?;
+    Ok(())
+}
+
+fn mark_expanded_tx(tx: &Transaction<'_>, torrenthash: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO torrents_state(torrenthash, is_expanded, updated_at) \
+         VALUES(?1, 1, ?2) \
+         ON CONFLICT(torrenthash) DO UPDATE SET is_expanded = 1, \
+         updated_at = excluded.updated_at",
+        params![torrenthash, now_seconds()],
+    )
+    .map_err(|error| storage_error("cannot update torrent state", error))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::manifest::{Delivery, DeliveryKind, DirectFileEntry, TorrentEntry};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "nodestone-store-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Process IDs are reused and a failed prior run can leave this exact
+        // directory behind; every test wants an empty store.
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    fn delivery() -> Delivery {
+        Delivery {
+            kind: DeliveryKind::Url,
+            integrated_type: "torrent".into(),
+            payload: Vec::new(),
+            urls: vec!["http://example.invalid/t.torrent".into()],
+            magnet: String::new(),
+        }
+    }
+
+    #[test]
+    fn opens_and_persists_metadata() {
+        let root = temp_root();
+        {
+            let store = Store::open(&root).unwrap();
+            assert_eq!(store.get_revision().unwrap(), -1);
+            store.set_meta("revision", "7").unwrap();
+            store.set_meta("namespace", "minecraft").unwrap();
+            assert!(root.join("cache").join("nsci.db").exists());
+            assert!(root.join("torrents").is_dir());
+        }
+        {
+            let store = Store::open(&root).unwrap();
+            assert_eq!(store.get_revision().unwrap(), 7);
+            assert_eq!(
+                store.get_meta("namespace").unwrap().as_deref(),
+                Some("minecraft")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn applies_manifest_and_sweeps_removed_torrents() {
+        let root = temp_root();
+        let store = Store::open(&root).unwrap();
+
+        let mut manifest = Manifest {
+            revision: 1,
+            namespace_id: "minecraft".into(),
+            source_url: "https://example.invalid/latest.json".into(),
+            generate_date: "2026-12-18".into(),
+            ..Manifest::default()
+        };
+        manifest.torrents.insert(
+            "a".repeat(64),
+            TorrentEntry {
+                torrenthash: "a".repeat(64),
+                delivery: delivery(),
+            },
+        );
+        manifest.direct_files.insert(
+            "d".repeat(64),
+            DirectFileEntry {
+                sha256: "d".repeat(64),
+                size: 3,
+                delivery: delivery(),
+            },
+        );
+        manifest.raw_kv.insert("hash-a".into(), "a".repeat(64));
+        manifest.raw_kv.insert("hash-d".into(), "d".repeat(64));
+
+        assert!(store.apply_manifest(&manifest).unwrap().is_empty());
+        assert_eq!(store.get_revision().unwrap(), 1);
+        assert!(!store.is_expanded(&"a".repeat(64)).unwrap());
+        let row = store.lookup("hash-a").unwrap().unwrap();
+        assert_eq!(row.torrenthash, "a".repeat(64));
+        assert_eq!(store.unexpanded_torrents().unwrap(), vec!["a".repeat(64)]);
+
+        store
+            .record_expansion(
+                &"a".repeat(64),
+                &[NsciRow {
+                    nsfid: "file-1".into(),
+                    torrenthash: String::new(),
+                    rel_path: Some("foo.bin".into()),
+                    orig_url: None,
+                }],
+            )
+            .unwrap();
+        assert!(store.is_expanded(&"a".repeat(64)).unwrap());
+        let row = store.lookup("file-1").unwrap().unwrap();
+        assert_eq!(row.rel_path.as_deref(), Some("foo.bin"));
+
+        store
+            .replace_nsci(&BTreeMap::from([
+                ("file-1".to_string(), "a".repeat(64)),
+                ("file-2".to_string(), "a".repeat(64)),
+            ]))
+            .unwrap();
+        assert!(store.lookup("hash-a").unwrap().is_none());
+        assert_eq!(
+            store.lookup("file-1").unwrap().unwrap().rel_path.as_deref(),
+            Some("foo.bin")
+        );
+
+        manifest.revision = 2;
+        manifest.torrents.clear();
+        manifest.raw_kv.clear();
+        let dropped = store.apply_manifest(&manifest).unwrap();
+        assert_eq!(dropped, vec!["a".repeat(64)]);
+        assert!(store.lookup("file-1").unwrap().is_none());
+        assert_eq!(store.get_revision().unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rounds_trip_entry_documents_and_direct_file_state() {
+        let root = temp_root();
+        let store = Store::open(&root).unwrap();
+        assert_eq!(store.nsci_document("abc").unwrap(), None);
+        store.cache_nsci_document("abc", b"payload").unwrap();
+        assert_eq!(
+            store.nsci_document("abc").unwrap().as_deref(),
+            Some(&b"payload"[..])
+        );
+
+        let state = DirectFileState {
+            sha256: "e".repeat(64),
+            size: 42,
+            local_path: "C:/downloads/file.bin".into(),
+            last_used_at: 123,
+        };
+        store.set_direct_file_state(&state).unwrap();
+        assert_eq!(
+            store.direct_file_state(&"e".repeat(64)).unwrap(),
+            Some(state)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

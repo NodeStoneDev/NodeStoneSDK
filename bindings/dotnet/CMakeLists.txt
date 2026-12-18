@@ -88,11 +88,14 @@ file(REAL_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../test-fixtures/seeding"
 # expression naming a target that does not exist breaks the configure, so this
 # is decided once, here, rather than inside the loop.
 set(_nodestone_native_dll_dir "")
-if(TARGET nodestone)
-    get_target_property(_nodestone_sdk_type nodestone TYPE)
+if(TARGET nodestone5)
+    get_target_property(_nodestone_sdk_type nodestone5 TYPE)
     if(_nodestone_sdk_type STREQUAL "SHARED_LIBRARY")
-        set(_nodestone_native_dll_dir "$<TARGET_FILE_DIR:nodestone>")
+        set(_nodestone_native_dll_dir "$<TARGET_FILE_DIR:nodestone5>")
     endif()
+elseif(DEFINED NODESTONE_NATIVE_DIR AND NOT "${NODESTONE_NATIVE_DIR}" STREQUAL "")
+    # Cargo builds nodestone5 without a CMake target; accept an explicit directory.
+    set(_nodestone_native_dll_dir "${NODESTONE_NATIVE_DIR}")
 endif()
 
 foreach(_nodestone_dotnet_smoke
@@ -108,13 +111,13 @@ foreach(_nodestone_dotnet_smoke
         continue()
     endif()
 
-    # Pass the native directory through so the csproj can copy nodestone.dll next
+    # Pass the native directory through so the csproj can copy nodestone5.dll next
     # to the assembly — which is where the loader looks first. Undefined, the
     # csproj copies nothing and the assembly resolves it the ordinary way.
     set(_nodestone_native_prop "")
     if(_nodestone_native_dll_dir)
         set(_nodestone_native_prop
-            "-p:NODESTONE_NATIVE_DIR=$<TARGET_FILE_DIR:nodestone>")
+            "-p:NODESTONE_NATIVE_DIR=${_nodestone_native_dll_dir}")
     endif()
 
     add_custom_target("${_smoke_target}"
@@ -144,7 +147,7 @@ foreach(_nodestone_dotnet_smoke
         continue()
     endif()
 
-    # nodestone.dll must be findable at run time, and so must *its* dependencies:
+    # nodestone5.dll must be findable at run time, and so must *its* dependencies:
     # libtorrent is a separate DLL that neither the .NET host nor the Windows
     # loader finds on its own. Both directories go on PATH.
     add_test(NAME "${_smoke_test_name}"

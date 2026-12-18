@@ -6,9 +6,9 @@
     SPDX-License-Identifier: Apache-2.0
 
     A net8.0 exe that exercises everything which does not need the network: load
-    the native library, read the three version strings, create a client backed by
-    a temp directory, read its local revision, and dispose. Loading the real
-    nodestone.dll is part of the test — a binding that only compiles is not
+    the native nodestone5 library, read its ABI/version strings, create a client
+    backed by a temp directory, read its local revision, and dispose. Loading the real
+    nodestone5.dll is part of the test — a binding that only compiles is not
     verified.
   -->
   <PropertyGroup>
@@ -28,13 +28,13 @@
   </ItemGroup>
 
   <!--
-    Optional: set NODESTONE_NATIVE_DIR to a directory containing nodestone.dll and
+    Optional: set NODESTONE_NATIVE_DIR to a directory containing nodestone5.dll and
     it is copied next to the built exe, which is where the loader looks first.
     Left undefined, the exe can still find the library through
     NATIVE_DLL_SEARCH_DIRECTORIES or the system PATH.
   -->
   <ItemGroup Condition="'$(NODESTONE_NATIVE_DIR)' != ''">
-    <None Include="$(NODESTONE_NATIVE_DIR)\nodestone.dll" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(NODESTONE_NATIVE_DIR)\nodestone5.dll" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

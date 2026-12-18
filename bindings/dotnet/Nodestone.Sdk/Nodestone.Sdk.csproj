@@ -27,7 +27,7 @@
          Do not add a <Version> here: that would be a second source of truth. -->
     <Authors>Nodestone contributors</Authors>
     <Copyright>Copyright (c) Nodestone contributors</Copyright>
-    <Description>Nodestone Compass Protocol (NCP) client SDK — managed binding over nodestone.dll.</Description>
+    <Description>Nodestone Compass Protocol (NCP) client SDK — managed binding over the nodestone5 C ABI 5 library.</Description>
     <PackageId>Nodestone.Sdk</PackageId>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <IsPackable>false</IsPackable>

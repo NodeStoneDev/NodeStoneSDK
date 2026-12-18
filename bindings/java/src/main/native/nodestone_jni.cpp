@@ -1,2197 +1,1856 @@
-/*
- * Copyright (c) Nodestone contributors
- * SPDX-License-Identifier: Apache-2.0
- *
- * JNI glue between io.nodestone.sdk and the Nodestone C ABI.
- *
- * Design notes
- * ------------
- *  - Names are plain JNI-mangled exports (Java_io_nodestone_sdk_...), not
- *    RegisterNatives: there is exactly one native library here, so the extra
- *    wiring would only add a failure mode (a typo in a signature string) that
- *    the linker already catches for us.
- *  - Java strings are converted by hand rather than with GetStringUTFChars.
- *    The latter yields *modified* UTF-8, which encodes U+10000 and above as a
- *    surrogate pair of 3-byte sequences; the SDK converts UTF-8 to wide
- *    characters strictly, so a path containing an emoji or a rare CJK
- *    extension character would be mangled. The converters below are exact.
- *  - Every native call takes the handle as a jlong so the C struct can be
- *    rebuilt on this side; the Java object graph is never mutated reflectively.
- *  - The Java side guarantees that no call is in flight while the handle is
- *    destroyed, but callbacks are still defensive: attaching, clearing a
- *    pending Java exception and detaching are all handled.
- */
-
-#include "nodestone/c_api.h"
+// JNI bridge between the Java binding and the Nodestone 5 JSON C ABI.
+// SPDX-License-Identifier: Apache-2.0
 
 #include <jni.h>
 
+#include <nodestone5/ns5.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+using json = nlohmann::json;
+
 namespace {
 
 // ---------------------------------------------------------------------------
-// Text conversion
+// Java string helpers. JNI's modified UTF-8 cannot represent supplementary
+// characters, so conversion goes through UTF-16 / standard UTF-8 explicitly.
 // ---------------------------------------------------------------------------
 
-/** Appends one code point as UTF-8. */
-void append_utf8(std::string& out, char32_t code_point)
-{
-    if (code_point < 0x80)
-    {
-        out.push_back(static_cast<char>(code_point));
-    }
-    else if (code_point < 0x800)
-    {
-        out.push_back(static_cast<char>(0xC0 | (code_point >> 6)));
-        out.push_back(static_cast<char>(0x80 | (code_point & 0x3F)));
-    }
-    else if (code_point < 0x10000)
-    {
-        out.push_back(static_cast<char>(0xE0 | (code_point >> 12)));
-        out.push_back(static_cast<char>(0x80 | ((code_point >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (code_point & 0x3F)));
-    }
-    else
-    {
-        out.push_back(static_cast<char>(0xF0 | (code_point >> 18)));
-        out.push_back(static_cast<char>(0x80 | ((code_point >> 12) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | ((code_point >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (code_point & 0x3F)));
+void append_utf8(std::string& out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
     }
 }
 
-/** Decodes UTF-16 (Java's native form) into UTF-8, joining surrogate pairs. */
-std::string utf16_to_utf8(jchar const* text, jsize length)
-{
+std::string jstring_to_string(JNIEnv* env, jstring value) {
+    if (value == nullptr) {
+        return {};
+    }
+    const jsize length = env->GetStringLength(value);
+    std::vector<jchar> chars(static_cast<size_t>(length));
+    if (length > 0) {
+        env->GetStringRegion(value, 0, length, chars.data());
+    }
     std::string out;
-    if (text == nullptr || length <= 0) return out;
-    out.reserve(static_cast<std::size_t>(length));
-
-    for (jsize i = 0; i < length; ++i)
-    {
-        char32_t unit = static_cast<char16_t>(text[i]);
-        if (unit >= 0xD800 && unit <= 0xDBFF && i + 1 < length)
-        {
-            char32_t const low = static_cast<char16_t>(text[i + 1]);
-            if (low >= 0xDC00 && low <= 0xDFFF)
-            {
-                append_utf8(out, 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00));
+    out.reserve(static_cast<size_t>(length));
+    for (jsize i = 0; i < length; ++i) {
+        uint32_t cp = static_cast<uint32_t>(chars[static_cast<size_t>(i)]);
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < length) {
+            const uint32_t low = static_cast<uint32_t>(chars[static_cast<size_t>(i + 1)]);
+            if (low >= 0xDC00 && low <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
                 ++i;
-                continue;
+            } else {
+                cp = 0xFFFD;
             }
+        } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+            cp = 0xFFFD;
         }
-        // A lone surrogate is not representable in UTF-8; U+FFFD is the
-        // conventional replacement and keeps the rest of the string usable.
-        if (unit >= 0xD800 && unit <= 0xDFFF) unit = 0xFFFD;
-        append_utf8(out, unit);
+        append_utf8(out, cp);
     }
     return out;
 }
 
-/** Decodes UTF-8 into UTF-16, emitting surrogate pairs for supplementary code points. */
-std::u16string utf8_to_utf16(std::string const& text)
-{
-    std::u16string out;
-    out.reserve(text.size());
-
-    std::size_t i = 0;
-    std::size_t const size = text.size();
-    while (i < size)
-    {
-        unsigned char const first = static_cast<unsigned char>(text[i]);
-        char32_t code_point = 0;
-        std::size_t extra = 0;
-
-        if (first < 0x80)
-        {
-            code_point = first;
-        }
-        else if ((first & 0xE0) == 0xC0)
-        {
-            code_point = first & 0x1F;
+jstring utf8_to_jstring(JNIEnv* env, const std::string& value) {
+    std::vector<jchar> units;
+    units.reserve(value.size());
+    size_t i = 0;
+    while (i < value.size()) {
+        const auto b = static_cast<unsigned char>(value[i]);
+        uint32_t cp = 0;
+        size_t extra = 0;
+        if (b < 0x80) {
+            cp = b;
+        } else if ((b & 0xE0) == 0xC0) {
+            cp = b & 0x1F;
             extra = 1;
-        }
-        else if ((first & 0xF0) == 0xE0)
-        {
-            code_point = first & 0x0F;
+        } else if ((b & 0xF0) == 0xE0) {
+            cp = b & 0x0F;
             extra = 2;
-        }
-        else if ((first & 0xF8) == 0xF0)
-        {
-            code_point = first & 0x07;
+        } else if ((b & 0xF8) == 0xF0) {
+            cp = b & 0x07;
             extra = 3;
-        }
-        else
-        {
-            out.push_back(u'\uFFFD');
+        } else {
+            units.push_back(static_cast<jchar>(0xFFFD));
             ++i;
             continue;
         }
-
-        if (i + extra >= size)
-        {
-            out.push_back(u'\uFFFD');
-            break;
+        if (i + extra >= value.size()) {
+            units.push_back(static_cast<jchar>(0xFFFD));
+            ++i;
+            continue;
         }
-        bool valid = true;
-        for (std::size_t k = 1; k <= extra; ++k)
-        {
-            unsigned char const next = static_cast<unsigned char>(text[i + k]);
-            if ((next & 0xC0) != 0x80)
-            {
-                valid = false;
+        bool ok = true;
+        for (size_t k = 1; k <= extra; ++k) {
+            const auto next = static_cast<unsigned char>(value[i + k]);
+            if ((next & 0xC0) != 0x80) {
+                ok = false;
                 break;
             }
-            code_point = (code_point << 6) | (next & 0x3F);
+            cp = (cp << 6) | (next & 0x3F);
         }
-        if (!valid)
-        {
-            out.push_back(u'\uFFFD');
+        if (!ok || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)
+            || (extra == 1 && cp < 0x80) || (extra == 2 && cp < 0x800)
+            || (extra == 3 && cp < 0x10000)) {
+            units.push_back(static_cast<jchar>(0xFFFD));
             ++i;
             continue;
         }
         i += extra + 1;
-
-        if (code_point >= 0x10000)
-        {
-            if (code_point > 0x10FFFF)
-            {
-                out.push_back(u'\uFFFD');
-                continue;
-            }
-            code_point -= 0x10000;
-            out.push_back(static_cast<char16_t>(0xD800 + (code_point >> 10)));
-            out.push_back(static_cast<char16_t>(0xDC00 + (code_point & 0x3FF)));
+        if (cp <= 0xFFFF) {
+            units.push_back(static_cast<jchar>(cp));
+        } else {
+            cp -= 0x10000;
+            units.push_back(static_cast<jchar>(0xD800 + (cp >> 10)));
+            units.push_back(static_cast<jchar>(0xDC00 + (cp & 0x3FF)));
         }
-        else
-        {
-            out.push_back(static_cast<char16_t>(code_point));
+    }
+    static const jchar empty_unit = 0;
+    return env->NewString(units.empty() ? &empty_unit : units.data(),
+                          static_cast<jsize>(units.size()));
+}
+
+std::vector<std::string> jstring_array(JNIEnv* env, jobjectArray array) {
+    std::vector<std::string> out;
+    if (array == nullptr) {
+        return out;
+    }
+    const jsize length = env->GetArrayLength(array);
+    out.reserve(static_cast<size_t>(length));
+    for (jsize i = 0; i < length; ++i) {
+        auto element = static_cast<jstring>(env->GetObjectArrayElement(array, i));
+        out.push_back(jstring_to_string(env, element));
+        if (element != nullptr) {
+            env->DeleteLocalRef(element);
         }
     }
     return out;
 }
 
-/** Reads a Java string as UTF-8. A null reference yields the empty string. */
-std::string to_utf8(JNIEnv* env, jstring text)
-{
-    if (text == nullptr) return std::string();
-    jsize const length = env->GetStringLength(text);
-    if (length <= 0) return std::string();
-
-    // GetStringRegion copies into a buffer we own, so the length can be queried
-    // first and the whole string read in one call rather than pinning the VM's
-    // representation while UTF-8 is built from it.
-    std::vector<jchar> buffer(static_cast<std::size_t>(length));
-    env->GetStringRegion(text, 0, length, buffer.data());
-    if (env->ExceptionCheck()) return std::string();
-    return utf16_to_utf8(buffer.data(), length);
-}
-
-/**
- * Reads a Java string as UTF-8, distinguishing null from empty.
- *
- * <p>That distinction is load-bearing: throughout the C ABI, null means
- * "derive it for me" while an empty string is an argument the SDK may reject.
- */
-bool to_utf8_optional(JNIEnv* env, jstring text, std::string& out)
-{
-    if (text == nullptr) return false;
-    out = to_utf8(env, text);
-    return true;
-}
-
-/** Builds a Java string from UTF-8; null input yields an empty string. */
-jstring make_jstring(JNIEnv* env, std::string const& utf8);
-
-jstring make_jstring(JNIEnv* env, char const* utf8)
-{
-    if (utf8 == nullptr) return env->NewString(nullptr, 0);
-    return make_jstring(env, std::string(utf8));
-}
-
-jstring make_jstring(JNIEnv* env, std::string const& utf8)
-{
-    std::u16string const wide = utf8_to_utf16(utf8);
-    return env->NewString(reinterpret_cast<jchar const*>(wide.data()),
-                          static_cast<jsize>(wide.size()));
-}
-
-/** A C string array that lives as long as this object, NULL-terminated. */
-class CStrArray {
-public:
-    explicit CStrArray(std::vector<std::string> const& values)
-    {
-        m_pointers.reserve(values.size() + 1);
-        for (std::string const& value : values) m_pointers.push_back(value.c_str());
-        m_pointers.push_back(nullptr);
+std::vector<std::optional<std::string>> joptional_string_array(JNIEnv* env,
+                                                               jobjectArray array) {
+    std::vector<std::optional<std::string>> out;
+    if (array == nullptr) {
+        return out;
     }
+    const jsize length = env->GetArrayLength(array);
+    out.reserve(static_cast<size_t>(length));
+    for (jsize i = 0; i < length; ++i) {
+        auto element = static_cast<jstring>(env->GetObjectArrayElement(array, i));
+        if (element == nullptr) {
+            out.emplace_back(std::nullopt);
+        } else {
+            out.emplace_back(jstring_to_string(env, element));
+            env->DeleteLocalRef(element);
+        }
+    }
+    return out;
+}
 
-    char const** data() { return m_pointers.data(); }
+jobjectArray new_string_array(JNIEnv* env, const std::vector<std::string>& values);
+jobjectArray new_string_array(JNIEnv* env, jclass cls, const std::vector<std::string>& values);
 
-private:
-    std::vector<char const*> m_pointers;
+// ---------------------------------------------------------------------------
+// JSON accessors (tolerant of missing fields).
+// ---------------------------------------------------------------------------
+
+int json_i32(const json& value, const char* key, int fallback = 0) {
+    const auto it = value.find(key);
+    if (it == value.end() || it->is_null() || !it->is_number()) {
+        return fallback;
+    }
+    if (it->is_number_unsigned()) {
+        return static_cast<int>(it->get<uint64_t>());
+    }
+    if (it->is_number_integer()) {
+        return static_cast<int>(it->get<int64_t>());
+    }
+    return static_cast<int>(it->get<double>());
+}
+
+int64_t json_i64(const json& value, const char* key, int64_t fallback = 0) {
+    const auto it = value.find(key);
+    if (it == value.end() || it->is_null() || !it->is_number()) {
+        return fallback;
+    }
+    if (it->is_number_unsigned()) {
+        return static_cast<int64_t>(it->get<uint64_t>());
+    }
+    if (it->is_number_integer()) {
+        return it->get<int64_t>();
+    }
+    return static_cast<int64_t>(it->get<double>());
+}
+
+uint64_t json_u64(const json& value, const char* key, uint64_t fallback = 0) {
+    const auto it = value.find(key);
+    if (it == value.end() || it->is_null() || !it->is_number()) {
+        return fallback;
+    }
+    if (it->is_number_unsigned()) {
+        return it->get<uint64_t>();
+    }
+    if (it->is_number_integer()) {
+        return static_cast<uint64_t>(it->get<int64_t>());
+    }
+    return static_cast<uint64_t>(it->get<double>());
+}
+
+double json_f64(const json& value, const char* key, double fallback = 0.0) {
+    const auto it = value.find(key);
+    if (it == value.end() || it->is_null() || !it->is_number()) {
+        return fallback;
+    }
+    return it->get<double>();
+}
+
+bool json_bool(const json& value, const char* key, bool fallback = false) {
+    const auto it = value.find(key);
+    if (it == value.end() || !it->is_boolean()) {
+        return fallback;
+    }
+    return it->get<bool>();
+}
+
+std::string json_str(const json& value, const char* key, const std::string& fallback = {}) {
+    const auto it = value.find(key);
+    if (it == value.end() || !it->is_string()) {
+        return fallback;
+    }
+    return it->get<std::string>();
+}
+
+bool json_has_string(const json& value, const char* key) {
+    const auto it = value.find(key);
+    return it != value.end() && it->is_string();
+}
+
+// ---------------------------------------------------------------------------
+// Error handling.
+// ---------------------------------------------------------------------------
+
+struct JavaError {
+    int code = 99;
+    std::string message = "Nodestone operation failed";
+    std::string orig_url;
+    std::string nsfid;
+    bool has_orig = false;
+    bool has_nsfid = false;
+
+    JavaError() = default;
+    JavaError(int c, std::string m) : code(c), message(std::move(m)) {}
 };
 
-/** Splits a Java String[] into std::strings, skipping nulls. */
-std::vector<std::string> to_string_vector(JNIEnv* env, jobjectArray array)
-{
-    std::vector<std::string> out;
-    if (array == nullptr) return out;
-
-    jsize const count = env->GetArrayLength(array);
-    out.reserve(static_cast<std::size_t>(count > 0 ? count : 0));
-    for (jsize i = 0; i < count; ++i)
-    {
-        auto element = static_cast<jstring>(env->GetObjectArrayElement(array, i));
-        if (env->ExceptionCheck()) return out;
-        if (element == nullptr) continue;
-        std::string value = to_utf8(env, element);
-        env->DeleteLocalRef(element);
-        out.push_back(std::move(value));
+JavaError error_from_json(const json& value) {
+    JavaError error;
+    if (!value.is_object()) {
+        error.message = value.dump();
+        return error;
     }
-    return out;
+    error.code = json_i32(value, "code", 99);
+    error.message = json_str(value, "message", "Nodestone operation failed");
+    if (json_has_string(value, "orig_url")) {
+        error.orig_url = json_str(value, "orig_url");
+        error.has_orig = true;
+    }
+    if (json_has_string(value, "nsfid")) {
+        error.nsfid = json_str(value, "nsfid");
+        error.has_nsfid = true;
+    }
+    return error;
+}
+
+JavaError error_from_failure(const json& value) {
+    JavaError error;
+    if (!value.is_object()) {
+        error.message = value.dump();
+        return error;
+    }
+    error.code = json_i32(value, "code", 99);
+    error.message = json_str(value, "message", "operation failed");
+    if (json_has_string(value, "orig_url")) {
+        error.orig_url = json_str(value, "orig_url");
+        error.has_orig = true;
+    }
+    if (json_has_string(value, "nsfid_or_url")) {
+        error.nsfid = json_str(value, "nsfid_or_url");
+        error.has_nsfid = true;
+    } else if (json_has_string(value, "nsfid")) {
+        error.nsfid = json_str(value, "nsfid");
+        error.has_nsfid = true;
+    }
+    return error;
 }
 
 // ---------------------------------------------------------------------------
-// Cached Java metadata
+// JNI class/method cache.
 // ---------------------------------------------------------------------------
 
-/**
- * jclass/jmethodID cache.
- *
- * <p>Every lookup happens inside a native method call, so FindClass resolves
- * against the application class loader that loaded these classes — which
- * FindClass from an attached thread would not. Nothing here is ever used from
- * the callback path without having been resolved during such a call.
- *
- * <p>The references are intentionally not released: the library lives as long
- * as the JVM that loaded it, and freeing them would only be possible from a
- * shutdown hook that may not run.
- */
-struct JavaCache
-{
+struct JavaCache {
+    bool ready = false;
+    jclass string_class = nullptr;
+    jclass string_array_class = nullptr;
     jclass exception_class = nullptr;
     jmethodID exception_ctor = nullptr;
-
     jclass delivery_result_class = nullptr;
     jmethodID delivery_of_torrent = nullptr;
     jmethodID delivery_of_file = nullptr;
-
     jclass torrent_meta_class = nullptr;
     jmethodID torrent_meta_from_native = nullptr;
-
     jclass torrent_listing_class = nullptr;
     jmethodID torrent_listing_ctor = nullptr;
-
     jclass batch_result_class = nullptr;
     jmethodID batch_result_from_native = nullptr;
-
     jclass seed_status_class = nullptr;
     jmethodID seed_status_from_native = nullptr;
-
-    jclass seed_version_result_class = nullptr;
-    jmethodID seed_version_result_from_native = nullptr;
-
+    jclass seed_version_class = nullptr;
+    jmethodID seed_version_from_native = nullptr;
     jclass progress_class = nullptr;
     jmethodID progress_ctor = nullptr;
-
-    jclass string_class = nullptr;
-
-    bool ready = false;
-    std::string failure;
+    jclass upload_policy_class = nullptr;
+    jmethodID upload_policy_of = nullptr;
+    jmethodID log_on_log = nullptr;
+    jmethodID progress_on_progress = nullptr;
 };
 
 JavaCache g_cache;
 std::mutex g_cache_mutex;
 
-/**
- * Resolves everything once.
- *
- * @return true when the cache is usable; on failure the pending Java exception
- *         (a NoClassDefFoundError) is left for the caller to observe.
- */
-bool ensure_cache(JNIEnv* env)
-{
-    std::lock_guard<std::mutex> guard(g_cache_mutex);
-    if (g_cache.ready) return true;
-    if (!g_cache.failure.empty()) return false;
+bool init_cache(JNIEnv* env) {
+    std::lock_guard<std::mutex> lock(g_cache_mutex);
+    if (g_cache.ready) {
+        return true;
+    }
+    std::string failure;
 
-    auto global = [env](char const* name) -> jclass {
+    auto find_global = [&](const char* name) -> jclass {
         jclass local = env->FindClass(name);
-        if (local == nullptr) return nullptr;
-        auto result = static_cast<jclass>(env->NewGlobalRef(local));
+        if (local == nullptr) {
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+            failure = std::string("Java class not found: ") + name;
+            return nullptr;
+        }
+        auto global = static_cast<jclass>(env->NewGlobalRef(local));
         env->DeleteLocalRef(local);
-        return result;
+        if (global == nullptr) {
+            failure = std::string("could not create global reference for ") + name;
+        }
+        return global;
+    };
+    auto method = [&](jclass cls, const char* name, const char* signature,
+                      bool is_static = false) -> jmethodID {
+        if (cls == nullptr) {
+            return nullptr;
+        }
+        jmethodID id = is_static ? env->GetStaticMethodID(cls, name, signature)
+                                 : env->GetMethodID(cls, name, signature);
+        if (id == nullptr) {
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+            failure = std::string("Java method not found: ") + name + signature;
+        }
+        return id;
     };
 
-    g_cache.exception_class = global("io/nodestone/sdk/NodestoneException");
-    g_cache.string_class = global("java/lang/String");
-    g_cache.delivery_result_class = global("io/nodestone/sdk/DeliveryResult");
-    g_cache.torrent_meta_class = global("io/nodestone/sdk/TorrentMeta");
-    g_cache.torrent_listing_class = global("io/nodestone/sdk/TorrentListing");
-    g_cache.batch_result_class = global("io/nodestone/sdk/BatchResult");
-    g_cache.progress_class = global("io/nodestone/sdk/Progress");
-    g_cache.seed_status_class = global("io/nodestone/sdk/SeedStatus");
-    g_cache.seed_version_result_class = global("io/nodestone/sdk/SeedVersionResult");
+    g_cache.string_class = find_global("java/lang/String");
+    g_cache.string_array_class = find_global("[Ljava/lang/String;");
+    g_cache.exception_class = find_global("io/nodestone/sdk/NodestoneException");
+    g_cache.delivery_result_class = find_global("io/nodestone/sdk/DeliveryResult");
+    g_cache.torrent_meta_class = find_global("io/nodestone/sdk/TorrentMeta");
+    g_cache.torrent_listing_class = find_global("io/nodestone/sdk/TorrentListing");
+    g_cache.batch_result_class = find_global("io/nodestone/sdk/BatchResult");
+    g_cache.seed_status_class = find_global("io/nodestone/sdk/SeedStatus");
+    g_cache.seed_version_class = find_global("io/nodestone/sdk/SeedVersionResult");
+    g_cache.progress_class = find_global("io/nodestone/sdk/Progress");
+    g_cache.upload_policy_class = find_global("io/nodestone/sdk/UploadPolicy");
+    jclass log_listener_class = find_global("io/nodestone/sdk/LogListener");
+    jclass progress_listener_class = find_global("io/nodestone/sdk/ProgressListener");
 
-    if (g_cache.exception_class == nullptr || g_cache.string_class == nullptr ||
-        g_cache.delivery_result_class == nullptr || g_cache.torrent_meta_class == nullptr ||
-        g_cache.torrent_listing_class == nullptr ||
-        g_cache.batch_result_class == nullptr || g_cache.progress_class == nullptr ||
-        g_cache.seed_status_class == nullptr || g_cache.seed_version_result_class == nullptr)
-    {
-        // FindClass has thrown; the caller returns to Java with it pending.
-        g_cache.failure = "one or more io.nodestone.sdk classes were not found";
+    if (!failure.empty()) {
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        env->ThrowNew(env->FindClass("java/lang/RuntimeException"), failure.c_str());
         return false;
     }
 
-    g_cache.exception_ctor = env->GetMethodID(g_cache.exception_class, "<init>",
-                                              "(ILjava/lang/String;Ljava/lang/String;"
-                                              "Ljava/lang/String;J)V");
-    g_cache.delivery_of_torrent = env->GetStaticMethodID(
-        g_cache.delivery_result_class, "ofTorrent",
-        "(Lio/nodestone/sdk/TorrentMeta;)Lio/nodestone/sdk/DeliveryResult;");
-    g_cache.delivery_of_file = env->GetStaticMethodID(
-        g_cache.delivery_result_class, "ofFile",
-        "(Ljava/lang/String;)Lio/nodestone/sdk/DeliveryResult;");
-    g_cache.torrent_meta_from_native = env->GetStaticMethodID(
-        g_cache.torrent_meta_class, "fromNative",
-        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IIJZ"
-        "[I[J[Z[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)"
-        "Lio/nodestone/sdk/TorrentMeta;");
-    g_cache.torrent_listing_ctor = env->GetMethodID(
-        g_cache.torrent_listing_class, "<init>",
-        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
-        "Ljava/lang/String;J)V");
-    g_cache.batch_result_from_native = env->GetStaticMethodID(
-        g_cache.batch_result_class, "fromNative",
-        "([Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;"
-        "[Ljava/lang/String;[III)Lio/nodestone/sdk/BatchResult;");
-    g_cache.progress_ctor = env->GetMethodID(g_cache.progress_class, "<init>",
-                                             "(IIJJLjava/lang/String;DDDIIIJJ)V");
-    g_cache.seed_status_from_native = env->GetStaticMethodID(
-        g_cache.seed_status_class, "fromNative",
-        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;FJJJJDDIII)"
-        "Lio/nodestone/sdk/SeedStatus;");
-    g_cache.seed_version_result_from_native = env->GetStaticMethodID(
-        g_cache.seed_version_result_class, "fromNative",
-        "(Ljava/lang/String;JJJJ[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)"
-        "Lio/nodestone/sdk/SeedVersionResult;");
+    g_cache.exception_ctor = method(g_cache.exception_class, "<init>",
+                                    "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;J)V");
+    g_cache.delivery_of_torrent = method(
+            g_cache.delivery_result_class, "ofTorrent",
+            "(Lio/nodestone/sdk/TorrentMeta;)Lio/nodestone/sdk/DeliveryResult;", true);
+    g_cache.delivery_of_file = method(
+            g_cache.delivery_result_class, "ofFile",
+            "(Ljava/lang/String;)Lio/nodestone/sdk/DeliveryResult;", true);
+    g_cache.torrent_meta_from_native = method(
+            g_cache.torrent_meta_class, "fromNative",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IIJZ[I[J[Z"
+            "[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)"
+            "Lio/nodestone/sdk/TorrentMeta;",
+            true);
+    g_cache.torrent_listing_ctor = method(
+            g_cache.torrent_listing_class, "<init>",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
+            "Ljava/lang/String;J)V");
+    g_cache.batch_result_from_native = method(
+            g_cache.batch_result_class, "fromNative",
+            "([Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;"
+            "[Ljava/lang/String;[III)Lio/nodestone/sdk/BatchResult;",
+            true);
+    g_cache.seed_status_from_native = method(
+            g_cache.seed_status_class, "fromNative",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;FJJJJDDIII)"
+            "Lio/nodestone/sdk/SeedStatus;",
+            true);
+    g_cache.seed_version_from_native = method(
+            g_cache.seed_version_class, "fromNative",
+            "(Ljava/lang/String;JJJJ[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)"
+            "Lio/nodestone/sdk/SeedVersionResult;",
+            true);
+    g_cache.progress_ctor = method(
+            g_cache.progress_class, "<init>",
+            "(IIJJLjava/lang/String;DDDIIIJJ)V");
+    g_cache.upload_policy_of = method(
+            g_cache.upload_policy_class, "of", "(ZZZ)Lio/nodestone/sdk/UploadPolicy;", true);
+    g_cache.log_on_log = method(log_listener_class, "onLog", "(ILjava/lang/String;)V");
+    g_cache.progress_on_progress = method(
+            progress_listener_class, "onProgress", "(Lio/nodestone/sdk/Progress;)Z");
 
-    if (g_cache.exception_ctor == nullptr || g_cache.delivery_of_torrent == nullptr ||
-        g_cache.delivery_of_file == nullptr || g_cache.torrent_meta_from_native == nullptr ||
-        g_cache.batch_result_from_native == nullptr || g_cache.progress_ctor == nullptr ||
-        g_cache.torrent_listing_ctor == nullptr ||
-        g_cache.seed_status_from_native == nullptr ||
-        g_cache.seed_version_result_from_native == nullptr)
-    {
-        g_cache.failure = "a method of io.nodestone.sdk no longer matches the JNI glue";
-        return false;
+    if (failure.empty()) {
+        g_cache.ready = true;
     }
-
-    g_cache.ready = true;
-    return true;
-}
-
-// ---------------------------------------------------------------------------
-// Errors
-// ---------------------------------------------------------------------------
-
-/** Throws io.nodestone.sdk.NodestoneException, unless one is already pending. */
-void throw_nodestone(JNIEnv* env, int code, std::string const& message,
-                     std::string const& orig_url, std::string const& nsfid,
-                     long long local_revision)
-{
-    if (env->ExceptionCheck()) return; // An earlier failure is more informative.
-    if (!ensure_cache(env)) return;
-
-    jstring jmessage = make_jstring(env, message.empty() ? std::string("Nodestone error")
-                                                        : message);
-    jstring jorig = orig_url.empty() ? nullptr : make_jstring(env, orig_url);
-    jstring jnsfid = nsfid.empty() ? nullptr : make_jstring(env, nsfid);
-
-    auto instance = static_cast<jthrowable>(env->NewObject(
-        g_cache.exception_class, g_cache.exception_ctor, static_cast<jint>(code), jmessage, jorig,
-        jnsfid, static_cast<jlong>(local_revision)));
-
-    if (jmessage != nullptr) env->DeleteLocalRef(jmessage);
-    if (jorig != nullptr) env->DeleteLocalRef(jorig);
-    if (jnsfid != nullptr) env->DeleteLocalRef(jnsfid);
-
-    if (instance != nullptr)
-    {
-        env->Throw(instance);
-        env->DeleteLocalRef(instance);
+    if (!failure.empty()) {
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        env->ThrowNew(env->FindClass("java/lang/RuntimeException"), failure.c_str());
     }
+    return g_cache.ready;
 }
 
-/** Throws the exception described by a filled-in {@code NodestoneError}. */
-void throw_from_error(JNIEnv* env, NodestoneError const& error)
-{
-    throw_nodestone(env, error.code, error.message, error.orig_url, error.nsfid,
-                    error.local_revision);
-}
-
-/** Throws for a call that returned a failing status. */
-void throw_status(JNIEnv* env, int status, NodestoneError const& error)
-{
-    if (status == NS_OK) return;
-    if (error.code != NS_OK)
-    {
-        throw_from_error(env, error);
+void throw_nodestone(JNIEnv* env, const JavaError& error) {
+    if (env->ExceptionCheck()) {
         return;
     }
-    throw_nodestone(env, status, "the SDK failed without reporting a detail", {}, {}, -1);
+    jstring message = utf8_to_jstring(env, error.message);
+    jstring orig = error.has_orig ? utf8_to_jstring(env, error.orig_url) : nullptr;
+    jstring nsfid = error.has_nsfid ? utf8_to_jstring(env, error.nsfid) : nullptr;
+    jobject exception = env->NewObject(g_cache.exception_class, g_cache.exception_ctor,
+                                       static_cast<jint>(error.code), message, orig, nsfid,
+                                       static_cast<jlong>(-1));
+    if (message != nullptr) env->DeleteLocalRef(message);
+    if (orig != nullptr) env->DeleteLocalRef(orig);
+    if (nsfid != nullptr) env->DeleteLocalRef(nsfid);
+    if (exception != nullptr) {
+        env->Throw(static_cast<jthrowable>(exception));
+        env->DeleteLocalRef(exception);
+    }
 }
 
-/** A zeroed error struct; the C ABI fills it only on failure. */
-NodestoneError fresh_error()
-{
-    NodestoneError error;
-    std::memset(&error, 0, sizeof(error));
-    error.local_revision = -1;
-    return error;
+void throw_std(JNIEnv* env, const std::exception& error) {
+    throw_nodestone(env, JavaError(99, error.what()));
+}
+
+jobjectArray new_string_array(JNIEnv* env, jclass cls, const std::vector<std::string>& values) {
+    jobjectArray array = env->NewObjectArray(static_cast<jsize>(values.size()), cls, nullptr);
+    if (array == nullptr) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < values.size(); ++i) {
+        jstring value = utf8_to_jstring(env, values[i]);
+        if (value == nullptr) {
+            return array;
+        }
+        env->SetObjectArrayElement(array, static_cast<jsize>(i), value);
+        env->DeleteLocalRef(value);
+        if (env->ExceptionCheck()) {
+            return array;
+        }
+    }
+    return array;
+}
+
+jobjectArray new_string_array(JNIEnv* env, const std::vector<std::string>& values) {
+    return new_string_array(env, g_cache.string_array_class, values);
 }
 
 // ---------------------------------------------------------------------------
-// Handle translation
+// Client registry.
 // ---------------------------------------------------------------------------
 
-NodestoneClient* to_client(jlong handle)
-{
-    return reinterpret_cast<NodestoneClient*>(static_cast<std::intptr_t>(handle));
-}
-
-jlong to_handle(NodestoneClient* client)
-{
-    return static_cast<jlong>(reinterpret_cast<std::intptr_t>(client));
-}
-
-/**
- * Per-client state that the C ABI cannot hold for us.
- *
- * <p>The log callback needs a Java object reference to call, and the C ABI only
- * carries an opaque {@code void* user} for it, so the reference lives here and
- * is found again by handle. The entry is removed — and the global reference
- * released — after {@code nodestone_client_destroy()} returns, which is after
- * the SDK has stopped emitting.
- */
-struct ClientContext
-{
-    JavaVM* vm = nullptr;
-    jobject log_listener = nullptr; // global reference, may be null
-    jmethodID log_method = nullptr;
+struct ClientContext {
+    ns5_client* client = nullptr;
+    std::mutex mutex;
+    jobject log_listener = nullptr;
+    std::vector<ns5_cancel*> active;
+    bool closing = false;
 };
 
 std::mutex g_clients_mutex;
 std::unordered_map<jlong, ClientContext*> g_clients;
 
-void register_client(jlong handle, ClientContext* context)
-{
-    std::lock_guard<std::mutex> guard(g_clients_mutex);
-    g_clients[handle] = context;
-}
-
-/** Looks an entry up; returns null for an unknown handle rather than throwing. */
-ClientContext* find_client(jlong handle)
-{
-    std::lock_guard<std::mutex> guard(g_clients_mutex);
-    auto const found = g_clients.find(handle);
-    return found == g_clients.end() ? nullptr : found->second;
-}
-
-/** Unregisters an entry and releases whatever it holds. Returns whether it existed. */
-bool unregister_client(jlong handle, JNIEnv* env)
-{
-    ClientContext* context = nullptr;
-    {
-        std::lock_guard<std::mutex> guard(g_clients_mutex);
-        auto const found = g_clients.find(handle);
-        if (found == g_clients.end()) return false;
-        context = found->second;
-        g_clients.erase(found);
+ClientContext* lookup_client(jlong handle) {
+    std::lock_guard<std::mutex> lock(g_clients_mutex);
+    const auto it = g_clients.find(handle);
+    if (it == g_clients.end()) {
+        throw JavaError(2, "client handle is not valid");
     }
-    if (context != nullptr)
-    {
-        if (context->log_listener != nullptr && env != nullptr)
-            env->DeleteGlobalRef(context->log_listener);
-        delete context;
-    }
-    return true;
+    return it->second;
 }
 
 // ---------------------------------------------------------------------------
-// Callback plumbing
+// Callback plumbing. The callbacks run synchronously inside ns5_client_call
+// on the calling thread, so the saved JNIEnv is valid for their lifetime.
 // ---------------------------------------------------------------------------
 
-/**
- * Attaches the current thread if it is not already a Java thread.
- *
- * <p>libtorrent drives the progress callback from a thread of its own, so this
- * is the normal case rather than an edge case. Daemon attachment is used so a
- * forgotten detach can never keep the JVM alive at exit.
- */
-bool attach_thread(JavaVM* vm, JNIEnv** env, bool& attached)
-{
-    attached = false;
-    if (vm == nullptr) return false;
-
-    void* environment = nullptr;
-    jint const status = vm->GetEnv(&environment, JNI_VERSION_1_8);
-    if (status == JNI_OK)
-    {
-        *env = static_cast<JNIEnv*>(environment);
-        return true;
-    }
-    if (status != JNI_EDETACHED) return false;
-
-    if (vm->AttachCurrentThreadAsDaemon(&environment, nullptr) != JNI_OK) return false;
-    *env = static_cast<JNIEnv*>(environment);
-    attached = true;
-    return true;
-}
-
-/**
- * Everything the progress callback needs, owned by the caller of one batch.
- *
- * <p>Freed immediately after {@code nodestone_client_*_files()} returns, which
- * is safe because the C ABI clears its progress callback before returning.
- */
-struct ProgressContext
-{
-    JavaVM* vm = nullptr;
-    jobject listener = nullptr;        // global reference
-    jmethodID method = nullptr;
-    jclass progress_class = nullptr;   // global reference
-    jmethodID progress_ctor = nullptr;
-    // Set when the Java listener threw; the batch is then reported as aborted
-    // and the caller re-raises the original exception.
-    bool listener_threw = false;
-    jthrowable pending = nullptr;      // global reference
+struct CallState {
+    JNIEnv* env = nullptr;
+    jobject log_listener = nullptr;
+    jmethodID log_method = nullptr;
+    jobject progress_listener = nullptr;
+    jmethodID progress_method = nullptr;
+    ns5_cancel* cancel = nullptr;
+    bool aborted = false;
+    jthrowable pending = nullptr;
+    std::string internal_error;
 };
 
-int callback_progress(NodestoneProgress const* progress, void* user)
-{
-    auto* context = static_cast<ProgressContext*>(user);
-    if (context == nullptr || context->listener == nullptr) return 0;
-
-    JNIEnv* env = nullptr;
-    bool attached = false;
-    if (!attach_thread(context->vm, &env, attached)) return 1; // Abort: no way to ask Java.
-
-    NodestoneProgress const empty = {};
-    NodestoneProgress const& current_values = progress == nullptr ? empty : *progress;
-
-    int result = 0;
-    jstring current = make_jstring(env, current_values.current_nsfid);
-
-    jobject snapshot = nullptr;
-    if (current != nullptr)
-    {
-        snapshot = env->NewObject(context->progress_class, context->progress_ctor,
-                                  static_cast<jint>(current_values.files_done),
-                                  static_cast<jint>(current_values.files_total),
-                                  static_cast<jlong>(current_values.bytes_done),
-                                  static_cast<jlong>(current_values.bytes_total), current,
-                                  static_cast<jdouble>(current_values.rate),
-                                  static_cast<jdouble>(current_values.upload_rate),
-                                  static_cast<jdouble>(current_values.download_rate),
-                                  static_cast<jint>(current_values.num_peers),
-                                  static_cast<jint>(current_values.num_seeds),
-                                  static_cast<jint>(current_values.torrent_count),
-                                  static_cast<jlong>(current_values.total_upload),
-                                  static_cast<jlong>(current_values.total_download));
+void capture_callback_exception(CallState* state) {
+    if (state->pending != nullptr) {
+        state->env->ExceptionClear();
+        return;
     }
+    state->pending = state->env->ExceptionOccurred();
+    state->env->ExceptionClear();
+}
 
-    if (snapshot != nullptr && !env->ExceptionCheck())
-    {
-        jboolean const keep_going =
-            env->CallBooleanMethod(context->listener, context->method, snapshot);
-        if (env->ExceptionCheck())
-        {
-            // A throwing listener is treated as "abort": propagating it across
-            // the FFI boundary is undefined behaviour. The throwable is kept so
-            // the caller can rethrow it on its own thread, where it belongs.
-            if (context->pending == nullptr)
-            {
-                jthrowable thrown = env->ExceptionOccurred();
-                if (thrown != nullptr)
-                {
-                    context->pending = static_cast<jthrowable>(env->NewGlobalRef(thrown));
-                    env->DeleteLocalRef(thrown);
-                }
+void JNICALL progress_callback(void* user, const char* progress_json) {
+    auto* state = static_cast<CallState*>(user);
+    if (state == nullptr || state->progress_listener == nullptr || state->pending != nullptr
+        || state->aborted) {
+        return;
+    }
+    try {
+        const json progress = json::parse(progress_json);
+        if (!progress.is_object()) {
+            return;
+        }
+        jobject frame = state->env->NewObject(
+                g_cache.progress_class, g_cache.progress_ctor,
+                static_cast<jint>(json_i32(progress, "files_done")),
+                static_cast<jint>(json_i32(progress, "files_total")),
+                static_cast<jlong>(json_i64(progress, "bytes_done")),
+                static_cast<jlong>(json_i64(progress, "bytes_total")),
+                static_cast<jstring>(nullptr),
+                static_cast<jdouble>(json_f64(progress, "rate")),
+                static_cast<jdouble>(json_f64(progress, "upload_rate")),
+                static_cast<jdouble>(json_f64(progress, "download_rate")),
+                static_cast<jint>(json_i32(progress, "num_peers")),
+                static_cast<jint>(json_i32(progress, "num_seeds")),
+                static_cast<jint>(json_i32(progress, "torrent_count")),
+                static_cast<jlong>(json_i64(progress, "total_upload")),
+                static_cast<jlong>(json_i64(progress, "total_download")));
+        if (frame == nullptr) {
+            capture_callback_exception(state);
+            if (state->cancel != nullptr) ns5_cancel_cancel(state->cancel);
+            return;
+        }
+        const jboolean keep =
+                state->env->CallBooleanMethod(state->progress_listener,
+                                              state->progress_method, frame);
+        state->env->DeleteLocalRef(frame);
+        if (state->env->ExceptionCheck()) {
+            capture_callback_exception(state);
+            if (state->cancel != nullptr) ns5_cancel_cancel(state->cancel);
+            return;
+        }
+        if (keep == JNI_FALSE) {
+            state->aborted = true;
+            if (state->cancel != nullptr) {
+                ns5_cancel_cancel(state->cancel);
             }
-            env->ExceptionClear();
-            context->listener_threw = true;
-            result = 1;
         }
-        else
-        {
-            result = (keep_going == JNI_FALSE) ? 1 : 0;
-        }
+    } catch (...) {
+        state->internal_error = "failed to decode progress callback JSON";
+        if (state->cancel != nullptr) ns5_cancel_cancel(state->cancel);
     }
-    else
-    {
-        env->ExceptionClear(); // Object construction failed; let the batch run.
-    }
-
-    if (snapshot != nullptr) env->DeleteLocalRef(snapshot);
-    if (current != nullptr) env->DeleteLocalRef(current);
-
-    if (attached) context->vm->DetachCurrentThread();
-    return result;
 }
 
-void callback_log(int level, char const* message, void* user)
-{
-    auto* context = static_cast<ClientContext*>(user);
-    if (context == nullptr || context->log_listener == nullptr) return;
+void JNICALL log_callback(void* user, const char* log_json) {
+    auto* state = static_cast<CallState*>(user);
+    if (state == nullptr || state->log_listener == nullptr) {
+        return;
+    }
+    try {
+        const json log = json::parse(log_json);
+        const int level = json_i32(log, "level", 0);
+        const std::string message = json_str(log, "message");
+        jstring text = utf8_to_jstring(state->env, message);
+        state->env->CallVoidMethod(state->log_listener, state->log_method,
+                                   static_cast<jint>(level), text);
+        if (text != nullptr) {
+            state->env->DeleteLocalRef(text);
+        }
+        if (state->env->ExceptionCheck()) {
+            // A broken logger must not take down the SDK operation.
+            state->env->ExceptionClear();
+        }
+    } catch (...) {
+        // Malformed log frames are ignored.
+    }
+}
 
+struct CallResult {
+    int32_t rc = 0;
+    json out;
+    JavaError error;
+    jthrowable pending = nullptr;
+    std::string internal_error;
+    bool aborted = false;
+};
+
+struct CancelGuard {
+    ClientContext* ctx = nullptr;
+    ns5_cancel* cancel = nullptr;
+    ~CancelGuard() {
+        if (ctx != nullptr) {
+            std::lock_guard<std::mutex> lock(ctx->mutex);
+            const auto it = std::find(ctx->active.begin(), ctx->active.end(), cancel);
+            if (it != ctx->active.end()) {
+                ctx->active.erase(it);
+            }
+        }
+        if (cancel != nullptr) {
+            ns5_cancel_free(cancel);
+        }
+    }
+};
+
+struct LocalRefGuard {
     JNIEnv* env = nullptr;
-    bool attached = false;
-    if (!attach_thread(context->vm, &env, attached)) return;
-
-    jstring text = make_jstring(env, message == nullptr ? std::string() : std::string(message));
-    if (text != nullptr && !env->ExceptionCheck())
-    {
-        env->CallVoidMethod(context->log_listener, context->log_method, static_cast<jint>(level),
-                            text);
-        if (env->ExceptionCheck())
-        {
-            // A broken logger must not take the SDK down with it.
-            env->ExceptionDescribe();
-            env->ExceptionClear();
+    jobject ref = nullptr;
+    ~LocalRefGuard() {
+        if (env != nullptr && ref != nullptr) {
+            env->DeleteLocalRef(ref);
         }
     }
-    else
-    {
-        env->ExceptionClear();
-    }
+};
 
-    if (text != nullptr) env->DeleteLocalRef(text);
-    if (attached) context->vm->DetachCurrentThread();
-}
-
-// ---------------------------------------------------------------------------
-// Result marshalling
-// ---------------------------------------------------------------------------
-
-/** Builds an io.nodestone.sdk.TorrentMeta from a filled-in C struct. */
-jobject make_torrent_meta(JNIEnv* env, NodestoneTorrentMeta const& meta)
-{
-    std::size_t const count = meta.files == nullptr ? 0 : meta.file_array_size;
-
-    jintArray indexes = env->NewIntArray(static_cast<jsize>(count));
-    jlongArray sizes = env->NewLongArray(static_cast<jsize>(count));
-    jbooleanArray pads = env->NewBooleanArray(static_cast<jsize>(count));
-    jobjectArray paths = env->NewObjectArray(static_cast<jsize>(count), g_cache.string_class,
-                                             nullptr);
-    jobjectArray urls = env->NewObjectArray(static_cast<jsize>(count), g_cache.string_class,
-                                            nullptr);
-    jobjectArray nsfids = env->NewObjectArray(static_cast<jsize>(count), g_cache.string_class,
-                                              nullptr);
-
-    if (indexes == nullptr || sizes == nullptr || pads == nullptr || paths == nullptr ||
-        urls == nullptr || nsfids == nullptr)
-    {
-        return nullptr;
-    }
-
-    for (std::size_t i = 0; i < count; ++i)
-    {
-        NodestoneTorrentFile const& file = meta.files[i];
-        jint const index = file.file_index;
-        jlong const size = file.size;
-        jboolean const pad = file.pad_file ? JNI_TRUE : JNI_FALSE;
-        env->SetIntArrayRegion(indexes, static_cast<jsize>(i), 1, &index);
-        env->SetLongArrayRegion(sizes, static_cast<jsize>(i), 1, &size);
-        env->SetBooleanArrayRegion(pads, static_cast<jsize>(i), 1, &pad);
-
-        // Per-element local references are deleted immediately: a torrent can
-        // carry tens of thousands of files, which would otherwise overflow the
-        // 512-entry local frame on some VMs.
-        jstring path = make_jstring(env, file.rel_path);
-        jstring url = file.orig_url == nullptr ? nullptr : make_jstring(env, file.orig_url);
-        jstring nsfid = file.nsfid == nullptr ? nullptr : make_jstring(env, file.nsfid);
-        if (path != nullptr)
-        {
-            env->SetObjectArrayElement(paths, static_cast<jsize>(i), path);
-            env->DeleteLocalRef(path);
-        }
-        if (url != nullptr)
-        {
-            env->SetObjectArrayElement(urls, static_cast<jsize>(i), url);
-            env->DeleteLocalRef(url);
-        }
-        if (nsfid != nullptr)
-        {
-            env->SetObjectArrayElement(nsfids, static_cast<jsize>(i), nsfid);
-            env->DeleteLocalRef(nsfid);
+struct OutStringGuard {
+    char* raw = nullptr;
+    ~OutStringGuard() {
+        if (raw != nullptr) {
+            ns5_string_free(raw);
         }
     }
+};
 
-    jstring hash = make_jstring(env, meta.torrenthash);
-    jstring name = make_jstring(env, meta.name);
-    jstring file_path = make_jstring(env, meta.torrent_file);
-    jstring kind = make_jstring(env, meta.delivery_kind);
+CallResult call_operation(JNIEnv* env, ClientContext* ctx, const std::string& op,
+                          const json& args, jobject progress_listener) {
+    CallResult result;
 
-    jobject result = nullptr;
-    if (hash != nullptr && name != nullptr && file_path != nullptr && kind != nullptr &&
-        !env->ExceptionCheck())
+    jobject log_listener = nullptr;
     {
-        result = env->CallStaticObjectMethod(
-            g_cache.torrent_meta_class, g_cache.torrent_meta_from_native, hash, name, file_path,
-            kind, static_cast<jint>(meta.file_count), static_cast<jint>(meta.real_file_count),
-            static_cast<jlong>(meta.total_size), meta.from_cache ? JNI_TRUE : JNI_FALSE, indexes,
-            sizes, pads, paths, urls, nsfids);
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        if (ctx->log_listener != nullptr) {
+            log_listener = env->NewLocalRef(ctx->log_listener);
+        }
+    }
+    LocalRefGuard log_guard{env, log_listener};
+
+    ns5_cancel* cancel = ns5_cancel_new();
+    if (cancel == nullptr) {
+        throw JavaError(99, "ns5_cancel_new() returned null");
+    }
+    {
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        if (ctx->closing) {
+            ns5_cancel_cancel(cancel);
+        }
+        ctx->active.push_back(cancel);
+    }
+    CancelGuard cancel_guard{ctx, cancel};
+
+    CallState state;
+    state.env = env;
+    state.log_listener = log_listener;
+    state.log_method = g_cache.log_on_log;
+    state.progress_listener = progress_listener;
+    state.progress_method = g_cache.progress_on_progress;
+    state.cancel = cancel;
+
+    json envelope;
+    envelope["op"] = op;
+    envelope["args"] = args.is_null() ? json::object() : args;
+    const std::string request = envelope.dump();
+
+    OutStringGuard output;
+    const ns5_progress_callback progress_cb =
+            progress_listener != nullptr ? progress_callback : nullptr;
+    const ns5_log_callback log_cb = log_listener != nullptr ? log_callback : nullptr;
+    result.rc = ns5_client_call(ctx->client, request.c_str(), progress_cb, log_cb, &state,
+                                cancel, &output.raw);
+
+    result.aborted = state.aborted;
+    if (state.pending != nullptr) {
+        result.pending = state.pending;
+    }
+    if (!state.internal_error.empty()) {
+        result.internal_error = state.internal_error;
     }
 
-    if (hash != nullptr) env->DeleteLocalRef(hash);
-    if (name != nullptr) env->DeleteLocalRef(name);
-    if (file_path != nullptr) env->DeleteLocalRef(file_path);
-    if (kind != nullptr) env->DeleteLocalRef(kind);
-    env->DeleteLocalRef(indexes);
-    env->DeleteLocalRef(sizes);
-    env->DeleteLocalRef(pads);
-    env->DeleteLocalRef(paths);
-    env->DeleteLocalRef(urls);
-    env->DeleteLocalRef(nsfids);
+    if (output.raw != nullptr) {
+        try {
+            result.out = json::parse(output.raw);
+        } catch (...) {
+            if (result.rc == 0) {
+                result.error = JavaError(99, "ns5_client_call returned malformed JSON");
+                result.rc = 99;
+            }
+        }
+    }
+    if (result.rc != 0) {
+        if (output.raw == nullptr) {
+            if (result.error.message == "Nodestone operation failed") {
+                result.error = JavaError(result.rc, "Nodestone operation failed");
+            }
+        } else if (result.out.is_null() || !result.out.is_object()
+                   || !result.out.contains("code")) {
+            if (result.error.message == "Nodestone operation failed") {
+                result.error = JavaError(result.rc, "Nodestone operation failed");
+            }
+        } else {
+            result.error = error_from_json(result.out);
+        }
+    } else if (output.raw == nullptr) {
+        result.error = JavaError(99, "ns5_client_call returned no output JSON");
+        result.rc = 99;
+    }
     return result;
 }
 
-/** Builds an io.nodestone.sdk.DeliveryResult from a filled-in C struct. */
-jobject make_delivery_result(JNIEnv* env, NodestoneDeliveryResult const& result)
-{
-    if (result.kind == 1)
-    {
-        jstring path = make_jstring(env, result.local_path == nullptr ? std::string()
-                                                                     : result.local_path);
-        if (path == nullptr) return nullptr;
-        jobject built =
-            env->CallStaticObjectMethod(g_cache.delivery_result_class, g_cache.delivery_of_file,
-                                        path);
+bool check_result(JNIEnv* env, CallResult& result) {
+    if (result.pending != nullptr) {
+        env->Throw(result.pending);
+        return false;
+    }
+    if (!result.internal_error.empty()) {
+        throw_nodestone(env, JavaError(99, result.internal_error));
+        return false;
+    }
+    if (result.rc != 0) {
+        throw_nodestone(env, result.error);
+        return false;
+    }
+    if (result.aborted) {
+        throw_nodestone(env, JavaError(33, "operation cancelled by progress listener"));
+        return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Result object factories.
+// ---------------------------------------------------------------------------
+
+jobject make_torrent_meta(JNIEnv* env, const json& meta) {
+    if (!meta.is_object()) {
+        throw JavaError(99, "torrent metadata is not a JSON object");
+    }
+    std::vector<jint> indexes;
+    std::vector<jlong> sizes;
+    std::vector<jboolean> pads;
+    std::vector<std::string> rel_paths;
+    std::vector<std::string> orig_urls;
+    std::vector<std::string> nsfids;
+    const auto files_it = meta.find("files");
+    if (files_it != meta.end() && files_it->is_array()) {
+        for (const auto& file : *files_it) {
+            if (!file.is_object()) {
+                continue;
+            }
+            indexes.push_back(static_cast<jint>(json_i32(file, "index")));
+            sizes.push_back(static_cast<jlong>(json_i64(file, "size")));
+            pads.push_back(json_bool(file, "pad_file") ? JNI_TRUE : JNI_FALSE);
+            rel_paths.push_back(json_str(file, "rel_path"));
+            orig_urls.push_back(json_str(file, "orig_url"));
+            nsfids.push_back(json_str(file, "nsfid"));
+        }
+    }
+
+    jintArray index_array = env->NewIntArray(static_cast<jsize>(indexes.size()));
+    jlongArray size_array = env->NewLongArray(static_cast<jsize>(sizes.size()));
+    jbooleanArray pad_array = env->NewBooleanArray(static_cast<jsize>(pads.size()));
+    if (index_array == nullptr || size_array == nullptr || pad_array == nullptr) {
+        return nullptr;
+    }
+    if (!indexes.empty()) {
+        env->SetIntArrayRegion(index_array, 0, static_cast<jsize>(indexes.size()),
+                               indexes.data());
+        env->SetLongArrayRegion(size_array, 0, static_cast<jsize>(sizes.size()), sizes.data());
+        env->SetBooleanArrayRegion(pad_array, 0, static_cast<jsize>(pads.size()), pads.data());
+    }
+    jobjectArray rel_array = new_string_array(env, rel_paths);
+    jobjectArray orig_array = new_string_array(env, orig_urls);
+    jobjectArray nsfid_array = new_string_array(env, nsfids);
+    if (rel_array == nullptr || orig_array == nullptr || nsfid_array == nullptr) {
+        return nullptr;
+    }
+
+    jstring torrenthash = utf8_to_jstring(env, json_str(meta, "torrenthash"));
+    jstring name = utf8_to_jstring(env, json_str(meta, "name"));
+    jstring torrent_file = utf8_to_jstring(env, json_str(meta, "torrent_file"));
+    jstring delivery_kind = utf8_to_jstring(env, json_str(meta, "delivery_kind"));
+    jobject result = env->CallStaticObjectMethod(
+            g_cache.torrent_meta_class, g_cache.torrent_meta_from_native,
+            torrenthash, name, torrent_file, delivery_kind,
+            static_cast<jint>(json_i32(meta, "file_count")),
+            static_cast<jint>(json_i32(meta, "real_file_count")),
+            static_cast<jlong>(json_i64(meta, "total_size")),
+            json_bool(meta, "from_cache") ? JNI_TRUE : JNI_FALSE,
+            index_array, size_array, pad_array, rel_array, orig_array, nsfid_array);
+
+    for (jobject ref : {static_cast<jobject>(torrenthash), static_cast<jobject>(name),
+                        static_cast<jobject>(torrent_file), static_cast<jobject>(delivery_kind),
+                        static_cast<jobject>(index_array), static_cast<jobject>(size_array),
+                        static_cast<jobject>(pad_array), static_cast<jobject>(rel_array),
+                        static_cast<jobject>(orig_array), static_cast<jobject>(nsfid_array)}) {
+        if (ref != nullptr) {
+            env->DeleteLocalRef(ref);
+        }
+    }
+    return result;
+}
+
+jobject make_delivery_result(JNIEnv* env, const json& delivery) {
+    if (!delivery.is_object()) {
+        throw JavaError(99, "delivery is not a JSON object");
+    }
+    if (json_has_string(delivery, "local_path")) {
+        const std::string local_path = json_str(delivery, "local_path");
+        jstring path = utf8_to_jstring(env, local_path);
+        if (path == nullptr) {
+            return nullptr;
+        }
+        jobject result = env->CallStaticObjectMethod(
+                g_cache.delivery_result_class, g_cache.delivery_of_file, path);
         env->DeleteLocalRef(path);
-        return built;
+        return result;
     }
-
-    jobject meta = make_torrent_meta(env, result.torrent);
-    if (meta == nullptr) return nullptr;
-    jobject built = env->CallStaticObjectMethod(g_cache.delivery_result_class,
-                                                g_cache.delivery_of_torrent, meta);
-    env->DeleteLocalRef(meta);
-    return built;
-}
-
-/** Builds an io.nodestone.sdk.BatchResult from a filled-in C struct. */
-jobject make_batch_result(JNIEnv* env, NodestoneBatchResult const& batch)
-{
-    std::size_t const file_count = batch.files == nullptr ? 0 : batch.file_count;
-    std::size_t const failure_count = batch.failed_nsfids == nullptr ? 0 : batch.failure_count;
-
-    jobjectArray nsfids = env->NewObjectArray(static_cast<jsize>(file_count), g_cache.string_class,
-                                              nullptr);
-    jobjectArray paths = env->NewObjectArray(static_cast<jsize>(file_count), g_cache.string_class,
-                                             nullptr);
-    jobjectArray urls = env->NewObjectArray(static_cast<jsize>(file_count), g_cache.string_class,
-                                            nullptr);
-    jobjectArray hashes = env->NewObjectArray(static_cast<jsize>(file_count), g_cache.string_class,
-                                              nullptr);
-    jobjectArray failed = env->NewObjectArray(static_cast<jsize>(failure_count),
-                                              g_cache.string_class, nullptr);
-    jintArray codes = env->NewIntArray(static_cast<jsize>(failure_count));
-
-    if (nsfids == nullptr || paths == nullptr || urls == nullptr || hashes == nullptr ||
-        failed == nullptr || codes == nullptr)
-    {
+    const auto meta_it = delivery.find("meta");
+    if (meta_it == delivery.end()) {
+        throw JavaError(99, "delivery has neither local_path nor meta");
+    }
+    jobject meta = make_torrent_meta(env, *meta_it);
+    if (meta == nullptr) {
         return nullptr;
     }
-
-    for (std::size_t i = 0; i < file_count; ++i)
-    {
-        NodestoneFileResult const& file = batch.files[i];
-        jstring nsfid = make_jstring(env, file.nsfid == nullptr ? std::string() : file.nsfid);
-        jstring path =
-            make_jstring(env, file.local_path == nullptr ? std::string() : file.local_path);
-        jstring url = make_jstring(env, file.orig_url == nullptr ? std::string() : file.orig_url);
-        jstring hash = make_jstring(env, file.torrenthash == nullptr ? std::string()
-                                                                     : file.torrenthash);
-        if (nsfid != nullptr)
-        {
-            env->SetObjectArrayElement(nsfids, static_cast<jsize>(i), nsfid);
-            env->DeleteLocalRef(nsfid);
-        }
-        if (path != nullptr)
-        {
-            env->SetObjectArrayElement(paths, static_cast<jsize>(i), path);
-            env->DeleteLocalRef(path);
-        }
-        if (url != nullptr)
-        {
-            env->SetObjectArrayElement(urls, static_cast<jsize>(i), url);
-            env->DeleteLocalRef(url);
-        }
-        if (hash != nullptr)
-        {
-            env->SetObjectArrayElement(hashes, static_cast<jsize>(i), hash);
-            env->DeleteLocalRef(hash);
-        }
-    }
-
-    for (std::size_t i = 0; i < failure_count; ++i)
-    {
-        jstring nsfid = make_jstring(env, batch.failed_nsfids[i] == nullptr
-                                              ? std::string()
-                                              : batch.failed_nsfids[i]);
-        if (nsfid != nullptr)
-        {
-            env->SetObjectArrayElement(failed, static_cast<jsize>(i), nsfid);
-            env->DeleteLocalRef(nsfid);
-        }
-        jint const code = batch.failed_codes == nullptr ? 0 : batch.failed_codes[i];
-        env->SetIntArrayRegion(codes, static_cast<jsize>(i), 1, &code);
-    }
-
-    jobject result = nullptr;
-    if (!env->ExceptionCheck())
-    {
-        result = env->CallStaticObjectMethod(g_cache.batch_result_class,
-                                             g_cache.batch_result_from_native, nsfids, paths, urls,
-                                             hashes, failed, codes,
-                                             static_cast<jint>(batch.files_verified),
-                                             static_cast<jint>(batch.files_unverifiable));
-    }
-
-    env->DeleteLocalRef(nsfids);
-    env->DeleteLocalRef(paths);
-    env->DeleteLocalRef(urls);
-    env->DeleteLocalRef(hashes);
-    env->DeleteLocalRef(failed);
-    env->DeleteLocalRef(codes);
+    jobject result = env->CallStaticObjectMethod(
+            g_cache.delivery_result_class, g_cache.delivery_of_torrent, meta);
+    env->DeleteLocalRef(meta);
     return result;
 }
 
-/**
- * Builds an io.nodestone.sdk.SeedStatus from a filled-in C struct.
- *
- * <p>All three string fields are copied into Java strings here. The C ABI
- * documents them as owned by the client and valid only until the next
- * seed-status or service call on it, so holding on to the pointers — or
- * letting Java hold a String built from them lazily — would be a
- * use-after-reallocate bug the moment a daemon polls twice.
- */
-jobject make_seed_status(JNIEnv* env, NodestoneSeedStatus const& status)
-{
-    if (!ensure_cache(env)) return nullptr;
-
-    jstring hash = make_jstring(env, status.torrenthash == nullptr ? std::string()
-                                                                   : status.torrenthash);
-    jstring name = make_jstring(env, status.name == nullptr ? std::string() : status.name);
-    jstring state = make_jstring(env, status.state == nullptr ? std::string() : status.state);
-
-    jobject result = nullptr;
-    if (hash != nullptr && name != nullptr && state != nullptr && !env->ExceptionCheck())
-    {
-        result = env->CallStaticObjectMethod(
-            g_cache.seed_status_class, g_cache.seed_status_from_native, hash, name, state,
-            static_cast<jfloat>(status.progress), static_cast<jlong>(status.total_size),
-            static_cast<jlong>(status.total_done), static_cast<jlong>(status.total_upload),
-            static_cast<jlong>(status.total_download), static_cast<jdouble>(status.upload_rate),
-            static_cast<jdouble>(status.download_rate), static_cast<jint>(status.num_peers),
-            static_cast<jint>(status.num_seeds), static_cast<jint>(status.num_complete));
+jobject make_batch_result(JNIEnv* env, const json& out) {
+    std::vector<std::string> nsfids;
+    std::vector<std::string> local_paths;
+    std::vector<std::string> orig_urls;
+    std::vector<std::string> torrenthashes;
+    std::vector<std::string> failed_nsfids;
+    std::vector<jint> failed_codes;
+    const auto results_it = out.find("results");
+    if (results_it != out.end() && results_it->is_array()) {
+        for (const auto& item : *results_it) {
+            if (!item.is_object()) {
+                continue;
+            }
+            if (json_bool(item, "ok", false)) {
+                nsfids.push_back(json_str(item, "nsfid"));
+                local_paths.push_back(json_str(item, "local_path"));
+                orig_urls.push_back(json_str(item, "orig_url"));
+                torrenthashes.push_back(json_str(item, "torrenthash"));
+            } else {
+                failed_nsfids.push_back(json_str(item, "nsfid_or_url"));
+                failed_codes.push_back(static_cast<jint>(json_i32(item, "code", 99)));
+            }
+        }
     }
 
-    if (hash != nullptr) env->DeleteLocalRef(hash);
+    jobjectArray nsfid_array = new_string_array(env, nsfids);
+    jobjectArray local_array = new_string_array(env, local_paths);
+    jobjectArray orig_array = new_string_array(env, orig_urls);
+    jobjectArray hash_array = new_string_array(env, torrenthashes);
+    jobjectArray failed_array = new_string_array(env, failed_nsfids);
+    jintArray code_array = env->NewIntArray(static_cast<jsize>(failed_codes.size()));
+    if (nsfid_array == nullptr || local_array == nullptr || orig_array == nullptr
+        || hash_array == nullptr || failed_array == nullptr || code_array == nullptr) {
+        return nullptr;
+    }
+    if (!failed_codes.empty()) {
+        env->SetIntArrayRegion(code_array, 0, static_cast<jsize>(failed_codes.size()),
+                               failed_codes.data());
+    }
+    jobject result = env->CallStaticObjectMethod(
+            g_cache.batch_result_class, g_cache.batch_result_from_native,
+            nsfid_array, local_array, orig_array, hash_array, failed_array, code_array,
+            static_cast<jint>(0), static_cast<jint>(0));
+    for (jobject ref : {static_cast<jobject>(nsfid_array), static_cast<jobject>(local_array),
+                        static_cast<jobject>(orig_array), static_cast<jobject>(hash_array),
+                        static_cast<jobject>(failed_array), static_cast<jobject>(code_array)}) {
+        if (ref != nullptr) {
+            env->DeleteLocalRef(ref);
+        }
+    }
+    return result;
+}
+
+jobject make_seed_status(JNIEnv* env, const json& status) {
+    jstring torrenthash = utf8_to_jstring(env, json_str(status, "torrenthash"));
+    jstring name = utf8_to_jstring(env, json_str(status, "name"));
+    jstring state = utf8_to_jstring(env, json_str(status, "state", "unknown"));
+    jobject result = env->CallStaticObjectMethod(
+            g_cache.seed_status_class, g_cache.seed_status_from_native,
+            torrenthash, name, state,
+            static_cast<jfloat>(json_f64(status, "progress")),
+            static_cast<jlong>(json_i64(status, "total_size")),
+            static_cast<jlong>(json_i64(status, "total_done")),
+            static_cast<jlong>(json_i64(status, "total_upload")),
+            static_cast<jlong>(json_i64(status, "total_download")),
+            static_cast<jdouble>(json_f64(status, "upload_rate")),
+            static_cast<jdouble>(json_f64(status, "download_rate")),
+            static_cast<jint>(json_i32(status, "num_peers")),
+            static_cast<jint>(json_i32(status, "num_seeds")),
+            static_cast<jint>(json_i32(status, "num_complete")));
+    if (torrenthash != nullptr) env->DeleteLocalRef(torrenthash);
     if (name != nullptr) env->DeleteLocalRef(name);
     if (state != nullptr) env->DeleteLocalRef(state);
     return result;
 }
 
-/**
- * Copies a C array of strings into a Java {@code String[]}.
- *
- * <p>A NULL entry becomes an empty string: every consumer of these arrays treats
- * them as text, and a NULL element would only move the check somewhere less
- * obvious.
- */
-jobjectArray make_string_array(JNIEnv* env, char* const* values, std::size_t count)
-{
-    jobjectArray result =
-        env->NewObjectArray(static_cast<jsize>(count), g_cache.string_class, nullptr);
-    if (result == nullptr) return nullptr;
-
-    for (std::size_t i = 0; i < count; ++i)
-    {
-        jstring element = make_jstring(env, values[i] == nullptr ? std::string() : values[i]);
-        if (element == nullptr) return nullptr;
-        env->SetObjectArrayElement(result, static_cast<jsize>(i), element);
-        env->DeleteLocalRef(element);
-    }
-    return result;
-}
-
-/**
- * Builds an io.nodestone.sdk.SeedVersionResult from a filled-in C struct.
- *
- * <p>Called while the C struct is still owned by the caller, because every
- * string here is copied out of the SDK's own allocations before
- * {@code nodestone_seed_version_result_free} runs.
- */
-jobject make_seed_version_result(JNIEnv* env, NodestoneSeedVersionResult const& seeded)
-{
-    if (!ensure_cache(env)) return nullptr;
-
-    jstring version_id = make_jstring(env, seeded.version_id == nullptr ? std::string()
-                                                                       : seeded.version_id);
-    jobjectArray hashes = make_string_array(env, seeded.torrent_hashes,
-                                            seeded.torrent_hash_count);
-    jobjectArray missing = make_string_array(env, seeded.missing, seeded.missing_count);
-    jobjectArray unknown = make_string_array(env, seeded.unknown, seeded.unknown_count);
-
-    jobject result = nullptr;
-    if (version_id != nullptr && hashes != nullptr && missing != nullptr && unknown != nullptr &&
-        !env->ExceptionCheck())
-    {
-        result = env->CallStaticObjectMethod(
-            g_cache.seed_version_result_class, g_cache.seed_version_result_from_native, version_id,
-            static_cast<jlong>(seeded.torrents_added), static_cast<jlong>(seeded.files_seeded),
-            static_cast<jlong>(seeded.files_missing), static_cast<jlong>(seeded.files_unknown),
-            hashes, missing, unknown);
-    }
-
-    if (version_id != nullptr) env->DeleteLocalRef(version_id);
-    if (hashes != nullptr) env->DeleteLocalRef(hashes);
-    if (missing != nullptr) env->DeleteLocalRef(missing);
-    if (unknown != nullptr) env->DeleteLocalRef(unknown);
-    return result;
-}
-
-/**
- * The newest {@code NodestoneOptions} fields, held in one place.
- *
- * <p>These need storage that outlives the {@code NodestoneOptions} they are
- * written into: the version ids become a {@code const char**} borrowed from a
- * vector of strings. Keeping that here means the creation path and the
- * {@code setOptions()} path share one lifetime rule instead of each spelling it
- * out.
- *
- * <p>The Java side distinguishes "not specified" from "specified as empty" for
- * the version ids, and the difference is real: a null array leaves the ids
- * alone while an empty one clears them.
- */
-class ExtendedOptions
-{
-public:
-    ExtendedOptions() = default;
-    ExtendedOptions(ExtendedOptions const&) = delete;
-    ExtendedOptions& operator=(ExtendedOptions const&) = delete;
-    ~ExtendedOptions() { delete m_version_id_pointers; }
-
-    /**
-     * Reads the Java-level knobs.
-     *
-     * @return false with a Java exception pending when a string cannot be read
-     */
-    bool read(JNIEnv* env, jint metadata_verification, jstring metadata_base_url,
-              jint metadata_timeout_seconds, jobjectArray version_metadata_ids,
-              jint web_seed_stall_timeout_seconds, jint web_seed_stall_rate_bytes,
-              jint web_seed_dwell_seconds, jint web_seed_stall_limit,
-              jint stall_timeout_seconds, jint max_parallel_torrents)
-    {
-        m_metadata_verification = metadata_verification;
-        m_metadata_timeout_seconds = metadata_timeout_seconds;
-        m_web_seed_stall_timeout_seconds = web_seed_stall_timeout_seconds;
-        m_web_seed_stall_rate_bytes = web_seed_stall_rate_bytes;
-        m_web_seed_dwell_seconds = web_seed_dwell_seconds;
-        m_web_seed_stall_limit = web_seed_stall_limit;
-        m_stall_timeout_seconds = stall_timeout_seconds;
-        m_max_parallel_torrents = max_parallel_torrents;
-
-        if (metadata_base_url != nullptr)
-        {
-            if (!to_utf8_optional(env, metadata_base_url, m_base_url)) return false;
-            m_has_base_url = true;
+jobject make_seed_version_result(JNIEnv* env, const json& out) {
+    std::vector<std::string> torrent_hashes;
+    std::vector<std::string> missing;
+    std::vector<std::string> unknown;
+    auto read_array = [](const json& value, const char* key, std::vector<std::string>& dst) {
+        const auto it = value.find(key);
+        if (it == value.end() || !it->is_array()) {
+            return;
         }
-
-        if (version_metadata_ids != nullptr)
-        {
-            m_version_ids = to_string_vector(env, version_metadata_ids);
-            if (env->ExceptionCheck()) return false;
-            m_version_id_pointers = new CStrArray(m_version_ids);
-            m_has_version_ids = true;
-        }
-
-        return !env->ExceptionCheck();
-    }
-
-    /** Writes what was read into a C options struct, leaving the rest alone. */
-    void apply(NodestoneOptions& options) const
-    {
-        // Zero stays zero on the wire: it is the struct's "unset" marker, which
-        // creation reads as "use the default" and set_options reads as "keep
-        // the client's current value".
-        options.metadata_verification = m_metadata_verification;
-        options.metadata_timeout_seconds = m_metadata_timeout_seconds;
-        options.web_seed_stall_timeout_seconds = m_web_seed_stall_timeout_seconds;
-        options.web_seed_stall_rate_bytes = m_web_seed_stall_rate_bytes;
-        options.web_seed_dwell_seconds = m_web_seed_dwell_seconds;
-        options.web_seed_stall_limit = m_web_seed_stall_limit;
-        options.stall_timeout_seconds = m_stall_timeout_seconds;
-        options.max_parallel_torrents = m_max_parallel_torrents;
-
-        if (m_has_base_url) options.metadata_base_url = m_base_url.c_str();
-        if (m_has_version_ids)
-        {
-            options.version_metadata_ids = m_version_id_pointers->data();
-            options.version_metadata_id_count = m_version_ids.size();
-        }
-    }
-
-private:
-    std::string m_base_url;
-    bool m_has_base_url = false;
-    std::vector<std::string> m_version_ids;
-    bool m_has_version_ids = false;
-    CStrArray* m_version_id_pointers = nullptr;
-    int m_metadata_verification = 0;
-    int m_metadata_timeout_seconds = 0;
-    int m_web_seed_stall_timeout_seconds = 0;
-    int m_web_seed_stall_rate_bytes = 0;
-    int m_web_seed_dwell_seconds = 0;
-    int m_web_seed_stall_limit = 0;
-    int m_stall_timeout_seconds = 0;
-    int m_max_parallel_torrents = 0;
-};
-
-/** Builds the C request array from two parallel Java arrays. */
-struct RequestArray
-{
-    std::vector<NodestoneFileRequest> requests;
-    std::vector<std::string> identifiers;
-    std::vector<std::string> targets;
-
-    RequestArray(JNIEnv* env, jobjectArray nsfids, jobjectArray paths)
-    {
-        if (nsfids == nullptr) return;
-        jsize const count = env->GetArrayLength(nsfids);
-        std::size_t const capacity = count > 0 ? static_cast<std::size_t>(count) : 0;
-        identifiers.reserve(capacity);
-        targets.reserve(capacity);
-        requests.reserve(capacity);
-
-        jsize const path_count = paths == nullptr ? 0 : env->GetArrayLength(paths);
-
-        for (jsize i = 0; i < count; ++i)
-        {
-            auto element = static_cast<jstring>(env->GetObjectArrayElement(nsfids, i));
-            if (env->ExceptionCheck()) return;
-            if (element == nullptr) continue;
-            identifiers.push_back(to_utf8(env, element));
-            env->DeleteLocalRef(element);
-            if (env->ExceptionCheck()) return;
-
-            std::string target;
-            bool has_target = false;
-            if (i < path_count)
-            {
-                auto path_element = static_cast<jstring>(env->GetObjectArrayElement(paths, i));
-                if (env->ExceptionCheck()) return;
-                if (path_element != nullptr)
-                {
-                    target = to_utf8(env, path_element);
-                    env->DeleteLocalRef(path_element);
-                    if (env->ExceptionCheck()) return;
-                    has_target = true;
-                }
+        for (const auto& item : *it) {
+            if (item.is_string()) {
+                dst.push_back(item.get<std::string>());
             }
-            // An empty target is the C ABI's "derive it from the URL" signal,
-            // so it is normalised to null when the struct is filled in below.
-            targets.push_back(has_target ? target : std::string());
         }
+    };
+    read_array(out, "torrent_hashes", torrent_hashes);
+    read_array(out, "missing", missing);
+    read_array(out, "unknown", unknown);
 
-        // The pointers reference the vectors above, which are sized up front and
-        // never appended to afterwards, so they stay valid for the SDK call.
-        for (std::size_t i = 0; i < identifiers.size(); ++i)
-        {
-            NodestoneFileRequest request;
-            request.nsfid_or_url = identifiers[i].c_str();
-            request.target_path = targets[i].empty() ? nullptr : targets[i].c_str();
-            requests.push_back(request);
-        }
-    }
-
-    NodestoneFileRequest const* data() const { return requests.empty() ? nullptr : requests.data(); }
-    std::size_t size() const { return requests.size(); }
-};
-
-/**
- * Makes sure the JVM knows about the classes the callbacks need before the SDK
- * can start firing them, and returns the listener's method id.
- *
- * <p>{@code Progress} and the listener are resolved here, on the caller's
- * thread, because an attached libtorrent thread cannot use FindClass.
- */
-bool prepare_progress(JNIEnv* env, jobject listener, ProgressContext& context)
-{
-    if (listener == nullptr) return true;
-    if (!ensure_cache(env)) return false;
-
-    jclass listener_class = env->GetObjectClass(listener);
-    if (listener_class == nullptr) return false;
-    context.method = env->GetMethodID(listener_class, "onProgress",
-                                      "(Lio/nodestone/sdk/Progress;)Z");
-    env->DeleteLocalRef(listener_class);
-    if (context.method == nullptr) return false;
-
-    // The callback thread must not call FindClass, so keep global references.
-    context.listener = env->NewGlobalRef(listener);
-    context.progress_class = static_cast<jclass>(env->NewGlobalRef(g_cache.progress_class));
-    context.progress_ctor = g_cache.progress_ctor;
-
-    JavaVM* vm = nullptr;
-    if (env->GetJavaVM(&vm) != JNI_OK) return false;
-    context.vm = vm;
-    return context.listener != nullptr && context.progress_class != nullptr;
-}
-
-/** Releases a ProgressContext, rethrowing the listener's exception if it threw. */
-void clear_progress(JNIEnv* env, ProgressContext& context)
-{
-    if (context.listener != nullptr) env->DeleteGlobalRef(context.listener);
-    if (context.progress_class != nullptr) env->DeleteGlobalRef(context.progress_class);
-    context.listener = nullptr;
-    context.progress_class = nullptr;
-
-    if (context.pending != nullptr)
-    {
-        auto pending = static_cast<jthrowable>(env->NewLocalRef(context.pending));
-        env->DeleteGlobalRef(context.pending);
-        context.pending = nullptr;
-        // The listener ran on the SDK's thread; rethrowing here puts the
-        // exception back on the thread that called downloadFiles(), where the
-        // launcher's own try/catch is.
-        if (pending != nullptr && !env->ExceptionCheck())
-        {
-            env->Throw(pending);
-            env->DeleteLocalRef(pending);
-        }
-    }
-}
-
-} // namespace
-
-// ---------------------------------------------------------------------------
-// io.nodestone.sdk.Nodestone — static utilities
-// ---------------------------------------------------------------------------
-
-extern "C" JNIEXPORT jstring JNICALL Java_io_nodestone_sdk_Nodestone_nativeSdkVersion(JNIEnv* env,
-                                                                                jclass)
-{
-    return make_jstring(env, nodestone_sdk_version());
-}
-
-extern "C" JNIEXPORT jstring JNICALL Java_io_nodestone_sdk_Nodestone_nativeNcpVersion(JNIEnv* env,
-                                                                                jclass)
-{
-    return make_jstring(env, nodestone_ncp_version());
-}
-
-extern "C" JNIEXPORT jstring JNICALL
-Java_io_nodestone_sdk_Nodestone_nativeLibtorrentVersion(JNIEnv* env,
-                                                                                       jclass)
-{
-    return make_jstring(env, nodestone_libtorrent_version());
-}
-
-extern "C" JNIEXPORT jstring JNICALL
-Java_io_nodestone_sdk_Nodestone_nativeDefaultCompassUrl(JNIEnv* env, jclass)
-{
-    // Static storage owned by the SDK: nothing to free, and no failure path.
-    return make_jstring(env, nodestone_default_compass_url());
-}
-
-extern "C" JNIEXPORT jstring JNICALL
-Java_io_nodestone_sdk_Nodestone_nativeDefaultMetadataBaseUrl(JNIEnv* env, jclass)
-{
-    return make_jstring(env, nodestone_default_metadata_base_url());
-}
-
-extern "C" JNIEXPORT jstring JNICALL Java_io_nodestone_sdk_Nodestone_nativeNsfidForUrl(JNIEnv* env,
-                                                                                jclass,
-                                                                                jstring orig_url)
-{
-    if (orig_url == nullptr)
-    {
-        throw_nodestone(env, NS_ERROR_INVALID_ARGUMENT, "origUrl must not be null", {}, {}, -1);
+    jobjectArray hash_array = new_string_array(env, torrent_hashes);
+    jobjectArray missing_array = new_string_array(env, missing);
+    jobjectArray unknown_array = new_string_array(env, unknown);
+    if (hash_array == nullptr || missing_array == nullptr || unknown_array == nullptr) {
         return nullptr;
     }
-
-    std::string const url = to_utf8(env, orig_url);
-    if (env->ExceptionCheck()) return nullptr;
-
-    char* nsfid = nullptr;
-    NodestoneError error = fresh_error();
-    int const status = nodestone_nsfid_for_url(url.c_str(), &nsfid, &error);
-    if (status != NS_OK)
-    {
-        throw_status(env, status, error);
-        return nullptr;
-    }
-
-    jstring result = make_jstring(env, nsfid == nullptr ? std::string() : nsfid);
-    nodestone_string_free(nsfid);
+    jstring version_id = utf8_to_jstring(env, json_str(out, "version_id"));
+    jobject result = env->CallStaticObjectMethod(
+            g_cache.seed_version_class, g_cache.seed_version_from_native,
+            version_id,
+            static_cast<jlong>(json_i64(out, "torrents_added")),
+            static_cast<jlong>(json_i64(out, "files_seeded")),
+            static_cast<jlong>(json_i64(out, "files_missing")),
+            static_cast<jlong>(json_i64(out, "files_unknown")),
+            hash_array, missing_array, unknown_array);
+    if (version_id != nullptr) env->DeleteLocalRef(version_id);
+    env->DeleteLocalRef(hash_array);
+    env->DeleteLocalRef(missing_array);
+    env->DeleteLocalRef(unknown_array);
     return result;
 }
 
-// ---------------------------------------------------------------------------
-// io.nodestone.sdk.NodestoneClient — lifecycle
-// ---------------------------------------------------------------------------
-
-extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeCreateMulti(
-    JNIEnv* env, jclass, jobjectArray namespace_ids, jobjectArray url_arrays,
-    jobjectArray key_arrays, jbooleanArray allow_legacy, jstring cache_dir, jstring download_dir,
-    jint manifest_ttl_seconds, jint connect_timeout_seconds, jint request_timeout_seconds,
-    jlong max_manifest_bytes, jlong max_torrent_bytes, jint max_sources_to_try,
-    jstring session_state_path, jint listen_port_start, jint listen_port_end,
-    jobjectArray extra_trackers, jint enable_dht, jint enable_lsd,
-    jint max_web_seed_connections, jint source_filter, jint fail_fast,
-    jstring user_agent, jstring client_id, jlong upload_rate_limit, jlong upload_daily_limit,
-    jint metadata_verification, jstring metadata_base_url, jint metadata_timeout_seconds,
-    jobjectArray version_metadata_ids, jint web_seed_stall_timeout_seconds,
-    jint web_seed_stall_rate_bytes, jint web_seed_dwell_seconds, jint web_seed_stall_limit,
-    jint stall_timeout_seconds, jint max_parallel_torrents)
-{
-    if (!ensure_cache(env)) return 0;
-
-    std::string const cache = to_utf8(env, cache_dir);
-    std::string const download = to_utf8(env, download_dir);
-    if (env->ExceptionCheck()) return 0;
-
-    std::size_t const count =
-        namespace_ids == nullptr ? 0 : static_cast<std::size_t>(env->GetArrayLength(namespace_ids));
-
-    std::vector<std::string> names;
-    std::vector<std::vector<std::string>> url_values;
-    std::vector<std::vector<std::string>> key_values;
-    std::vector<jboolean> legacy;
-    names.reserve(count);
-    url_values.reserve(count);
-    key_values.reserve(count);
-    legacy.reserve(count);
-
-    for (std::size_t i = 0; i < count; ++i)
-    {
-        auto const index = static_cast<jsize>(i);
-
-        auto name = static_cast<jstring>(env->GetObjectArrayElement(namespace_ids, index));
-        if (env->ExceptionCheck()) return 0;
-        names.push_back(name == nullptr ? std::string() : to_utf8(env, name));
-        if (name != nullptr) env->DeleteLocalRef(name);
-        if (env->ExceptionCheck()) return 0;
-
-        // The arrays are index-aligned with the namespace ids; the Java factories
-        // build all four in one loop, so a mismatch here means a programming
-        // error on that side and is reported rather than guessed at.
-        url_values.push_back({});
-        key_values.push_back({});
-        if (url_arrays != nullptr && index < env->GetArrayLength(url_arrays))
-        {
-            auto urls = static_cast<jobjectArray>(env->GetObjectArrayElement(url_arrays, index));
-            if (env->ExceptionCheck()) return 0;
-            url_values.back() = to_string_vector(env, urls);
-            if (urls != nullptr) env->DeleteLocalRef(urls);
-            if (env->ExceptionCheck()) return 0;
+const json& find_seed_status(const json& out, const std::string& torrenthash) {
+    const auto seeds = out.find("seeds");
+    if (seeds != out.end() && seeds->is_array()) {
+        for (const auto& seed : *seeds) {
+            if (seed.is_object() && json_str(seed, "torrenthash") == torrenthash) {
+                return seed;
+            }
         }
-        if (key_arrays != nullptr && index < env->GetArrayLength(key_arrays))
-        {
-            auto keys = static_cast<jobjectArray>(env->GetObjectArrayElement(key_arrays, index));
-            if (env->ExceptionCheck()) return 0;
-            key_values.back() = to_string_vector(env, keys);
-            if (keys != nullptr) env->DeleteLocalRef(keys);
-            if (env->ExceptionCheck()) return 0;
-        }
-
-        jboolean flag = JNI_FALSE;
-        if (allow_legacy != nullptr && index < env->GetArrayLength(allow_legacy))
-            env->GetBooleanArrayRegion(allow_legacy, index, 1, &flag);
-        if (env->ExceptionCheck()) return 0;
-        legacy.push_back(flag);
     }
-
-    std::vector<std::string> tracker_list = to_string_vector(env, extra_trackers);
-    if (env->ExceptionCheck()) return 0;
-
-    // The C provider borrows these pointers; both vectors are fully built before
-    // any address is taken, and neither is touched afterwards.
-    std::vector<CStrArray> url_pointers;
-    std::vector<CStrArray> key_pointers;
-    url_pointers.reserve(count);
-    key_pointers.reserve(count);
-    for (std::size_t i = 0; i < count; ++i)
-    {
-        url_pointers.emplace_back(url_values[i]);
-        key_pointers.emplace_back(key_values[i]);
-    }
-    CStrArray tracker_pointers(tracker_list);
-
-    std::vector<NodestoneProvider> providers(count);
-    for (std::size_t i = 0; i < count; ++i)
-    {
-        NodestoneProvider& provider = providers[i];
-        std::memset(&provider, 0, sizeof(provider));
-        provider.namespace_id = names[i].c_str();
-        provider.urls = url_pointers[i].data();
-        provider.url_count = url_values[i].size();
-        provider.minisign_keys = key_pointers[i].data();
-        provider.key_count = key_values[i].size();
-        provider.allow_legacy_signatures = legacy[i] != JNI_FALSE ? 1 : 0;
-    }
-
-    // Start from the documented defaults so that a zero field really means
-    // "default" rather than "zero", then overlay what Java supplied.
-    NodestoneOptions options;
-    nodestone_options_init(&options);
-    options.manifest_ttl_seconds = manifest_ttl_seconds;
-    options.connect_timeout_seconds = connect_timeout_seconds;
-    options.request_timeout_seconds = request_timeout_seconds;
-    options.max_manifest_bytes = max_manifest_bytes;
-    options.max_torrent_bytes = max_torrent_bytes;
-    options.max_sources_to_try = max_sources_to_try;
-    options.listen_port_start = listen_port_start;
-    options.listen_port_end = listen_port_end;
-    options.extra_trackers = tracker_list.empty() ? nullptr : tracker_pointers.data();
-    options.extra_tracker_count = tracker_list.size();
-    options.enable_dht = enable_dht;
-    options.enable_lsd = enable_lsd;
-    options.max_web_seed_connections = max_web_seed_connections;
-    options.source_filter = source_filter;
-    options.fail_fast = fail_fast;
-    options.upload_limits.rate_limit = static_cast<std::int64_t>(upload_rate_limit);
-    options.upload_limits.daily_limit = static_cast<std::int64_t>(upload_daily_limit);
-
-    std::string state_path;
-    if (to_utf8_optional(env, session_state_path, state_path))
-        options.session_state_path = state_path.c_str();
-    std::string agent;
-    if (to_utf8_optional(env, user_agent, agent)) options.user_agent = agent.c_str();
-    std::string client_id_text;
-    if (to_utf8_optional(env, client_id, client_id_text))
-        options.client_id = client_id_text.c_str();
-    if (env->ExceptionCheck()) return 0;
-
-    // The metadata and web-seed fields are overlaid here rather than above
-    // because they borrow storage from ExtendedOptions, which has to outlive
-    // the call to nodestone_client_create_multi().
-    ExtendedOptions extended;
-    if (!extended.read(env, metadata_verification, metadata_base_url, metadata_timeout_seconds,
-                       version_metadata_ids, web_seed_stall_timeout_seconds,
-                       web_seed_stall_rate_bytes, web_seed_dwell_seconds,
-                       web_seed_stall_limit, stall_timeout_seconds, max_parallel_torrents))
-        return 0;
-    extended.apply(options);
-
-    NodestoneError error = fresh_error();
-    NodestoneClient* client = nodestone_client_create_multi(
-        providers.empty() ? nullptr : providers.data(), count, cache.c_str(), download.c_str(),
-        &options, &error);
-    if (client == nullptr)
-    {
-        if (error.code != NS_OK)
-            throw_from_error(env, error);
-        else
-            throw_nodestone(env, NS_ERROR_INTERNAL,
-                            "nodestone_client_create_multi returned null without an error", {}, {},
-                            -1);
-        return 0;
-    }
-
-    auto* context = new (std::nothrow) ClientContext();
-    if (context == nullptr)
-    {
-        nodestone_client_destroy(client);
-        throw_nodestone(env, NS_ERROR_INTERNAL, "out of memory", {}, {}, -1);
-        return 0;
-    }
-    if (env->GetJavaVM(&context->vm) != JNI_OK) context->vm = nullptr;
-
-    jlong const handle = to_handle(client);
-    register_client(handle, context);
-    return handle;
+    throw JavaError(30, "torrent is not available: " + torrenthash);
 }
 
-extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeSetOptions(
-    JNIEnv* env, jclass, jlong handle, jint manifest_ttl_seconds, jint connect_timeout_seconds,
-    jint request_timeout_seconds, jlong max_manifest_bytes, jlong max_torrent_bytes,
-    jint max_sources_to_try, jint enable_dht, jint enable_lsd, jint max_web_seed_connections,
-    jint source_filter, jint fail_fast, jstring user_agent, jstring client_id,
-    jlong upload_rate_limit, jlong upload_daily_limit, jint metadata_verification,
-    jstring metadata_base_url, jint metadata_timeout_seconds, jobjectArray version_metadata_ids,
-    jint web_seed_stall_timeout_seconds, jint web_seed_stall_rate_bytes,
-    jint web_seed_dwell_seconds, jint web_seed_stall_limit, jint stall_timeout_seconds,
-    jint max_parallel_torrents)
-{
-    // Everything stays zero unless Java supplied it: the C ABI reads zero and
-    // NULL as "keep the current value", so an unset Java field costs nothing.
-    NodestoneOptions options;
-    std::memset(&options, 0, sizeof(options));
-    options.manifest_ttl_seconds = manifest_ttl_seconds;
-    options.connect_timeout_seconds = connect_timeout_seconds;
-    options.request_timeout_seconds = request_timeout_seconds;
-    options.max_manifest_bytes = max_manifest_bytes;
-    options.max_torrent_bytes = max_torrent_bytes;
-    options.max_sources_to_try = max_sources_to_try;
-    options.enable_dht = enable_dht;
-    options.enable_lsd = enable_lsd;
-    options.max_web_seed_connections = max_web_seed_connections;
-    options.source_filter = source_filter;
-    options.fail_fast = fail_fast;
-    options.upload_limits.rate_limit = static_cast<std::int64_t>(upload_rate_limit);
-    options.upload_limits.daily_limit = static_cast<std::int64_t>(upload_daily_limit);
+// ---------------------------------------------------------------------------
+// JNI entry points: static Nodestone helpers.
+// ---------------------------------------------------------------------------
 
-    std::string agent;
-    if (to_utf8_optional(env, user_agent, agent)) options.user_agent = agent.c_str();
-    std::string client_id_text;
-    if (to_utf8_optional(env, client_id, client_id_text))
-        options.client_id = client_id_text.c_str();
-    if (env->ExceptionCheck()) return;
+}  // namespace
 
-    ExtendedOptions extended;
-    if (!extended.read(env, metadata_verification, metadata_base_url, metadata_timeout_seconds,
-                       version_metadata_ids, web_seed_stall_timeout_seconds,
-                       web_seed_stall_rate_bytes, web_seed_dwell_seconds,
-                       web_seed_stall_limit, stall_timeout_seconds, max_parallel_torrents))
+extern "C" {
+
+JNIEXPORT jstring JNICALL
+Java_io_nodestone_sdk_Nodestone_nativeSdkVersion(JNIEnv* env, jclass) {
+    const char* version = ns5_version();
+    return utf8_to_jstring(env, version != nullptr ? version : "");
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_nodestone_sdk_Nodestone_nativeLibtorrentVersion(JNIEnv* env, jclass) {
+    const char* version = ns5_libtorrent_version();
+    return utf8_to_jstring(env, version != nullptr ? version : "");
+}
+
+// ---------------------------------------------------------------------------
+// JNI entry points: NodestoneClient.
+// ---------------------------------------------------------------------------
+
+JNIEXPORT jlong JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeCreate(JNIEnv* env, jclass, jstring config_json) {
+    if (!init_cache(env)) {
+        return 0;
+    }
+    try {
+        const uint32_t abi = ns5_abi_version();
+        if (abi != NS5_ABI_VERSION) {
+            throw JavaError(99, "nodestone5 ABI " + std::to_string(abi)
+                                        + " is not supported (expected "
+                                        + std::to_string(NS5_ABI_VERSION) + ")");
+        }
+        const std::string config = jstring_to_string(env, config_json);
+        char* error_raw = nullptr;
+        ns5_client* client = ns5_client_open(config.c_str(), &error_raw);
+        if (client == nullptr) {
+            JavaError error(1, "ns5_client_open failed");
+            if (error_raw != nullptr) {
+                try {
+                    error = error_from_json(json::parse(error_raw));
+                } catch (...) {
+                    error.message = error_raw;
+                }
+                ns5_string_free(error_raw);
+            }
+            throw error;
+        }
+        if (error_raw != nullptr) {
+            ns5_string_free(error_raw);
+        }
+        auto* ctx = new ClientContext();
+        ctx->client = client;
+        const jlong handle = reinterpret_cast<jlong>(ctx);
+        {
+            std::lock_guard<std::mutex> lock(g_clients_mutex);
+            g_clients[handle] = ctx;
+        }
+        return handle;
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return 0;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return 0;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+        return 0;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeDestroy(JNIEnv* env, jclass, jlong handle) {
+    ClientContext* ctx = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_clients_mutex);
+        const auto it = g_clients.find(handle);
+        if (it != g_clients.end()) {
+            ctx = it->second;
+            g_clients.erase(it);
+        }
+    }
+    if (ctx == nullptr) {
         return;
-    extended.apply(options);
-
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_set_options(to_client(handle), &options, &error);
-    if (status != NS_OK) throw_status(env, status, error);
-}
-
-extern "C" JNIEXPORT jstring JNICALL
-Java_io_nodestone_sdk_NodestoneClient_nativeOptionsJson(JNIEnv* env, jclass, jlong handle)
-{
-    char* json = nullptr;
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_options_json(to_client(handle), &json, &error);
-    if (status != NS_OK)
-    {
-        throw_status(env, status, error);
-        return nullptr;
     }
-
-    jstring const result = make_jstring(env, json);
-    nodestone_string_free(json);
-    return result;
-}
-
-extern "C" JNIEXPORT jobject JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeSeedVersion(
-    JNIEnv* env, jclass, jlong handle, jstring version_json, jstring seed_dir,
-    jboolean fetch_missing_metadata)
-{
-    std::string const version = to_utf8(env, version_json);
-    std::string seed_root;
-    to_utf8_optional(env, seed_dir, seed_root);
-    if (env->ExceptionCheck()) return nullptr;
-
-    NodestoneSeedVersionResult seeded;
-    std::memset(&seeded, 0, sizeof(seeded));
-
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_seed_version(
-        to_client(handle), version.c_str(),
-        seed_dir == nullptr ? nullptr : seed_root.c_str(),
-        fetch_missing_metadata != JNI_FALSE ? 1 : 0, &seeded, &error);
-
-    // Built before the free because every Java string is a copy out of the
-    // result's own allocations.
-    jobject const result =
-        status == NS_OK && !env->ExceptionCheck() ? make_seed_version_result(env, seeded) : nullptr;
-    nodestone_seed_version_result_free(&seeded);
-
-    if (status != NS_OK)
+    jobject listener = nullptr;
     {
-        throw_status(env, status, error);
-        return nullptr;
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        listener = ctx->log_listener;
+        ctx->log_listener = nullptr;
+        ctx->closing = true;
+        for (ns5_cancel* cancel : ctx->active) {
+            ns5_cancel_cancel(cancel);
+        }
     }
-    return result;
-}
-
-extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeDestroy(JNIEnv* env,
-                                                                                      jclass,
-                                                                                      jlong handle)
-{
-    if (handle == 0) return;
-    // Destroy first so the SDK stops emitting before the listener reference goes
-    // away; the C ABI guarantees no callback runs after destroy returns.
-    nodestone_client_destroy(to_client(handle));
-    unregister_client(handle, env);
-}
-
-extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeRefreshManifest(
-    JNIEnv* env, jclass, jlong handle)
-{
-    long long revision = -1;
-    NodestoneError error = fresh_error();
-    int const status =
-        nodestone_client_refresh_manifest(to_client(handle), &revision, &error);
-    if (status != NS_OK)
-    {
-        throw_status(env, status, error);
-        return -1;
+    if (listener != nullptr) {
+        env->DeleteGlobalRef(listener);
     }
-    return static_cast<jlong>(revision);
+    if (ctx->client != nullptr) {
+        ns5_client_close(ctx->client);
+    }
+    delete ctx;
 }
 
-extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeLocalRevision(
-    JNIEnv*, jclass, jlong handle)
-{
-    return static_cast<jlong>(nodestone_client_local_revision(to_client(handle)));
+JNIEXPORT void JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeCancelAll(JNIEnv*, jclass, jlong handle) {
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        ctx->closing = true;
+        for (ns5_cancel* cancel : ctx->active) {
+            ns5_cancel_cancel(cancel);
+        }
+    } catch (const JavaError&) {
+        // close() must look like an idempotent void call even if the handle
+        // has already been destroyed.
+    }
 }
 
-// ---------------------------------------------------------------------------
-// io.nodestone.sdk.NodestoneClient — providers
-// ---------------------------------------------------------------------------
-
-extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeAddProvider(
-    JNIEnv* env, jclass, jlong handle, jstring namespace_id, jobjectArray urls,
-    jobjectArray minisign_keys, jboolean allow_legacy)
-{
-    std::string const name = to_utf8(env, namespace_id);
-    if (env->ExceptionCheck()) return;
-
-    std::vector<std::string> url_list = to_string_vector(env, urls);
-    std::vector<std::string> key_list = to_string_vector(env, minisign_keys);
-    if (env->ExceptionCheck()) return;
-
-    // The C provider borrows these; they outlive the call below.
-    CStrArray url_pointers(url_list);
-    CStrArray key_pointers(key_list);
-
-    NodestoneProvider provider;
-    std::memset(&provider, 0, sizeof(provider));
-    provider.namespace_id = name.c_str();
-    provider.urls = url_pointers.data();
-    provider.url_count = url_list.size();
-    provider.minisign_keys = key_pointers.data();
-    provider.key_count = key_list.size();
-    provider.allow_legacy_signatures = allow_legacy != JNI_FALSE ? 1 : 0;
-
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_add_provider(to_client(handle), &provider, &error);
-    if (status != NS_OK) throw_status(env, status, error);
+JNIEXPORT jlong JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeRefreshManifest(JNIEnv* env, jclass, jlong handle) {
+    if (!init_cache(env)) return 0;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        CallResult result = call_operation(env, ctx, "refresh_manifest", json::object(), nullptr);
+        if (!check_result(env, result)) return 0;
+        return static_cast<jlong>(json_i64(result.out, "revision"));
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return 0;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return 0;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+        return 0;
+    }
 }
 
-/**
- * Reads every provider out of the client, one flattened record per provider.
- *
- * <p>The layout of a record is {namespaceId, legacyFlag, urlCount, urls...,
- * keys...}; the explicit counts are what make the flat form readable again, and
- * decodeProviders() on the Java side is its only reader.
- */
-extern "C" JNIEXPORT jobjectArray JNICALL
-Java_io_nodestone_sdk_NodestoneClient_nativeProviderRecords(JNIEnv* env, jclass, jlong handle)
-{
-    if (!ensure_cache(env)) return nullptr;
+JNIEXPORT jlong JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeLocalRevision(JNIEnv* env, jclass, jlong handle) {
+    if (!init_cache(env)) return 0;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        CallResult result = call_operation(env, ctx, "local_revision", json::object(), nullptr);
+        if (!check_result(env, result)) return 0;
+        return static_cast<jlong>(json_i64(result.out, "revision"));
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return 0;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return 0;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+        return 0;
+    }
+}
 
-    std::size_t const count = nodestone_client_provider_count(to_client(handle));
-    jobjectArray records = env->NewObjectArray(static_cast<jsize>(count), g_cache.string_class,
-                                               nullptr);
-    if (records == nullptr) return nullptr;
+JNIEXPORT void JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeAddProvider(JNIEnv* env, jclass, jlong handle,
+                                                         jstring provider_json) {
+    if (!init_cache(env)) return;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        const json provider = json::parse(jstring_to_string(env, provider_json));
+        CallResult result = call_operation(env, ctx, "add_provider", provider, nullptr);
+        if (!check_result(env, result)) return;
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+    }
+}
 
-    for (std::size_t i = 0; i < count; ++i)
-    {
-        NodestoneProviderInfo info;
-        std::memset(&info, 0, sizeof(info));
-
-        NodestoneError error = fresh_error();
-        int const status = nodestone_client_provider_at(to_client(handle), i, &info, &error);
-        if (status != NS_OK)
-        {
-            nodestone_provider_info_free(&info);
-            throw_status(env, status, error);
+JNIEXPORT jobjectArray JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeProviderRecords(JNIEnv* env, jclass, jlong handle) {
+    if (!init_cache(env)) return nullptr;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        CallResult count_result = call_operation(env, ctx, "provider_count", json::object(), nullptr);
+        if (!check_result(env, count_result)) return nullptr;
+        const int count = json_i32(count_result.out, "count", 0);
+        jobjectArray outer = env->NewObjectArray(count, g_cache.string_array_class, nullptr);
+        if (outer == nullptr) {
             return nullptr;
         }
-
-        auto const total = static_cast<jsize>(3 + info.url_count + info.key_count);
-        jobjectArray record = env->NewObjectArray(total, g_cache.string_class, nullptr);
-        if (record != nullptr)
-        {
-            auto put = [env, record](jsize position, std::string const& text) {
-                jstring element = make_jstring(env, text);
-                if (element == nullptr) return;
-                env->SetObjectArrayElement(record, position, element);
-                env->DeleteLocalRef(element);
+        for (int i = 0; i < count; ++i) {
+            json args;
+            args["index"] = i;
+            CallResult provider_result = call_operation(env, ctx, "provider_at", args, nullptr);
+            if (!check_result(env, provider_result)) {
+                return nullptr;
+            }
+            const json provider = provider_result.out.contains("provider")
+                    ? provider_result.out["provider"] : provider_result.out;
+            std::vector<std::string> record;
+            record.push_back(json_str(provider, "namespace"));
+            record.push_back(json_bool(provider, "allow_legacy_signatures") ? "1" : "0");
+            std::vector<std::string> urls;
+            std::vector<std::string> keys;
+            auto collect = [](const json& value, const char* key, std::vector<std::string>& dst) {
+                const auto it = value.find(key);
+                if (it != value.end() && it->is_array()) {
+                    for (const auto& item : *it) {
+                        if (item.is_string()) dst.push_back(item.get<std::string>());
+                    }
+                }
             };
-
-            put(0, info.namespace_id == nullptr ? std::string() : std::string(info.namespace_id));
-            put(1, info.allow_legacy_signatures != 0 ? "1" : "0");
-            put(2, std::to_string(info.url_count));
-            jsize position = 3;
-            for (std::size_t k = 0; k < info.url_count; ++k, ++position)
-                put(position, info.urls[k] == nullptr ? std::string() : std::string(info.urls[k]));
-            for (std::size_t k = 0; k < info.key_count; ++k, ++position)
-                put(position,
-                    info.minisign_keys[k] == nullptr ? std::string()
-                                                     : std::string(info.minisign_keys[k]));
+            collect(provider, "urls", urls);
+            collect(provider, "keys", keys);
+            record.push_back(std::to_string(urls.size()));
+            record.insert(record.end(), urls.begin(), urls.end());
+            record.insert(record.end(), keys.begin(), keys.end());
+            jobjectArray row = new_string_array(env, record);
+            if (row == nullptr) {
+                return nullptr;
+            }
+            env->SetObjectArrayElement(outer, i, row);
+            env->DeleteLocalRef(row);
+            if (env->ExceptionCheck()) {
+                return nullptr;
+            }
         }
-
-        nodestone_provider_info_free(&info);
-        if (record == nullptr) return nullptr;
-        env->SetObjectArrayElement(records, static_cast<jsize>(i), record);
-        env->DeleteLocalRef(record);
-        if (env->ExceptionCheck()) return nullptr;
+        return outer;
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return nullptr;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return nullptr;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+        return nullptr;
     }
-
-    return records;
 }
 
-extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeProviderRevision(
-    JNIEnv* env, jclass, jlong handle, jstring namespace_id)
-{
-    if (namespace_id == nullptr) return -1;
-    std::string const name = to_utf8(env, namespace_id);
-    if (env->ExceptionCheck()) return -1;
-    return static_cast<jlong>(nodestone_client_provider_revision(to_client(handle), name.c_str()));
+JNIEXPORT jlong JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeProviderRevision(JNIEnv* env, jclass, jlong handle,
+                                                              jstring namespace_id) {
+    if (!init_cache(env)) return 0;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["namespace"] = jstring_to_string(env, namespace_id);
+        CallResult result = call_operation(env, ctx, "provider_revision", args, nullptr);
+        if (!check_result(env, result)) return 0;
+        return static_cast<jlong>(json_i64(result.out, "revision"));
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return 0;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return 0;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+        return 0;
+    }
 }
 
-// ---------------------------------------------------------------------------
-// io.nodestone.sdk.NodestoneClient — resolution
-// ---------------------------------------------------------------------------
-
-extern "C" JNIEXPORT jobject JNICALL
+JNIEXPORT jobject JNICALL
 Java_io_nodestone_sdk_NodestoneClient_nativeGetTorrentForUrl(JNIEnv* env, jclass, jlong handle,
-                                                             jstring orig_url)
-{
-    if (!ensure_cache(env)) return nullptr;
-
-    std::string const url = to_utf8(env, orig_url);
-    if (env->ExceptionCheck()) return nullptr;
-
-    NodestoneDeliveryResult result;
-    std::memset(&result, 0, sizeof(result));
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_get_torrent_for_url(to_client(handle), url.c_str(),
-                                                            &result, &error);
-    if (status != NS_OK)
-    {
-        nodestone_delivery_result_free(&result);
-        throw_status(env, status, error);
-        return nullptr;
-    }
-
-    jobject built = make_delivery_result(env, result);
-    nodestone_delivery_result_free(&result);
-    return built;
-}
-
-extern "C" JNIEXPORT jobject JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeGetTorrent(
-    JNIEnv* env, jclass, jlong handle, jstring torrenthash, jstring target_path)
-{
-    if (!ensure_cache(env)) return nullptr;
-
-    std::string const hash = to_utf8(env, torrenthash);
-    std::string path;
-    bool const has_path = to_utf8_optional(env, target_path, path);
-    if (env->ExceptionCheck()) return nullptr;
-
-    NodestoneDeliveryResult result;
-    std::memset(&result, 0, sizeof(result));
-    NodestoneError error = fresh_error();
-    int const status =
-        nodestone_client_get_torrent(to_client(handle), hash.c_str(),
-                                     has_path ? path.c_str() : nullptr, &result, &error);
-    if (status != NS_OK)
-    {
-        nodestone_delivery_result_free(&result);
-        throw_status(env, status, error);
-        return nullptr;
-    }
-
-    jobject built = make_delivery_result(env, result);
-    nodestone_delivery_result_free(&result);
-    return built;
-}
-
-extern "C" JNIEXPORT jobjectArray JNICALL
-Java_io_nodestone_sdk_NodestoneClient_nativeListTorrents(JNIEnv* env, jclass, jlong handle)
-{
-    if (!ensure_cache(env)) return nullptr;
-
-    NodestoneTorrentListingResult result;
-    std::memset(&result, 0, sizeof(result));
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_list_torrents(to_client(handle), &result, &error);
-    if (status != NS_OK)
-    {
-        nodestone_torrent_listing_free(&result);
-        throw_status(env, status, error);
-        return nullptr;
-    }
-
-    auto const count = static_cast<jsize>(result.count);
-    jobjectArray listings = env->NewObjectArray(count, g_cache.torrent_listing_class, nullptr);
-    if (listings == nullptr)
-    {
-        // OutOfMemoryError is pending; the C strings still have to go back.
-        nodestone_torrent_listing_free(&result);
-        return nullptr;
-    }
-
-    for (jsize i = 0; i < count; ++i)
-    {
-        NodestoneTorrentListing const& listing = result.torrents[i];
-
-        // Every string must be copied into Java before the listing array is
-        // freed: the C strings belong to the result, not to the JVM.
-        jstring hash = make_jstring(env, listing.torrenthash == nullptr
-                                                ? std::string()
-                                                : std::string(listing.torrenthash));
-        jstring name = make_jstring(env, listing.name == nullptr ? std::string()
-                                                                 : std::string(listing.name));
-        jstring kind = make_jstring(env, listing.delivery_kind == nullptr
-                                                ? std::string()
-                                                : std::string(listing.delivery_kind));
-        jstring url = make_jstring(env, listing.torrent_url == nullptr
-                                                ? std::string()
-                                                : std::string(listing.torrent_url));
-        jstring magnet = make_jstring(env, listing.magnet == nullptr
-                                                  ? std::string()
-                                                  : std::string(listing.magnet));
-
-        jobject entry = nullptr;
-        if (hash != nullptr && name != nullptr && kind != nullptr && url != nullptr &&
-            magnet != nullptr)
-        {
-            entry = env->NewObject(g_cache.torrent_listing_class, g_cache.torrent_listing_ctor,
-                                   hash, name, kind, url, magnet,
-                                   static_cast<jlong>(listing.total_size));
+                                                              jstring orig_url) {
+    if (!init_cache(env)) return nullptr;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["orig_url"] = jstring_to_string(env, orig_url);
+        CallResult result = call_operation(env, ctx, "get_torrent_for_url", args, nullptr);
+        if (!check_result(env, result)) return nullptr;
+        const auto delivery = result.out.find("delivery");
+        if (delivery == result.out.end()) {
+            throw JavaError(99, "get_torrent_for_url response has no delivery");
         }
+        return make_delivery_result(env, *delivery);
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return nullptr;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return nullptr;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+        return nullptr;
+    }
+}
 
-        if (hash != nullptr) env->DeleteLocalRef(hash);
-        if (name != nullptr) env->DeleteLocalRef(name);
-        if (kind != nullptr) env->DeleteLocalRef(kind);
-        if (url != nullptr) env->DeleteLocalRef(url);
-        if (magnet != nullptr) env->DeleteLocalRef(magnet);
+JNIEXPORT jobject JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeGetTorrent(JNIEnv* env, jclass, jlong handle,
+                                                        jstring torrenthash,
+                                                        jstring target_path) {
+    if (!init_cache(env)) return nullptr;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["torrenthash"] = jstring_to_string(env, torrenthash);
+        const std::string target = jstring_to_string(env, target_path);
+        if (!target.empty()) {
+            args["target_path"] = target;
+        }
+        CallResult result = call_operation(env, ctx, "get_torrent", args, nullptr);
+        if (!check_result(env, result)) return nullptr;
+        const auto delivery = result.out.find("delivery");
+        if (delivery == result.out.end()) {
+            throw JavaError(99, "get_torrent response has no delivery");
+        }
+        return make_delivery_result(env, *delivery);
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return nullptr;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return nullptr;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+        return nullptr;
+    }
+}
 
-        if (entry == nullptr)
-        {
-            nodestone_torrent_listing_free(&result);
+JNIEXPORT jobjectArray JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeListTorrents(JNIEnv* env, jclass, jlong handle) {
+    if (!init_cache(env)) return nullptr;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        CallResult result = call_operation(env, ctx, "list_torrents", json::object(), nullptr);
+        if (!check_result(env, result)) return nullptr;
+        const auto torrents = result.out.find("torrents");
+        if (torrents == result.out.end() || !torrents->is_array()) {
+            return env->NewObjectArray(0, g_cache.torrent_listing_class, nullptr);
+        }
+        const jsize count = static_cast<jsize>(torrents->size());
+        jobjectArray array = env->NewObjectArray(count, g_cache.torrent_listing_class, nullptr);
+        if (array == nullptr) {
             return nullptr;
         }
-
-        env->SetObjectArrayElement(listings, i, entry);
-        env->DeleteLocalRef(entry);
-        if (env->ExceptionCheck())
-        {
-            nodestone_torrent_listing_free(&result);
-            return nullptr;
+        for (jsize i = 0; i < count; ++i) {
+            const auto& listing = (*torrents)[static_cast<size_t>(i)];
+            jstring torrenthash = utf8_to_jstring(env, json_str(listing, "torrenthash"));
+            jstring name = utf8_to_jstring(env, json_str(listing, "name"));
+            jstring delivery_kind = utf8_to_jstring(env, json_str(listing, "delivery_kind"));
+            jstring torrent_url = json_has_string(listing, "torrent_url")
+                    ? utf8_to_jstring(env, json_str(listing, "torrent_url")) : nullptr;
+            jstring magnet = json_has_string(listing, "magnet")
+                    ? utf8_to_jstring(env, json_str(listing, "magnet")) : nullptr;
+            jobject item = env->NewObject(
+                    g_cache.torrent_listing_class, g_cache.torrent_listing_ctor,
+                    torrenthash, name, delivery_kind, torrent_url, magnet,
+                    static_cast<jlong>(json_i64(listing, "total_size")));
+            if (torrenthash != nullptr) env->DeleteLocalRef(torrenthash);
+            if (name != nullptr) env->DeleteLocalRef(name);
+            if (delivery_kind != nullptr) env->DeleteLocalRef(delivery_kind);
+            if (torrent_url != nullptr) env->DeleteLocalRef(torrent_url);
+            if (magnet != nullptr) env->DeleteLocalRef(magnet);
+            if (item == nullptr || env->ExceptionCheck()) {
+                return array;
+            }
+            env->SetObjectArrayElement(array, i, item);
+            env->DeleteLocalRef(item);
         }
-    }
-
-    nodestone_torrent_listing_free(&result);
-    return listings;
-}
-
-extern "C" JNIEXPORT jstring JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeGetFile(
-    JNIEnv* env, jclass, jlong handle, jstring orig_url, jstring target_path)
-{
-    std::string const url = to_utf8(env, orig_url);
-    std::string path;
-    bool const has_path = to_utf8_optional(env, target_path, path);
-    if (env->ExceptionCheck()) return nullptr;
-
-    char* local_path = nullptr;
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_get_file(to_client(handle), url.c_str(),
-                                                 has_path ? path.c_str() : nullptr, &local_path,
-                                                 &error);
-    if (status != NS_OK)
-    {
-        nodestone_string_free(local_path);
-        throw_status(env, status, error);
+        return array;
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return nullptr;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return nullptr;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
         return nullptr;
     }
-
-    jstring result = make_jstring(env, local_path == nullptr ? std::string() : local_path);
-    nodestone_string_free(local_path);
-    return result;
 }
 
-extern "C" JNIEXPORT jobject JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeGetFiles(
-    JNIEnv* env, jclass, jlong handle, jobjectArray orig_urls)
-{
-    if (!ensure_cache(env)) return nullptr;
-
-    std::vector<std::string> url_list = to_string_vector(env, orig_urls);
-    if (env->ExceptionCheck()) return nullptr;
-    CStrArray pointers(url_list);
-
-    NodestoneBatchResult result;
-    std::memset(&result, 0, sizeof(result));
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_get_files(to_client(handle), pointers.data(),
-                                                  url_list.size(), &result, &error);
-    if (status != NS_OK)
-    {
-        nodestone_batch_result_free(&result);
-        throw_status(env, status, error);
+JNIEXPORT jstring JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeGetFile(JNIEnv* env, jclass, jlong handle,
+                                                     jstring orig_url, jstring target_path) {
+    if (!init_cache(env)) return nullptr;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        const std::string url = jstring_to_string(env, orig_url);
+        const std::string target = jstring_to_string(env, target_path);
+        CallResult result;
+        if (target.empty()) {
+            json args;
+            args["nsfid_or_url"] = url;
+            result = call_operation(env, ctx, "get_file", args, nullptr);
+        } else {
+            json request;
+            request["nsfid_or_url"] = url;
+            request["target_path"] = target;
+            json args;
+            args["requests"] = json::array({request});
+            result = call_operation(env, ctx, "download_files", args, nullptr);
+        }
+        if (!check_result(env, result)) return nullptr;
+        if (!result.out.contains("results")) {
+            return utf8_to_jstring(env, json_str(result.out, "local_path"));
+        }
+        const auto& results = result.out["results"];
+        if (!results.is_array() || results.empty()) {
+            throw JavaError(99, "download_files response has no results");
+        }
+        const auto& item = results[0];
+        if (!json_bool(item, "ok", false)) {
+            throw error_from_failure(item);
+        }
+        return utf8_to_jstring(env, json_str(item, "local_path"));
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return nullptr;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return nullptr;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
         return nullptr;
     }
-
-    jobject built = make_batch_result(env, result);
-    nodestone_batch_result_free(&result);
-    return built;
 }
 
-// ---------------------------------------------------------------------------
-// io.nodestone.sdk.NodestoneClient — downloads
-// ---------------------------------------------------------------------------
-
-extern "C" JNIEXPORT jobject JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeDownloadFiles(
-    JNIEnv* env, jclass, jlong handle, jobjectArray identifiers, jobjectArray target_paths,
-    jobject listener)
-{
-    if (!ensure_cache(env)) return nullptr;
-
-    ProgressContext progress;
-    if (!prepare_progress(env, listener, progress))
-    {
-        clear_progress(env, progress);
-        if (!env->ExceptionCheck())
-            throw_nodestone(env, NS_ERROR_INVALID_ARGUMENT,
-                            "the progress listener has no boolean onProgress(Progress)", {}, {},
-                            -1);
+JNIEXPORT jobject JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeGetFiles(JNIEnv* env, jclass, jlong handle,
+                                                      jobjectArray orig_urls) {
+    if (!init_cache(env)) return nullptr;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["inputs"] = jstring_array(env, orig_urls);
+        CallResult result = call_operation(env, ctx, "get_files", args, nullptr);
+        if (!check_result(env, result)) return nullptr;
+        return make_batch_result(env, result.out);
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return nullptr;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return nullptr;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
         return nullptr;
     }
+}
 
-    RequestArray requests(env, identifiers, target_paths);
-    if (env->ExceptionCheck())
-    {
-        clear_progress(env, progress);
+JNIEXPORT jobject JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeDownloadFiles(JNIEnv* env, jclass, jlong handle,
+                                                           jobjectArray identifiers,
+                                                           jobjectArray target_paths,
+                                                           jobject listener) {
+    if (!init_cache(env)) return nullptr;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        const std::vector<std::string> ids = jstring_array(env, identifiers);
+        const std::vector<std::optional<std::string>> targets =
+                joptional_string_array(env, target_paths);
+        json requests = json::array();
+        for (size_t i = 0; i < ids.size(); ++i) {
+            json request;
+            request["nsfid_or_url"] = ids[i];
+            if (i < targets.size() && targets[i].has_value() && !targets[i]->empty()) {
+                request["target_path"] = *targets[i];
+            }
+            requests.push_back(std::move(request));
+        }
+        json args;
+        args["requests"] = std::move(requests);
+        CallResult result = call_operation(env, ctx, "download_files", args, listener);
+        if (!check_result(env, result)) return nullptr;
+        return make_batch_result(env, result.out);
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return nullptr;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return nullptr;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
         return nullptr;
     }
+}
 
-    NodestoneBatchResult result;
-    std::memset(&result, 0, sizeof(result));
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_download_files(
-        to_client(handle), requests.data(), requests.size(),
-        progress.listener == nullptr ? nullptr : callback_progress, &progress,
-        nullptr /* cancellation is expressed by returning non-zero from the callback */, &result,
-        &error);
-
-    // The SDK has cleared its callback pointer by now, so the context can go.
-    bool const listener_threw = progress.listener_threw;
-    clear_progress(env, progress);
-
-    if (status != NS_OK)
-    {
-        nodestone_batch_result_free(&result);
-        // A listener that threw produced NS_ERROR_CANCELLED; its own exception
-        // is the more useful one and clear_progress() has already thrown it.
-        if (!env->ExceptionCheck()) throw_status(env, status, error);
+JNIEXPORT jobject JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeFetchFiles(JNIEnv* env, jclass, jlong handle,
+                                                        jobjectArray orig_urls,
+                                                        jobject listener) {
+    if (!init_cache(env)) return nullptr;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["urls"] = jstring_array(env, orig_urls);
+        CallResult result = call_operation(env, ctx, "fetch_files", args, listener);
+        if (!check_result(env, result)) return nullptr;
+        return make_batch_result(env, result.out);
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return nullptr;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return nullptr;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
         return nullptr;
     }
-    if (listener_threw) return nullptr;
-
-    jobject built = make_batch_result(env, result);
-    nodestone_batch_result_free(&result);
-    return built;
 }
 
-extern "C" JNIEXPORT jobject JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeFetchFiles(
-    JNIEnv* env, jclass, jlong handle, jobjectArray orig_urls, jobject listener)
-{
-    if (!ensure_cache(env)) return nullptr;
-
-    ProgressContext progress;
-    if (!prepare_progress(env, listener, progress))
-    {
-        clear_progress(env, progress);
-        if (!env->ExceptionCheck())
-            throw_nodestone(env, NS_ERROR_INVALID_ARGUMENT,
-                            "the progress listener has no boolean onProgress(Progress)", {}, {},
-                            -1);
+JNIEXPORT jstring JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeSeedTorrent(JNIEnv* env, jclass, jlong handle,
+                                                         jstring torrent_file,
+                                                         jstring content_path) {
+    if (!init_cache(env)) return nullptr;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["path"] = jstring_to_string(env, torrent_file);
+        const std::string content = jstring_to_string(env, content_path);
+        if (!content.empty()) {
+            args["content_path"] = content;
+        }
+        CallResult result = call_operation(env, ctx, "seed_torrent", args, nullptr);
+        if (!check_result(env, result)) return nullptr;
+        return utf8_to_jstring(env, json_str(result.out, "torrenthash"));
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return nullptr;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return nullptr;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
         return nullptr;
     }
+}
 
-    std::vector<std::string> url_list = to_string_vector(env, orig_urls);
-    if (env->ExceptionCheck())
-    {
-        clear_progress(env, progress);
+JNIEXPORT jobject JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeSeedStatus(JNIEnv* env, jclass, jlong handle,
+                                                        jstring torrenthash) {
+    if (!init_cache(env)) return nullptr;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        const std::string hash = jstring_to_string(env, torrenthash);
+        CallResult result = call_operation(env, ctx, "seed_status", json::object(), nullptr);
+        if (!check_result(env, result)) return nullptr;
+        return make_seed_status(env, find_seed_status(result.out, hash));
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return nullptr;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return nullptr;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
         return nullptr;
     }
-    CStrArray pointers(url_list);
+}
 
-    NodestoneBatchResult result;
-    std::memset(&result, 0, sizeof(result));
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_fetch_files(
-        to_client(handle), pointers.data(), url_list.size(),
-        progress.listener == nullptr ? nullptr : callback_progress, &progress, nullptr, &result,
-        &error);
+JNIEXPORT void JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativePauseSeed(JNIEnv* env, jclass, jlong handle,
+                                                       jstring torrenthash) {
+    if (!init_cache(env)) return;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["torrenthash"] = jstring_to_string(env, torrenthash);
+        CallResult result = call_operation(env, ctx, "pause_seed", args, nullptr);
+        if (!check_result(env, result)) return;
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+    }
+}
 
-    bool const listener_threw = progress.listener_threw;
-    clear_progress(env, progress);
+JNIEXPORT void JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeResumeSeed(JNIEnv* env, jclass, jlong handle,
+                                                        jstring torrenthash) {
+    if (!init_cache(env)) return;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["torrenthash"] = jstring_to_string(env, torrenthash);
+        CallResult result = call_operation(env, ctx, "resume_seed", args, nullptr);
+        if (!check_result(env, result)) return;
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+    }
+}
 
-    if (status != NS_OK)
-    {
-        nodestone_batch_result_free(&result);
-        if (!env->ExceptionCheck()) throw_status(env, status, error);
+JNIEXPORT jobject JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeServiceSeed(JNIEnv* env, jclass, jlong handle,
+                                                         jstring torrenthash) {
+    if (!init_cache(env)) return nullptr;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        const std::string hash = jstring_to_string(env, torrenthash);
+        json args;
+        args["torrenthash"] = hash;
+        CallResult service = call_operation(env, ctx, "service_seed", args, nullptr);
+        if (!check_result(env, service)) return nullptr;
+        CallResult status = call_operation(env, ctx, "seed_status", json::object(), nullptr);
+        if (!check_result(env, status)) return nullptr;
+        return make_seed_status(env, find_seed_status(status.out, hash));
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return nullptr;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return nullptr;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
         return nullptr;
     }
-    if (listener_threw) return nullptr;
-
-    jobject built = make_batch_result(env, result);
-    nodestone_batch_result_free(&result);
-    return built;
 }
 
-// ---------------------------------------------------------------------------
-// io.nodestone.sdk.NodestoneClient — seeding
-// ---------------------------------------------------------------------------
+JNIEXPORT void JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeStopSeed(JNIEnv* env, jclass, jlong handle,
+                                                      jstring torrenthash) {
+    if (!init_cache(env)) return;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["torrenthash"] = jstring_to_string(env, torrenthash);
+        CallResult result = call_operation(env, ctx, "stop_seed", args, nullptr);
+        if (!check_result(env, result)) return;
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+    }
+}
 
-extern "C" JNIEXPORT jstring JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeSeedTorrent(
-    JNIEnv* env, jclass, jlong handle, jstring torrent_file, jstring save_path,
-    jstring content_path)
-{
-    std::string const torrent = to_utf8(env, torrent_file);
-    std::string save;
-    bool const has_save = to_utf8_optional(env, save_path, save);
-    std::string content;
-    bool const has_content = to_utf8_optional(env, content_path, content);
-    if (env->ExceptionCheck()) return nullptr;
-
-    char* hash = nullptr;
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_seed_torrent(
-        to_client(handle), torrent.c_str(), has_save ? save.c_str() : nullptr,
-        has_content ? content.c_str() : nullptr, &hash, &error);
-    if (status != NS_OK)
-    {
-        nodestone_string_free(hash);
-        throw_status(env, status, error);
+JNIEXPORT jobject JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeSeedVersion(JNIEnv* env, jclass, jlong handle,
+                                                         jstring version_json,
+                                                         jstring seed_dir,
+                                                         jboolean fetch_missing_metadata) {
+    if (!init_cache(env)) return nullptr;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["version_json"] = jstring_to_string(env, version_json);
+        const std::string dir = jstring_to_string(env, seed_dir);
+        if (!dir.empty()) {
+            args["seed_dir"] = dir;
+        }
+        args["fetch_missing_metadata"] = (fetch_missing_metadata == JNI_TRUE);
+        CallResult result = call_operation(env, ctx, "seed_version", args, nullptr);
+        if (!check_result(env, result)) return nullptr;
+        return make_seed_version_result(env, result.out);
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return nullptr;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return nullptr;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
         return nullptr;
     }
-
-    jstring result = make_jstring(env, hash == nullptr ? std::string() : hash);
-    nodestone_string_free(hash);
-    return result;
 }
 
-extern "C" JNIEXPORT jobject JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeSeedStatus(
-    JNIEnv* env, jclass, jlong handle, jstring torrenthash)
-{
-    std::string const hash = to_utf8(env, torrenthash);
-    if (env->ExceptionCheck()) return nullptr;
+JNIEXPORT jlong JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeCacheSize(JNIEnv* env, jclass, jlong handle) {
+    if (!init_cache(env)) return 0;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        CallResult result = call_operation(env, ctx, "cache_size", json::object(), nullptr);
+        if (!check_result(env, result)) return 0;
+        return static_cast<jlong>(json_u64(result.out, "bytes"));
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return 0;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return 0;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+        return 0;
+    }
+}
 
-    NodestoneSeedStatus status_values;
-    std::memset(&status_values, 0, sizeof(status_values));
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_seed_status(to_client(handle), hash.c_str(),
-                                                    &status_values, &error);
-    if (status != NS_OK)
-    {
-        throw_status(env, status, error);
+JNIEXPORT void JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeSetLogCallback(JNIEnv* env, jclass, jlong handle,
+                                                           jobject listener) {
+    if (!init_cache(env)) return;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        jobject new_ref = listener != nullptr ? env->NewGlobalRef(listener) : nullptr;
+        if (listener != nullptr && new_ref == nullptr) {
+            throw JavaError(99, "could not retain log listener");
+        }
+        jobject old_ref = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(ctx->mutex);
+            old_ref = ctx->log_listener;
+            ctx->log_listener = new_ref;
+        }
+        if (old_ref != nullptr) {
+            env->DeleteGlobalRef(old_ref);
+        }
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeSetUploadLimits(JNIEnv* env, jclass, jlong handle,
+                                                             jlong rate_limit,
+                                                             jlong daily_limit) {
+    if (!init_cache(env)) return;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["rate_limit"] = static_cast<int64_t>(rate_limit);
+        args["daily_limit"] = static_cast<int64_t>(daily_limit);
+        CallResult result = call_operation(env, ctx, "set_upload_limits", args, nullptr);
+        if (!check_result(env, result)) return;
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+    }
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeUploadedToday(JNIEnv* env, jclass, jlong handle) {
+    if (!init_cache(env)) return 0;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        CallResult result = call_operation(env, ctx, "uploaded_today", json::object(), nullptr);
+        if (!check_result(env, result)) return 0;
+        return static_cast<jlong>(json_i64(result.out, "bytes"));
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return 0;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return 0;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+        return 0;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeSetUploadPolicy(JNIEnv* env, jclass, jlong handle,
+                                                             jboolean seed_on_metered,
+                                                             jboolean upload_while_downloading,
+                                                             jboolean detect_network_cost) {
+    if (!init_cache(env)) return;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["seed_on_metered"] = (seed_on_metered == JNI_TRUE);
+        args["upload_while_downloading"] = (upload_while_downloading == JNI_TRUE);
+        args["detect_network_cost"] = (detect_network_cost == JNI_TRUE);
+        CallResult result = call_operation(env, ctx, "set_upload_policy", args, nullptr);
+        if (!check_result(env, result)) return;
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+    }
+}
+
+JNIEXPORT jobject JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeUploadPolicy(JNIEnv* env, jclass, jlong handle) {
+    if (!init_cache(env)) return nullptr;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        CallResult result = call_operation(env, ctx, "upload_policy", json::object(), nullptr);
+        if (!check_result(env, result)) return nullptr;
+        const json policy = result.out.contains("upload_policy")
+                ? result.out["upload_policy"] : result.out;
+        return env->CallStaticObjectMethod(
+                g_cache.upload_policy_class, g_cache.upload_policy_of,
+                json_bool(policy, "seed_on_metered", false) ? JNI_TRUE : JNI_FALSE,
+                json_bool(policy, "upload_while_downloading", true) ? JNI_TRUE : JNI_FALSE,
+                json_bool(policy, "detect_network_cost", true) ? JNI_TRUE : JNI_FALSE);
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return nullptr;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return nullptr;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
         return nullptr;
     }
-    return make_seed_status(env, status_values);
 }
 
-extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativePauseSeed(
-    JNIEnv* env, jclass, jlong handle, jstring torrenthash)
-{
-    std::string const hash = to_utf8(env, torrenthash);
-    if (env->ExceptionCheck()) return;
-
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_pause_seed(to_client(handle), hash.c_str(), &error);
-    if (status != NS_OK) throw_status(env, status, error);
-}
-
-extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeResumeSeed(
-    JNIEnv* env, jclass, jlong handle, jstring torrenthash)
-{
-    std::string const hash = to_utf8(env, torrenthash);
-    if (env->ExceptionCheck()) return;
-
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_resume_seed(to_client(handle), hash.c_str(), &error);
-    if (status != NS_OK) throw_status(env, status, error);
-}
-
-extern "C" JNIEXPORT jobject JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeServiceSeed(
-    JNIEnv* env, jclass, jlong handle, jstring torrenthash, jint run_for_ms)
-{
-    std::string const hash = to_utf8(env, torrenthash);
-    if (env->ExceptionCheck()) return nullptr;
-
-    NodestoneSeedStatus status_values;
-    std::memset(&status_values, 0, sizeof(status_values));
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_service_seed(to_client(handle), hash.c_str(),
-                                                     static_cast<int>(run_for_ms),
-                                                     &status_values, &error);
-    if (status != NS_OK)
-    {
-        throw_status(env, status, error);
+JNIEXPORT jstring JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeNetworkCost(JNIEnv* env, jclass, jlong handle) {
+    if (!init_cache(env)) return nullptr;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        CallResult result = call_operation(env, ctx, "network_cost", json::object(), nullptr);
+        if (!check_result(env, result)) return nullptr;
+        return utf8_to_jstring(env, json_str(result.out, "network_cost", "unknown"));
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return nullptr;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return nullptr;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
         return nullptr;
     }
-    return make_seed_status(env, status_values);
 }
 
-extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeStopSeed(
-    JNIEnv* env, jclass, jlong handle, jstring torrenthash)
-{
-    std::string const hash = to_utf8(env, torrenthash);
-    if (env->ExceptionCheck()) return;
-
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_stop_seed(to_client(handle), hash.c_str(), &error);
-    if (status != NS_OK) throw_status(env, status, error);
-
-}
-
-extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeSetUploadLimits(
-    JNIEnv* env, jclass, jlong handle, jlong rate_limit, jlong daily_limit)
-{
-    NodestoneUploadLimits limits;
-    std::memset(&limits, 0, sizeof(limits));
-    limits.rate_limit = rate_limit;
-    limits.daily_limit = daily_limit;
-
-    NodestoneError error = fresh_error();
-    int const status =
-        nodestone_client_set_upload_limits(to_client(handle), &limits, &error);
-    if (status != NS_OK) throw_status(env, status, error);
-}
-
-extern "C" JNIEXPORT jlongArray JNICALL
-Java_io_nodestone_sdk_NodestoneClient_nativeUploadLimits(JNIEnv* env, jclass, jlong handle)
-{
-    NodestoneUploadLimits limits;
-    std::memset(&limits, 0, sizeof(limits));
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_upload_limits(to_client(handle), &limits, &error);
-    if (status != NS_OK)
-    {
-        throw_status(env, status, error);
-        return nullptr;
+JNIEXPORT void JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeSetNetworkCost(JNIEnv* env, jclass, jlong handle,
+                                                            jstring network_cost) {
+    if (!init_cache(env)) return;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["network_cost"] = jstring_to_string(env, network_cost);
+        CallResult result = call_operation(env, ctx, "set_network_cost", args, nullptr);
+        if (!check_result(env, result)) return;
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
     }
-
-
-    jlong const values[2] = {static_cast<jlong>(limits.rate_limit),
-                             static_cast<jlong>(limits.daily_limit)};
-    jlongArray result = env->NewLongArray(2);
-    if (result != nullptr) env->SetLongArrayRegion(result, 0, 2, values);
-    return result;
 }
 
-extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeUploadedToday(
-    JNIEnv*, jclass, jlong handle)
-{
-    return static_cast<jlong>(nodestone_client_uploaded_today(to_client(handle)));
-}
-
-extern "C" JNIEXPORT jlong JNICALL
-Java_io_nodestone_sdk_NodestoneClient_nativeRemainingDailyUpload(JNIEnv*, jclass, jlong handle)
-{
-    return static_cast<jlong>(nodestone_client_remaining_daily_upload(to_client(handle)));
-}
-
-// ---------------------------------------------------------------------------
-// io.nodestone.sdk.NodestoneClient — housekeeping
-// ---------------------------------------------------------------------------
-
-extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativePrune(
-    JNIEnv* env, jclass, jlong handle)
-{
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_prune(to_client(handle), &error);
-    if (status != NS_OK) throw_status(env, status, error);
-}
-
-extern "C" JNIEXPORT jlong JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeCacheSize(
-    JNIEnv*, jclass, jlong handle)
-{
-    return static_cast<jlong>(nodestone_client_cache_size(to_client(handle)));
-}
-
-extern "C" JNIEXPORT jstring JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeDiagnostics(
-    JNIEnv* env, jclass, jlong handle)
-{
-    char* text = nullptr;
-    NodestoneError error = fresh_error();
-    int const status = nodestone_client_diagnostics(to_client(handle), &text, &error);
-    if (status != NS_OK)
-    {
-        nodestone_string_free(text);
-        throw_status(env, status, error);
-        return nullptr;
-    }
-
-    jstring result = make_jstring(env, text == nullptr ? std::string() : text);
-    nodestone_string_free(text);
-    return result;
-}
-
-extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeShutdown(
-    JNIEnv*, jclass, jlong handle)
-{
-    // Documented as best-effort; the C ABI already swallows everything here.
-    nodestone_client_shutdown(to_client(handle));
-}
-
-extern "C" JNIEXPORT void JNICALL Java_io_nodestone_sdk_NodestoneClient_nativeSetLogCallback(
-    JNIEnv* env, jclass, jlong handle, jobject listener)
-{
-    ClientContext* context = find_client(handle);
-    if (context == nullptr) return;
-
-    if (context->log_listener != nullptr)
-    {
-        env->DeleteGlobalRef(context->log_listener);
-        context->log_listener = nullptr;
-        context->log_method = nullptr;
-    }
-
-    if (listener == nullptr)
-    {
-        nodestone_client_set_log_callback(to_client(handle), nullptr, context);
-        return;
-    }
-
-    jclass listener_class = env->GetObjectClass(listener);
-    if (listener_class == nullptr) return;
-    jmethodID const method =
-        env->GetMethodID(listener_class, "onLog", "(ILjava/lang/String;)V");
-    env->DeleteLocalRef(listener_class);
-    if (method == nullptr)
-    {
-        if (!env->ExceptionCheck())
-            throw_nodestone(env, NS_ERROR_INVALID_ARGUMENT,
-                            "the log listener has no void onLog(int, String)", {}, {}, -1);
-        return;
-    }
-
-    JavaVM* vm = nullptr;
-    if (env->GetJavaVM(&vm) == JNI_OK) context->vm = vm;
-
-    context->log_listener = env->NewGlobalRef(listener);
-    context->log_method = method;
-    if (context->log_listener == nullptr)
-    {
-        throw_nodestone(env, NS_ERROR_INTERNAL, "could not retain the log listener", {}, {}, -1);
-        return;
-    }
-
-    nodestone_client_set_log_callback(to_client(handle), callback_log, context);
-}
+}  // extern "C"

@@ -12,6 +12,16 @@
 # without a JDK on PATH as long as the JNI headers are reachable.
 #
 
+# The 0.5 Rust workspace has no CMake project around this directory; CI (and
+# anyone building only the binding) configures this file standalone:
+#   cmake -S bindings/java -B build-binding-java -G Ninja
+# When included from the legacy top-level CMake build, the guard is false.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    cmake_minimum_required(VERSION 3.20)
+    project(NodestoneJavaBinding LANGUAGES CXX)
+    enable_testing()
+endif()
+
 # ---------------------------------------------------------------------------
 # Locate the JDK
 # ---------------------------------------------------------------------------
@@ -65,15 +75,47 @@ endif()
 add_library(nodestone_jni SHARED
     src/main/native/nodestone_jni.cpp)
 
-# The SDK's compile definitions (TORRENT_ABI_VERSION, the OpenSSL/Boost switches)
-# are PUBLIC on Nodestone::SDK and must be identical here, or the c_api.h
-# structures would be laid out against different libtorrent headers than the
-# ones the DLL was compiled with.
+set(NODESTONE5_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+set(NODESTONE5_RUNTIME_DIR "")
+find_library(NODESTONE5_LIBRARY
+    NAMES nodestone5
+    HINTS
+        "${NODESTONE5_ROOT}/target/debug"
+        "${NODESTONE5_ROOT}/target/release"
+        "${NODESTONE5_ROOT}/build"
+    DOC "The nodestone5 C ABI v5 import library (built by cargo)")
+if(NOT NODESTONE5_LIBRARY)
+    message(FATAL_ERROR
+        "nodestone5 library not found. Build it first with "
+        "`cargo build -p nodestone-capi`, or pass -DNODESTONE5_LIBRARY=<path>.")
+endif()
+get_filename_component(NODESTONE5_LIBRARY_DIR "${NODESTONE5_LIBRARY}" DIRECTORY)
+
+set(NODESTONE5_RUNTIME_NAME "")
+if(WIN32)
+    set(NODESTONE5_RUNTIME_NAME "nodestone5.dll")
+elseif(APPLE)
+    set(NODESTONE5_RUNTIME_NAME "libnodestone5.dylib")
+else()
+    set(NODESTONE5_RUNTIME_NAME "libnodestone5.so")
+endif()
+find_file(NODESTONE5_RUNTIME_LIBRARY
+    NAMES "${NODESTONE5_RUNTIME_NAME}"
+    HINTS "${NODESTONE5_LIBRARY_DIR}" "${NODESTONE5_ROOT}/target/debug"
+          "${NODESTONE5_ROOT}/target/release")
+if(NODESTONE5_RUNTIME_LIBRARY)
+    get_filename_component(NODESTONE5_RUNTIME_DIR
+        "${NODESTONE5_RUNTIME_LIBRARY}" DIRECTORY)
+endif()
+
 target_link_libraries(nodestone_jni PRIVATE
-    Nodestone::SDK
+    "${NODESTONE5_LIBRARY}"
     ${NODESTONE_JVM_LIBRARY})
 
-target_include_directories(nodestone_jni PRIVATE ${JNI_INCLUDE_DIRS})
+target_include_directories(nodestone_jni PRIVATE
+    ${JNI_INCLUDE_DIRS}
+    "${NODESTONE5_ROOT}/include"
+    "${NODESTONE5_ROOT}/third_party")
 
 # The SDK sets a hidden visibility preset; the JNI entry points carry
 # JNIEXPORT, but saying so here keeps the exports visible under any toolchain.
@@ -111,19 +153,15 @@ if(MINGW)
     target_link_options(nodestone_jni PRIVATE -static)
 endif()
 
-# The Java side resolves the SDK DLL from the same directory as this one, so
-# keep them together when both are built from this tree. Only a shared SDK has
-# a runtime file to copy: with a static SDK the code is already linked into
-# nodestone_jni, and an INTERFACE target has no file at all.
-if(WIN32 AND TARGET nodestone)
-    get_target_property(_nodestone_type nodestone TYPE)
-    if(_nodestone_type STREQUAL "SHARED_LIBRARY")
-        add_custom_command(TARGET nodestone_jni POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "$<TARGET_FILE:nodestone>"
-                    "$<TARGET_FILE_DIR:nodestone_jni>"
-            COMMENT "Copying the SDK library next to nodestone_jni")
-    endif()
+# nodestone5 is built by Cargo, so CMake cannot copy it through a target
+# expression. Copy the runtime library next to nodestone_jni when it is found,
+# so System.load() of nodestone_jni resolves its dependency without PATH help.
+if(WIN32 AND NODESTONE5_RUNTIME_LIBRARY)
+    add_custom_command(TARGET nodestone_jni POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${NODESTONE5_RUNTIME_LIBRARY}"
+                "$<TARGET_FILE_DIR:nodestone_jni>"
+        COMMENT "Copying nodestone5.dll next to nodestone_jni")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -188,7 +226,7 @@ if(Java_JAVAC_EXECUTABLE)
         # transitively: nodestone_jni's own dependencies (libstdc++/libwinpthread
         # live in the MinGW bin directory) and nodestone.dll's (libtorrent).
         set(_nodestone_java_test_path
-            "$<TARGET_FILE_DIR:nodestone_jni>;${NODESTONE_LIBTORRENT_RUNTIME_DIR};$ENV{PATH}")
+            "$<TARGET_FILE_DIR:nodestone_jni>;${NODESTONE5_RUNTIME_DIR};${NODESTONE_LIBTORRENT_RUNTIME_DIR};$ENV{PATH}")
         set(_nodestone_java_test_cp
             "${NODESTONE_JAVA_TEST_CLASSES_DIR};${NODESTONE_JAVA_CLASSES_DIR}")
 
@@ -224,7 +262,7 @@ if(Java_JAVAC_EXECUTABLE)
     # project deliberately has no pom.xml, so this target is skipped rather
     # than fatal when `jar` is not on PATH.
     find_program(NODESTONE_JAR_EXECUTABLE NAMES jar
-        HINTS "${JAVA_HOME_HINT}/bin"
+        HINTS "${NODESTONE_JAVA_HOME_HINT}/bin"
         DOC "The JDK's jar tool, used by the optional `jar` target")
 
     if(NODESTONE_JAR_EXECUTABLE)
