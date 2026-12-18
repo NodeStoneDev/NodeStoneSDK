@@ -204,11 +204,13 @@ jobs:
           SMOKE="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj")"
           SEED="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj")"
           FIXTURE="$(cygpath -w "$PWD/bindings/test-fixtures/seeding")"
-          dotnet build "$SDK" -p:NodestoneSdkVersion=0.5.0-pre.1
-          dotnet build "$SMOKE" -p:NodestoneSdkVersion=0.5.0-pre.1
-          dotnet run --project "$SMOKE" --no-build
-          dotnet build "$SEED" -p:NodestoneSdkVersion=0.5.0-pre.1
-          dotnet run --project "$SEED" --no-build -- "$FIXTURE"
+          DOTNET="$(cygpath -u "${DOTNET_ROOT:-C:/Program Files/dotnet}")/dotnet.exe"
+          if [ ! -x "$DOTNET" ]; then DOTNET="$(command -v dotnet)"; fi
+          "$DOTNET" build "$SDK" -p:NodestoneSdkVersion=0.5.0-pre.1
+          "$DOTNET" build "$SMOKE" -p:NodestoneSdkVersion=0.5.0-pre.1
+          "$DOTNET" run --project "$SMOKE" --no-build
+          "$DOTNET" build "$SEED" -p:NodestoneSdkVersion=0.5.0-pre.1
+          "$DOTNET" run --project "$SEED" --no-build -- "$FIXTURE"
 
   macos:
     name: macos-arm64

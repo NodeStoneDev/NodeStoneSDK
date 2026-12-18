@@ -261,11 +261,13 @@ jobs:
           SMOKE="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj")"
           SEED="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj")"
           FIXTURE="$(cygpath -w "$PWD/bindings/test-fixtures/seeding")"
-          dotnet build "$SDK" -c Release -p:NodestoneSdkVersion="$VERSION"
-          dotnet build "$SMOKE" -c Release -p:NodestoneSdkVersion="$VERSION"
-          dotnet run --project "$SMOKE" -c Release --no-build
-          dotnet build "$SEED" -c Release -p:NodestoneSdkVersion="$VERSION"
-          dotnet run --project "$SEED" -c Release --no-build -- "$FIXTURE"
+          DOTNET="$(cygpath -u "${DOTNET_ROOT:-C:/Program Files/dotnet}")/dotnet.exe"
+          if [ ! -x "$DOTNET" ]; then DOTNET="$(command -v dotnet)"; fi
+          "$DOTNET" build "$SDK" -c Release -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" build "$SMOKE" -c Release -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" run --project "$SMOKE" -c Release --no-build
+          "$DOTNET" build "$SEED" -c Release -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" run --project "$SEED" -c Release --no-build -- "$FIXTURE"
 
       - name: Package artifacts
         env:
