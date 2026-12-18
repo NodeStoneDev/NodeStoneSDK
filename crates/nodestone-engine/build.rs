@@ -247,8 +247,11 @@ fn main() {
             lt_prefix.join("bin").display()
         );
     }
-    // OpenSSL runtime.
-    for prefix in ["libssl-3", "libcrypto-3"] {
+    // OpenSSL runtime. Distros differ in the ABI major in the DLL name
+    // (MSYS2 UCRT64 currently ships OpenSSL 4 while local toolchains may be
+    // OpenSSL 3), so discover whatever `libssl-*` / `libcrypto-*` the prefix
+    // was built against instead of hardcoding the major.
+    for prefix in ["libssl-", "libcrypto-"] {
         let found = dlls_matching(&openssl_prefix.join("bin"), prefix);
         if found.is_empty() {
             panic!(
