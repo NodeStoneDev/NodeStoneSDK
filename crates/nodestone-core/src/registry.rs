@@ -1,0 +1,463 @@
+//! Signed manifest retrieval, verification and cache restoration.
+//!
+//! A provider is accepted only after its detached minisign signature verifies
+//! with a configured key and a document with the expected namespace and
+//! revision floor. Parsing happens strictly after verification.
+
+use sha2::{Digest, Sha256};
+
+use crate::cancel::CancelHandle;
+use crate::config::Provider;
+use crate::error::{Error, ErrorCode, ErrorPhase, Result};
+use crate::http::HttpClient;
+use crate::protocol::manifest::{
+    parse_manifest, parse_nsci_document, DeliveryKind, DirectFileEntry, Manifest,
+};
+use crate::protocol::nsci::{digest_from_reference, parse_verified_nsci};
+use crate::protocol::sign::{
+    decode_minisign_public_key, parse_minisign_signature, verify_minisign, verify_minisign_v011,
+};
+use crate::store::Store;
+use crate::util::to_hex;
+
+const MANIFEST_LIMIT: u64 = 16 * 1024 * 1024;
+const MAX_URLS: usize = 4;
+
+/// Mutable state for one configured provider.
+#[derive(Debug, Clone)]
+pub struct ProviderState {
+    pub provider: Provider,
+    pub manifest: Option<Manifest>,
+    pub revision: i64,
+    pub fetched_at: i64,
+    pub last_error: Option<String>,
+}
+
+impl ProviderState {
+    pub fn new(provider: Provider) -> Self {
+        ProviderState {
+            provider,
+            manifest: None,
+            revision: -1,
+            fetched_at: 0,
+            last_error: None,
+        }
+    }
+
+    pub fn has_manifest(&self) -> bool {
+        self.manifest.is_some()
+    }
+}
+
+fn meta_key(namespace: &str, suffix: &str) -> String {
+    format!("manifest.{namespace}.{suffix}")
+}
+
+/// The manifest endpoint below a provider base URL.
+pub fn manifest_url(base: &str, namespace: &str) -> String {
+    format!(
+        "{}/v011/{}/latest.json",
+        base.trim_end_matches('/'),
+        namespace
+    )
+}
+
+fn source_error(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::SourceUnreachable, message).with_phase(ErrorPhase::Http)
+}
+
+fn verify_manifest(
+    body: &[u8],
+    signature_text: &str,
+    provider: &Provider,
+) -> std::result::Result<(), (ErrorCode, String)> {
+    let signature = parse_minisign_signature(signature_text).map_err(|error| {
+        (
+            ErrorCode::SignatureFailure,
+            format!("malformed signature: {}", error.message),
+        )
+    })?;
+
+    let mut key_matched = false;
+    let mut detail = String::new();
+    for key_text in &provider.keys {
+        let Some((key_id, public_key)) = decode_minisign_public_key(key_text) else {
+            continue;
+        };
+        if key_id != signature.key_id {
+            continue;
+        }
+        key_matched = true;
+        if verify_minisign_v011(
+            body,
+            &signature,
+            &public_key,
+            provider.allow_legacy_signatures,
+            &provider.namespace,
+        )
+        .is_ok()
+            || verify_minisign(body, &signature, &public_key)
+        {
+            if !signature.trusted_comment.contains(&provider.namespace) {
+                return Err((
+                    ErrorCode::ManifestRejected,
+                    format!(
+                        "trusted comment does not mention namespace '{}'",
+                        provider.namespace
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+        if let Err(reason) = verify_minisign_v011(
+            body,
+            &signature,
+            &public_key,
+            provider.allow_legacy_signatures,
+            &provider.namespace,
+        ) {
+            if detail.is_empty() {
+                detail = reason;
+            }
+        }
+    }
+
+    if !key_matched {
+        return Err((
+            ErrorCode::SignatureFailure,
+            "no configured public key matches the signature keynum".to_string(),
+        ));
+    }
+    if !signature.trusted_comment.is_empty()
+        && !signature.trusted_comment.contains(&provider.namespace)
+    {
+        return Err((
+            ErrorCode::ManifestRejected,
+            format!(
+                "trusted comment does not mention namespace '{}'",
+                provider.namespace
+            ),
+        ));
+    }
+    Err((
+        ErrorCode::SignatureFailure,
+        if detail.is_empty() {
+            "manifest signature did not verify".to_string()
+        } else {
+            format!("manifest signature did not verify: {detail}")
+        },
+    ))
+}
+
+/// Resolves an entry-index document into `manifest.raw_kv`.
+pub fn install_nsci(
+    http: &HttpClient,
+    store: &Store,
+    manifest: &mut Manifest,
+    allow_network: bool,
+    cancel: &CancelHandle,
+) -> Result<()> {
+    if !manifest.v011 {
+        return Ok(());
+    }
+    let digest = digest_from_reference(&manifest.nsci)?.to_string();
+    let Some(entry) = manifest.direct_files.get(&digest) else {
+        return Err(Error::new(
+            ErrorCode::ManifestRejected,
+            format!("the manifest's entry index {digest} is not published in assets.direct_file"),
+        )
+        .with_nsfid(manifest.source_url.clone()));
+    };
+
+    let mut verified: Option<Vec<u8>> = None;
+    if let Some(cached) = store.nsci_document(&digest)? {
+        if to_hex(&Sha256::digest(&cached)) == digest {
+            verified = Some(cached);
+        }
+    }
+
+    if verified.is_none() {
+        verified = match entry.delivery.kind {
+            DeliveryKind::Integrated => Some(entry.delivery.payload.clone()),
+            DeliveryKind::Url => {
+                if !allow_network {
+                    return Err(source_error(format!(
+                        "entry index {digest} is not cached and network access is disabled"
+                    )));
+                }
+                let mut got = None;
+                let mut last = String::new();
+                for url in entry.delivery.urls.iter().take(MAX_URLS) {
+                    match http.get(url, MANIFEST_LIMIT, cancel) {
+                        Ok(bytes) => {
+                            got = Some(bytes);
+                            break;
+                        }
+                        Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
+                        Err(error) => last = error.message,
+                    }
+                }
+                Some(got.ok_or_else(|| {
+                    source_error(format!("no entry-index source delivered {digest}: {last}"))
+                })?)
+            }
+            DeliveryKind::Magnetic => {
+                return Err(Error::new(
+                    ErrorCode::ManifestRejected,
+                    "the entry index must not be delivered by magnet",
+                )
+                .with_url(manifest.source_url.clone()));
+            }
+        };
+    }
+
+    let bytes = verified.expect("resolved entry-index bytes");
+    let actual = to_hex(&Sha256::digest(&bytes));
+    if actual != digest {
+        return Err(Error::new(
+            ErrorCode::IntegrityFailure,
+            format!("entry index hashes to {actual}, but the manifest published {digest}"),
+        )
+        .with_phase(ErrorPhase::Verify)
+        .with_url(manifest.source_url.clone()));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        Error::new(
+            ErrorCode::ManifestRejected,
+            "the entry-index document is not valid UTF-8",
+        )
+        .with_phase(ErrorPhase::Parse)
+    })?;
+    // Parse once without digest, then bind the verified digest through the
+    // shared helper. Parsing twice would also be valid; this keeps one path.
+    let document = parse_nsci_document(text)?;
+    let bound = parse_verified_nsci(&bytes, &digest)?;
+    debug_assert_eq!(document.raw_kv, bound.raw_kv);
+    store.cache_nsci_document(&digest, &bytes)?;
+    manifest.raw_kv = bound.raw_kv;
+    Ok(())
+}
+
+/// Best-effort cached manifest restore for one provider.
+pub fn load_cached(store: &Store, http: &HttpClient, state: &mut ProviderState) {
+    let namespace = &state.provider.namespace;
+    if let Some(revision) = store
+        .get_meta(&meta_key(namespace, "revision"))
+        .ok()
+        .flatten()
+        .and_then(|value| value.parse::<i64>().ok())
+    {
+        state.revision = revision;
+    }
+    let Some(text) = store.get_meta(&meta_key(namespace, "json")).ok().flatten() else {
+        return;
+    };
+    if text.trim().is_empty() {
+        return;
+    }
+    let mut manifest = match parse_manifest(&text) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            state.last_error = Some(error.message);
+            let _ = store.set_meta(&meta_key(namespace, "json"), "");
+            return;
+        }
+    };
+    if manifest.namespace_id != state.provider.namespace {
+        let _ = store.set_meta(&meta_key(namespace, "json"), "");
+        return;
+    }
+    if let Some(source) = store
+        .get_meta(&meta_key(namespace, "source_url"))
+        .ok()
+        .flatten()
+    {
+        manifest.source_url = source;
+    }
+    if manifest.v011 {
+        let cancel = CancelHandle::new();
+        match install_nsci(http, store, &mut manifest, false, &cancel) {
+            Ok(()) => {}
+            Err(error) if error.code == ErrorCode::SourceUnreachable => {}
+            Err(error) => {
+                state.last_error = Some(error.message);
+            }
+        }
+    }
+    state.revision = state.revision.max(manifest.revision);
+    state.manifest = Some(manifest);
+}
+
+/// Persists a verified manifest and its provenance. Failures are returned for
+/// logging; they do not invalidate the in-memory manifest.
+pub fn persist(store: &Store, state: &ProviderState, body: &str) -> Result<()> {
+    let namespace = &state.provider.namespace;
+    store.set_meta(&meta_key(namespace, "json"), body)?;
+    if let Some(manifest) = &state.manifest {
+        store.set_meta(&meta_key(namespace, "source_url"), &manifest.source_url)?;
+        store.set_meta(
+            &meta_key(namespace, "revision"),
+            &state.revision.to_string(),
+        )?;
+        store.set_meta(
+            &meta_key(namespace, "fetched_at"),
+            &state.fetched_at.to_string(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Fetches and verifies one provider. Returns the verified document and raw
+/// bytes; the caller applies cache and state updates only after success.
+pub fn fetch_provider(
+    http: &HttpClient,
+    store: &Store,
+    provider: &Provider,
+    local_revision: i64,
+    cancel: &CancelHandle,
+) -> Result<(Manifest, Vec<u8>)> {
+    let mut last_code = ErrorCode::NoUsableSource;
+    let mut last_message = String::from("no manifest source is configured");
+    let mut saw_rollback = false;
+
+    for base in provider.urls.iter().take(MAX_URLS) {
+        if cancel.is_cancelled() {
+            return Err(Error::new(ErrorCode::Cancelled, "download cancelled"));
+        }
+        let url = manifest_url(base, &provider.namespace);
+        let body = match http.get(&url, MANIFEST_LIMIT, cancel) {
+            Ok(body) => body,
+            Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
+            Err(error) => {
+                last_code = ErrorCode::SourceUnreachable;
+                last_message = format!("manifest source unreachable: {} ({})", url, error.message);
+                continue;
+            }
+        };
+        let signature_text = match http.get(&format!("{url}.minisig"), MANIFEST_LIMIT, cancel) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(_) => {
+                    last_code = ErrorCode::SignatureFailure;
+                    last_message = format!("manifest signature is not UTF-8: {url}.minisig");
+                    continue;
+                }
+            },
+            Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
+            Err(error) => {
+                last_code = ErrorCode::SignatureFailure;
+                last_message = format!(
+                    "manifest signature unavailable for {url}: {}",
+                    error.message
+                );
+                continue;
+            }
+        };
+
+        if let Err((code, message)) = verify_manifest(&body, &signature_text, provider) {
+            last_code = code;
+            last_message = message;
+            continue;
+        }
+        let text = match std::str::from_utf8(&body) {
+            Ok(text) => text,
+            Err(_) => {
+                last_code = ErrorCode::ManifestRejected;
+                last_message = "signed manifest is not UTF-8".to_string();
+                continue;
+            }
+        };
+        let mut manifest = match parse_manifest(text) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                last_code = ErrorCode::ManifestRejected;
+                last_message = error.message;
+                continue;
+            }
+        };
+        if manifest.namespace_id != provider.namespace {
+            last_code = ErrorCode::ManifestRejected;
+            last_message = format!(
+                "namespace is '{}', expected '{}'",
+                manifest.namespace_id, provider.namespace
+            );
+            continue;
+        }
+        if local_revision >= 0 && manifest.revision < local_revision {
+            last_code = ErrorCode::RevisionRollback;
+            last_message = format!(
+                "revision rollback refused: source revision {} is older than cached revision {}",
+                manifest.revision, local_revision
+            );
+            saw_rollback = true;
+            continue;
+        }
+        match install_nsci(http, store, &mut manifest, true, cancel) {
+            Ok(()) => {}
+            Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
+            Err(error) => {
+                last_code = error.code;
+                last_message = error.message;
+                continue;
+            }
+        }
+        manifest.source_url = url;
+        return Ok((manifest, body));
+    }
+
+    if saw_rollback {
+        return Err(
+            Error::new(ErrorCode::RevisionRollback, last_message).with_phase(ErrorPhase::Verify)
+        );
+    }
+    Err(Error::new(last_code, last_message).with_phase(ErrorPhase::Http))
+}
+
+/// Union of all currently loaded manifests in provider order. Duplicate
+/// targets keep the first provider's entry.
+pub fn union_manifest(states: &[ProviderState]) -> Option<Manifest> {
+    let mut merged = Manifest::default();
+    let mut have_identity = false;
+    for state in states {
+        let Some(manifest) = &state.manifest else {
+            continue;
+        };
+        if !have_identity {
+            merged.filetype = manifest.filetype.clone();
+            merged.namespace_id = manifest.namespace_id.clone();
+            merged.generated_by = manifest.generated_by.clone();
+            merged.generate_date = manifest.generate_date.clone();
+            merged.source_url = manifest.source_url.clone();
+            merged.v011 = manifest.v011;
+            have_identity = true;
+        }
+        merged.revision = merged.revision.max(manifest.revision);
+        for (key, value) in &manifest.raw_kv {
+            merged
+                .raw_kv
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+        for (key, value) in &manifest.torrents {
+            merged
+                .torrents
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+        for (key, value) in &manifest.direct_files {
+            merged
+                .direct_files
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+    }
+    have_identity.then_some(merged)
+}
+
+/// Returns a direct-file delivery from the first provider publishing `hash`.
+pub fn direct_delivery<'a>(states: &'a [ProviderState], hash: &str) -> Option<&'a DirectFileEntry> {
+    states
+        .iter()
+        .filter_map(|state| state.manifest.as_ref())
+        .find_map(|manifest| manifest.direct_files.get(hash))
+}

@@ -11,26 +11,22 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Tuning knobs, mirroring {@code NodestoneOptions} from the C ABI.
+ * Tuning knobs for a client, serialized into the {@code options} object of
+ * the JSON C ABI ({@code include/nodestone5/ns5.h}).
  *
- * <p><b>Zero means "unset" everywhere.</b> The C struct reads {@code 0} as "use
- * the SDK default" for every numeric knob and {@code NULL} as "unset" for every
- * string; {@link NodestoneClient#setOptions(Options)} reads the same zeros as
- * "keep the client's current value". The three booleans ({@code enable_dht},
- * {@code enable_lsd}, {@code fail_fast}) therefore spell "off" as an explicit
- * constant rather than as zero: {@code 0} leaves the decision to the SDK,
- * {@code 1} is on and {@code 2} is off. Passing a plain Java {@code boolean}
- * would silently turn "unset" into "off" for DHT and fail-fast, so they are
- * modelled as {@link TriState}.
+ * <p><b>Zero means "unset" everywhere.</b> The JSON ABI omits an unset
+ * numeric knob and lets the SDK apply its default. The three booleans
+ * ({@code enable_dht}, {@code enable_lsd}, {@code fail_fast}) therefore spell
+ * "off" as an explicit constant rather than as zero, because "unset" and
+ * "off" are different decisions: {@link TriState#DEFAULT} omits the field,
+ * {@link TriState#ENABLED} sends {@code true}, {@link TriState#DISABLED}
+ * sends {@code false}.
  *
- * <p>Fields here must stay in step with {@code NodestoneOptions} in
- * {@code include/nodestone/c_api.h}: the JNI layer names every field
- * explicitly, so a struct field with no counterpart here is simply
- * unreachable from Java rather than silently wrong.
- *
- * <p>Otherwise the defaults are the right answer for a launcher; these exist so
- * that tests can shrink timeouts and so a self-hosted deployment can be tuned
- * without forking the SDK.
+ * <p>This class keeps the legacy C API's accessors for source compatibility.
+ * Fields that the JSON C ABI cannot express ({@code manifestTtlSeconds},
+ * HTTP timeouts, manifest/torrent byte caps, metadata verification and the
+ * web-seed stall knobs) are carried for {@link #toBuilder()} but are rejected
+ * by {@link NodestoneClient#create} when set to a non-default value.
  */
 public final class Options {
 
@@ -80,6 +76,7 @@ public final class Options {
     private final String userAgent;
     private final String clientId;
     private final UploadLimits uploadLimits;
+    private final UploadPolicy uploadPolicy;
     private final Integer metadataVerification;
     private final String metadataBaseUrl;
     private final Integer metadataTimeoutSeconds;
@@ -110,6 +107,7 @@ public final class Options {
         this.userAgent = builder.userAgent;
         this.clientId = builder.clientId;
         this.uploadLimits = builder.uploadLimits;
+        this.uploadPolicy = builder.uploadPolicy;
         this.metadataVerification = builder.metadataVerification;
         this.metadataBaseUrl = builder.metadataBaseUrl;
         this.metadataTimeoutSeconds = builder.metadataTimeoutSeconds;
@@ -154,6 +152,7 @@ public final class Options {
         builder.userAgent = userAgent;
         builder.clientId = clientId;
         builder.uploadLimits = uploadLimits;
+        builder.uploadPolicy = uploadPolicy;
         builder.metadataVerification = metadataVerification;
         builder.metadataBaseUrl = metadataBaseUrl;
         builder.metadataTimeoutSeconds = metadataTimeoutSeconds;
@@ -278,6 +277,14 @@ public final class Options {
     }
 
     /**
+     * The upload behaviour policy this client starts with; never null.
+     * {@link UploadPolicy#DEFAULT} leaves the SDK defaults in place.
+     */
+    public UploadPolicy uploadPolicy() {
+        return uploadPolicy;
+    }
+
+    /**
      * {@link #metadataVerification()} value: metadata verification is off;
      * {@code NODESTONE_VERIFY_DISABLED} {@code (1)} on the wire.
      */
@@ -394,6 +401,83 @@ public final class Options {
         return value == null ? 0 : value + 1;
     }
 
+    /**
+     * The JSON {@code options} object for {@code ns5_client_open}. Only fields
+     * that differ from the SDK default are emitted; the caller has already
+     * rejected legacy knobs the new ABI cannot represent.
+     */
+    String toJson() {
+        StringBuilder out = new StringBuilder();
+        out.append('{');
+        boolean first = true;
+        if (enableDht != TriState.DEFAULT) {
+            first = appendField(out, first, "enable_dht", enableDht == TriState.ENABLED);
+        }
+        if (enableLsd != TriState.DEFAULT) {
+            first = appendField(out, first, "enable_lsd", enableLsd == TriState.ENABLED);
+        }
+        if (failFast != TriState.DEFAULT) {
+            first = appendField(out, first, "fail_fast", failFast == TriState.ENABLED);
+        }
+        if (listenPortStart > 0) {
+            first = appendField(out, first, "listen_port_start", listenPortStart);
+        }
+        if (listenPortEnd > 0) {
+            first = appendField(out, first, "listen_port_end", listenPortEnd);
+        }
+        if (!extraTrackers.isEmpty()) {
+            first = appendRawField(out, first, "extra_trackers", Json.array(extraTrackers));
+        }
+        if (userAgent != null && !userAgent.isEmpty()) {
+            first = appendRawField(out, first, "user_agent", Json.quote(userAgent));
+        }
+        if (sessionStatePath != null && !sessionStatePath.isEmpty()) {
+            first = appendRawField(out, first, "session_state_path", Json.quote(sessionStatePath));
+        }
+        if (clientId != null && !clientId.isEmpty()) {
+            first = appendRawField(out, first, "client_id", Json.quote(clientId));
+        }
+        if (maxWebSeedConnections > 0) {
+            first = appendField(out, first, "max_web_seed_connections", maxWebSeedConnections);
+        }
+        if (sourceFilter != SourceFilter.ALL) {
+            String wire = sourceFilter == SourceFilter.MIRRORS_ONLY ? "mirror" : "origin";
+            first = appendRawField(out, first, "source_filter", Json.quote(wire));
+        }
+        if (stallTimeoutSeconds != null && stallTimeoutSeconds != 0) {
+            first = appendField(out, first, "stall_timeout_seconds", stallTimeoutSeconds);
+        }
+        if (maxParallelTorrents != null && maxParallelTorrents != 0) {
+            first = appendField(out, first, "max_parallel_torrents", maxParallelTorrents);
+        }
+        if (uploadLimits.isUnlimited() == false) {
+            first = appendRawField(out, first, "upload_limits",
+                    "{\"rate_limit\":" + uploadLimits.rateLimit()
+                            + ",\"daily_limit\":" + uploadLimits.dailyLimit() + "}");
+        }
+        if (!uploadPolicy.equals(UploadPolicy.DEFAULT)) {
+            first = appendRawField(out, first, "upload_policy", uploadPolicy.toJson());
+        }
+        out.append('}');
+        return out.toString();
+    }
+
+    private static boolean appendField(StringBuilder out, boolean first, String name, boolean value) {
+        return appendRawField(out, first, name, Boolean.toString(value));
+    }
+
+    private static boolean appendField(StringBuilder out, boolean first, String name, long value) {
+        return appendRawField(out, first, name, Long.toString(value));
+    }
+
+    private static boolean appendRawField(StringBuilder out, boolean first, String name, String raw) {
+        if (!first) {
+            out.append(',');
+        }
+        out.append(Json.quote(name)).append(':').append(raw);
+        return false;
+    }
+
     @Override
     public String toString() {
         return "Options[ttl=" + manifestTtlSeconds
@@ -402,6 +486,7 @@ public final class Options {
                 + ", webSeeds=" + maxWebSeedConnections + ", sources=" + sourceFilter
                 + ", failFast=" + failFast
                 + ", trackers=" + extraTrackers.size() + ", upload=" + uploadLimits
+                + ", uploadPolicy=" + uploadPolicy
                 + ", metadataVerification=" + metadataVerification
                 + ", metadataBaseUrl=" + metadataBaseUrl
                 + ", metadataTimeout=" + metadataTimeoutSeconds
@@ -433,6 +518,7 @@ public final class Options {
         private String userAgent;
         private String clientId;
         private UploadLimits uploadLimits = UploadLimits.unlimited();
+        private UploadPolicy uploadPolicy = UploadPolicy.DEFAULT;
         private Integer metadataVerification;
         private String metadataBaseUrl;
         private Integer metadataTimeoutSeconds;
@@ -539,6 +625,12 @@ public final class Options {
          */
         public Builder uploadLimits(UploadLimits limits) {
             this.uploadLimits = limits == null ? UploadLimits.unlimited() : limits;
+            return this;
+        }
+
+        /** The upload behaviour policy; null means {@link UploadPolicy#DEFAULT}. */
+        public Builder uploadPolicy(UploadPolicy policy) {
+            this.uploadPolicy = policy == null ? UploadPolicy.DEFAULT : policy;
             return this;
         }
 

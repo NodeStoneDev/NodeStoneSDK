@@ -1,0 +1,615 @@
+//! Integration tests for the private libtorrent engine wrapper.
+//!
+//! The fixture `tests/fixtures/ns5e-fixture.torrent` is a v1-only, trackerless
+//! torrent with two files (docs/hello.txt, data/blob.bin). It was generated
+//! offline from content that this test reconstructs byte for byte, so a
+//! complete loopback download only needs the loopback interface.
+
+use std::fs;
+use std::io::Write;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use nodestone_engine::{
+    engine_abi_version, libtorrent_version, parse_torrent, AddTorrentOptions, EngineError,
+    MagnetOptions, Session, SessionConfig, TorrentId, TorrentInfo, TorrentState, TorrentStatus,
+};
+
+const TORRENT: &[u8] = include_bytes!("fixtures/ns5e-fixture.torrent");
+const FIXTURE_NAME: &str = "ns5e-fixture";
+const FIXTURE_HASH_V1: &str = "12e0b574774c1b2032b66b630ba051a63af9923c";
+const HELLO: &[u8] = b"Hello from the nodestone-engine fixture.\n";
+const BLOB_LEN: usize = 20_000;
+const PIECE_LENGTH: usize = 16_384;
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+static NEXT_PORT_BLOCK: AtomicU16 = AtomicU16::new(0);
+
+fn blob_byte(index: usize) -> u8 {
+    ((index * 7 + 3) & 0xff) as u8
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> TempDir {
+        let path = std::env::temp_dir().join(format!(
+            "ns5e-{}-{}-{}",
+            tag,
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        TempDir { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A disjoint 32-port block per session, randomised once per test process so
+/// simultaneous `cargo test` invocations rarely collide with each other.
+fn port_range() -> (u16, u16) {
+    static BASE: OnceLock<u16> = OnceLock::new();
+    let base = *BASE.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        20_000 + ((nanos % 200) as u16) * 100
+    });
+    let block = NEXT_PORT_BLOCK.fetch_add(1, Ordering::SeqCst);
+    let start = base + block * 40;
+    (start, start + 30)
+}
+
+fn base_config(root: &Path) -> SessionConfig {
+    let (start, end) = port_range();
+    SessionConfig {
+        download_dir: root.join("download"),
+        listen_port_start: start,
+        listen_port_end: end,
+        enable_dht: false,
+        enable_lsd: false,
+        ..SessionConfig::default()
+    }
+}
+
+fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut condition: F) -> bool {
+    let start = Instant::now();
+    loop {
+        if condition() {
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn write_content(dir: &Path) {
+    let hello_path = dir.join(FIXTURE_NAME).join("docs").join("hello.txt");
+    fs::create_dir_all(hello_path.parent().unwrap()).unwrap();
+    let mut hello = fs::File::create(&hello_path).unwrap();
+    hello.write_all(HELLO).unwrap();
+    drop(hello);
+
+    let blob_path = dir.join(FIXTURE_NAME).join("data").join("blob.bin");
+    fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+    let mut blob = fs::File::create(&blob_path).unwrap();
+    let bytes: Vec<u8> = (0..BLOB_LEN).map(blob_byte).collect();
+    blob.write_all(&bytes).unwrap();
+}
+
+fn read_content(dir: &Path) {
+    let hello = fs::read(dir.join(FIXTURE_NAME).join("docs").join("hello.txt")).unwrap();
+    assert_eq!(hello, HELLO, "hello.txt content");
+    let blob = fs::read(dir.join(FIXTURE_NAME).join("data").join("blob.bin")).unwrap();
+    assert_eq!(blob.len(), BLOB_LEN, "blob.bin length");
+    assert!(
+        blob.iter().enumerate().all(|(i, &b)| b == blob_byte(i)),
+        "blob.bin content"
+    );
+}
+
+fn describe(status: &TorrentStatus) -> String {
+    format!(
+        "state={:?} has_metadata={} seeding={} finished={} paused={} errc={} progress={:.3} total={} done={} wanted={} wanted_done={} peers={} seeds={}",
+        status.state,
+        status.has_metadata,
+        status.is_seeding,
+        status.is_finished,
+        status.is_paused,
+        status.errc,
+        status.progress,
+        status.total,
+        status.total_done,
+        status.total_wanted,
+        status.total_wanted_done,
+        status.num_peers,
+        status.num_seeds,
+    )
+}
+
+#[test]
+fn report_versions_and_static_assertions() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Session>();
+    assert_send_sync::<TorrentInfo>();
+    assert_send_sync::<TorrentId>();
+
+    assert_eq!(engine_abi_version(), 1);
+    let version = libtorrent_version();
+    assert!(
+        version.starts_with("2.1"),
+        "unexpected libtorrent version {version:?}"
+    );
+}
+
+#[test]
+fn parses_fixture_and_rejects_garbage() {
+    let info = parse_torrent(TORRENT).expect("fixture parses");
+    assert_eq!(info.name(), FIXTURE_NAME);
+    assert_eq!(info.hash_v1(), Some(FIXTURE_HASH_V1));
+    assert_eq!(info.hash_v2(), None);
+    assert_eq!(info.total_size(), 20_041);
+    assert_eq!(info.piece_length(), PIECE_LENGTH as u32);
+    assert_eq!(info.num_files(), 2);
+
+    let files = info.files().expect("files");
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].index, 0);
+    // libtorrent reports paths relative to the save path, so a multi-file
+    // torrent's paths include the torrent's root directory name.
+    assert_eq!(files[0].path, "ns5e-fixture/docs/hello.txt");
+    assert_eq!(files[0].size, HELLO.len() as u64);
+    assert_eq!(files[0].offset, 0);
+    assert!(!files[0].pad_file);
+    assert_eq!(files[1].index, 1);
+    assert_eq!(files[1].path, "ns5e-fixture/data/blob.bin");
+    assert_eq!(files[1].size, BLOB_LEN as u64);
+    assert_eq!(files[1].offset, HELLO.len() as u64);
+    assert!(!files[1].pad_file);
+
+    let id = info.id().expect("id");
+    assert_eq!(id.as_str(), FIXTURE_HASH_V1);
+    assert_eq!(TorrentId::from_str(FIXTURE_HASH_V1).unwrap(), id);
+
+    let garbage = TorrentInfo::parse(b"this is definitely not a torrent file");
+    assert!(
+        matches!(garbage, Err(EngineError::InvalidTorrent(_))),
+        "garbage must be rejected as InvalidTorrent, got {:?}",
+        garbage.err()
+    );
+    assert!(matches!(
+        TorrentInfo::parse(b""),
+        Err(EngineError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        TorrentId::from_str("NOT-HEX"),
+        Err(EngineError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn session_lifecycle_and_error_mapping() {
+    let temp = TempDir::new("lifecycle");
+    let root = temp.path();
+    // Nested directories do not exist yet: the engine has to create them.
+    let download_dir = root.join("nested").join("download");
+    let state_dir = root.join("nested").join("state");
+
+    let mut config = base_config(root);
+    config.download_dir = download_dir.clone();
+    config.state_dir = Some(state_dir.clone());
+    config.user_agent = Some("ns5e-test/1.0".to_owned());
+    config.extra_trackers = vec!["http://127.0.0.1:1/announce".to_owned()];
+
+    let session = Session::new(&config).expect("create session");
+    assert!(download_dir.is_dir(), "download_dir must be created");
+    assert!(state_dir.is_dir(), "state_dir must be created");
+    let port = session.listen_port().expect("listen port");
+    assert!(
+        port >= config.listen_port_start && port <= config.listen_port_end,
+        "unexpected listen port {port}"
+    );
+
+    // Empty torrent bytes are rejected before reaching the shim.
+    let mut options = AddTorrentOptions::new(&download_dir);
+    assert!(matches!(
+        session.add_torrent(b"", &options),
+        Err(EngineError::InvalidArgument(_))
+    ));
+
+    // Malformed torrent bytes.
+    assert!(matches!(
+        session.add_torrent(b"garbage bytes", &options),
+        Err(EngineError::InvalidTorrent(_))
+    ));
+
+    // Unknown torrent id.
+    let unknown = TorrentId::from_str(&"0".repeat(40)).unwrap();
+    assert!(matches!(
+        session.torrent_status(&unknown),
+        Err(EngineError::NotFound(_))
+    ));
+    assert!(matches!(
+        session.torrent_info(&unknown),
+        Err(EngineError::NotFound(_))
+    ));
+
+    // Out-of-range selected file index.
+    options.selected_files = Some(vec![99]);
+    assert!(matches!(
+        session.add_torrent(TORRENT, &options),
+        Err(EngineError::OutOfRange(_))
+    ));
+
+    // Add valid torrent, then a duplicate.
+    let options = AddTorrentOptions::new(&download_dir);
+    let id = session.add_torrent(TORRENT, &options).expect("add torrent");
+    assert_eq!(id.as_str(), FIXTURE_HASH_V1);
+    assert!(matches!(
+        session.add_torrent(TORRENT, &options),
+        Err(EngineError::Duplicate(_))
+    ));
+
+    // Metadata export round-trips.
+    let info = session.torrent_info(&id).expect("torrent info");
+    assert_eq!(info.name(), FIXTURE_NAME);
+    assert_eq!(info.id(), Some(id.clone()));
+    let exported = session.torrent_metadata(&id).expect("export metadata");
+    let reparsed = TorrentInfo::parse(&exported).expect("exported metadata parses");
+    assert_eq!(reparsed.name(), FIXTURE_NAME);
+    assert_eq!(reparsed.hash_v1(), Some(FIXTURE_HASH_V1));
+    assert_eq!(reparsed.files().unwrap().len(), 2);
+    assert_eq!(reparsed.total_size(), 20_041);
+
+    // Priority validation.
+    assert!(session.set_file_priorities(&id, None).is_ok());
+    assert!(session.set_file_priorities(&id, Some(&[0, 1])).is_ok());
+    assert!(session.set_file_priorities(&id, Some(&[])).is_ok());
+    assert!(matches!(
+        session.set_file_priorities(&id, Some(&[7])),
+        Err(EngineError::OutOfRange(_))
+    ));
+
+    // Bad magnet is refused without crashing.
+    assert!(session
+        .add_magnet(
+            "this is not a magnet link",
+            &MagnetOptions::new(&download_dir)
+        )
+        .is_err());
+
+    // Bad rename index.
+    assert!(matches!(
+        session.rename_file(&id, 99, Path::new("whatever.txt")),
+        Err(EngineError::OutOfRange(_))
+    ));
+
+    // Pause / resume / status.
+    session.pause_torrent(&id).expect("pause");
+    assert!(
+        wait_until(Duration::from_secs(5), || session
+            .torrent_status(&id)
+            .map(|s| s.is_paused)
+            .unwrap_or(false)),
+        "torrent never reported paused: {:?}",
+        session.torrent_status(&id)
+    );
+    session.resume_torrent(&id).expect("resume");
+    assert!(
+        wait_until(Duration::from_secs(5), || session
+            .torrent_status(&id)
+            .map(|s| !s.is_paused)
+            .unwrap_or(false)),
+        "torrent never reported resumed: {:?}",
+        session.torrent_status(&id)
+    );
+
+    // Remove, then the id is gone.
+    session.remove_torrent(&id, false).expect("remove");
+    assert!(matches!(
+        session.torrent_status(&id),
+        Err(EngineError::NotFound(_))
+    ));
+
+    // Resuming an unknown torrent is NotFound, not a crash.
+    session.shutdown().expect("shutdown");
+    assert!(session.shutdown().is_ok(), "shutdown must be idempotent");
+    assert!(matches!(
+        session.torrent_status(&id),
+        Err(EngineError::NotRunning(_))
+    ));
+    assert!(matches!(
+        session.add_torrent(TORRENT, &options),
+        Err(EngineError::NotRunning(_))
+    ));
+    assert!(session.listen_port().is_err());
+    assert!(session.set_upload_rate_limit(1024 * 1024).is_err());
+}
+
+#[test]
+fn file_selection_controls_wanted_bytes() {
+    let temp = TempDir::new("selection");
+    let root = temp.path();
+    let download_dir = root.join("download");
+    let mut config = base_config(root);
+    config.download_dir = download_dir.clone();
+    let session = Session::new(&config).expect("session");
+
+    // File selection at add time: only the first file is wanted. libtorrent
+    // tracks wanted bytes per piece, and file 0 shares piece 0 with file 1,
+    // so piece 0 (16384 bytes) is wanted.
+    let mut options = AddTorrentOptions::new(&download_dir);
+    options.selected_files = Some(vec![0]);
+    let id = session
+        .add_torrent(TORRENT, &options)
+        .expect("add with selection");
+    assert!(
+        wait_until(Duration::from_secs(10), || session
+            .torrent_status(&id)
+            .map(|s| s.total_wanted == PIECE_LENGTH as u64)
+            .unwrap_or(false)),
+        "selecting file 0 must want piece 0 only: {:?}",
+        session.torrent_status(&id)
+    );
+
+    // Selection updates after add are applied asynchronously. File 1 spans
+    // both pieces, so the whole torrent is wanted again.
+    session
+        .set_file_priorities(&id, Some(&[1]))
+        .expect("select file 1");
+    assert!(
+        wait_until(Duration::from_secs(10), || session
+            .torrent_status(&id)
+            .map(|s| s.total_wanted == 20_041)
+            .unwrap_or(false)),
+        "selecting file 1 must want both pieces: {:?}",
+        session.torrent_status(&id)
+    );
+
+    session
+        .set_file_priorities(&id, Some(&[]))
+        .expect("select none");
+    assert!(
+        wait_until(Duration::from_secs(10), || session
+            .torrent_status(&id)
+            .map(|s| s.total_wanted == 0)
+            .unwrap_or(false)),
+        "selecting no file must want nothing: {:?}",
+        session.torrent_status(&id)
+    );
+
+    session.set_file_priorities(&id, None).expect("select all");
+    assert!(
+        wait_until(Duration::from_secs(10), || session
+            .torrent_status(&id)
+            .map(|s| s.total_wanted == 20_041)
+            .unwrap_or(false)),
+        "selecting all files must want the whole torrent: {:?}",
+        session.torrent_status(&id)
+    );
+
+    session.shutdown().expect("shutdown");
+}
+
+#[test]
+fn fastresume_and_session_state_persist() {
+    let temp = TempDir::new("fastresume");
+    let root = temp.path();
+    let state_dir = root.join("state");
+    let download_dir = root.join("download");
+
+    let mut config = base_config(root);
+    config.download_dir = download_dir.clone();
+    config.state_dir = Some(state_dir.clone());
+
+    let session = Session::new(&config).expect("create session");
+    let options = AddTorrentOptions::new(&download_dir);
+    let id = session.add_torrent(TORRENT, &options).expect("add");
+    // Let libtorrent settle on the torrent before requesting resume data.
+    assert!(wait_until(Duration::from_secs(10), || session
+        .torrent_status(&id)
+        .map(|s| s.has_metadata)
+        .unwrap_or(false)));
+    session.shutdown().expect("shutdown persists state");
+
+    let resume_path = state_dir
+        .join("fastresume")
+        .join(format!("{}.resume", id.as_str()));
+    let session_state_path = state_dir.join("session.state");
+    assert!(
+        resume_path.is_file(),
+        "fastresume file missing at {}",
+        resume_path.display()
+    );
+    let resume_bytes = fs::read(&resume_path).expect("read resume");
+    assert!(!resume_bytes.is_empty(), "resume data must not be empty");
+    assert!(
+        session_state_path.is_file(),
+        "session.state missing at {}",
+        session_state_path.display()
+    );
+    let state_bytes = fs::read(&session_state_path).expect("read session state");
+    assert!(!state_bytes.is_empty(), "session.state must not be empty");
+
+    // A fresh session accepts the saved resume data for the same torrent.
+    let session2 = Session::new(&config).expect("create second session");
+    let mut options2 = AddTorrentOptions::new(&download_dir);
+    options2.resume_data = Some(resume_bytes);
+    let id2 = session2
+        .add_torrent(TORRENT, &options2)
+        .expect("add with resume data");
+    assert_eq!(id2, id);
+    session2.shutdown().expect("shutdown second session");
+
+    // Garbage resume data is rejected.
+    let mut config3 = base_config(root);
+    config3.download_dir = root.join("download3");
+    let session3 = Session::new(&config3).expect("create third session");
+    let mut options3 = AddTorrentOptions::new(root.join("download3"));
+    options3.resume_data = Some(b"this is not resume data".to_vec());
+    let result = session3.add_torrent(TORRENT, &options3);
+    assert!(
+        matches!(result, Err(EngineError::ResumeInvalid(_))),
+        "garbage resume data must be ResumeInvalid, got {result:?}"
+    );
+    session3.shutdown().expect("shutdown third session");
+}
+
+#[test]
+fn loopback_seed_and_download() {
+    let temp = TempDir::new("loopback");
+    let root = temp.path();
+    let seed_dir = root.join("seed");
+    let leech_dir = root.join("leech");
+    fs::create_dir_all(&seed_dir).unwrap();
+    write_content(&seed_dir);
+
+    // --- Seeder session ---
+    let mut seed_config = base_config(root);
+    seed_config.download_dir = seed_dir.clone();
+    let seeder = Session::new(&seed_config).expect("seeder session");
+    let mut seed_options = AddTorrentOptions::new(&seed_dir);
+    seed_options.force_recheck = true;
+    let seed_id = seeder
+        .add_torrent(TORRENT, &seed_options)
+        .expect("seed add");
+    let seed_port = seeder.listen_port().expect("seeder listen port");
+
+    let seeded = wait_until(Duration::from_secs(20), || {
+        let s = seeder.torrent_status(&seed_id).unwrap();
+        s.is_seeding && s.total_done == s.total_wanted && s.total_wanted == 20_041
+    });
+    assert!(
+        seeded,
+        "seeder never reached seeding: {:?}",
+        seeder.torrent_status(&seed_id).map(|s| describe(&s))
+    );
+    let status = seeder.torrent_status(&seed_id).unwrap();
+    assert!(status.has_metadata);
+    assert_eq!(status.total, 20_041);
+    assert_eq!(status.total_wanted_done, 20_041);
+
+    // --- Leecher session ---
+    let mut leech_config = base_config(root);
+    leech_config.download_dir = leech_dir.clone();
+    let leecher = Session::new(&leech_config).expect("leecher session");
+    let mut leech_options = AddTorrentOptions::new(&leech_dir);
+    leech_options.initial_peers = vec![format!("{}:{}", Ipv4Addr::LOCALHOST, seed_port)];
+    let leech_id = leecher
+        .add_torrent(TORRENT, &leech_options)
+        .expect("leech add");
+    assert_eq!(leech_id, seed_id, "v1 id is the info hash");
+
+    let downloaded = wait_until(Duration::from_secs(30), || {
+        let s = leecher.torrent_status(&leech_id).unwrap();
+        s.is_finished && s.total_wanted_done == s.total_wanted && s.total_wanted == 20_041
+    });
+    assert!(
+        downloaded,
+        "leecher never finished: {:?}",
+        leecher.torrent_status(&leech_id).map(|s| describe(&s))
+    );
+
+    // The leecher eventually reports seeding as well.
+    let leech_seeding = wait_until(Duration::from_secs(15), || {
+        leecher
+            .torrent_status(&leech_id)
+            .map(|s| s.is_seeding || s.state == TorrentState::Seeding)
+            .unwrap_or(false)
+    });
+    assert!(
+        leech_seeding,
+        "leecher never entered seeding: {:?}",
+        leecher.torrent_status(&leech_id).map(|s| describe(&s))
+    );
+
+    // The disk thread may materialise the files slightly after the swarm
+    // status flips to finished/seeding, so give it a moment.
+    let hello_on_disk = leech_dir.join(FIXTURE_NAME).join("docs").join("hello.txt");
+    assert!(
+        wait_until(Duration::from_secs(5), || hello_on_disk.is_file()),
+        "leecher never created {}",
+        hello_on_disk.display()
+    );
+    read_content(&leech_dir);
+
+    // The seeder must have uploaded the payload (and at least 1 byte).
+    let uploaded = wait_until(Duration::from_secs(5), || {
+        seeder
+            .torrent_status(&seed_id)
+            .map(|s| s.total_upload >= 20_041)
+            .unwrap_or(false)
+    });
+    let seed_status = seeder.torrent_status(&seed_id).unwrap();
+    assert!(
+        uploaded,
+        "seeder did not report uploaded payload: {:?}",
+        describe(&seed_status)
+    );
+    assert!(seed_status.is_seeding);
+
+    // Check that a status object for the leecher carries plausible counters.
+    let leech_status = leecher.torrent_status(&leech_id).unwrap();
+    assert_eq!(leech_status.errc, 0);
+    assert!(leech_status.total_download >= 20_041);
+    assert!(leech_status.progress > 0.999);
+
+    seeder.shutdown().expect("shutdown seeder");
+    leecher.shutdown().expect("shutdown leecher");
+}
+
+#[test]
+fn remove_with_delete_files_and_resume_rejects_wrong_torrent() {
+    let temp = TempDir::new("delete");
+    let root = temp.path();
+    let seed_dir = root.join("seed");
+    fs::create_dir_all(&seed_dir).unwrap();
+    write_content(&seed_dir);
+
+    let mut config = base_config(root);
+    config.download_dir = seed_dir.clone();
+    let session = Session::new(&config).expect("session");
+    let mut options = AddTorrentOptions::new(&seed_dir);
+    options.force_recheck = true;
+    let id = session.add_torrent(TORRENT, &options).expect("add");
+    assert!(wait_until(Duration::from_secs(20), || {
+        session
+            .torrent_status(&id)
+            .map(|s| s.is_seeding)
+            .unwrap_or(false)
+    }));
+    session
+        .remove_torrent(&id, true)
+        .expect("remove with delete_files");
+
+    // libtorrent deletes the files asynchronously; wait for the torrent root
+    // directory to disappear.
+    let root_dir = seed_dir.join(FIXTURE_NAME);
+    assert!(
+        wait_until(Duration::from_secs(10), || !root_dir
+            .join("docs")
+            .join("hello.txt")
+            .exists()),
+        "hello.txt was not deleted by remove_torrent(delete_files=true)"
+    );
+    session.shutdown().expect("shutdown");
+}

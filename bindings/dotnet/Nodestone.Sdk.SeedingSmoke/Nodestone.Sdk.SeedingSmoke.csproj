@@ -28,13 +28,13 @@
   </ItemGroup>
 
   <!--
-    Optional: set NODESTONE_NATIVE_DIR to a directory containing nodestone.dll
+    Optional: set NODESTONE_NATIVE_DIR to a directory containing nodestone5.dll
     and it is copied next to the built exe, which is where the loader looks
     first. Left undefined, the exe can still find the library through
     NATIVE_DLL_SEARCH_DIRECTORIES or the system PATH.
   -->
   <ItemGroup Condition="'$(NODESTONE_NATIVE_DIR)' != ''">
-    <None Include="$(NODESTONE_NATIVE_DIR)\nodestone.dll" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(NODESTONE_NATIVE_DIR)\nodestone5.dll" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

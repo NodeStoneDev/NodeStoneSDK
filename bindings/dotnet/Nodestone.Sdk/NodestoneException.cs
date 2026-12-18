@@ -1,32 +1,18 @@
 /*
- * Nodestone Client SDK — .NET binding: the exception type.
+ * Nodestone Client SDK — .NET binding: error exception.
  * Copyright (c) Nodestone contributors
  * SPDX-License-Identifier: Apache-2.0
  */
 
 using System;
+using System.Collections.Generic;
 
 namespace Nodestone
 {
-    /// <summary>
-    /// The failure detail the SDK reports for any call that does not return
-    /// <see cref="ErrorCode.Ok"/>. Mirrors the C++ <c>nodestone::Error</c> and
-    /// the C ABI's <c>NodestoneError</c> struct.
-    /// </summary>
-    /// <remarks>
-    /// <see cref="NodestoneException.OrigUrl"/> and <see cref="NodestoneException.Nsfid"/>
-    /// are only meaningful for <see cref="ErrorCode.NotFound"/> and the torrent
-    /// failures. <see cref="NodestoneException.LocalRevision"/> is -1 when the
-    /// revision was unknown.
-    /// </remarks>
+    /// <summary>An error reported by the native Nodestone SDK.</summary>
     public sealed class NodestoneException : Exception
     {
-        /// <summary>Creates an exception carrying the SDK's failure detail.</summary>
-        /// <param name="code">The stable SDK error code.</param>
-        /// <param name="message">The SDK's human-readable detail.</param>
-        /// <param name="origUrl">The Mojang-original URL this failure refers to, or an empty string.</param>
-        /// <param name="nsfid">The NSFID that could not be resolved, or an empty string.</param>
-        /// <param name="localRevision">The manifest revision at the time of failure, or -1.</param>
+        /// <summary>Creates an exception with an explicit code and message.</summary>
         public NodestoneException(
             ErrorCode code,
             string message,
@@ -39,18 +25,60 @@ namespace Nodestone
             OrigUrl = origUrl ?? string.Empty;
             Nsfid = nsfid ?? string.Empty;
             LocalRevision = localRevision;
+            Phase = "unknown";
+            Retryable = false;
         }
 
         /// <summary>The stable SDK error code this failure carries.</summary>
         public ErrorCode Code { get; }
 
-        /// <summary>The Mojang-original URL this NSFID stands for, if known.</summary>
+        /// <summary>The origin URL associated with the failure, or an empty string.</summary>
         public string OrigUrl { get; }
 
-        /// <summary>The NSFID that could not be resolved, if applicable.</summary>
+        /// <summary>The NSFID that could not be resolved, or an empty string.</summary>
         public string Nsfid { get; }
 
-        /// <summary>The manifest revision the SDK had at the time of failure, or -1.</summary>
+        /// <summary>
+        /// The manifest revision at the time of failure, or -1 when the failure
+        /// does not carry one. C ABI 5 error objects do not include a revision,
+        /// so exceptions raised from ABI 5 calls leave this at -1.
+        /// </summary>
         public long LocalRevision { get; }
+
+        /// <summary>Failure phase ("parse", "http", "io", "engine", "verify" or "unknown").</summary>
+        public string Phase { get; private set; }
+
+        /// <summary>Whether the native core considers the failed operation retryable.</summary>
+        public bool Retryable { get; private set; }
+
+        internal static NodestoneException FromErrorJson(string json)
+        {
+            Dictionary<string, object?> obj;
+            try
+            {
+                obj = Json.ParseObject(json);
+            }
+            catch (Exception)
+            {
+                return new NodestoneException(ErrorCode.Internal, "Native library returned an unreadable error object.");
+            }
+
+            ErrorCode code = ErrorCode.Internal;
+            if (obj.ContainsKey("code"))
+            {
+                long numeric = Json.GetInt64(obj, "code");
+                ErrorCode parsed = (ErrorCode)numeric;
+                if (Enum.IsDefined(typeof(ErrorCode), parsed)) code = parsed;
+            }
+            string message = Json.GetStringOrEmpty(obj, "message");
+            if (string.IsNullOrEmpty(message)) message = Json.GetStringOrEmpty(obj, "code_name");
+            string origUrl = Json.GetStringOrEmpty(obj, "orig_url");
+            string nsfid = Json.GetStringOrEmpty(obj, "nsfid");
+            NodestoneException exception = new NodestoneException(code, message, origUrl, nsfid, -1);
+            exception.Phase = Json.GetStringOrEmpty(obj, "phase");
+            if (string.IsNullOrEmpty(exception.Phase)) exception.Phase = "unknown";
+            if (obj.ContainsKey("retryable")) exception.Retryable = Json.GetBool(obj, "retryable");
+            return exception;
+        }
     }
 }

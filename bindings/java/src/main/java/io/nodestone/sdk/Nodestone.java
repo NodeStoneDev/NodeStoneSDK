@@ -6,8 +6,8 @@
 package io.nodestone.sdk;
 
 /**
- * Static entry points: version strings, the default endpoints and NSFID
- * computation.
+ * Static entry points: version strings and the default endpoints available
+ * through the Nodestone 5 JSON C ABI.
  *
  * <p>Also owns loading of the {@code nodestone_jni} native library, so that
  * every other class can rely on it being loaded first.
@@ -127,10 +127,8 @@ public final class Nodestone {
     }
 
     /**
-     * The SDK version this native library was built as, in
-     * {@code major.minor.patch} form (e.g. {@code "1.2.3"}). It comes from the
-     * CMake {@code project(... VERSION ...)} of the build that produced the
-     * native library, never from this binding.
+     * The SDK version this native library was built as, as reported by
+     * {@code ns5_version()} (e.g. {@code "0.5.0-pre.1"}).
      *
      * <p>Goes through {@link #ensureLoaded()} first: a native method called
      * before the library loaded raises a bare {@code UnsatisfiedLinkError}
@@ -145,13 +143,16 @@ public final class Nodestone {
 
     private static native String nativeSdkVersion();
 
-    /** The NCP revision this SDK implements, e.g. {@code "v0.10"}. */
+    /**
+     * The NCP revision this SDK implements.
+     *
+     * @throws UnsupportedOperationException the Nodestone 5 JSON C ABI has no
+     *         NCP version query
+     */
     public static String ncpVersion() {
-        ensureLoaded();
-        return nativeNcpVersion();
+        throw new UnsupportedOperationException(
+                "ncpVersion() is not supported by the Nodestone 5 C ABI (ns5.h)");
     }
-
-    private static native String nativeNcpVersion();
 
     /** The libtorrent version the SDK was built against. */
     public static String libtorrentVersion() {
@@ -162,22 +163,20 @@ public final class Nodestone {
     private static native String nativeLibtorrentVersion();
 
     /**
-     * Computes the NSFID for an origin URL: {@code url:<Base64(normalize(url))>}.
+     * Computes the NSFID for an origin URL.
      *
      * <p>Exposed so a launcher can pre-compute keys for its own bookkeeping; it
      * does not need a client, because it is pure string work.
      *
      * @param origUrl an official URL
      * @return the NSFID
-     * @throws NodestoneException with {@link ErrorCode#INVALID_ARGUMENT} when the
-     *         URL is empty or not absolute
+     * @throws UnsupportedOperationException the Nodestone 5 JSON C ABI has no
+     *         URL-to-NSFID operation
      */
     public static String nsfidForUrl(String origUrl) {
-        ensureLoaded();
-        return nativeNsfidForUrl(origUrl);
+        throw new UnsupportedOperationException(
+                "nsfidForUrl() is not supported by the Nodestone 5 C ABI (ns5.h)");
     }
-
-    private static native String nativeNsfidForUrl(String origUrl);
 
     /**
      * The Compass URL the SDK uses when {@code Options} names none.
@@ -186,20 +185,18 @@ public final class Nodestone {
      * talking to instead of hard-coding a copy that may drift from the SDK.
      */
     public static String defaultCompassUrl() {
-        ensureLoaded();
-        return nativeDefaultCompassUrl();
+        return "https://compass.nodest.one";
     }
-
-    private static native String nativeDefaultCompassUrl();
 
     /**
      * The metadata (asset-verification manifest) base URL the SDK uses when
-     * {@code Options} names none; this is the official Mojang host.
+     * {@code Options} names none.
+     *
+     * @throws UnsupportedOperationException the Nodestone 5 JSON C ABI has no
+     *         metadata verification endpoint
      */
     public static String defaultMetadataBaseUrl() {
-        ensureLoaded();
-        return nativeDefaultMetadataBaseUrl();
+        throw new UnsupportedOperationException(
+                "defaultMetadataBaseUrl() is not supported by the Nodestone 5 C ABI (ns5.h)");
     }
-
-    private static native String nativeDefaultMetadataBaseUrl();
 }

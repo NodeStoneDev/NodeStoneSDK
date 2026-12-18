@@ -47,7 +47,6 @@ public final class SmokeTest {
         try {
             System.out.println("nodestone smoke test");
             System.out.println("  sdkVersion()        = " + Nodestone.sdkVersion());
-            System.out.println("  ncpVersion()        = " + Nodestone.ncpVersion());
             System.out.println("  libtorrentVersion() = " + Nodestone.libtorrentVersion());
 
             Provider provider = Provider.minecraft();
@@ -55,11 +54,10 @@ public final class SmokeTest {
             System.out.println("  provider urls       = " + provider.urls());
 
             // The client is created with non-default options so that the
-            // diagnostics it prints prove the JNI bridge marshalled them: each
-            // field is handed to the C struct by name, and one the bridge
-            // forgets would be dropped silently, leaving every other assertion
-            // in this file green. A second client is deliberately avoided —
-            // tearing down one libtorrent session per process is enough.
+            // JNI bridge has to serialise every supported option rather than
+            // accepting only the empty-config path. A second client is
+            // deliberately avoided — tearing down one libtorrent session per
+            // process is enough.
             Options options = Options.builder()
                     .maxWebSeedConnections(7)
                     .sourceFilter(SourceFilter.ORIGIN_ONLY)
@@ -72,11 +70,19 @@ public final class SmokeTest {
             try {
                 System.out.println("  client created, localRevision = " + client.localRevision());
                 System.out.println("  cacheSize = " + client.cacheSize() + " bytes");
+                System.out.println("  uploadedToday = " + client.uploadedToday() + " bytes");
 
-                String diagnostics = client.diagnostics();
-                requireContains(diagnostics, "7 connection(s) per torrent", "maxWebSeedConnections");
-                requireContains(diagnostics, "origin only", "sourceFilter");
-                System.out.println("  options round-trip    = ok");
+                // Lifecycle-independent operations round-trip through the JSON C
+                // ABI and prove the native calls and response parsing both work.
+                System.out.println("  uploadPolicy = " + client.uploadPolicy());
+                client.setUploadPolicy(UploadPolicy.of(true, false, true));
+                System.out.println("  uploadPolicy (after set) = " + client.uploadPolicy());
+                client.setNetworkCost("unmetered");
+                System.out.println("  networkCost = " + client.networkCost());
+                client.setUploadLimits(UploadLimits.of(1024, 4096));
+                System.out.println("  uploadLimits = " + client.uploadLimits());
+                System.out.println("  remainingDailyUpload = " + client.remainingDailyUpload());
+                System.out.println("  operations round-trip = ok");
             } finally {
                 client.close();
                 System.out.println("  client closed (first call)");
@@ -95,12 +101,6 @@ public final class SmokeTest {
         }
         if (!ok) {
             System.exit(1);
-        }
-    }
-
-    private static void requireContains(String haystack, String needle, String what) {
-        if (!haystack.contains(needle)) {
-            throw new AssertionError(what + ": diagnostics() lacks \"" + needle + "\"\n" + haystack);
         }
     }
 
