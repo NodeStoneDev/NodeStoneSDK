@@ -1436,7 +1436,7 @@ fn sync_parent(parent: &Path) {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+mod part_path_tests {
     use super::part_path;
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
