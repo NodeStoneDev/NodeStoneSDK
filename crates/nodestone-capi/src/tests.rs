@@ -48,7 +48,11 @@ fn config_json(temp: &TempDir, options: Option<Value>) -> String {
     let mut config = json!({
         "cache_dir": temp.path().join("cache").to_string_lossy(),
         "download_dir": temp.path().join("downloads").to_string_lossy(),
-        "providers": [],
+        "providers": [{
+            "namespace": "fixture",
+            "urls": ["http://127.0.0.1:1/manifest.json"],
+            "keys": ["RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk"],
+        }],
     });
     if let Some(options) = options {
         config
@@ -72,7 +76,15 @@ unsafe fn take_output(ptr: *mut c_char) -> String {
 }
 
 unsafe fn open_client(temp: &TempDir) -> *mut ns5_client {
-    unsafe { open_client_with(&config_json(temp, Some(json!({})))) }
+    unsafe {
+        open_client_with(&config_json(
+            temp,
+            Some(json!({
+                "manifest_ttl_seconds": -1,
+                "fail_fast": false,
+            })),
+        ))
+    }
 }
 
 unsafe fn open_client_with(config: &str) -> *mut ns5_client {
@@ -129,6 +141,10 @@ fn assert_error_shape(value: &Value, expected_rc: i32) {
     assert!(object.contains_key("orig_url"));
     assert!(object.contains_key("nsfid"));
     assert!(object.get("retryable").and_then(Value::as_bool).is_some());
+    assert!(object
+        .get("local_revision")
+        .and_then(Value::as_i64)
+        .is_some());
 }
 
 fn progress_keys_present(value: &Value) {
@@ -148,12 +164,17 @@ fn progress_keys_present(value: &Value) {
         "total_download",
         "scope",
         "item_index",
+        "current_nsfid",
         "terminal",
     ] {
         assert!(object.contains_key(key), "progress missing field {key}");
     }
     assert!(object.get("terminal").and_then(Value::as_bool).is_some());
     assert!(object.get("scope").and_then(Value::as_str).is_some());
+    assert!(
+        object.get("current_nsfid").is_some_and(Value::is_null)
+            || object["current_nsfid"].is_string()
+    );
 }
 
 #[derive(Debug)]
@@ -227,6 +248,84 @@ fn abi_and_version_strings() {
     assert_eq!(libtorrent, nodestone_core::libtorrent_version());
     assert!(!libtorrent.is_empty());
     assert_ne!(libtorrent, "unknown");
+    assert_eq!(
+        unsafe { CStr::from_ptr(ns5_error_code_name(33)) }
+            .to_str()
+            .unwrap(),
+        "Cancelled"
+    );
+    assert_eq!(
+        unsafe { CStr::from_ptr(ns5_error_code_name(45)) }
+            .to_str()
+            .unwrap(),
+        "DiskFull"
+    );
+    assert_eq!(
+        unsafe { CStr::from_ptr(ns5_error_code_name(123456)) }
+            .to_str()
+            .unwrap(),
+        "Unknown"
+    );
+}
+
+#[test]
+fn diagnostics_reports_options_providers_and_manifest_fields() {
+    let temp = TempDir::new("diagnostics");
+    let client = unsafe { open_client(&temp) };
+    let (rc, value) = unsafe {
+        call_op(
+            client,
+            r#"{"op":"diagnostics","args":{}}"#,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0);
+    let diagnostics = &value["diagnostics"];
+    assert!(diagnostics["sdk_version"].is_string());
+    assert!(diagnostics["libtorrent_version"].is_string());
+    assert_eq!(diagnostics["proxy_mode"], "auto");
+    assert_eq!(diagnostics["source_filter"], "both");
+    assert_eq!(diagnostics["max_web_seed_connections"], 32);
+    assert_eq!(diagnostics["stall_timeout_seconds"], 30);
+    assert_eq!(diagnostics["max_parallel_torrents"], 8);
+    assert!(diagnostics["seed_on_metered"].is_boolean());
+    assert!(diagnostics["upload_while_downloading"].is_boolean());
+    assert!(diagnostics["detect_network_cost"].is_boolean());
+    assert!(diagnostics["manifest_generated_by"].is_string());
+    assert!(diagnostics["manifest_generate_date"].is_string());
+    assert!(diagnostics["manifest_nsci"].is_string());
+    assert!(diagnostics["providers"].is_array());
+    assert_eq!(diagnostics["providers"].as_array().unwrap().len(), 1);
+    assert!(diagnostics["torrents"].is_array());
+    assert!(diagnostics["direct_files"].is_array());
+    assert!(diagnostics["entries"].is_i64());
+    assert!(diagnostics["uploaded_today"].is_i64());
+    assert!(diagnostics["rate_limit"].is_i64());
+    assert!(diagnostics["daily_limit"].is_i64());
+    assert!(diagnostics["shut_down"].is_boolean());
+    unsafe { ns5_client_close(client) };
+
+    let identified = TempDir::new("diagnostics-client-id");
+    let client = unsafe {
+        open_client_with(&config_json(
+            &identified,
+            Some(json!({"client_id": "custom-client/1.2"})),
+        ))
+    };
+    let (rc, value) = unsafe {
+        call_op(
+            client,
+            r#"{"op":"diagnostics","args":{}}"#,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0);
+    assert_eq!(value["diagnostics"]["sdk_version"], "custom-client/1.2");
+    unsafe { ns5_client_close(client) };
 }
 
 #[test]
@@ -269,7 +368,7 @@ fn open_basic_operations_and_structured_errors() {
         )
     };
     assert_eq!(rc, 0);
-    assert_eq!(value, json!({"count": 0}));
+    assert_eq!(value, json!({"count": 1}));
 
     let (rc, value) = unsafe {
         call_op(
@@ -307,7 +406,8 @@ fn open_basic_operations_and_structured_errors() {
     assert_eq!(rc, 0);
     assert_eq!(value, json!({"seeds": []}));
 
-    // Manifest refresh with no configured provider is a structured error.
+    // Manifest refresh against the unreachable fixture provider is a
+    // structured error.
     let (rc, value) = unsafe {
         call_op(
             client,
@@ -319,13 +419,116 @@ fn open_basic_operations_and_structured_errors() {
     };
     assert_ne!(rc, 0);
     assert_error_shape(&value, rc);
-    assert_eq!(value["code_name"], json!("NoUsableSource"));
+    assert_eq!(value["code_name"], json!("SourceUnreachable"));
 
-    // Unsupported option updates are structured errors, not crashes.
+    // Options round-trip through JSON and patches only touch named fields.
     let (rc, value) = unsafe {
         call_op(
             client,
-            r#"{"op":"set_options","args":{}}"#,
+            r#"{"op":"options_json","args":{}}"#,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "options_json failed: {value}");
+    assert_eq!(value["options"]["manifest_ttl_seconds"], json!(-1));
+    assert_eq!(value["options"]["enable_dht"], json!(true));
+    assert_eq!(value["options"]["source_filter"], json!(1));
+    assert_eq!(value["options"]["metadata_verification"], json!(4));
+    assert_eq!(value["options"]["max_web_seed_connections"], json!(32));
+    assert!(value["options"]["user_agent"]
+        .as_str()
+        .is_some_and(|agent| agent.starts_with("NodestoneSDK/")));
+    assert_eq!(value["options"]["proxy"]["mode"], json!("auto"));
+    assert_eq!(
+        value["options"]["tls"]["extra_root_certificates"],
+        json!([])
+    );
+
+    let (rc, value) = unsafe {
+        call_op(
+            client,
+            r#"{"op":"set_options","args":{"enable_dht":false,"source_filter":2,"metadata_verification":2,"max_parallel_torrents":4,"stall_timeout_seconds":-1}}"#,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "set_options failed: {value}");
+    assert_eq!(value, json!({}));
+
+    let (rc, value) = unsafe {
+        call_op(
+            client,
+            r#"{"op":"options_json","args":{}}"#,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "options_json failed: {value}");
+    assert_eq!(value["options"]["enable_dht"], json!(false));
+    assert_eq!(value["options"]["source_filter"], json!(2));
+    assert_eq!(value["options"]["metadata_verification"], json!(2));
+    assert_eq!(value["options"]["max_parallel_torrents"], json!(4));
+    assert_eq!(value["options"]["stall_timeout_seconds"], json!(-1));
+    assert_eq!(value["options"]["manifest_ttl_seconds"], json!(-1));
+
+    // C ABI zero means core default for the three numeric tuning knobs, while
+    // negative stall/parallel retain their disable/unlimited meaning.
+    let (rc, value) = unsafe {
+        call_op(
+            client,
+            r#"{"op":"set_options","args":{"max_web_seed_connections":0,"stall_timeout_seconds":0,"max_parallel_torrents":0}}"#,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "zero-default set_options failed: {value}");
+    let (rc, value) = unsafe {
+        call_op(
+            client,
+            r#"{"op":"options_json","args":{}}"#,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "options_json failed: {value}");
+    assert_eq!(value["options"]["max_web_seed_connections"], json!(32));
+    assert_eq!(value["options"]["stall_timeout_seconds"], json!(30));
+    assert_eq!(value["options"]["max_parallel_torrents"], json!(8));
+    assert_eq!(value["options"]["enable_dht"], json!(false));
+
+    let (rc, value) = unsafe {
+        call_op(
+            client,
+            r#"{"op":"set_options","args":{"stall_timeout_seconds":-2,"max_parallel_torrents":-3}}"#,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "negative tuning set_options failed: {value}");
+    let (rc, value) = unsafe {
+        call_op(
+            client,
+            r#"{"op":"options_json","args":{}}"#,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "options_json failed: {value}");
+    assert_eq!(value["options"]["stall_timeout_seconds"], json!(-2));
+    assert_eq!(value["options"]["max_parallel_torrents"], json!(-1));
+
+    let (rc, value) = unsafe {
+        call_op(
+            client,
+            r#"{"op":"set_options","args":{"max_web_seed_connections":-1}}"#,
             None,
             ptr::null_mut(),
             ptr::null_mut(),
@@ -334,10 +537,22 @@ fn open_basic_operations_and_structured_errors() {
     assert_ne!(rc, 0);
     assert_error_shape(&value, rc);
     assert_eq!(value["code"], json!(1));
-    assert!(value["message"]
-        .as_str()
-        .expect("message")
-        .contains("not supported"));
+    assert_eq!(value["phase"], json!("parse"));
+
+    // Strings may be cleared only by changing an explicit patch? Old ABI
+    // kept them when NULL; verify non-object and unknown fields fail.
+    let (rc, value) = unsafe {
+        call_op(
+            client,
+            r#"{"op":"set_options","args":{"bogus_option":1}}"#,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    assert_ne!(rc, 0);
+    assert_error_shape(&value, rc);
+    assert_eq!(value["code"], json!(1));
 
     // Unknown operations are structured errors too.
     let (rc, value) = unsafe {
@@ -383,7 +598,7 @@ fn open_basic_operations_and_structured_errors() {
     let (rc, value) = unsafe {
         call_op(
             client,
-            r#"{"op":"add_provider","args":{"namespace":"test","urls":["https://example.invalid/manifest.json"],"keys":["test-key"]}}"#,
+            r#"{"op":"add_provider","args":{"namespace":"test","urls":["https://example.invalid/manifest.json"],"keys":["RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk"]}}"#,
             None,
             ptr::null_mut(),
             ptr::null_mut(),
@@ -401,11 +616,11 @@ fn open_basic_operations_and_structured_errors() {
         )
     };
     assert_eq!(rc, 0);
-    assert_eq!(value, json!({"count": 1}));
+    assert_eq!(value, json!({"count": 2}));
     let (rc, value) = unsafe {
         call_op(
             client,
-            r#"{"op":"provider_at","args":{"index":0}}"#,
+            r#"{"op":"provider_at","args":{"index":1}}"#,
             None,
             ptr::null_mut(),
             ptr::null_mut(),
@@ -417,7 +632,10 @@ fn open_basic_operations_and_structured_errors() {
         value["provider"]["urls"],
         json!(["https://example.invalid/manifest.json"])
     );
-    assert_eq!(value["provider"]["keys"], json!(["test-key"]));
+    assert_eq!(
+        value["provider"]["keys"],
+        json!(["RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk"])
+    );
     assert_eq!(value["provider"]["allow_legacy_signatures"], json!(false));
     let (rc, value) = unsafe {
         call_op(
@@ -444,7 +662,7 @@ fn open_basic_operations_and_structured_errors() {
     let (rc, value) = unsafe {
         call_op(
             client,
-            r#"{"op":"add_provider","args":{"namespace":"test","urls":["https://example.invalid/2"],"keys":["k"]}}"#,
+            r#"{"op":"add_provider","args":{"namespace":"test","urls":["https://example.invalid/2"],"keys":["RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk"]}}"#,
             None,
             ptr::null_mut(),
             ptr::null_mut(),
@@ -456,12 +674,21 @@ fn open_basic_operations_and_structured_errors() {
     // Empty batch requests succeed with an empty ordered results list.
     for op in [
         r#"{"op":"download_files","args":{"requests":[]}}"#,
+        r#"{"op":"download_files","args":{"requests":[],"version_metadata_ids":["1.21.4"]}}"#,
         r#"{"op":"fetch_files","args":{"urls":[]}}"#,
+        r#"{"op":"fetch_files","args":{"urls":[],"version_metadata_ids":["1.21.4"]}}"#,
         r#"{"op":"get_files","args":{"inputs":[]}}"#,
     ] {
         let (rc, value) = unsafe { call_op(client, op, None, ptr::null_mut(), ptr::null_mut()) };
-        assert_eq!(rc, 0, "op {op}");
-        assert_eq!(value, json!({"results": []}));
+        assert_eq!(rc, 0, "op {op}: {value}");
+        assert_eq!(
+            value,
+            json!({
+                "results": [],
+                "files_verified": 0,
+                "files_unverifiable": 0,
+            })
+        );
     }
 
     // Invalid requests become structured single-file errors where the core
@@ -555,6 +782,7 @@ fn download_files_reports_ordered_results_and_terminal_progress() {
     assert_eq!(collector.events[1]["terminal"], json!(false));
     assert_eq!(collector.events[2]["scope"], json!("batch"));
     assert_eq!(collector.events[2]["item_index"], Value::Null);
+    assert_eq!(collector.events[2]["current_nsfid"], Value::Null);
     assert_eq!(collector.events[2]["terminal"], json!(true));
     assert_eq!(collector.events[2]["files_done"], json!(2));
     assert_eq!(collector.events[2]["files_total"], json!(2));
@@ -618,20 +846,19 @@ fn cancellation_handle_precheck_and_callback_cancellation() {
     }
     assert_eq!(unsafe { ns5_cancel_is_cancelled(cancel) }, 1);
 
-    // A pre-cancelled handle is rejected before the core operation runs.
-    let (rc, value) = unsafe {
-        call_op(
-            client,
-            r#"{"op":"list_torrents","args":{}}"#,
-            None,
-            ptr::null_mut(),
-            cancel,
-        )
-    };
-    assert_eq!(rc, 33);
-    assert_error_shape(&value, rc);
-    assert_eq!(value["code"], json!(33));
-    assert_eq!(value["code_name"], json!("Cancelled"));
+    // A pre-cancelled handle is rejected before any of these operations run.
+    for op in [
+        r#"{"op":"list_torrents","args":{}}"#,
+        r#"{"op":"get_torrent","args":{"torrenthash":"abc"}}"#,
+        r#"{"op":"get_torrent","args":{"torrenthash":"abc","target_path":"C:/target"}}"#,
+        r#"{"op":"get_torrent_for_url","args":{"orig_url":"https://example.com/a"}}"#,
+    ] {
+        let (rc, value) = unsafe { call_op(client, op, None, ptr::null_mut(), cancel) };
+        assert_eq!(rc, 33, "op {op}");
+        assert_error_shape(&value, rc);
+        assert_eq!(value["code"], json!(33), "op {op}");
+        assert_eq!(value["code_name"], json!("Cancelled"), "op {op}");
+    }
 
     // Cancellation from inside the first progress callback stops the batch;
     // the emitter still supplies exactly one terminal frame.
@@ -782,6 +1009,21 @@ fn null_invalid_utf8_malformed_json_and_huge_input_are_handled() {
         config_json(&temp, Some(json!({"max_web_seed_connections": -1}))),
         config_json(&temp, Some(json!({"upload_limits": {"rate_limit": -1}}))),
         config_json(&temp, Some(json!({"source_filter": "nonsense"}))),
+        json!({
+            "cache_dir": temp.path().join("c").to_string_lossy(),
+            "download_dir": temp.path().join("d").to_string_lossy(),
+            "providers": []
+        })
+        .to_string(),
+        json!({
+            "cache_dir": temp.path().join("c").to_string_lossy(),
+            "download_dir": temp.path().join("d").to_string_lossy(),
+            "providers": [
+                {"namespace": "dup", "urls": ["https://example.invalid/a"], "keys": ["RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk"]},
+                {"namespace": "dup", "urls": ["https://example.invalid/b"], "keys": ["RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk"]}
+            ]
+        })
+        .to_string(),
     ] {
         let bad = CString::new(bad_config.clone()).expect("bad config CString");
         let mut err = ptr::null_mut();
@@ -895,6 +1137,47 @@ fn null_invalid_utf8_malformed_json_and_huge_input_are_handled() {
         .as_str()
         .expect("message")
         .contains("UTF-8"));
+
+    // Early validation failures still deliver exactly one terminal frame to a
+    // caller-supplied progress callback.
+    let malformed = CString::new("[").expect("malformed op");
+    let mut collector = Collector::new(ptr::null_mut(), false);
+    let mut out: *mut c_char = ptr::null_mut();
+    let rc = unsafe {
+        ns5_client_call(
+            client,
+            malformed.as_ptr(),
+            Some(collect_progress),
+            None,
+            (&mut collector as *mut Collector).cast(),
+            ptr::null_mut(),
+            &mut out,
+        )
+    };
+    assert_eq!(rc, 1);
+    let _ = unsafe { take_output(out) };
+    assert_eq!(collector.events.len(), 1);
+    assert_eq!(collector.events[0]["terminal"], json!(true));
+    assert_eq!(collector.events[0]["scope"], json!("batch"));
+
+    let download_op = CString::new(r#"{"op":"download_files","args":{}}"#).expect("download op");
+    let mut collector = Collector::new(ptr::null_mut(), false);
+    let mut out: *mut c_char = ptr::null_mut();
+    let rc = unsafe {
+        ns5_client_call(
+            ptr::null_mut(),
+            download_op.as_ptr(),
+            Some(collect_progress),
+            None,
+            (&mut collector as *mut Collector).cast(),
+            ptr::null_mut(),
+            &mut out,
+        )
+    };
+    assert_eq!(rc, 2);
+    let _ = unsafe { take_output(out) };
+    assert_eq!(collector.events.len(), 1);
+    assert_eq!(collector.events[0]["terminal"], json!(true));
 
     // Operation JSON validation covers schema version, unknown fields,
     // argument types, unknown args fields, and oversized operations.
@@ -1178,13 +1461,22 @@ fn log_callback_receives_synchronous_events_and_nothing_after_return() {
     let text = unsafe { take_output(out) };
     let _: Value = serde_json::from_str(&text).expect("result JSON");
 
-    assert_eq!(logs.events.len(), 1);
-    assert_eq!(logs.events[0]["level"], json!(0));
-    assert_eq!(logs.events[0]["level_name"], json!("info"));
-    assert!(logs.events[0]["message"]
+    assert!(!logs.events.is_empty());
+    let finished = logs
+        .events
+        .iter()
+        .find(|event| {
+            event["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("download batch finished"))
+        })
+        .expect("download completion log");
+    assert_eq!(finished["level"], json!(0));
+    assert_eq!(finished["level_name"], json!("info"));
+    assert!(!logs.events[0]["message"]
         .as_str()
         .expect("message")
-        .contains("download batch finished"));
+        .is_empty());
     assert!(logs.threads.iter().all(|thread| *thread == calling_thread));
 
     let count = logs.events.len();

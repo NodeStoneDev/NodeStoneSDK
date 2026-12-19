@@ -43,6 +43,18 @@ pub struct ns5_cancel {
 static VERSION_C: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 static EMPTY_C: &[u8] = b"\0";
 static LIBTORRENT_VERSION_C: OnceLock<Vec<u8>> = OnceLock::new();
+static NCP_VERSION_C: OnceLock<Vec<u8>> = OnceLock::new();
+static DEFAULT_COMPASS_URL_C: OnceLock<Vec<u8>> = OnceLock::new();
+static DEFAULT_METADATA_BASE_URL_C: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn cached_c_string(
+    cell: &'static OnceLock<Vec<u8>>,
+    value: impl FnOnce() -> String,
+) -> *const c_char {
+    let mut bytes = value().into_bytes();
+    bytes.push(0);
+    cell.get_or_init(|| bytes).as_ptr() as *const c_char
+}
 
 #[derive(Clone, Copy)]
 struct LogTarget {
@@ -110,15 +122,138 @@ pub extern "C" fn ns5_libtorrent_version() -> *const c_char {
     .unwrap_or(EMPTY_C.as_ptr() as *const c_char)
 }
 
+/// Returns the stable symbolic name of a numeric core error code as a static
+/// NUL-terminated string. Unknown codes return `"Unknown"`.
+#[no_mangle]
+pub extern "C" fn ns5_error_code_name(code: i32) -> *const c_char {
+    catch_unwind(|| match ErrorCode::from_i32(code) {
+        Some(ErrorCode::Ok) => b"Ok\0".as_ptr() as *const c_char,
+        Some(ErrorCode::InvalidArgument) => b"InvalidArgument\0".as_ptr() as *const c_char,
+        Some(ErrorCode::NotInitialised) => b"NotInitialised\0".as_ptr() as *const c_char,
+        Some(ErrorCode::SourceUnreachable) => b"SourceUnreachable\0".as_ptr() as *const c_char,
+        Some(ErrorCode::ManifestRejected) => b"ManifestRejected\0".as_ptr() as *const c_char,
+        Some(ErrorCode::NoUsableSource) => b"NoUsableSource\0".as_ptr() as *const c_char,
+        Some(ErrorCode::RevisionRollback) => b"RevisionRollback\0".as_ptr() as *const c_char,
+        Some(ErrorCode::IntegrityFailure) => b"IntegrityFailure\0".as_ptr() as *const c_char,
+        Some(ErrorCode::NotFound) => b"NotFound\0".as_ptr() as *const c_char,
+        Some(ErrorCode::TorrentUnavailable) => b"TorrentUnavailable\0".as_ptr() as *const c_char,
+        Some(ErrorCode::TorrentInvalid) => b"TorrentInvalid\0".as_ptr() as *const c_char,
+        Some(ErrorCode::DownloadFailed) => b"DownloadFailed\0".as_ptr() as *const c_char,
+        Some(ErrorCode::Cancelled) => b"Cancelled\0".as_ptr() as *const c_char,
+        Some(ErrorCode::StorageFailure) => b"StorageFailure\0".as_ptr() as *const c_char,
+        Some(ErrorCode::SignatureFailure) => b"SignatureFailure\0".as_ptr() as *const c_char,
+        Some(ErrorCode::CaBundleMissing) => b"CaBundleMissing\0".as_ptr() as *const c_char,
+        Some(ErrorCode::UploadDisabled) => b"UploadDisabled\0".as_ptr() as *const c_char,
+        Some(ErrorCode::MetadataUnavailable) => b"MetadataUnavailable\0".as_ptr() as *const c_char,
+        Some(ErrorCode::DiskFull) => b"DiskFull\0".as_ptr() as *const c_char,
+        Some(ErrorCode::InternalError) => b"InternalError\0".as_ptr() as *const c_char,
+        None => b"Unknown\0".as_ptr() as *const c_char,
+    })
+    .unwrap_or(b"Unknown\0".as_ptr() as *const c_char)
+}
+
+/// Returns the implemented NCP revision as a static NUL-terminated string.
+#[no_mangle]
+pub extern "C" fn ns5_ncp_version() -> *const c_char {
+    catch_unwind(|| cached_c_string(&NCP_VERSION_C, || nodestone_core::ncp_version().to_owned()))
+        .unwrap_or(EMPTY_C.as_ptr() as *const c_char)
+}
+
+/// Returns the built-in Compass source URL as a static NUL-terminated string.
+#[no_mangle]
+pub extern "C" fn ns5_default_compass_url() -> *const c_char {
+    catch_unwind(|| {
+        cached_c_string(&DEFAULT_COMPASS_URL_C, || {
+            nodestone_core::Provider::minecraft()
+                .urls
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        })
+    })
+    .unwrap_or(EMPTY_C.as_ptr() as *const c_char)
+}
+
+/// Returns the built-in Mojang metadata base URL as a static NUL-terminated
+/// string.
+#[no_mangle]
+pub extern "C" fn ns5_default_metadata_base_url() -> *const c_char {
+    catch_unwind(|| {
+        cached_c_string(&DEFAULT_METADATA_BASE_URL_C, || {
+            nodestone_core::metadata::MOJANG_METADATA_BASE.to_owned()
+        })
+    })
+    .unwrap_or(EMPTY_C.as_ptr() as *const c_char)
+}
+
+/// Computes the NSFID for an HTTP(S) origin URL. On success writes a
+/// caller-owned string to `*out_nsfid`, writes NULL to `*error_json` when
+/// non-NULL, and returns 0. On failure leaves `*out_nsfid` NULL, writes an
+/// error JSON object to `*error_json` when non-NULL, and returns the error
+/// code. The caller frees the successful string with `ns5_string_free`.
+///
+/// # Safety
+///
+/// `orig_url` must be NULL or a NUL-terminated string valid for the call.
+/// `out_nsfid` must be a valid writable `char *` slot (it may not be NULL).
+/// `error_json` must be NULL or a valid writable `char *` slot.
+#[no_mangle]
+pub unsafe extern "C" fn ns5_nsfid_for_url(
+    orig_url: *const c_char,
+    out_nsfid: *mut *mut c_char,
+    error_json: *mut *mut c_char,
+) -> i32 {
+    if !out_nsfid.is_null() {
+        unsafe {
+            *out_nsfid = ptr::null_mut();
+        }
+    }
+    if !error_json.is_null() {
+        unsafe {
+            *error_json = ptr::null_mut();
+        }
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+        if out_nsfid.is_null() {
+            return Err(wire::parse_err("out_nsfid is null"));
+        }
+        let url = read_c_string(orig_url, "orig_url")?;
+        let nsfid = nodestone_core::protocol::url::nsfid_from_url(url.trim())?;
+        let text = CString::new(nsfid).map_err(|_| wire::internal_panic("ns5_nsfid_for_url"))?;
+        unsafe {
+            *out_nsfid = text.into_raw();
+        }
+        Ok(())
+    }));
+    match result {
+        Ok(Ok(())) => ErrorCode::Ok.as_i32(),
+        Ok(Err(error)) => {
+            unsafe {
+                write_error_output(error_json, &error);
+            }
+            error.code.as_i32()
+        }
+        Err(_) => {
+            let error = wire::internal_panic("ns5_nsfid_for_url");
+            unsafe {
+                write_error_output(error_json, &error);
+            }
+            error.code.as_i32()
+        }
+    }
+}
+
 /// Frees a string returned through an output pointer by this library.
 /// Passing NULL is a no-op. The pointer must not be freed twice.
 ///
 /// # Safety
 ///
 /// `string` must be NULL or a pointer returned by `ns5_client_open`'s
-/// `error_json`, by `ns5_client_call`'s `out_json`, or by this library's
-/// allocation routines, and must not have been freed previously. Static
-/// strings returned by `ns5_version` / `ns5_libtorrent_version` must not be
+/// `error_json`, by `ns5_client_call`'s `out_json`, by `ns5_nsfid_for_url`'s
+/// `out_nsfid` or `error_json`, or by this library's allocation routines, and
+/// must not have been freed previously. Static strings returned by
+/// `ns5_version` / `ns5_ncp_version` / `ns5_libtorrent_version` /
+/// `ns5_default_compass_url` / `ns5_default_metadata_base_url` must not be
 /// passed here.
 #[no_mangle]
 pub unsafe extern "C" fn ns5_string_free(string: *mut c_char) {
@@ -165,7 +300,17 @@ unsafe fn write_output(out_json: *mut *mut c_char, json: &str) {
 }
 
 unsafe fn write_error_output(out_json: *mut *mut c_char, error: &Error) {
-    let json = wire::error_to_json(error);
+    unsafe {
+        write_error_output_with_revision(out_json, error, -1);
+    }
+}
+
+unsafe fn write_error_output_with_revision(
+    out_json: *mut *mut c_char,
+    error: &Error,
+    local_revision: i64,
+) {
+    let json = wire::error_to_json(error, local_revision);
     unsafe {
         write_output(out_json, &json);
     }
@@ -231,6 +376,7 @@ pub unsafe extern "C" fn ns5_client_close(client: *mut ns5_client) {
             return;
         }
         unsafe {
+            (*client).inner.shutdown();
             drop(Box::from_raw(client));
         }
     }));
@@ -344,18 +490,33 @@ pub unsafe extern "C" fn ns5_client_call(
         *out_json = ptr::null_mut();
     }
 
+    let mut known_revision = -1i64;
+    let mut early_progress_scope: Option<Option<ProgressScope>> = None;
     let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
         let operation = (|| -> Result<serde_json::Value> {
+            let envelope_result = read_c_string(op_json, "op_json")
+                .and_then(|op_text| wire::parse_op_envelope(&op_text));
             if client.is_null() {
+                early_progress_scope = Some(match &envelope_result {
+                    Ok(envelope) => dispatch::progress_scope_for_op(&envelope.op),
+                    Err(_) => Some(ProgressScope::Batch),
+                });
                 return Err(
                     Error::new(ErrorCode::NotInitialised, "client handle is null")
                         .with_phase(ErrorPhase::Unknown),
                 );
             }
+            let envelope = match envelope_result {
+                Ok(envelope) => envelope,
+                Err(error) => {
+                    early_progress_scope = Some(Some(ProgressScope::Batch));
+                    return Err(error);
+                }
+            };
             let client_arc = unsafe { (*client).inner.clone() };
-            let op_text = read_c_string(op_json, "op_json")?;
-            let envelope = wire::parse_op_envelope(&op_text)?;
+            known_revision = client_arc.local_revision();
             let scope = dispatch::progress_scope_for_op(&envelope.op);
+            early_progress_scope = Some(scope);
             let cancel_token = if cancel.is_null() {
                 CancelHandle::new()
             } else {
@@ -366,6 +527,11 @@ pub unsafe extern "C" fn ns5_client_call(
                 user,
                 scope.unwrap_or(ProgressScope::Batch),
             );
+            // From here on the emitter owns the terminal frame, including the
+            // error path below. Clear the fallback so a second terminal frame
+            // is never delivered.
+            early_progress_scope = None;
+            emitter.set_item_nsfids(dispatch::item_nsfids_for_op(&envelope.op, &envelope.args));
             let log_target = log_cb.map(|callback| LogTarget {
                 callback,
                 user: user as usize,
@@ -389,6 +555,15 @@ pub unsafe extern "C" fn ns5_client_call(
             result
         })();
 
+        if operation.is_err() {
+            if let Some(Some(scope)) = early_progress_scope {
+                if progress_cb.is_some() {
+                    let mut emitter = wire::ProgressEmitter::new(progress_cb, user, scope);
+                    emitter.finish();
+                }
+            }
+        }
+
         match operation {
             Ok(value) => match wire::value_to_json(&value) {
                 Ok(json) => {
@@ -399,14 +574,14 @@ pub unsafe extern "C" fn ns5_client_call(
                 }
                 Err(error) => {
                     unsafe {
-                        write_error_output(out_json, &error);
+                        write_error_output_with_revision(out_json, &error, known_revision);
                     }
                     error.code.as_i32()
                 }
             },
             Err(error) => {
                 unsafe {
-                    write_error_output(out_json, &error);
+                    write_error_output_with_revision(out_json, &error, known_revision);
                 }
                 let code = error.code.as_i32();
                 if code == 0 {
@@ -423,7 +598,7 @@ pub unsafe extern "C" fn ns5_client_call(
         Err(_) => {
             let error = wire::internal_panic("ns5_client_call");
             let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-                write_error_output(out_json, &error);
+                write_error_output_with_revision(out_json, &error, known_revision);
             }));
             error.code.as_i32()
         }

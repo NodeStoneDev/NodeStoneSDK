@@ -291,7 +291,7 @@ printf("校验通过 %d，无法校验 %d，失败 %zu\n",
 * **它不额外下载任何文件。** 校验只发生在“字节已经落盘”之后：取一条元数据里描述该 URL 的 SHA-1（`verify_file`，`src/client.cpp:1757`），与本地的 SHA-1 比较。磁盘上本来就有的文件也会被校验，所以升级 SDK 后第一次下载会顺带把旧文件也过一遍。
 * **不匹配就删。** 哈希不符时 SDK 记录一条日志（`... failed extra verification: <id> expects SHA-1 <exp>, the file has <act>`）、删掉这个文件、把它记进 `failed_nsfids` / `failed_codes`（`NS_ERROR_INTEGRITY_FAILURE`）；`fail_fast = NODESTONE_OFF` 时整批继续，`NODESTONE_ON`（默认）时抛出 `Error(IntegrityFailure)` 带上 `orig_url` / `nsfid` / `local_revision`。
 * **元数据没描述的文件不算失败。** 有些 URL 官方元数据根本不提（最典型的是只在 asset index 里出现的物件，以及任何不属于该版本的第三方文件），它们被计进 `files_unverifiable` 并**照常接受**。想区分“没核对”和“核对通过”，就看这两个计数。
-* **它需要版本 id。** `version_metadata_ids` 为空而 `metadata_verification` 开着时，SDK 记一条 `extra verification is enabled but no version id was given; files are checked against the torrent only` 然后什么也不校验；`downloadFiles()` / `fetchFiles()` 的第四个参数可以在单次调用上追加 id（C++ 才有，C ABI 只认 `NodestoneOptions` 里的列表）。
+* **它需要版本 id。** `version_metadata_ids` 为空而 `metadata_verification` 开着时，SDK 记一条 `extra verification is enabled but no version id was given; files are checked against the torrent only` 然后什么也不校验；`downloadFiles()` / `fetchFiles()` 的第四个参数可以在单次调用上追加 id（C++ 0.4 的 C ABI 只认 `NodestoneOptions` 里的列表；0.5 的 C ABI v5 在 `download_files` / `fetch_files` 参数中也接受并追加去重 `version_metadata_ids`）。
 
 首次通过 SHA-1 校验后，SDK 在 `<download_dir>/.nsverify.json` 记录文件路径、大小、mtime 与 SHA-1；后续大小与 mtime 未变时直接命中缓存，不再重复读取大文件。要完全关闭额外校验，请显式设 `metadata_verification = Disabled` / `NODESTONE_VERIFY_DISABLED`；只设默认 `Auto` 但不提供 `version_metadata_ids` 时只记警告，不执行额外校验。
 

@@ -184,7 +184,8 @@ if(Java_JAVAC_EXECUTABLE)
 
     add_custom_target(nodestone_java_classes
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${NODESTONE_JAVA_CLASSES_DIR}"
-        COMMAND "${Java_JAVAC_EXECUTABLE}" -d "${NODESTONE_JAVA_CLASSES_DIR}"
+        COMMAND "${Java_JAVAC_EXECUTABLE}" -encoding UTF-8
+                -d "${NODESTONE_JAVA_CLASSES_DIR}"
                 ${NODESTONE_JAVA_SOURCES}
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         COMMENT "Compiling io.nodestone.sdk"
@@ -213,7 +214,8 @@ if(Java_JAVAC_EXECUTABLE)
 
         add_custom_target(nodestone_java_test_classes
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${NODESTONE_JAVA_TEST_CLASSES_DIR}"
-            COMMAND "${Java_JAVAC_EXECUTABLE}" -d "${NODESTONE_JAVA_TEST_CLASSES_DIR}"
+            COMMAND "${Java_JAVAC_EXECUTABLE}" -encoding UTF-8
+                    -d "${NODESTONE_JAVA_TEST_CLASSES_DIR}"
                     -cp "${NODESTONE_JAVA_CLASSES_DIR}"
                     ${NODESTONE_JAVA_TEST_SOURCES}
             DEPENDS nodestone_java_classes

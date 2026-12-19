@@ -5,6 +5,7 @@
  */
 
 using System;
+using System.Runtime.InteropServices;
 
 namespace Nodestone
 {
@@ -21,22 +22,48 @@ namespace Nodestone
         public static string LibtorrentVersion =>
             Utf8Helper.ReadStaticString(NativeMethods.ns5_libtorrent_version());
 
-        /// <summary>
-        /// The NCP protocol version. Not exposed by C ABI 5.
-        /// </summary>
+        /// <summary>The NCP protocol version implemented by the SDK.</summary>
         public static string NcpVersion =>
-            throw new NotSupportedException("C ABI 5 does not expose the NCP protocol version.");
+            Utf8Helper.ReadStaticString(NativeMethods.ns5_ncp_version());
 
-        /// <summary>The default Compass manifest URL. Not exposed by C ABI 5.</summary>
+        /// <summary>The default Compass manifest URL.</summary>
         public static string DefaultCompassUrl =>
-            throw new NotSupportedException("C ABI 5 does not expose the default Compass URL.");
+            Utf8Helper.ReadStaticString(NativeMethods.ns5_default_compass_url());
 
-        /// <summary>The default metadata base URL. Not exposed by C ABI 5.</summary>
+        /// <summary>The default metadata base URL.</summary>
         public static string DefaultMetadataBaseUrl =>
-            throw new NotSupportedException("C ABI 5 does not expose the default metadata base URL.");
+            Utf8Helper.ReadStaticString(NativeMethods.ns5_default_metadata_base_url());
 
-        /// <summary>Computes the NSFID for a URL. Not exposed by C ABI 5.</summary>
-        public static string NsfidForUrl(string url) =>
-            throw new NotSupportedException("C ABI 5 does not expose NsfidForUrl.");
+        /// <summary>Computes the NSFID for an HTTP(S) origin URL.</summary>
+        public static string NsfidForUrl(string url)
+        {
+            IntPtr urlPtr = Utf8Helper.AllocString(url);
+            IntPtr nsfid = IntPtr.Zero;
+            IntPtr error = IntPtr.Zero;
+            try
+            {
+                int rc = NativeMethods.ns5_nsfid_for_url(urlPtr, out nsfid, out error);
+                if (rc != 0 || error != IntPtr.Zero || nsfid == IntPtr.Zero)
+                {
+                    if (error != IntPtr.Zero)
+                    {
+                        string errorJson = Utf8Helper.TakeOutputString(error);
+                        error = IntPtr.Zero;
+                        if (!string.IsNullOrEmpty(errorJson))
+                            throw NodestoneException.FromErrorJson(errorJson);
+                    }
+                    throw new NodestoneException(
+                        rc != 0 ? (ErrorCode)rc : ErrorCode.Internal,
+                        "Failed to compute an NSFID.");
+                }
+                return Utf8Helper.ReadUtf8(nsfid);
+            }
+            finally
+            {
+                if (urlPtr != IntPtr.Zero) Marshal.FreeHGlobal(urlPtr);
+                if (nsfid != IntPtr.Zero) NativeMethods.ns5_string_free(nsfid);
+                if (error != IntPtr.Zero) NativeMethods.ns5_string_free(error);
+            }
+        }
     }
 }

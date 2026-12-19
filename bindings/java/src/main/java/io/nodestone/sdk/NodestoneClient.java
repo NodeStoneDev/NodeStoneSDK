@@ -96,8 +96,6 @@ public final class NodestoneClient implements AutoCloseable {
      * @param downloadDir where resolved files are written; created if absent
      * @param options     tuning, or null for the defaults
      * @throws IllegalArgumentException when the list is empty or holds a null entry
-     * @throws UnsupportedOperationException when a legacy option the JSON C ABI
-     *         cannot express is set to a non-default value
      * @throws NodestoneException when the arguments are unusable or the cache
      *         cannot be opened
      */
@@ -110,7 +108,6 @@ public final class NodestoneClient implements AutoCloseable {
             throw new IllegalArgumentException("at least one provider is required");
         }
         Options effective = options == null ? Options.defaults() : options;
-        rejectUnsupportedOptions(effective);
         Nodestone.ensureLoaded();
 
         StringBuilder config = new StringBuilder();
@@ -132,35 +129,6 @@ public final class NodestoneClient implements AutoCloseable {
         NodestoneClient client = new NodestoneClient(handle);
         client.uploadLimits = effective.uploadLimits();
         return client;
-    }
-
-    /**
-     * Rejects legacy knobs that have no counterpart in the Nodestone 5 options
-     * object. A knob left at its default is harmless (and is what
-     * {@code toBuilder()} preserves), so it is allowed through.
-     */
-    private static void rejectUnsupportedOptions(Options options) {
-        requireUnset(options.manifestTtlSeconds() != 0, "manifestTtlSeconds");
-        requireUnset(options.connectTimeoutSeconds() != 0, "connectTimeoutSeconds");
-        requireUnset(options.requestTimeoutSeconds() != 0, "requestTimeoutSeconds");
-        requireUnset(options.maxManifestBytes() != 0, "maxManifestBytes");
-        requireUnset(options.maxTorrentBytes() != 0, "maxTorrentBytes");
-        requireUnset(options.maxSourcesToTry() != 0, "maxSourcesToTry");
-        requireUnset(options.metadataVerification() != null, "metadataVerification");
-        requireUnset(options.metadataBaseUrl() != null, "metadataBaseUrl");
-        requireUnset(options.metadataTimeoutSeconds() != null, "metadataTimeoutSeconds");
-        requireUnset(options.versionMetadataIds() != null, "versionMetadataIds");
-        requireUnset(options.webSeedStallTimeoutSeconds() != null, "webSeedStallTimeoutSeconds");
-        requireUnset(options.webSeedStallRateBytes() != null, "webSeedStallRateBytes");
-        requireUnset(options.webSeedDwellSeconds() != null, "webSeedDwellSeconds");
-        requireUnset(options.webSeedStallLimit() != null, "webSeedStallLimit");
-    }
-
-    private static void requireUnset(boolean isSet, String name) {
-        if (isSet) {
-            throw new UnsupportedOperationException(
-                    "Options." + name + "() is not supported by the Nodestone 5 C ABI (ns5.h)");
-        }
     }
 
     // -- manifest ---------------------------------------------------------
@@ -280,12 +248,18 @@ public final class NodestoneClient implements AutoCloseable {
         }
     }
 
-    /** Looks up which local file an official URL maps to. */
+    /**
+     * Resolves an official URL or NSFID to its local path without downloading.
+     *
+     * <p>When {@code targetPath} is supplied it is the destination for a direct
+     * file. A torrent entry resolves to its cached torrent metadata and a
+     * non-null local path.
+     */
     public String getFile(String origUrl) {
         return getFile(origUrl, null);
     }
 
-    /** {@link #getFile(String)} with an explicit destination. */
+    /** {@link #getFile(String)} with an explicit direct-file destination. */
     public String getFile(String origUrl, String targetPath) {
         Objects.requireNonNull(origUrl, "origUrl");
         long h = acquire();
@@ -371,24 +345,15 @@ public final class NodestoneClient implements AutoCloseable {
      *
      * @param torrentFile the .torrent to serve, or a bare 64-hex Target Hash
      *                    naming an SDK-cached torrent
-     * @param savePath    the payload directory; because the JSON ABI only has
-     *                    {@code content_path}, a non-null value without a
-     *                    {@code contentPath} is rejected by this binding
+     * @param savePath    the payload directory, or null
      * @param contentPath the payload (file or directory), or null
      * @return the 64-hex v2 info-hash
-     * @throws UnsupportedOperationException when {@code savePath} is non-null
-     *         and {@code contentPath} is null
      */
     public String seedTorrent(String torrentFile, String savePath, String contentPath) {
         Objects.requireNonNull(torrentFile, "torrentFile");
-        if (contentPath == null && savePath != null) {
-            throw new UnsupportedOperationException(
-                    "seedTorrent(savePath) is not supported by the Nodestone 5 C ABI; "
-                            + "pass contentPath instead");
-        }
         long h = acquire();
         try {
-            return nativeSeedTorrent(h, torrentFile, contentPath);
+            return nativeSeedTorrent(h, torrentFile, savePath, contentPath);
         } finally {
             release();
         }
@@ -399,9 +364,37 @@ public final class NodestoneClient implements AutoCloseable {
         return seedTorrent(torrentFile, savePath, null);
     }
 
-    /** {@link #seedTorrent(String, String, String)} letting the SDK place the payload. */
+    /** {@link #seedTorrent(String, String, String)} without a target path; only valid for a hash already seeding in this session. */
     public String seedTorrent(String torrentFile) {
         return seedTorrent(torrentFile, null, null);
+    }
+
+    /**
+     * Plans seeding a torrent already cached by a download, without starting a
+     * session.
+     *
+     * @throws NodestoneException with {@link ErrorCode#NOT_FOUND} when no
+     *         cached torrent exists for the hash
+     */
+    public SeedPlan planSeed(String torrenthash) {
+        Objects.requireNonNull(torrenthash, "torrenthash");
+        long h = acquire();
+        try {
+            return nativePlanSeed(h, torrenthash);
+        } finally {
+            release();
+        }
+    }
+
+    /** Seeds a torrent already cached by a download from the download directory. */
+    public String seedDownloaded(String torrenthash) {
+        Objects.requireNonNull(torrenthash, "torrenthash");
+        long h = acquire();
+        try {
+            return nativeSeedDownloaded(h, torrenthash);
+        } finally {
+            release();
+        }
     }
 
     /** Reads the live state of a seeded torrent. */
@@ -438,33 +431,26 @@ public final class NodestoneClient implements AutoCloseable {
     }
 
     /**
-     * Serves one seeded torrent until it reaches seeding/finished, or fails.
+     * Advances one seeded torrent for up to 1000 ms and returns its status snapshot.
      *
      * @param torrenthash the 64-hex v2 info-hash
+     * @return the current status; error/stalled are reflected in state()
      * @throws NodestoneException with {@link ErrorCode#TORRENT_UNAVAILABLE} when
-     *         the hash is not known, or {@link ErrorCode#DOWNLOAD_FAILED} when
-     *         the torrent enters the error/stalled state
+     *         the hash is not known
      */
     public SeedStatus serviceSeed(String torrenthash) {
+        return serviceSeed(torrenthash, 1000);
+    }
+
+    /** Serves a seed for up to {@code runForMs} milliseconds, then snapshots it. */
+    public SeedStatus serviceSeed(String torrenthash, int runForMs) {
         Objects.requireNonNull(torrenthash, "torrenthash");
         long h = acquire();
         try {
-            return nativeServiceSeed(h, torrenthash);
+            return nativeServiceSeed(h, torrenthash, runForMs);
         } finally {
             release();
         }
-    }
-
-    /**
-     * The old timed service loop.
-     *
-     * @throws UnsupportedOperationException the Nodestone 5 ABI has no timed
-     *         {@code service_seed}; use {@link #serviceSeed(String)}
-     */
-    public SeedStatus serviceSeed(String torrenthash, int runForMs) {
-        throw new UnsupportedOperationException(
-                "serviceSeed(torrenthash, runForMs) is not supported by the Nodestone 5 C ABI; "
-                        + "use serviceSeed(torrenthash)");
     }
 
     /** Stops seeding a torrent and removes it from the session. */
@@ -497,15 +483,14 @@ public final class NodestoneClient implements AutoCloseable {
 
     // -- housekeeping -----------------------------------------------------
 
-    /**
-     * Prunes cached torrents.
-     *
-     * @throws UnsupportedOperationException the Nodestone 5 JSON C ABI has no
-     *         prune operation
-     */
+    /** Removes cached torrents that are no longer published. */
     public void prune() {
-        throw new UnsupportedOperationException(
-                "prune() is not supported by the Nodestone 5 C ABI (ns5.h)");
+        long h = acquire();
+        try {
+            nativePrune(h);
+        } finally {
+            release();
+        }
     }
 
     /** Bytes currently occupied by the SDK's state directory. */
@@ -518,25 +503,24 @@ public final class NodestoneClient implements AutoCloseable {
         }
     }
 
-    /**
-     * A diagnostic snapshot.
-     *
-     * @throws UnsupportedOperationException the Nodestone 5 JSON C ABI has no
-     *         diagnostics operation
-     */
+    /** A human-readable diagnostic snapshot. */
     public String diagnostics() {
-        throw new UnsupportedOperationException(
-                "diagnostics() is not supported by the Nodestone 5 C ABI (ns5.h)");
+        long h = acquire();
+        try {
+            return nativeDiagnostics(h);
+        } finally {
+            release();
+        }
     }
 
-    /**
-     * Stops the session and releases the native handle.
-     *
-     * <p>The JSON C ABI has no separate shutdown: this is an alias for
-     * {@link #close()}.
-     */
+    /** Stops the native session; use {@link #close()} to release the handle. */
     public void shutdown() {
-        close();
+        long h = acquire();
+        try {
+            nativeShutdown(h);
+        } finally {
+            release();
+        }
     }
 
     /**
@@ -720,27 +704,32 @@ public final class NodestoneClient implements AutoCloseable {
     // -- options ----------------------------------------------------------
 
     /**
-     * Reconfigures the running client.
-     *
-     * @throws UnsupportedOperationException the Nodestone 5 JSON C ABI has no
-     *         {@code set_options} operation; options must be fixed at
-     *         {@link #create}
+     * Reconfigures the running client. Unset option fields keep their current
+     * values; zero, null and {@code TriState.DEFAULT} are treated as unset.
      */
     public void setOptions(Options options) {
-        throw new UnsupportedOperationException(
-                "setOptions() is not supported by the Nodestone 5 C ABI (ns5.h); "
-                        + "pass the options to create() instead");
+        if (options == null) {
+            return;
+        }
+        long h = acquire();
+        try {
+            nativeSetOptions(h, options.toJson());
+            if (options.hasUploadLimits()) {
+                uploadLimits = options.uploadLimits();
+            }
+        } finally {
+            release();
+        }
     }
 
-    /**
-     * The client's effective settings as JSON.
-     *
-     * @throws UnsupportedOperationException the Nodestone 5 JSON C ABI has no
-     *         options-query operation
-     */
+    /** The client's effective settings as a JSON object string. */
     public String optionsJson() {
-        throw new UnsupportedOperationException(
-                "optionsJson() is not supported by the Nodestone 5 C ABI (ns5.h)");
+        long h = acquire();
+        try {
+            return nativeOptionsJson(h);
+        } finally {
+            release();
+        }
     }
 
     // -- native -----------------------------------------------------------
@@ -774,7 +763,11 @@ public final class NodestoneClient implements AutoCloseable {
                                                        ProgressListener listener);
 
     private static native String nativeSeedTorrent(long handle, String torrentFile,
-                                                   String contentPath);
+                                                   String savePath, String contentPath);
+
+    private static native SeedPlan nativePlanSeed(long handle, String torrenthash);
+
+    private static native String nativeSeedDownloaded(long handle, String torrenthash);
 
     private static native SeedStatus nativeSeedStatus(long handle, String torrenthash);
 
@@ -782,7 +775,8 @@ public final class NodestoneClient implements AutoCloseable {
 
     private static native void nativeResumeSeed(long handle, String torrenthash);
 
-    private static native SeedStatus nativeServiceSeed(long handle, String torrenthash);
+    private static native SeedStatus nativeServiceSeed(long handle, String torrenthash,
+                                                       int runForMs);
 
     private static native void nativeStopSeed(long handle, String torrenthash);
 
@@ -791,6 +785,12 @@ public final class NodestoneClient implements AutoCloseable {
                                                               boolean fetchMissingMetadata);
 
     private static native long nativeCacheSize(long handle);
+
+    private static native void nativePrune(long handle);
+
+    private static native String nativeDiagnostics(long handle);
+
+    private static native void nativeShutdown(long handle);
 
     private static native void nativeSetLogCallback(long handle, LogListener listener);
 
@@ -818,6 +818,10 @@ public final class NodestoneClient implements AutoCloseable {
     private static native String nativeNetworkCost(long handle);
 
     private static native void nativeSetNetworkCost(long handle, String networkCost);
+
+    private static native void nativeSetOptions(long handle, String optionsJson);
+
+    private static native String nativeOptionsJson(long handle);
 
     // -- private helpers --------------------------------------------------
 

@@ -37,12 +37,14 @@
  *
  * Ownership
  * ---------
- * - Strings returned through `char **` outputs (error_json and out_json) and
- *   from ns5_cancel_new / ns5_client_open handles are library allocations.
+ * - Strings returned through `char **` outputs (error_json, out_json, and
+ *   ns5_nsfid_for_url's out_nsfid/error_json) and strings owned by
+ *   ns5_cancel_new / ns5_client_open handles are library allocations.
  *   Free returned strings with ns5_string_free (NULL is a no-op). Each
  *   returned string must be freed exactly once. Never free with free().
- * - ns5_version and ns5_libtorrent_version return static strings that must
- *   not be freed.
+ * - ns5_version, ns5_ncp_version, ns5_libtorrent_version,
+ *   ns5_error_code_name, ns5_default_compass_url and
+ *   ns5_default_metadata_base_url return static strings that must not be freed.
  * - ns5_client_call always populates *out_json on return when out_json is
  *   non-NULL, for both success (return 0) and failure (return nonzero).
  * - Input config_json and op_json are borrowed for the duration of the call
@@ -73,7 +75,8 @@
  *   "phase": "parse" | "http" | "io" | "engine" | "verify" | "unknown",
  *   "orig_url": string | null,
  *   "nsfid": string | null,
- *   "retryable": bool
+ *   "retryable": bool,
+ *   "local_revision": i64    // client revision, or -1 when unavailable
  * }
  *
  * Numeric core error codes
@@ -90,7 +93,7 @@
  * {
  *   "cache_dir": "/path/to/cache",       // required, nonempty
  *   "download_dir": "/path/to/downloads",// required, nonempty
- *   "providers": [Provider],             // optional, default []
+ *   "providers": [Provider],             // required, nonempty; unique namespaces
  *   "options": Options                   // optional, default {}
  * }
  *
@@ -102,21 +105,22 @@
  *   "allow_legacy_signatures": false     // optional, default false
  * }
  *
- * Options object (all fields optional; zero/unset keeps core defaults):
+ * Options object (all fields optional; omitted fields keep their current
+ * value, or the core default when specified in config or set via set_options):
  * {
- *   "enable_dht": true | false,
- *   "enable_lsd": true | false,
- *   "fail_fast": true | false,
- *   "listen_port_start": 0,              // i32, 0 = default
- *   "listen_port_end": 0,                // i32, 0 = default
+ *   "enable_dht": true | false,          // default true
+ *   "enable_lsd": true | false,          // default false
+ *   "fail_fast": true | false,           // default true
+ *   "listen_port_start": 6881,           // i32, 0 normalizes to 6881
+ *   "listen_port_end": 6891,             // i32, 0 normalizes to 6891
  *   "extra_trackers": ["udp://..."],     // array<string>
  *   "user_agent": "string",
  *   "session_state_path": "/path",
  *   "client_id": "string",
- *   "max_web_seed_connections": 0,       // i32 >= 0, 0 = default 32
+ *   "max_web_seed_connections": 0,       // i32 >= 0, 0 and omitted = default 32
  *   "source_filter": "both" | "mirror" | "origin", // default "both"
- *   "stall_timeout_seconds": 0,          // i32, 0 = default 30; negative disables
- *   "max_parallel_torrents": 0,          // i32, 0 = default 8; negative = unlimited
+ *   "stall_timeout_seconds": 0,          // i32, 0 and omitted = default 30; negative disables
+ *   "max_parallel_torrents": 0,          // i32, 0 and omitted = default 8; negative = unlimited
  *   "upload_limits": {"rate_limit": 0, "daily_limit": 0}, // i64 >= 0, 0 = unlimited
  *   "upload_policy": {"seed_on_metered": false,
  *                     "upload_while_downloading": true,
@@ -124,8 +128,34 @@
  *   "proxy": {"mode": "auto" | "disabled" | "explicit", // default "auto"
  *             "url": "http://proxy:8080",  // explicit only; http/https/socks5/socks5h
  *             "no_proxy": "localhost,.example.com"}, // explicit only
- *   "tls": {"extra_root_certificates": ["/path/ca.pem"]} // extra PEM roots
+ *   "tls": {"extra_root_certificates": ["/path/ca.pem"]}, // extra PEM roots
+ *   "manifest_ttl_seconds": 60,          // i64
+ *   "connect_timeout_seconds": 10,       // i32
+ *   "request_timeout_seconds": 60,       // i32
+ *   "max_manifest_bytes": 33554432,      // i64
+ *   "max_torrent_bytes": 33554432,       // i64
+ *   "max_sources_to_try": 4,              // i32
+ *   "web_seed_stall_timeout_seconds": 15, // i32
+ *   "web_seed_stall_rate_bytes": 1,       // i32
+ *   "web_seed_dwell_seconds": 8,          // i32
+ *   "web_seed_stall_limit": 24,           // i32
+ *   "metadata_verification": "disabled" | "mojang" | "bmclapi" | "auto",
+ *                                        // default "auto"
+ *   "metadata_base_url": "",              // string, empty = built-in mirrors
+ *   "metadata_timeout_seconds": 15,      // i32
+ *   "version_metadata_ids": []           // array<string>
  * }
+ * The zero-default normalization applies both at create and set_options,
+ * including when one of these fields is explicitly set to 0 in a patch.
+ * For compatibility, source_filter accepts the old C constants 1/2/3
+ * (both/mirror/origin) and metadata_verification accepts 1/2/3/4
+ * (disabled/mojang/bmclapi/auto).
+ * config "options" applies the supplied fields over core defaults.
+ * set_options applies supplied fields as a patch over the client's current
+ * options, preserving omitted fields; it does not reset omitted fields.
+ * options_json reports effective values (e.g. dht/lsd/fail_fast booleans,
+ * effective stall/connection/parallel limits, numeric enum constants, and
+ * proxy/tls objects).
  * "auto" uses proxy environment variables plus the OS proxy settings (Windows
  * registry / macOS), "disabled" never proxies, and "explicit" uses only "url"
  * (and optional "no_proxy"). Explicit mode requires "url"; other modes reject
@@ -144,7 +174,7 @@
  * }
  *
  * Unknown envelope fields, unknown operation names and malformed args return
- * InvalidArgument (1) with phase "parse" (except set_options below).
+ * InvalidArgument (1) with phase "parse".
  *
  * Operation table
  * ---------------
@@ -156,16 +186,37 @@
  *       TorrentListing: {"torrenthash": string, "name": string,
  *         "delivery_kind": string, "torrent_url": string|null,
  *         "magnet": string|null, "total_size": i64}
- *   download_files            args {"requests": [FileRequest]} -> {"results": [BatchItem]}
+ *   download_files            args {"requests": [FileRequest],
+ *                                   "version_metadata_ids": [string] (optional)}
+ *                                                            -> {"results": [BatchItem],
+ *                                                                "files_verified": i32,
+ *                                                                "files_unverifiable": i32}
  *       FileRequest: {"nsfid_or_url": string, "target_path": string|null (optional)}
+ *       `version_metadata_ids` are appended to the client option's list for
+ *       this call only and deduplicated; omitting it uses only the client
+ *       option list.
  *       Progress: scope "file" events then terminal scope "batch".
- *   fetch_files               args {"urls": [string]}     -> {"results": [BatchItem]}
+ *   fetch_files               args {"urls": [string],
+ *                                   "version_metadata_ids": [string] (optional)}
+ *                                                            -> {"results": [BatchItem],
+ *                                                                "files_verified": i32,
+ *                                                                "files_unverifiable": i32}
+ *       Per-call `version_metadata_ids` have the same append-and-deduplicate
+ *       semantics as download_files.
  *       Progress: scope "file"/"batch" like download_files.
- *   get_file                  args {"nsfid_or_url": string} -> {"local_path": string}
+ *   get_file                  args {"nsfid_or_url": string,
+ *                                   "target_path": string optional} -> {"local_path": string}
+ *       Optional arg {"target_path": string} selects the direct-file
+ *       destination. Resolves the path without fetching file payload bytes.
  *       Single-file convenience; no progress callback events. Failure is a
  *       top-level error object.
- *   get_files                 args {"inputs": [string]}   -> {"results": [BatchItem]}
- *       Progress: scope "file"/"batch"; equivalent to fetch_files.
+ *   get_files                 args {"inputs": [string]}   -> {"results": [BatchItem],
+ *                                                            "files_verified": 0,
+ *                                                            "files_unverifiable": 0}
+ *       Resolves local paths without fetching file payload bytes (torrent
+ *       metadata is obtained to know paths; direct-file paths are computed).
+ *       Results are in input order. Per-item failures are BatchItem failures;
+ *       cancellation returns a top-level Cancelled error. No progress events.
  *   get_torrent               args {"torrenthash": string,
  *                               "target_path": string optional}
  *       -> {"delivery": Delivery}
@@ -178,8 +229,21 @@
  *         "total_upload": i64, "total_download": i64, "upload_rate": number,
  *         "download_rate": number, "num_peers": i32, "num_seeds": i32,
  *         "num_complete": i32}
- *   seed_torrent              args {"path": string, "content_path": string optional}
+ *   seed_torrent              args {"path": string,
+ *                                  "save_path": string optional,
+ *                                  "content_path": string optional}
  *                                                            -> {"torrenthash": string}
+ *       A new hash requires save_path or content_path. A hash already seeding
+ *       in this session is returned immediately without checking either path.
+ *   plan_seed                 args {"torrenthash": string} -> {"plan": SeedPlan}
+ *       SeedPlan: {"torrenthash": string, "name": string,
+ *         "content_path": string, "files": [SeedFilePlan],
+ *         "missing": [i32], "size_mismatch": [i32]}
+ *       SeedFilePlan: {"file_index": i32, "rel_path": string,
+ *         "expected_path": string, "size": i64, "actual_size": i64,
+ *         "present": bool}
+ *   seed_downloaded           args {"torrenthash": string}
+ *       -> {"torrenthash": string}
  *   seed_version              args {"version_json": string,
  *                               "seed_dir": string optional,
  *                               "assets_dir": string optional,
@@ -200,10 +264,12 @@
  *       copy exists. The call shares the seeding admission gate and returns
  *       UploadDisabled (43) on a forbidden metered link without checking or
  *       uploading. No progress callback frames are emitted.
- *   service_seed              args {"torrenthash": string} -> {}
- *       Progress: scope "seed". Services the seeded torrent until it reaches
- *       "seeding"/"finished" (or fails with DownloadFailed on error/stalled);
- *       an unknown hash returns TorrentUnavailable. Honors cancel and always
+ *   service_seed              args {"torrenthash": string,
+ *                                  "run_for_ms": i32 optional} -> {"status": SeedStatus}
+ *       run_for_ms defaults to 1000; negative values are treated as 0.
+ *       Progress:
+ *       scope "seed". Serves for that duration (or until status changes); an
+ *       unknown hash returns TorrentUnavailable. Honors cancel and always
  *       emits a terminal frame before returning.
  *   seed_state                args {"torrenthash": string}
  *       -> {"state": "checking"|"downloading"|"seeding"|"finished"|"stalled"|"error"|"unknown"}
@@ -225,12 +291,34 @@
  *   add_provider              args Provider                -> {}
  *   provider_count            args {}                    -> {"count": integer}
  *   provider_at               args {"index": integer >= 0} -> {"provider": Provider}
+ *   providers                 args {}                    -> {"providers": [Provider]}
+ *       Returns a snapshot list in registration order. No progress events.
  *   provider_revision         args {"namespace": string} -> {"revision": i64}
  *   local_revision            args {}                    -> {"revision": i64}
  *   uploaded_today            args {}                    -> {"bytes": i64}
+ *   remaining_daily_upload    args {}                    -> {"bytes": i64}
+ *   upload_limits             args {}                    -> {"upload_limits": {"rate_limit": i64, "daily_limit": i64}}
  *   cache_size                args {}                    -> {"bytes": u64}
- *   set_options               args ignored -> error InvalidArgument (1), phase "unknown",
- *       message "operation 'set_options' is not supported by nodestone-core 0.5.0-pre.1"
+ *   prune                     args {}                    -> {}
+ *   diagnostics               args {}                    -> {"diagnostics": Diagnostics}
+ *       Diagnostics fields: {"sdk_version", "ncp_version", "libtorrent_version",
+ *         "proxy_mode", "tls_extra_root_certificates", "source_filter",
+ *         "max_web_seed_connections", "stall_timeout_seconds",
+ *         "max_parallel_torrents", "seed_on_metered",
+ *         "upload_while_downloading", "detect_network_cost", "cache_dir",
+ *         "download_dir", "revision", "manifest_ttl_seconds",
+ *         "manifest_generated_by", "manifest_generate_date", "manifest_nsci",
+ *         "metadata_verification", "providers": [string],
+ *         "torrents": [string], "direct_files": [string], "entries": i64,
+ *         "uploaded_today": i64, "rate_limit": i64, "daily_limit": i64,
+ *         "network_cost": string, "shut_down": bool}
+ *   shutdown                  args {}                    -> {}
+ *       Shuts down the client and stops active work (not cancellation).
+ *   options_json              args {}                    -> {"options": Options}
+ *       Reported effective options are described above.
+ *   set_options               args Options patch          -> {}
+ *       Applies the supplied fields over current options and updates the
+ *       session where supported. Unknown fields are rejected as InvalidArgument.
  *
  * BatchItem (one per requested file, in request order):
  *   success: {"ok": true, "nsfid": string, "local_path": string,
@@ -238,6 +326,9 @@
  *   failure: {"ok": false, "input": string, "nsfid_or_url": string,
  *             "code": i32, "code_name": string, "message": string,
  *             "phase": string}
+ * Batch result objects also carry "files_verified" and "files_unverifiable":
+ * how many delivered files matched version metadata and how many had no
+ * comparable metadata. Both are 0 when metadata verification did not run.
  * A batch call returns 0 at the ABI level when the core produced a batch
  * outcome, even if individual items failed. A nonzero return means the whole
  * operation failed and out_json is an error object instead.
@@ -285,13 +376,15 @@
  *   "total_download": i64,
  *   "scope": "file" | "batch" | "seed",
  *   "item_index": integer | null,
+ *   "current_nsfid": string | null, // current item's id; null on terminal
  *   "terminal": bool
  * }
  * The last frame is always terminal=true for a progress-bearing call. If the
  * core fails or returns early before emitting a terminal frame, the ABI
  * synthesizes one from the last observed counters with the operation's scope,
- * item_index=null, and terminal=true. If no progress was observed, counters
- * are zero.
+ * item_index=null, current_nsfid=null, and terminal=true. If no progress was
+ * observed, counters are zero. Non-terminal frames set current_nsfid to the
+ * current batch item's NSFID when one can be derived from its URL or input.
  *
  * Log JSON (log_json)
  * -------------------
@@ -329,9 +422,38 @@ const char *ns5_version(void);
  * The returned string is static and must not be freed. */
 const char *ns5_libtorrent_version(void);
 
+/* Returns the stable symbolic name for a numeric core error code, or
+ * "Unknown" for values not known to this build. Static string; do not free. */
+const char *ns5_error_code_name(int32_t code);
+
+/* Returns the implemented NCP revision (for example "0.12.0") as a static
+ * NUL-terminated string; do not free. */
+const char *ns5_ncp_version(void);
+
+/* Returns the built-in Compass source URL as a static NUL-terminated string;
+ * do not free. */
+const char *ns5_default_compass_url(void);
+
+/* Returns the built-in Mojang metadata base URL as a static NUL-terminated
+ * string; do not free. */
+const char *ns5_default_metadata_base_url(void);
+
+/* Computes the NSFID ("url:" + Base64 of the normalized HTTP(S) URL) for
+ * orig_url. Leading/trailing whitespace is ignored, matching the 0.4 ABI.
+ * On success writes a caller-owned string to *out_nsfid (free with
+ * ns5_string_free), sets *error_json to NULL when non-NULL, and returns 0.
+ * On failure sets *out_nsfid to NULL, writes a caller-owned JSON error object
+ * to *error_json when non-NULL, and returns the error code (InvalidArgument
+ * for NULL/invalid/empty/unsupported URL input, InternalError on panic).
+ * out_nsfid must be a valid non-NULL pointer; error_json may be NULL. */
+int32_t ns5_nsfid_for_url(const char *orig_url,
+                          char **out_nsfid,
+                          char **error_json);
+
 /* Frees a string previously returned through an output pointer.
- * Passing NULL is a no-op. Do not free strings returned by ns5_version or
- * ns5_libtorrent_version with this function. */
+ * Passing NULL is a no-op. Do not free static strings returned by ns5_version,
+ * ns5_ncp_version, ns5_libtorrent_version, ns5_default_compass_url or
+ * ns5_default_metadata_base_url with this function. */
 void ns5_string_free(char *string);
 
 /* Opens a client from config_json (see Config JSON schema above).

@@ -19,6 +19,15 @@ namespace Nodestone
     /// </summary>
     public sealed class NodestoneClient : IDisposable
     {
+        /// <summary>Level 0 diagnostics, mirroring the C ABI's <c>NS_LOG_INFO</c>.</summary>
+        public const int LogInfo = 0;
+
+        /// <summary>Level 1 diagnostics, mirroring the C ABI's <c>NS_LOG_WARNING</c>.</summary>
+        public const int LogWarning = 1;
+
+        /// <summary>Level 2 diagnostics, mirroring the C ABI's <c>NS_LOG_ERROR</c>.</summary>
+        public const int LogError = 2;
+
         private static readonly NativeMethods.ProgressCallbackNative s_progressThunk = ProgressThunk;
         private static readonly NativeMethods.LogCallbackNative s_logThunk = LogThunk;
 
@@ -114,12 +123,8 @@ namespace Nodestone
             if (handle != IntPtr.Zero) NativeMethods.ns5_client_close(handle);
         }
 
-        /// <summary>
-        /// Shuts down the session. C ABI 5 has no separate shutdown operation;
-        /// dispose the client instead.
-        /// </summary>
-        public void Shutdown() =>
-            throw new NotSupportedException("C ABI 5 has no shutdown operation; dispose NodestoneClient instead.");
+        /// <summary>Shuts down the running session.</summary>
+        public void Shutdown() => CallRaw("shutdown", null, null, false, null);
 
         /// <summary>Refreshes the provider manifest and returns the new revision.</summary>
         public long RefreshManifest()
@@ -158,16 +163,19 @@ namespace Nodestone
             return result.AsReadOnly();
         }
 
-        /// <summary>
-        /// Updates session options. C ABI 5 / nodestone-core 0.5.0-pre.1 has no
-        /// <c>set_options</c> operation; create a new client instead.
-        /// </summary>
-        public void SetOptions(NodestoneOptions options) =>
-            throw new NotSupportedException("C ABI 5 (nodestone-core 0.5.0-pre.1) does not support SetOptions.");
+        /// <summary>Updates session options, preserving unset fields.</summary>
+        public void SetOptions(NodestoneOptions options)
+        {
+            if (options == null) throw new ArgumentNullException(nameof(options));
+            CallRaw("set_options", options.ToJsonObject(), null, false, null);
+        }
 
-        /// <summary>Returns the serialized options. Not supported by C ABI 5.</summary>
-        public string OptionsJson() =>
-            throw new NotSupportedException("C ABI 5 (nodestone-core 0.5.0-pre.1) does not support OptionsJson.");
+        /// <summary>Returns the effective session options as JSON.</summary>
+        public string OptionsJson()
+        {
+            Dictionary<string, object?> root = Json.ParseObject(CallRaw("options_json", null, null, false, null));
+            return Json.Serialize(Json.ExpectObject(root["options"], "options"));
+        }
 
         /// <summary>Adds a provider to the live session.</summary>
         public void AddProvider(Provider provider)
@@ -222,44 +230,24 @@ namespace Nodestone
             return ParseDelivery(Json.ExpectObject(root["delivery"], "delivery"));
         }
 
-        /// <summary>Gets the local path for one origin URL, downloading if needed.</summary>
+        /// <summary>Gets the local path for one origin URL, optionally at a target path.</summary>
         public string GetFile(string origUrl, string? targetPath = null)
         {
             if (origUrl == null) throw new ArgumentNullException(nameof(origUrl));
-            if (targetPath == null)
-            {
-                Dictionary<string, object?> args = new Dictionary<string, object?> { ["nsfid_or_url"] = origUrl };
-                Dictionary<string, object?> root = Json.ParseObject(CallRaw("get_file", args, null, false, null));
-                return Json.GetString(root, "local_path");
-            }
-
-            Dictionary<string, object?> request = new Dictionary<string, object?>
-            {
-                ["nsfid_or_url"] = origUrl,
-                ["target_path"] = targetPath,
-            };
-            Dictionary<string, object?> batchArgs = new Dictionary<string, object?>
-            {
-                ["requests"] = new List<object?> { request },
-            };
-            Dictionary<string, object?> batchRoot = Json.ParseObject(CallRaw("download_files", batchArgs, null, false, null));
-            List<object?> results = Json.ExpectArray(batchRoot["results"], "results");
-            if (results.Count == 0) throw new NodestoneException(ErrorCode.Internal, "get_file returned no result.");
-            Dictionary<string, object?> item = Json.ExpectObject(results[0], "result");
-            if (Json.GetBool(item, "ok")) return Json.GetString(item, "local_path");
-            int code = Json.GetInt32(item, "code");
-            throw new NodestoneException((ErrorCode)code, Json.GetString(item, "message"),
-                string.Empty, Json.GetStringOrEmpty(item, "nsfid_or_url"));
+            Dictionary<string, object?> args = new Dictionary<string, object?> { ["nsfid_or_url"] = origUrl };
+            if (targetPath != null) args["target_path"] = targetPath;
+            Dictionary<string, object?> root = Json.ParseObject(CallRaw("get_file", args, null, false, null));
+            return Json.GetString(root, "local_path");
         }
 
         /// <summary>Gets multiple files; equivalent to fetching their origin URLs.</summary>
-        public BatchResult GetFiles(IEnumerable<string> inputs)
+        public BatchResult GetFiles(IEnumerable<string> origUrls)
         {
-            if (inputs == null) throw new ArgumentNullException(nameof(inputs));
+            if (origUrls == null) throw new ArgumentNullException(nameof(origUrls));
             List<object?> urls = new List<object?>();
-            foreach (string input in inputs)
+            foreach (string input in origUrls)
             {
-                if (input == null) throw new ArgumentException("Input list contains null.", nameof(inputs));
+                if (input == null) throw new ArgumentException("Input list contains null.", nameof(origUrls));
                 urls.Add(input);
             }
             Dictionary<string, object?> args = new Dictionary<string, object?> { ["inputs"] = urls };
@@ -306,11 +294,28 @@ namespace Nodestone
         public string SeedTorrent(string torrentFile, string? savePath = null, string? contentPath = null)
         {
             if (torrentFile == null) throw new ArgumentNullException(nameof(torrentFile));
-            if (savePath != null)
-                throw new NotSupportedException("C ABI 5 has no savePath equivalent for SeedTorrent; use the session download directory.");
             Dictionary<string, object?> args = new Dictionary<string, object?> { ["path"] = torrentFile };
+            if (savePath != null) args["save_path"] = savePath;
             if (contentPath != null) args["content_path"] = contentPath;
             Dictionary<string, object?> root = Json.ParseObject(CallRaw("seed_torrent", args, null, false, null));
+            return Json.GetString(root, "torrenthash");
+        }
+
+        /// <summary>Plans which local files a cached torrent would seed.</summary>
+        public SeedPlan PlanSeed(string torrentHash)
+        {
+            if (torrentHash == null) throw new ArgumentNullException(nameof(torrentHash));
+            Dictionary<string, object?> args = new Dictionary<string, object?> { ["torrenthash"] = torrentHash };
+            Dictionary<string, object?> root = Json.ParseObject(CallRaw("plan_seed", args, null, false, null));
+            return SeedPlan.FromJson(Json.ExpectObject(root["plan"], "plan"));
+        }
+
+        /// <summary>Seeds the downloaded files of a cached torrent.</summary>
+        public string SeedDownloaded(string torrentHash)
+        {
+            if (torrentHash == null) throw new ArgumentNullException(nameof(torrentHash));
+            Dictionary<string, object?> args = new Dictionary<string, object?> { ["torrenthash"] = torrentHash };
+            Dictionary<string, object?> root = Json.ParseObject(CallRaw("seed_downloaded", args, null, false, null));
             return Json.GetString(root, "torrenthash");
         }
 
@@ -350,39 +355,17 @@ namespace Nodestone
             CallRaw("resume_seed", new Dictionary<string, object?> { ["torrenthash"] = torrentHash }, null, false, null);
         }
 
-        /// <summary>
-        /// Serves a seed for up to <paramref name="runForMs"/> milliseconds, then
-        /// returns its status. C ABI 5's <c>service_seed</c> blocks until done or
-        /// cancelled, so the managed binding cancels it with a timer.
-        /// </summary>
+        /// <summary>Serves a seed for up to <paramref name="runForMs"/> milliseconds and returns its status.</summary>
         public SeedStatus ServiceSeed(string torrentHash, int runForMs = 1000)
         {
             if (torrentHash == null) throw new ArgumentNullException(nameof(torrentHash));
-            Dictionary<string, object?> args = new Dictionary<string, object?> { ["torrenthash"] = torrentHash };
-            if (runForMs <= 0)
+            Dictionary<string, object?> args = new Dictionary<string, object?>
             {
-                CallRaw("service_seed", args, null, true, null);
-                return SeedStatus(torrentHash);
-            }
-
-            CancellationFlag flag = new CancellationFlag();
-            Timer? timer = new Timer(
-                _ => { try { flag.Cancel(); } catch (ObjectDisposedException) { } },
-                null, runForMs, Timeout.Infinite);
-            try
-            {
-                CallRaw("service_seed", args, null, true, flag);
-            }
-            catch (NodestoneException ex) when (ex.Code == ErrorCode.Cancelled)
-            {
-                // The timer ended this serving slice; report the current status.
-            }
-            finally
-            {
-                timer.Dispose();
-                flag.Dispose();
-            }
-            return SeedStatus(torrentHash);
+                ["torrenthash"] = torrentHash,
+                ["run_for_ms"] = runForMs,
+            };
+            Dictionary<string, object?> root = Json.ParseObject(CallRaw("service_seed", args, null, true, null));
+            return ParseSeedStatus(Json.ExpectObject(root["status"], "status"));
         }
 
         public void StopSeed(string torrentHash)
@@ -413,9 +396,8 @@ namespace Nodestone
                 ReadStringArray(root, "unknown"));
         }
 
-        /// <summary>Prunes caches. Not supported by C ABI 5.</summary>
-        public void Prune() =>
-            throw new NotSupportedException("C ABI 5 (nodestone-core 0.5.0-pre.1) does not support Prune.");
+        /// <summary>Prunes expired cache entries.</summary>
+        public void Prune() => CallRaw("prune", null, null, false, null);
 
         /// <summary>Returns the cache size in bytes.</summary>
         public long CacheSize
@@ -427,9 +409,16 @@ namespace Nodestone
             }
         }
 
-        /// <summary>Returns diagnostics. Not supported by C ABI 5.</summary>
-        public string Diagnostics() =>
-            throw new NotSupportedException("C ABI 5 (nodestone-core 0.5.0-pre.1) does not support Diagnostics.");
+        /// <summary>Returns a human-readable diagnostic snapshot.</summary>
+        public string Diagnostics()
+        {
+            Dictionary<string, object?> root = Json.ParseObject(CallRaw("diagnostics", null, null, false, null));
+            object? value;
+            if (!root.TryGetValue("diagnostics", out value))
+                throw new FormatException("Missing JSON field 'diagnostics'.");
+            string? text = value as string;
+            return text ?? Json.Serialize(value);
+        }
 
         /// <summary>Sets the upload rate and daily quota limits; zero means unlimited.</summary>
         public void SetUploadLimits(UploadLimits limits)
@@ -442,9 +431,18 @@ namespace Nodestone
             CallRaw("set_upload_limits", args, null, false, null);
         }
 
-        /// <summary>Current upload limits. C ABI 5 has no query operation.</summary>
-        public UploadLimits UploadLimits =>
-            throw new NotSupportedException("C ABI 5 has no operation to query upload limits.");
+        /// <summary>Current upload limits.</summary>
+        public UploadLimits UploadLimits
+        {
+            get
+            {
+                Dictionary<string, object?> root = Json.ParseObject(CallRaw("upload_limits", null, null, false, null));
+                Dictionary<string, object?> limits = Json.ExpectObject(root["upload_limits"], "upload_limits");
+                return new UploadLimits(
+                    Json.GetInt64(limits, "rate_limit"),
+                    Json.GetInt64(limits, "daily_limit"));
+            }
+        }
 
         /// <summary>Bytes uploaded today.</summary>
         public long UploadedToday
@@ -456,9 +454,15 @@ namespace Nodestone
             }
         }
 
-        /// <summary>Remaining daily upload allowance. Not supported by C ABI 5.</summary>
-        public long RemainingDailyUpload =>
-            throw new NotSupportedException("C ABI 5 has no operation to query remaining daily upload.");
+        /// <summary>Remaining daily upload allowance.</summary>
+        public long RemainingDailyUpload
+        {
+            get
+            {
+                Dictionary<string, object?> root = Json.ParseObject(CallRaw("remaining_daily_upload", null, null, false, null));
+                return Json.GetInt64(root, "bytes");
+            }
+        }
 
         /// <summary>Reads the current upload policy.</summary>
         public UploadPolicy GetUploadPolicy()
@@ -750,7 +754,11 @@ namespace Nodestone
                     failures[key] = (ErrorCode)numeric;
                 }
             }
-            return new BatchResult(files, failures);
+            return new BatchResult(
+                files,
+                failures,
+                Json.GetInt32(root, "files_verified"),
+                Json.GetInt32(root, "files_unverifiable"));
         }
 
         private static SeedStatus ParseSeedStatus(Dictionary<string, object?> obj)

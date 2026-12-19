@@ -22,46 +22,49 @@ ABI 5 是基于 JSON 信封的不透明句柄接口：`ns5_client_open(config_js
 
 | 托管 API | ABI 5 操作 |
 | --- | --- |
-| `Create(...)`, `Dispose()` | `ns5_client_open` / `ns5_client_close` |
+| `Create(...)`, `Dispose()`, `Shutdown()` | `ns5_client_open` / `ns5_client_close` / `shutdown` |
 | `RefreshManifest()`, `LocalRevision`, `ListTorrents()` | `refresh_manifest`, `local_revision`, `list_torrents` |
 | `GetTorrentForUrl`, `GetTorrent`, `GetFile`, `GetFiles` | `get_torrent_for_url`, `get_torrent`, `get_file`, `get_files` |
 | `DownloadFiles`, `FetchFiles` | `download_files`, `fetch_files`（进度回调与 `CancellationFlag`） |
-| `SeedTorrent`, `SeedStatus`, `SeedState`, `ServiceSeed`, `PauseSeed`, `ResumeSeed`, `StopSeed` | `seed_torrent`, `seed_status`, `seed_state`, `service_seed`, `pause_seed`, `resume_seed`, `stop_seed` |
+| `SeedTorrent`, `PlanSeed`, `SeedDownloaded`, `SeedStatus`, `SeedState`, `ServiceSeed`, `PauseSeed`, `ResumeSeed`, `StopSeed` | `seed_torrent`, `plan_seed`, `seed_downloaded`, `seed_status`, `seed_state`, `service_seed`, `pause_seed`, `resume_seed`, `stop_seed` |
 | `SeedVersion` | `seed_version` |
 | `AddProvider`, `Providers`, `ProviderRevision` | `add_provider`, `provider_count`/`provider_at`, `provider_revision` |
-| `SetUploadLimits`, `UploadedToday`, `CacheSize` | `set_upload_limits`, `uploaded_today`, `cache_size` |
+| `SetOptions`, `OptionsJson` | `set_options`, `options_json` |
+| `SetUploadLimits`, `UploadLimits`, `UploadedToday`, `RemainingDailyUpload`, `CacheSize` | `set_upload_limits`, `upload_limits`, `uploaded_today`, `remaining_daily_upload`, `cache_size` |
 | `GetUploadPolicy`, `SetUploadPolicy`, `GetNetworkCost`, `SetNetworkCost` | `upload_policy`, `set_upload_policy`, `network_cost`, `set_network_cost` |
+| `Prune`, `Diagnostics` | `prune`, `diagnostics` |
 | `SetLogCallback` | `ns5_client_call` 的 `log_cb`（同步、调用线程） |
+| `NodestoneSdk.AbiVersion` / `SdkVersion` / `LibtorrentVersion` / `NcpVersion` / `DefaultCompassUrl` / `DefaultMetadataBaseUrl` / `NsfidForUrl` | `ns5_abi_version` / `ns5_version` / `ns5_libtorrent_version` / `ns5_ncp_version` / 默认地址 / `ns5_nsfid_for_url` |
 
-### ABI 5 没有对应操作（确定性抛 `NotSupportedException`）
+补充约定：
 
-* `SetOptions` / `OptionsJson`：核心从 0.5.0-pre.1 起不支持 `set_options` / `options_json`；请通过 `Create(..., NodestoneOptions)` 一次性传入选项。
-* `Prune`、`Diagnostics`、`Shutdown`、`UploadLimits` getter、`RemainingDailyUpload`。
-* `NodestoneSdk.NcpVersion`、`DefaultCompassUrl`、`DefaultMetadataBaseUrl`、`NsfidForUrl`。`NodestoneSdk.SdkVersion`、`LibtorrentVersion` 和新增的 `AbiVersion` 可用。
-* `NodestoneOptions` 中无 ABI 5 字段的属性（`ManifestTtlSeconds`、`ConnectTimeoutSeconds`、`RequestTimeoutSeconds`、`MaxManifestBytes`、`MaxTorrentBytes`、`MaxSourcesToTry`、`UploadRateLimit`、`MetadataVerification`、`MetadataBaseUrl`、`MetadataTimeoutSeconds`、`VersionMetadataIds`、`WebSeedStallTimeoutSeconds`、`WebSeedStallRateBytes`、`WebSeedDwellSeconds`、`WebSeedStallLimit`）若设置为非 null，会在 `Create` 时抛 `NotSupportedException`；ABI 5 支持的选项包括 `EnableDht`、`EnableLsd`、`FailFast`、`ListenPortStart/End`、`ExtraTrackers`、`UserAgent`、`SessionStatePath`、`ClientId`、`MaxWebSeedConnections`、`SourceFilter`、`StallTimeoutSeconds`、`MaxParallelTorrents`、`UploadLimits`、`UploadPolicy`。
-* `SeedTorrent(torrentFile, savePath: 非 null)`：ABI 5 只有 `path` 与 `content_path`，没有 `savePath`，非 null 时抛 `NotSupportedException`。
-* `GetTorrent(..., targetPath)` 和 `GetTorrentForUrl` 的 `targetPath` 已映射到 ABI 5 `get_torrent` 可选 `target_path`（仅用于 direct-file）。
-* `GetFile(url, targetPath)` 在 `targetPath == null` 时使用 `get_file`；`targetPath != null` 时通过 `download_files` 携带 `target_path` 实现（会下载文件）。
+* `GetTorrent(..., targetPath)` 把 `targetPath` 映射到 `get_torrent` 的可选 `target_path`（仅用于 direct-file 投递）；`GetTorrentForUrl` 没有目标路径参数。
+* `GetFile(url, targetPath)` 在 `targetPath == null` 时只解析；传入 `targetPath` 时由 `get_file` 直接下载到该路径。
+* `SetOptions` 只修改本次 `NodestoneOptions` 中设置的字段；`OptionsJson()` 返回当前生效的选项 JSON。启动后不可变的字段在运行期修改会被核心拒绝。
+* `NodestoneOptions` 覆盖 ABI 5 的全部选项字段，所有属性可空，`null` 保持核心默认值：`ManifestTtlSeconds`、`ConnectTimeoutSeconds`、`RequestTimeoutSeconds`、`MaxManifestBytes`、`MaxTorrentBytes`、`MaxSourcesToTry`、`StallTimeoutSeconds`、`MaxParallelTorrents`、`SessionStatePath`、`ListenPortStart`、`ListenPortEnd`、`ExtraTrackers`、`EnableDht`、`EnableLsd`、`MaxWebSeedConnections`、`SourceFilter`、`UploadRateLimit`、`UploadLimits`、`FailFast`、`UserAgent`、`ClientId`、`MetadataVerification`（`VerifyDisabled` … `VerifyAuto`）、`MetadataBaseUrl`、`MetadataTimeoutSeconds`、`VersionMetadataIds`、`WebSeedStallTimeoutSeconds`、`WebSeedStallRateBytes`、`WebSeedDwellSeconds`、`WebSeedStallLimit`、`UploadPolicy`、`ProxyMode`、`ProxyUrl`、`ProxyNoProxy`、`TlsExtraRootCertificates`。
 
 ## 4. 进度与取消
 
 * 进度回调在调用线程同步触发，`ns5_client_call` 返回后不再回调；终态帧 `terminal=true` 保证出现（含错误/取消）。
 * 回调抛出异常会记录并在 native 调用返回后重新抛出。
-* `Progress.CurrentNsfid` 在 ABI 5 进度 JSON 中没有对应字段，恒为空字符串。
 * `CancellationFlag` 现为纯托管标志；取消时调用 `ns5_cancel_cancel`；每个调用拥有独立的 `ns5_cancel` 句柄。
-* 进度 JSON 映射：`files_done/files_total/bytes_done/bytes_total/rate/upload_rate/download_rate/num_peers/num_seeds/torrent_count/total_upload/total_download`；`scope`、`item_index`、`terminal` 仅供内部解析。
+* 进度 JSON 映射：`files_done/files_total/bytes_done/bytes_total/rate/upload_rate/download_rate/num_peers/num_seeds/torrent_count/total_upload/total_download`，以及 `current_nsfid`；`scope`、`item_index`、`terminal` 仅供内部解析。
 
 ## 5. 做种
 
-`SeedTorrent(path, contentPath?)` 返回 v2 info-hash。`ServiceSeed(hash, runForMs)` 在 ABI 5 中通过定时器取消 `service_seed` 来模拟旧的“推进 runForMs 后返回快照”语义；`ServiceSeed(hash, 0)` 表示阻塞到完成/失败。`SeedStatus(hash)` 通过 `seed_status` 列表查找，未知 hash 抛 `TorrentUnavailable`。`SeedState(hash)` 直接调用 `seed_state`。
+`SeedTorrent(path, savePath?, contentPath?)` 返回 v2 info-hash。新 hash 的 `savePath` 与 `contentPath` 至少提供一个；两个都为空（包括只传 `path`）会以 `InvalidArgument` 失败；已在本会话中做种的 hash 直接返回，不检查目标路径。`PlanSeed(hash)` 返回 `SeedPlan`，`SeedDownloaded(hash)` 直接对已下载缓存做种。
+
+`ServiceSeed(hash, runForMs = 1000)` 调用 `service_seed` 并返回 `SeedStatus` 快照：最多推进 `runForMs` 毫秒（负值按 0），遇到 `seeding`/`finished` 可提前返回，`error`/`stalled` 也通过状态的 `State` 返回；未知 hash 抛 `TorrentUnavailable`。它直接传递 `run_for_ms`，不再通过定时器取消来模拟。`SeedStatus(hash)` 通过 `seed_status` 列表查找，未知 hash 抛 `TorrentUnavailable`。`SeedState(hash)` 直接调用 `seed_state`。
 
 ## 6. 注意事项
 
 * ABI 5 错误对象不含 `local_revision`，因此托管 `NodestoneException.LocalRevision` 恒为 `-1`；新增 `Phase` 与 `Retryable` 属性。
-* 批量失败条目只有错误码与消息，`BatchResult.FilesVerified/FilesUnverifiable` 恒为 `0`（ABI 5 无对应字段）。
+* `BatchResult.FilesVerified` 与 `FilesUnverifiable` 来自 ABI 批量结果顶层的 `files_verified` / `files_unverifiable`；未启用元数据校验时两者均为 `0`。
+* 批量调用在 `fail_fast` 开启时失败会抛出顶层异常；关闭时逐项失败保留在 `BatchResult.Failures` 中。
+
 ## 7. 本地验证状态
 
-2026-12-19 在 Windows 本地使用 .NET SDK 10.0.405 验证：托管绑定编译通过；`Nodestone.Sdk.Smoke` 与 `Nodestone.Sdk.SeedingSmoke` 均以退出码 0 通过（SeedingSmoke 使用仓库内的 `bindings/test-fixtures/seeding` 夹具）。尚未纳入 0.5 CI，Linux/macOS 构建与运行未验证。
+2026-12-19 在 Windows 本地使用 .NET SDK 10.0.405 验证：托管绑定编译通过；`Nodestone.Sdk.Smoke` 与 `Nodestone.Sdk.SeedingSmoke` 均以退出码 0 通过（SeedingSmoke 使用仓库内的 `bindings/test-fixtures/seeding` 夹具）。`.github/workflows/ci.yml` 在 Linux 与 Windows 上构建并运行这两个 smoke；`native-release.yml` 在 Linux/Windows/macOS 上构建、测试并打包（CI 使用 .NET 8.0.x）。
 
 示例命令（需先构建 `nodestone5.dll` 及其 libtorrent/OpenSSL 依赖；可用 `NODESTONE_NATIVE_DIR` 让 smoke 项目复制 `nodestone5.dll`，再把其依赖目录加入 `PATH`）：
 

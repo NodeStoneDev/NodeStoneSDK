@@ -18,7 +18,10 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ffi::{Ns5eAddTorrentParams, Ns5eFileRename, Ns5eSessionConfig, Ns5eTorrentStatus};
+use ffi::{
+    Ns5eAddTorrentParams, Ns5eFileRename, Ns5eRuntimeSettings, Ns5eSessionConfig,
+    Ns5eSessionTotals, Ns5eTorrentStatus, Ns5eTorrentUpload,
+};
 
 /// Errors reported by the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +163,34 @@ pub fn libtorrent_version() -> &'static str {
     unsafe { CStr::from_ptr(pointer) }.to_str().unwrap_or("")
 }
 
+/// Platform network cost reported by [`probe_network_cost`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkCost {
+    /// The platform could not classify the link (or has no probe).
+    Unknown,
+    /// The link is not billed per byte or capped by a data allowance.
+    Unmetered,
+    /// The link is capped, per-byte, over or near its data limit, or roaming.
+    Metered,
+}
+
+/// Probes the platform's current network cost.
+///
+/// On Windows this asks the Network List Manager (`INetworkCostManager`);
+/// an offline machine is `Unmetered`, while COM/NLM failures are `Unknown`.
+/// On Linux and macOS there is no platform probe and this always returns
+/// `Unknown`, leaving the launcher to supply the cost explicitly. Callers
+/// should cache the result rather than probe on every policy update.
+pub fn probe_network_cost() -> Result<NetworkCost> {
+    let mut raw = ffi::NS5E_NETWORK_COST_UNKNOWN;
+    check(unsafe { ffi::ns5e_probe_network_cost(&mut raw) })?;
+    Ok(match raw {
+        ffi::NS5E_NETWORK_COST_UNMETERED => NetworkCost::Unmetered,
+        ffi::NS5E_NETWORK_COST_METERED => NetworkCost::Metered,
+        _ => NetworkCost::Unknown,
+    })
+}
+
 fn path_cstring(field: &str, path: &Path) -> Result<CString> {
     let text = path
         .to_str()
@@ -216,6 +247,20 @@ impl std::str::FromStr for TorrentId {
     }
 }
 
+/// How the session selects its proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProxyMode {
+    /// Read `https_proxy`/`HTTPS_PROXY`/`http_proxy`/`HTTP_PROXY`/`all_proxy`/
+    /// `ALL_PROXY`, then the Windows system proxy when enabled. Invalid
+    /// configuration fails session creation instead of connecting directly.
+    #[default]
+    Auto,
+    /// Never use a proxy and ignore all proxy configuration.
+    Disabled,
+    /// Always use `proxy_url` (http, socks5 or socks5h) with `no_proxy`.
+    Explicit,
+}
+
 /// Session configuration.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -229,11 +274,12 @@ pub struct SessionConfig {
     pub user_agent: Option<String>,
     /// Extra tracker URLs added to every torrent.
     pub extra_trackers: Vec<String>,
-    /// First port to try (0 lets libtorrent pick an ephemeral port).
+    /// First port to try (0 selects the default 6881).
     pub listen_port_start: u16,
     /// Last port to try (0 or less than `listen_port_start` means only
     /// `listen_port_start`).
     pub listen_port_end: u16,
+    /// Enables DHT (defaults to `true`, matching 0.4.x).
     pub enable_dht: bool,
     pub enable_lsd: bool,
     /// Upload rate limit in bytes per second; 0 means unlimited.
@@ -243,6 +289,39 @@ pub struct SessionConfig {
     pub source_filter: i32,
     /// Maximum concurrent web seed connections; 0 uses the default (32).
     pub max_web_seed_connections: i32,
+    /// Seconds without payload progress before a web seed is demoted;
+    /// 0 disables the stall check.
+    pub web_seed_stall_timeout_seconds: i32,
+    /// Payload bytes per second a web seed must sustain over the stall window.
+    pub web_seed_stall_rate_bytes: i32,
+    /// Seconds a demoted seed stays behind healthy candidates; 0 = no dwell.
+    pub web_seed_dwell_seconds: i32,
+    /// Demotions before a seed is retired; 0 = unlimited.
+    pub web_seed_stall_limit: i32,
+    /// Proxy selection mode.
+    pub proxy_mode: ProxyMode,
+    /// Explicit-mode proxy URL (`http://`, `socks5://` or `socks5h://`,
+    /// optional `user:password@` and port). Must be `None` otherwise.
+    pub proxy_url: Option<String>,
+    /// Explicit-mode comma-separated web-seed proxy exemptions. Must be
+    /// `None` otherwise.
+    pub no_proxy: Option<String>,
+}
+
+/// Session tuning knobs that may be changed while the session is running.
+#[derive(Debug, Clone)]
+pub struct RuntimeSettings {
+    /// `None` leaves the current user agent unchanged.
+    pub user_agent: Option<String>,
+    pub enable_dht: bool,
+    pub enable_lsd: bool,
+    pub source_filter: i32,
+    pub max_web_seed_connections: i32,
+    pub web_seed_stall_timeout_seconds: i32,
+    pub web_seed_stall_rate_bytes: i32,
+    pub web_seed_dwell_seconds: i32,
+    pub web_seed_stall_limit: i32,
+    pub connections_limit: u32,
 }
 
 impl Default for SessionConfig {
@@ -254,11 +333,18 @@ impl Default for SessionConfig {
             extra_trackers: Vec::new(),
             listen_port_start: 0,
             listen_port_end: 0,
-            enable_dht: false,
+            enable_dht: true,
             enable_lsd: false,
             upload_rate_limit: 0,
             source_filter: 0,
             max_web_seed_connections: 0,
+            web_seed_stall_timeout_seconds: 15,
+            web_seed_stall_rate_bytes: 1,
+            web_seed_dwell_seconds: 8,
+            web_seed_stall_limit: 24,
+            proxy_mode: ProxyMode::Auto,
+            proxy_url: None,
+            no_proxy: None,
         }
     }
 }
@@ -274,6 +360,13 @@ unsafe impl Send for Session {}
 unsafe impl Sync for Session {}
 
 impl Session {
+    /// Probes the platform's current network cost. No session is needed;
+    /// equivalent to the crate-level [`probe_network_cost`]. See there for
+    /// platform behaviour.
+    pub fn probe_network_cost() -> Result<NetworkCost> {
+        probe_network_cost()
+    }
+
     /// Creates a session. Fails if the linked shim ABI version does not match.
     pub fn new(config: &SessionConfig) -> Result<Session> {
         ensure_abi()?;
@@ -318,6 +411,62 @@ impl Session {
                 "max_web_seed_connections must not be negative".to_owned(),
             ));
         }
+        for (name, value) in [
+            (
+                "web_seed_stall_timeout_seconds",
+                config.web_seed_stall_timeout_seconds,
+            ),
+            (
+                "web_seed_stall_rate_bytes",
+                config.web_seed_stall_rate_bytes,
+            ),
+            ("web_seed_dwell_seconds", config.web_seed_dwell_seconds),
+            ("web_seed_stall_limit", config.web_seed_stall_limit),
+        ] {
+            if value < 0 {
+                return Err(EngineError::InvalidArgument(format!(
+                    "{name} must not be negative"
+                )));
+            }
+        }
+        let proxy_mode = match config.proxy_mode {
+            ProxyMode::Auto => ffi::NS5E_PROXY_AUTO,
+            ProxyMode::Disabled => ffi::NS5E_PROXY_DISABLED,
+            ProxyMode::Explicit => ffi::NS5E_PROXY_EXPLICIT,
+        };
+        let (proxy_url, no_proxy) = if config.proxy_mode == ProxyMode::Explicit {
+            let url = match &config.proxy_url {
+                Some(url) if !url.is_empty() => string_cstring("proxy_url", url)?,
+                Some(_) => {
+                    return Err(EngineError::InvalidArgument(
+                        "proxy_url must not be empty when set".to_owned(),
+                    ))
+                }
+                None => {
+                    return Err(EngineError::InvalidArgument(
+                        "proxy_url is required in explicit proxy mode".to_owned(),
+                    ))
+                }
+            };
+            let no_proxy = config
+                .no_proxy
+                .as_deref()
+                .map(|text| string_cstring("no_proxy", text))
+                .transpose()?;
+            (Some(url), no_proxy)
+        } else {
+            if config.proxy_url.is_some() {
+                return Err(EngineError::InvalidArgument(
+                    "proxy_url is only valid in explicit proxy mode".to_owned(),
+                ));
+            }
+            if config.no_proxy.is_some() {
+                return Err(EngineError::InvalidArgument(
+                    "no_proxy is only valid in explicit proxy mode".to_owned(),
+                ));
+            }
+            (None, None)
+        };
 
         let raw = Ns5eSessionConfig {
             download_dir: download_dir.as_ptr(),
@@ -337,6 +486,13 @@ impl Session {
             upload_rate_limit,
             source_filter: config.source_filter,
             max_web_seed_connections: config.max_web_seed_connections,
+            web_seed_stall_timeout_seconds: config.web_seed_stall_timeout_seconds,
+            web_seed_stall_rate_bytes: config.web_seed_stall_rate_bytes,
+            web_seed_dwell_seconds: config.web_seed_dwell_seconds,
+            web_seed_stall_limit: config.web_seed_stall_limit,
+            proxy_mode,
+            proxy_url: proxy_url.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            no_proxy: no_proxy.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
         };
 
         let mut handle: *mut ffi::Ns5eSession = ptr::null_mut();
@@ -379,6 +535,67 @@ impl Session {
             EngineError::InvalidArgument("upload_rate_limit is too large".to_owned())
         })?;
         check(unsafe { ffi::ns5e_session_set_upload_rate_limit(self.handle, value) })
+    }
+
+    /// Aggregate snapshot over every torrent in the session.
+    pub fn session_totals(&self) -> Result<SessionTotals> {
+        let mut raw = Ns5eSessionTotals::default();
+        check(unsafe { ffi::ns5e_session_totals(self.handle, &mut raw) })?;
+        Ok(SessionTotals {
+            torrent_count: raw.torrent_count.max(0) as u32,
+            num_peers: raw.num_peers.max(0) as u32,
+            num_seeds: raw.num_seeds.max(0) as u32,
+            total_upload: raw.total_upload.max(0) as u64,
+            total_download: raw.total_download.max(0) as u64,
+            upload_rate: raw.upload_rate.max(0) as u64,
+            download_rate: raw.download_rate.max(0) as u64,
+        })
+    }
+
+    /// Cumulative upload bytes for every torrent currently in the session.
+    ///
+    /// A torrent that is removed is absent from later snapshots; callers
+    /// should retain their own per-torrent watermarks while it is active.
+    pub fn torrent_uploads(&self) -> Result<Vec<(TorrentId, u64)>> {
+        loop {
+            let mut count = 0_i32;
+            let code = unsafe {
+                ffi::ns5e_session_upload_snapshot(self.handle, ptr::null_mut(), 0, &mut count)
+            };
+            if code != ffi::NS5E_ERR_BUFFER_TOO_SMALL {
+                check(code)?;
+                return Ok(Vec::new());
+            }
+            if count <= 0 {
+                return Ok(Vec::new());
+            }
+            let capacity = count as usize;
+            let mut raw = vec![Ns5eTorrentUpload::default(); capacity];
+            let mut filled = 0_i32;
+            let code = unsafe {
+                ffi::ns5e_session_upload_snapshot(self.handle, raw.as_mut_ptr(), count, &mut filled)
+            };
+            if code == ffi::NS5E_ERR_BUFFER_TOO_SMALL {
+                if filled <= count {
+                    return Err(EngineError::Internal(
+                        "upload snapshot grew without reporting a new count".to_owned(),
+                    ));
+                }
+                continue;
+            }
+            check(code)?;
+            let filled = filled.max(0) as usize;
+            let mut uploads = Vec::with_capacity(filled.min(raw.len()));
+            for entry in raw.iter().take(filled) {
+                let text = unsafe { CStr::from_ptr(entry.id.as_ptr()) }
+                    .to_str()
+                    .map_err(|_| {
+                        EngineError::Internal("upload snapshot id is not valid UTF-8".to_owned())
+                    })?;
+                uploads.push((text.parse::<TorrentId>()?, entry.total_upload.max(0) as u64));
+            }
+            return Ok(uploads);
+        }
     }
 
     /// Adds a torrent from `.torrent` bytes.
@@ -624,6 +841,119 @@ impl Session {
     pub fn force_recheck(&self, id: &TorrentId) -> Result<()> {
         let id = id_cstring(id)?;
         check(unsafe { ffi::ns5e_session_torrent_force_recheck(self.handle, id.as_ptr()) })
+    }
+
+    /// Requests a tracker reannounce for the torrent.
+    pub fn force_reannounce(&self, id: &TorrentId) -> Result<()> {
+        let id = id_cstring(id)?;
+        check(unsafe { ffi::ns5e_session_torrent_force_reannounce(self.handle, id.as_ptr()) })
+    }
+
+    /// Applies a new session-wide connection limit. 0 restores libtorrent's default.
+    pub fn set_connections_limit(&self, limit: u32) -> Result<()> {
+        let limit = u32_to_i32("connections_limit", limit)?;
+        check(unsafe { ffi::ns5e_session_set_connections_limit(self.handle, limit) })
+    }
+
+    /// Applies new proxy settings to the live session.
+    ///
+    /// Explicit mode requires `proxy_url` and rejects the other modes when
+    /// either field is supplied. Auto mode re-reads the environment and the
+    /// platform proxy configuration.
+    pub fn set_proxy(
+        &self,
+        mode: ProxyMode,
+        proxy_url: Option<&str>,
+        no_proxy: Option<&str>,
+    ) -> Result<()> {
+        let mode = match mode {
+            ProxyMode::Auto => ffi::NS5E_PROXY_AUTO,
+            ProxyMode::Disabled => ffi::NS5E_PROXY_DISABLED,
+            ProxyMode::Explicit => ffi::NS5E_PROXY_EXPLICIT,
+        };
+        let (proxy_url, no_proxy) = if mode == ffi::NS5E_PROXY_EXPLICIT {
+            let url = match proxy_url {
+                Some(url) if !url.is_empty() => string_cstring("proxy_url", url)?,
+                _ => {
+                    return Err(EngineError::InvalidArgument(
+                        "proxy_url must not be empty in explicit proxy mode".to_owned(),
+                    ))
+                }
+            };
+            let no_proxy = no_proxy
+                .map(|text| string_cstring("no_proxy", text))
+                .transpose()?;
+            (Some(url), no_proxy)
+        } else {
+            if proxy_url.is_some() || no_proxy.is_some() {
+                return Err(EngineError::InvalidArgument(
+                    "proxy_url and no_proxy require explicit proxy mode".to_owned(),
+                ));
+            }
+            (None, None)
+        };
+        check(unsafe {
+            ffi::ns5e_session_set_proxy(
+                self.handle,
+                mode,
+                proxy_url.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                no_proxy.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            )
+        })
+    }
+
+    /// Applies the mutable session settings to the live session.
+    pub fn apply_settings(&self, settings: &RuntimeSettings) -> Result<()> {
+        if !(0..=2).contains(&settings.source_filter) {
+            return Err(EngineError::InvalidArgument(
+                "source_filter must be 0, 1, or 2".to_owned(),
+            ));
+        }
+        if settings.max_web_seed_connections < 0 {
+            return Err(EngineError::InvalidArgument(
+                "max_web_seed_connections must not be negative".to_owned(),
+            ));
+        }
+        for (name, value) in [
+            (
+                "web_seed_stall_timeout_seconds",
+                settings.web_seed_stall_timeout_seconds,
+            ),
+            (
+                "web_seed_stall_rate_bytes",
+                settings.web_seed_stall_rate_bytes,
+            ),
+            ("web_seed_dwell_seconds", settings.web_seed_dwell_seconds),
+            ("web_seed_stall_limit", settings.web_seed_stall_limit),
+        ] {
+            if value < 0 {
+                return Err(EngineError::InvalidArgument(format!(
+                    "{name} must not be negative"
+                )));
+            }
+        }
+        if settings.connections_limit > i32::MAX as u32 {
+            return Err(EngineError::InvalidArgument(
+                "connections_limit is too large".to_owned(),
+            ));
+        }
+        let user_agent = match settings.user_agent.as_deref() {
+            Some(text) if !text.is_empty() => Some(string_cstring("user_agent", text)?),
+            _ => None,
+        };
+        let raw = Ns5eRuntimeSettings {
+            user_agent: user_agent.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            enable_dht: i32::from(settings.enable_dht),
+            enable_lsd: i32::from(settings.enable_lsd),
+            source_filter: settings.source_filter,
+            max_web_seed_connections: settings.max_web_seed_connections,
+            web_seed_stall_timeout_seconds: settings.web_seed_stall_timeout_seconds,
+            web_seed_stall_rate_bytes: settings.web_seed_stall_rate_bytes,
+            web_seed_dwell_seconds: settings.web_seed_dwell_seconds,
+            web_seed_stall_limit: settings.web_seed_stall_limit,
+            connections_limit: settings.connections_limit as i32,
+        };
+        check(unsafe { ffi::ns5e_session_apply_settings(self.handle, &raw) })
     }
 
     /// Sets the wanted files. `None` wants every file; `Some(&[])` wants no
@@ -940,6 +1270,18 @@ pub struct TorrentStatus {
     pub total_download: u64,
     pub upload_payload_rate: u64,
     pub download_payload_rate: u64,
+}
+
+/// Aggregate session-wide rates, transfer totals and swarm counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SessionTotals {
+    pub torrent_count: u32,
+    pub num_peers: u32,
+    pub num_seeds: u32,
+    pub total_upload: u64,
+    pub total_download: u64,
+    pub upload_rate: u64,
+    pub download_rate: u64,
 }
 
 /// Parses a `.torrent` file without a session.

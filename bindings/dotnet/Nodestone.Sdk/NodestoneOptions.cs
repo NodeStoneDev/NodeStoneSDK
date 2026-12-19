@@ -52,16 +52,25 @@ namespace Nodestone
         public int? WebSeedDwellSeconds { get; set; }
         public int? WebSeedStallLimit { get; set; }
         public UploadPolicy? UploadPolicy { get; set; }
+        /// <summary>Proxy mode: auto, disabled or explicit; null keeps the SDK default.</summary>
+        public string? ProxyMode { get; set; }
+        /// <summary>Explicit proxy URL for explicit mode.</summary>
+        public string? ProxyUrl { get; set; }
+        /// <summary>Comma-separated no-proxy exemptions, only valid with an explicit proxy.</summary>
+        public string? ProxyNoProxy { get; set; }
+        /// <summary>Additional PEM root certificate files trusted for HTTPS.</summary>
+        public IList<string>? TlsExtraRootCertificates { get; set; }
 
-        /// <summary>
-        /// Converts the supported ABI 5 options to the JSON object embedded in
-        /// the session configuration. Options that have no ABI 5 field throw
-        /// <see cref="NotSupportedException"/> instead of being ignored.
-        /// </summary>
+        /// <summary>Converts options to the JSON object embedded in the session configuration.</summary>
         internal Dictionary<string, object?> ToJsonObject()
         {
-            RejectUnsupported();
             Dictionary<string, object?> options = new Dictionary<string, object?>();
+            Add(options, "manifest_ttl_seconds", ManifestTtlSeconds);
+            Add(options, "connect_timeout_seconds", ConnectTimeoutSeconds);
+            Add(options, "request_timeout_seconds", RequestTimeoutSeconds);
+            Add(options, "max_manifest_bytes", MaxManifestBytes);
+            Add(options, "max_torrent_bytes", MaxTorrentBytes);
+            Add(options, "max_sources_to_try", MaxSourcesToTry);
             Add(options, "enable_dht", EnableDht);
             Add(options, "enable_lsd", EnableLsd);
             Add(options, "fail_fast", FailFast);
@@ -89,14 +98,46 @@ namespace Nodestone
             }
             Add(options, "stall_timeout_seconds", StallTimeoutSeconds);
             Add(options, "max_parallel_torrents", MaxParallelTorrents);
-            if (UploadLimits.HasValue)
+            if (UploadLimits.HasValue || UploadRateLimit.HasValue)
             {
                 Dictionary<string, object?> limits = new Dictionary<string, object?>();
-                limits["rate_limit"] = UploadLimits.Value.RateLimit;
-                limits["daily_limit"] = UploadLimits.Value.DailyLimit;
+                limits["rate_limit"] = UploadLimits.HasValue
+                    ? UploadLimits.Value.RateLimit
+                    : UploadRateLimit.Value;
+                limits["daily_limit"] = UploadLimits.HasValue ? UploadLimits.Value.DailyLimit : 0L;
                 options["upload_limits"] = limits;
             }
             if (UploadPolicy != null) options["upload_policy"] = UploadPolicy.ToJsonObject();
+            Add(options, "metadata_verification", MetadataVerification);
+            AddNonEmpty(options, "metadata_base_url", MetadataBaseUrl);
+            Add(options, "metadata_timeout_seconds", MetadataTimeoutSeconds);
+            if (VersionMetadataIds != null)
+            {
+                List<object?> ids = new List<object?>();
+                foreach (string id in VersionMetadataIds) ids.Add(id);
+                options["version_metadata_ids"] = ids;
+            }
+            Add(options, "web_seed_stall_timeout_seconds", WebSeedStallTimeoutSeconds);
+            Add(options, "web_seed_stall_rate_bytes", WebSeedStallRateBytes);
+            Add(options, "web_seed_dwell_seconds", WebSeedDwellSeconds);
+            Add(options, "web_seed_stall_limit", WebSeedStallLimit);
+            if (ProxyMode != null || ProxyUrl != null || ProxyNoProxy != null)
+            {
+                Dictionary<string, object?> proxy = new Dictionary<string, object?>();
+                Add(proxy, "mode", ProxyMode);
+                Add(proxy, "url", ProxyUrl);
+                Add(proxy, "no_proxy", ProxyNoProxy);
+                options["proxy"] = proxy;
+            }
+            if (TlsExtraRootCertificates != null)
+            {
+                List<object?> roots = new List<object?>();
+                foreach (string path in TlsExtraRootCertificates) roots.Add(path);
+                options["tls"] = new Dictionary<string, object?>
+                {
+                    ["extra_root_certificates"] = roots,
+                };
+            }
             return options;
         }
 
@@ -105,30 +146,9 @@ namespace Nodestone
             if (value != null) options[key] = value;
         }
 
-        private void RejectUnsupported()
+        private static void AddNonEmpty(Dictionary<string, object?> options, string key, string? value)
         {
-            Check(ManifestTtlSeconds, nameof(ManifestTtlSeconds));
-            Check(ConnectTimeoutSeconds, nameof(ConnectTimeoutSeconds));
-            Check(RequestTimeoutSeconds, nameof(RequestTimeoutSeconds));
-            Check(MaxManifestBytes, nameof(MaxManifestBytes));
-            Check(MaxTorrentBytes, nameof(MaxTorrentBytes));
-            Check(MaxSourcesToTry, nameof(MaxSourcesToTry));
-            Check(UploadRateLimit, nameof(UploadRateLimit));
-            Check(MetadataVerification, nameof(MetadataVerification));
-            Check(MetadataBaseUrl, nameof(MetadataBaseUrl));
-            Check(MetadataTimeoutSeconds, nameof(MetadataTimeoutSeconds));
-            Check(VersionMetadataIds, nameof(VersionMetadataIds));
-            Check(WebSeedStallTimeoutSeconds, nameof(WebSeedStallTimeoutSeconds));
-            Check(WebSeedStallRateBytes, nameof(WebSeedStallRateBytes));
-            Check(WebSeedDwellSeconds, nameof(WebSeedDwellSeconds));
-            Check(WebSeedStallLimit, nameof(WebSeedStallLimit));
-        }
-
-        private static void Check(object? value, string name)
-        {
-            if (value != null)
-                throw new NotSupportedException(
-                    "NodestoneOptions." + name + " has no equivalent in C ABI 5 / nodestone-core 0.5.0-pre.1.");
+            if (!string.IsNullOrEmpty(value)) options[key] = value;
         }
     }
 }
