@@ -337,16 +337,19 @@ fn slow_trickle_fails_the_low_speed_floor() {
 fn small_bodies_are_exempt_from_the_low_speed_floor() {
     let port = spawn_script(move |mut stream, _| {
         let _ = read_request(&mut stream);
-        write_head(&mut stream, "200 OK", &[("Content-Length", "20")]);
-        for _ in 0..5 {
+        write_head(&mut stream, "200 OK", &[("Content-Length", "48")]);
+        for _ in 0..12 {
             if stream.write_all(b"abcd").is_err() {
                 return;
             }
-            thread::sleep(Duration::from_millis(80));
+            thread::sleep(Duration::from_millis(100));
         }
     });
     let client = test_client(HttpSettings {
-        request_timeout: Some(Duration::from_millis(200)),
+        // Chunks arrive well inside the request deadline, but the whole body
+        // outlasts it. Only the small-body low-speed exemption can let this
+        // download finish; keep enough margin for loaded CI runners.
+        request_timeout: Some(Duration::from_secs(1)),
         ..HttpSettings::default()
     });
     let dir = TempDir::new("small-exempt");
@@ -360,8 +363,8 @@ fn small_bodies_are_exempt_from_the_low_speed_floor() {
             |_, _| {},
         )
         .unwrap();
-    assert_eq!(written, 20);
-    assert_eq!(fs::read(&destination).unwrap(), b"abcdabcdabcdabcdabcd");
+    assert_eq!(written, 48);
+    assert_eq!(fs::read(&destination).unwrap(), b"abcd".repeat(12));
 }
 
 #[test]
