@@ -3,9 +3,10 @@
  *
  * This file is deliberately built as plain C (not C++) so CI catches a public
  * header that stops compiling as C or a symbol that C callers cannot link.
- * It does not touch the network: it opens an empty-provider client, checks
- * scalar versions, performs JSON round trips, and verifies the synchronous
- * progress callback contract on a batch with no requests.
+ * It does not touch the network: it opens a client with one unreachable
+ * fixture provider, checks scalar versions, performs JSON round trips, and
+ * verifies the synchronous progress callback contract on a batch with no
+ * requests.
  *
  * Usage: smoke <directory>
  * The directory must already exist; the client creates its cache/store under
@@ -124,7 +125,9 @@ int main(int argc, char **argv)
     config_len = snprintf(config, sizeof(config),
                           "{\"cache_dir\":\"%s/cache\","
                           "\"download_dir\":\"%s/downloads\","
-                          "\"providers\":[]}",
+                          "\"providers\":[{\"namespace\":\"fixture\","
+                          "\"urls\":[\"http://127.0.0.1:1/manifest.json\"],"
+                          "\"keys\":[\"RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk\"]}]}",
                           escaped_root, escaped_root);
     if (config_len < 0 || (size_t)config_len >= sizeof(config)) {
         fprintf(stderr, "FAIL: config JSON is too long\n");
@@ -150,7 +153,7 @@ int main(int argc, char **argv)
     CHECK(error_json == NULL, "successful open clears error_json");
 
     call_ok(client, "{\"op\":\"local_revision\",\"args\":{}}", "\"revision\":-1");
-    call_ok(client, "{\"op\":\"provider_count\",\"args\":{}}", "\"count\":0");
+    call_ok(client, "{\"op\":\"provider_count\",\"args\":{}}", "\"count\":1");
     call_ok(client, "{\"op\":\"network_cost\",\"args\":{}}", "\"network_cost\"");
     call_ok(client, "{\"op\":\"upload_policy\",\"args\":{}}", "\"upload_policy\"");
 

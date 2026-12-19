@@ -65,7 +65,7 @@ crates/nodestone-engine ── native/engine（C++ libtorrent 会话 shim）
 - 连接超时为 20 秒。静默读取超时与做种停滞检测共用 `stall_timeout_seconds`：负值关闭超时，0 表示默认 30 秒，正值为秒数。HTTP 读取与做种轮询都使用该上限。
 - 代理通过 `proxy` 配置：`auto` 使用环境变量与操作系统代理设置（Windows 注册表或 macOS 设置）；`disabled` 不使用代理；`explicit` 只使用配置的 `url`（`http`、`https`、`socks5`、`socks5h`）及可选 `no_proxy`。显式模式缺少 `url`，或其他模式携带 `url`/`no_proxy`，都会在打开客户端时报错。
 - TLS 可通过 `tls.extra_root_certificates` 追加 PEM 根证书路径；代理设置无效或额外根证书不可读、不是 PEM 时，打开客户端返回 `InvalidArgument`。
-- HTTP 层当前不做自动重试与退避，只在错误对象中通过 `retryable` 标记可重试性（例如状态码 408/429/5xx 与超时）。
+- HTTP 层对可重试状态/传输错误自动重试并退避（`Retry-After` 优先，否则 500ms 起指数退避，最多 2 次重试）；重定向逐跳截断目标文件，响应体有上限；错误对象通过 `retryable` 标记最终错误是否可重试。
 
 ## 清单、签名与版本
 
@@ -98,7 +98,7 @@ crates/nodestone-engine ── native/engine（C++ libtorrent 会话 shim）
 - `download_files`、`fetch_files` 与 `get_files` 返回一个 `results` 数组，长度与输入一致且顺序相同；每个输入对应一个 `BatchItem`。
 - 成功项包含 `ok: true`、`nsfid`、`local_path`、可选的 `orig_url` 与 `torrenthash`。失败项包含 `ok: false`、原始输入、归一化后的输入、错误码、错误名、消息与阶段；单项失败不会终止后续项。
 - 只要核心正常产出了一批结果，整次调用就算成功（C ABI 返回 0），即使其中若干项失败；只有整个操作无法产出结果时（例如参数无效或调用被取消），才返回非零错误码与顶层错误对象。
-- 当前批处理按顺序逐项执行。配置中的 `fail_fast` 与 `max_parallel_torrents` 会被接受，但尚未生效；`client_id` 同样只被解析，尚未被核心使用。
+- 批处理支持 `fail_fast`（默认开启；关闭后单项失败继续，逐项结果全部保留）与 `max_parallel_torrents`（限制同时活跃的种子下载数）；直接文件请求按输入顺序返回结果。`client_id` 用于诊断信息中的客户端标识。
 - `get_file` 是单文件便捷操作，内部复用单请求下载，但不触发进度回调，失败时返回顶层错误对象。
 
 ## 做种与快速恢复
@@ -106,7 +106,7 @@ crates/nodestone-engine ── native/engine（C++ libtorrent 会话 shim）
 - 做种入口包括 `seed_torrent`、`seed_version` 与 `resume_seed`，它们共享同一个准入检查：当网络计费状态为 `metered` 且 `upload_policy.seed_on_metered` 为 false 时拒绝做种并返回 `UploadDisabled`（43）。
 - 引擎会话懒创建，配置来自 `Options`：下载目录、会话状态目录（`session_state_path` 或 `<cache_dir>/session`）、监听端口、上传限速、DHT（默认开启）、LSD（默认关闭）、额外 Tracker、来源过滤（both/mirror/origin）与 Web 种子连接上限。
 - 有效上传限速由 `upload_limits`、`upload_policy` 与网络计费状态在每次变化时重新计算：达到每日上传额度，或网络计费且策略禁止边下边传时，限速设为每秒 1 字节；否则使用配置的 `rate_limit`（0 表示不限）。`set_network_cost` 与 `set_upload_policy` 会立即暂停或恢复受策略影响的种子，不覆盖显式暂停。
-- 每日已上传字节数由 SQLite 持久化；`effective_upload_rate` 与 `uploaded_today` 用同一份记录。`detect_network_cost` 字段当前未被读取；网络计费状态默认为 `unknown`，只能通过 `set_network_cost` 修改。
+- 每日已上传字节数由 SQLite 持久化；`effective_upload_rate` 与 `uploaded_today` 用同一份记录。`upload_policy.detect_network_cost` 开启且启动器未声明网络类型时，核心通过平台网络成本探测（Windows NLM / 其他平台对应检测）更新状态；`set_network_cost` 可声明或交回自动判断，探测有 30 秒节流。
 - 快速恢复文件保存在 `<session_state_dir>/fastresume/<hash>.resume` 与 `<hash>.fingerprint.json`。指纹由种子标识、重命名、文件选择与常规文件大小构成；只有指纹匹配时才加载恢复数据，否则丢弃恢复文件并强制校验。没有恢复数据时以强制校验模式添加种子。
 - `seed_version` 不复制文件：它解析版本文档，优先使用本地资源索引，缺失且 `fetch_missing_metadata` 为 true 时尝试下载；随后按发布 URL/NSFID 把文件匹配到已缓存的 v2 种子，只选择大小与文档匹配的常规文件，返回已做种、缺失与未知文件列表；无法访问元数据或计费网络被禁时同样受准入检查约束。
 - `service_seed` 轮询种子状态并采样上传速率，状态为 `seeding`/`finished` 时发出终帧并成功返回；`error`/`stalled` 时发出终帧并返回 `DownloadFailed`；未知种子返回 `TorrentUnavailable`。停滞判定使用 `stall_timeout_seconds`，负值关闭判定。`seed_torrent`、`seed_version` 与 `service_seed` 不会自动在后台启动；默认不做自动做种。
@@ -120,6 +120,6 @@ crates/nodestone-engine ── native/engine（C++ libtorrent 会话 shim）
 ## 预发布已知边界
 
 - 引擎已在 Linux x64、Windows x64、macOS arm64 的 0.5 CI 中构建并通过测试；三平台发布流水线亦已验证打包。其他目标架构未发布。
-- 磁力链接投递尚未启用：整文件若以磁力形式投递会返回明确错误，`get_torrent` 对只有磁力链接的种子返回 `MetadataUnavailable`；客户端尚未调用引擎的磁力添加路径。
-- `set_options` 返回不支持的结构化错误；运行期只能通过专用操作修改上传限额、上传策略与网络计费状态，其余选项在打开客户端时确定。
-- 真实网络完整下载、回环做种/回取与 30 分钟做种稳定性已手动验收（见[测试说明](testing.md)）；这些真实网络门槛尚未纳入自动化测试，离线端到端矩阵仍不完整。
+- 磁力链接投递已启用：`get_torrent` 与以磁力形式投递的文件会通过引擎 `add_magnet` 拉取并校验元数据，再走种子下载/转存路径；元数据等待受 `request_timeout_seconds` 限制。空或非法磁力链接会返回明确错误。
+- `set_options` 以补丁方式应用运行期可调选项并拒绝修改启动固定项（会话状态目录、监听端口、额外 Tracker）；哈希校验、进度与计费状态等仍按文档语义立即生效。
+- 真实网络完整下载、回环做种/回取与 30 分钟做种稳定性已手动验收（见[测试说明](testing.md)）；这些真实网络门槛尚未纳入自动化测试，离线端到端矩阵仍需继续补强。

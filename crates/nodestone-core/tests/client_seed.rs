@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use nodestone_core::config::{Config, NetworkCost, Options, UploadPolicy};
+use nodestone_core::config::{Config, NetworkCost, Options, Provider, UploadPolicy};
 use nodestone_core::error::ErrorCode;
 use nodestone_core::types::{ProgressScope, SeedState};
 use nodestone_core::{CancelHandle, Client};
@@ -59,7 +59,12 @@ fn write_seed_content(root: &Path) {
 
 fn config(root: &Path) -> Config {
     Config {
-        providers: Vec::new(),
+        providers: vec![Provider {
+            namespace: "fixture".to_string(),
+            urls: vec!["http://127.0.0.1:1/manifest.json".to_string()],
+            keys: vec!["RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk".to_string()],
+            allow_legacy_signatures: false,
+        }],
         cache_dir: root.join("cache"),
         download_dir: root.join("download"),
         options: Options {
@@ -251,4 +256,48 @@ fn fastresume_survives_restart_and_invalid_fingerprints_fall_back_to_recheck() {
     let repaired: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&fingerprint_path).unwrap()).unwrap();
     assert_eq!(repaired["torrenthash"], TORRENT_HASH);
+}
+
+#[test]
+fn stop_seed_discards_fastresume_artifacts() {
+    let temp = TempRoot::new("fastresume-remove");
+    let seed_root = temp.path().join("seed-layout");
+    write_seed_content(&seed_root);
+    let torrent_path = temp.path().join("fixture.torrent");
+    std::fs::write(&torrent_path, TORRENT).unwrap();
+    let fastresume = temp.path().join("cache").join("session").join("fastresume");
+    let resume_path = fastresume.join(format!("{TORRENT_HASH}.resume"));
+    let fingerprint_path = fastresume.join(format!("{TORRENT_HASH}.fingerprint.json"));
+
+    {
+        let client = Client::open(config(temp.path())).unwrap();
+        client
+            .seed_torrent(
+                torrent_path.to_str().unwrap(),
+                Some(seed_root.to_str().unwrap()),
+            )
+            .unwrap();
+        assert!(wait_for(
+            || client.seed_state(TORRENT_HASH).unwrap() == SeedState::Finished,
+            Duration::from_secs(15),
+        ));
+    }
+    assert!(resume_path.is_file());
+    assert!(fingerprint_path.is_file());
+    let client = Client::open(config(temp.path())).unwrap();
+    client
+        .seed_torrent(
+            torrent_path.to_str().unwrap(),
+            Some(seed_root.to_str().unwrap()),
+        )
+        .unwrap();
+    assert!(wait_for(
+        || client.seed_state(TORRENT_HASH).unwrap() == SeedState::Finished,
+        Duration::from_secs(15),
+    ));
+    assert!(resume_path.is_file());
+    assert!(fingerprint_path.is_file());
+    client.stop_seed(TORRENT_HASH).unwrap();
+    assert!(!resume_path.exists());
+    assert!(!fingerprint_path.exists());
 }

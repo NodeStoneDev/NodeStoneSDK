@@ -128,7 +128,7 @@ namespace Nodestone.Sdk.SeedingSmoke
                 Require(
                     expected.Code == ErrorCode.TorrentUnavailable,
                     "missing .torrent should report TorrentUnavailable, got "
-                        + expected.Code);
+                        + expected.Code + ": " + expected.Message);
                 Console.WriteLine("Missing .torrent:           " + expected.Code);
             }
 

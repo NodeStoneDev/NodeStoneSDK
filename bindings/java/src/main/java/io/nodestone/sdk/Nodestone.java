@@ -145,14 +145,13 @@ public final class Nodestone {
 
     /**
      * The NCP revision this SDK implements.
-     *
-     * @throws UnsupportedOperationException the Nodestone 5 JSON C ABI has no
-     *         NCP version query
      */
     public static String ncpVersion() {
-        throw new UnsupportedOperationException(
-                "ncpVersion() is not supported by the Nodestone 5 C ABI (ns5.h)");
+        ensureLoaded();
+        return nativeNcpVersion();
     }
+
+    private static native String nativeNcpVersion();
 
     /** The libtorrent version the SDK was built against. */
     public static String libtorrentVersion() {
@@ -170,13 +169,14 @@ public final class Nodestone {
      *
      * @param origUrl an official URL
      * @return the NSFID
-     * @throws UnsupportedOperationException the Nodestone 5 JSON C ABI has no
-     *         URL-to-NSFID operation
+     * @throws NodestoneException if the URL is not a valid HTTP(S) URL
      */
     public static String nsfidForUrl(String origUrl) {
-        throw new UnsupportedOperationException(
-                "nsfidForUrl() is not supported by the Nodestone 5 C ABI (ns5.h)");
+        ensureLoaded();
+        return nativeNsfidForUrl(origUrl);
     }
+
+    private static native String nativeNsfidForUrl(String origUrl);
 
     /**
      * The Compass URL the SDK uses when {@code Options} names none.
@@ -185,18 +185,21 @@ public final class Nodestone {
      * talking to instead of hard-coding a copy that may drift from the SDK.
      */
     public static String defaultCompassUrl() {
-        return "https://compass.nodest.one";
+        ensureLoaded();
+        return nativeDefaultCompassUrl();
     }
+
+    private static native String nativeDefaultCompassUrl();
 
     /**
      * The metadata (asset-verification manifest) base URL the SDK uses when
      * {@code Options} names none.
      *
-     * @throws UnsupportedOperationException the Nodestone 5 JSON C ABI has no
-     *         metadata verification endpoint
      */
     public static String defaultMetadataBaseUrl() {
-        throw new UnsupportedOperationException(
-                "defaultMetadataBaseUrl() is not supported by the Nodestone 5 C ABI (ns5.h)");
+        ensureLoaded();
+        return nativeDefaultMetadataBaseUrl();
     }
+
+    private static native String nativeDefaultMetadataBaseUrl();
 }

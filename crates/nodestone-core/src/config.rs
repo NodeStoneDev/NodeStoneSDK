@@ -140,8 +140,8 @@ pub struct ProxyConfig {
     /// Proxy selection mode (default [`ProxyMode::Auto`]).
     pub mode: ProxyMode,
     /// Explicit proxy URL for [`ProxyMode::Explicit`]. Schemes `http`,
-    /// `https`, `socks5` and `socks5h` are accepted. Required for `Explicit`
-    /// and rejected for other modes.
+    /// `socks5` and `socks5h` are accepted. Required for `Explicit` and
+    /// rejected for other modes.
     pub url: Option<String>,
     /// Comma-separated `no_proxy` exemptions applied to the explicit proxy.
     /// Only accepted with [`ProxyMode::Explicit`]; `Auto` uses the
@@ -169,8 +169,35 @@ pub struct TlsConfig {
     pub extra_root_certificates: Vec<PathBuf>,
 }
 
-/// Tunables passed to the SDK. Zero or unset fields keep the documented
-/// defaults.
+/// How downloaded Minecraft files are verified against version metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetadataVerification {
+    /// Never fetch or check version metadata.
+    Disabled,
+    /// Use Mojang's metadata endpoints only.
+    Mojang,
+    /// Use BMCLAPI's metadata mirror only.
+    Bmclapi,
+    /// Try Mojang first and BMCLAPI as the fallback.
+    #[default]
+    Auto,
+}
+
+impl MetadataVerification {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MetadataVerification::Disabled => "disabled",
+            MetadataVerification::Mojang => "mojang",
+            MetadataVerification::Bmclapi => "bmclapi",
+            MetadataVerification::Auto => "auto",
+        }
+    }
+}
+
+/// Tunables passed to the SDK. The defaults match the 0.4 C++ `ClientOptions`;
+/// where a value disables a check (0 for the stall windows, 0 for the parallel
+/// limit), that is the meaning and not "use the default".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     /// Enable the DHT for trackerless peer discovery.
@@ -191,15 +218,16 @@ pub struct Options {
     pub session_state_path: Option<PathBuf>,
     /// Optional client id string forwarded to the SDK.
     pub client_id: Option<String>,
-    /// Max concurrent HTTP web-seed connections per torrent (0 = default 32).
+    /// Max concurrent HTTP web-seed connections per torrent. Values <= 0 select
+    /// the documented default of 32, as in the 0.4 C++ API.
     pub max_web_seed_connections: i32,
     /// Which delivery paths torrents may use.
     pub source_filter: SourceFilter,
-    /// Payload-byte-progress window in seconds (0 = default 30; negative
-    /// disables the check).
+    /// Payload-byte-progress window in seconds. Zero or negative disables the
+    /// check; the default is 30.
     pub stall_timeout_seconds: i32,
-    /// Max torrents downloaded at once within one batch (0 = default 8;
-    /// negative means no limit).
+    /// Max torrents downloaded at once within one batch. Zero or negative means
+    /// no limit; the default is 8.
     pub max_parallel_torrents: i32,
     /// Upload budget applied when the client is created.
     pub upload_limits: UploadLimits,
@@ -209,6 +237,37 @@ pub struct Options {
     pub proxy: ProxyConfig,
     /// Extra TLS root certificates applied when the client is opened.
     pub tls: TlsConfig,
+    /// Manifest cache lifetime in seconds.
+    pub manifest_ttl_seconds: i64,
+    /// HTTP connect timeout in seconds.
+    pub connect_timeout_seconds: i32,
+    /// HTTP request timeout in seconds.
+    pub request_timeout_seconds: i32,
+    /// Largest accepted manifest document in bytes.
+    pub max_manifest_bytes: i64,
+    /// Largest accepted torrent file in bytes.
+    pub max_torrent_bytes: i64,
+    /// Maximum number of manifest sources tried per refresh.
+    pub max_sources_to_try: i32,
+    /// Web-seed stall timeout in seconds.
+    pub web_seed_stall_timeout_seconds: i32,
+    /// Minimum payload-bytes progress per stall window (see
+    /// `web_seed_stall_timeout_seconds`) before a web seed is considered
+    /// stalled.
+    pub web_seed_stall_rate_bytes: i32,
+    /// Seconds a web seed must stay productive before it is kept.
+    pub web_seed_dwell_seconds: i32,
+    /// Maximum number of stalled web-seed switches per torrent.
+    pub web_seed_stall_limit: i32,
+    /// Version metadata verification mode.
+    pub metadata_verification: MetadataVerification,
+    /// Override base URL for version metadata (empty = built-in mirrors).
+    pub metadata_base_url: String,
+    /// Timeout in seconds for metadata requests.
+    pub metadata_timeout_seconds: i32,
+    /// Extra Minecraft version ids whose metadata files are verified on
+    /// download.
+    pub version_metadata_ids: Vec<String>,
 }
 
 impl Default for Options {
@@ -217,22 +276,90 @@ impl Default for Options {
             enable_dht: None,
             enable_lsd: None,
             fail_fast: None,
-            listen_port_start: 0,
-            listen_port_end: 0,
+            listen_port_start: 6881,
+            listen_port_end: 6891,
             extra_trackers: Vec::new(),
             user_agent: None,
             session_state_path: None,
             client_id: None,
-            max_web_seed_connections: 0,
+            max_web_seed_connections: 32,
             source_filter: SourceFilter::Both,
-            stall_timeout_seconds: 0,
-            max_parallel_torrents: 0,
+            stall_timeout_seconds: 30,
+            max_parallel_torrents: 8,
             upload_limits: UploadLimits::UNLIMITED,
             upload_policy: UploadPolicy::default(),
             proxy: ProxyConfig::default(),
             tls: TlsConfig::default(),
+            manifest_ttl_seconds: 60,
+            connect_timeout_seconds: 10,
+            request_timeout_seconds: 60,
+            max_manifest_bytes: 32 * 1024 * 1024,
+            max_torrent_bytes: 32 * 1024 * 1024,
+            max_sources_to_try: 4,
+            web_seed_stall_timeout_seconds: 15,
+            web_seed_stall_rate_bytes: 1,
+            web_seed_dwell_seconds: 8,
+            web_seed_stall_limit: 24,
+            metadata_verification: MetadataVerification::Auto,
+            metadata_base_url: String::new(),
+            metadata_timeout_seconds: 15,
+            version_metadata_ids: Vec::new(),
         }
     }
+}
+
+impl Options {
+    /// Whether DHT is enabled, applying the documented default of `true`.
+    pub fn dht_enabled(&self) -> bool {
+        self.enable_dht.unwrap_or(true)
+    }
+
+    /// Whether local service discovery is enabled (default `false`).
+    pub fn lsd_enabled(&self) -> bool {
+        self.enable_lsd.unwrap_or(false)
+    }
+
+    /// Whether download batches stop at the first failure (default `true`).
+    pub fn fail_fast_enabled(&self) -> bool {
+        self.fail_fast.unwrap_or(true)
+    }
+
+    /// The configured stall timeout (the default is 30 seconds). Values <= 0
+    /// disable the check.
+    pub fn effective_stall_timeout_seconds(&self) -> i32 {
+        self.stall_timeout_seconds
+    }
+
+    /// Effective user agent, deriving `NodestoneSDK/<version>` when unset.
+    pub fn effective_user_agent(&self) -> String {
+        self.user_agent
+            .clone()
+            .filter(|agent| !agent.trim().is_empty())
+            .unwrap_or_else(default_user_agent)
+    }
+
+    /// Effective web-seed connection limit (values <= 0 select the 32 default).
+    pub fn effective_max_web_seed_connections(&self) -> i32 {
+        if self.max_web_seed_connections <= 0 {
+            32
+        } else {
+            self.max_web_seed_connections
+        }
+    }
+
+    /// Effective parallel torrent limit (values <= 0 mean no limit).
+    pub fn effective_max_parallel_torrents(&self) -> Option<i32> {
+        if self.max_parallel_torrents > 0 {
+            Some(self.max_parallel_torrents)
+        } else {
+            None
+        }
+    }
+}
+
+/// The 0.4 C++ default user agent (`NodestoneSDK/<SDK version>`).
+pub fn default_user_agent() -> String {
+    format!("NodestoneSDK/{}", crate::SDK_VERSION)
 }
 
 /// Everything needed to construct a [`Client`](crate::Client).

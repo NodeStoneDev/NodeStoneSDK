@@ -48,6 +48,18 @@ public final class SmokeTest {
             System.out.println("nodestone smoke test");
             System.out.println("  sdkVersion()        = " + Nodestone.sdkVersion());
             System.out.println("  libtorrentVersion() = " + Nodestone.libtorrentVersion());
+            require(!Nodestone.ncpVersion().isEmpty(), "ncpVersion is empty");
+            require(!Nodestone.defaultCompassUrl().isEmpty(), "defaultCompassUrl is empty");
+            require(!Nodestone.defaultMetadataBaseUrl().isEmpty(),
+                    "defaultMetadataBaseUrl is empty");
+            require(!Nodestone.nsfidForUrl("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")
+                    .isEmpty(), "nsfidForUrl returned empty");
+            try {
+                Nodestone.nsfidForUrl("not-a-url");
+                throw new AssertionError("invalid URL should throw");
+            } catch (NodestoneException expected) {
+                // expected
+            }
 
             Provider provider = Provider.minecraft();
             System.out.println("  provider namespace  = " + provider.namespaceId());
@@ -82,8 +94,20 @@ public final class SmokeTest {
                 client.setUploadLimits(UploadLimits.of(1024, 4096));
                 System.out.println("  uploadLimits = " + client.uploadLimits());
                 System.out.println("  remainingDailyUpload = " + client.remainingDailyUpload());
+                System.out.println("  optionsJson = " + client.optionsJson());
+                client.setOptions(Options.builder()
+                        .maxWebSeedConnections(3)
+                        .maxParallelTorrents(2)
+                        .build());
+                String updated = client.optionsJson();
+                require(updated.contains("3"), "setOptions did not update max_web_seed_connections");
+                require(client.uploadLimits().equals(UploadLimits.of(1024, 4096)),
+                        "setOptions unexpectedly changed uploadLimits");
+                client.prune();
+                require(!client.diagnostics().isEmpty(), "diagnostics returned empty");
                 System.out.println("  operations round-trip = ok");
             } finally {
+                client.shutdown();
                 client.close();
                 System.out.println("  client closed (first call)");
                 client.close();
@@ -101,6 +125,12 @@ public final class SmokeTest {
         }
         if (!ok) {
             System.exit(1);
+        }
+    }
+
+    private static void require(boolean condition, String message) {
+        if (!condition) {
+            throw new AssertionError(message);
         }
     }
 

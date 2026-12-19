@@ -38,10 +38,14 @@ namespace Nodestone.Sdk.Smoke
                     return 2;
                 }
 
-                RequireThrows<NotSupportedException>(() => { var _ = NodestoneSdk.NcpVersion; }, "NcpVersion");
-                RequireThrows<NotSupportedException>(() => { var _ = NodestoneSdk.DefaultCompassUrl; }, "DefaultCompassUrl");
-                RequireThrows<NotSupportedException>(() => { var _ = NodestoneSdk.DefaultMetadataBaseUrl; }, "DefaultMetadataBaseUrl");
-                RequireThrows<NotSupportedException>(() => NodestoneSdk.NsfidForUrl("https://example.invalid/x"), "NsfidForUrl");
+                Require(!string.IsNullOrEmpty(NodestoneSdk.NcpVersion), "NcpVersion is empty");
+                Require(!string.IsNullOrEmpty(NodestoneSdk.DefaultCompassUrl), "DefaultCompassUrl is empty");
+                Require(!string.IsNullOrEmpty(NodestoneSdk.DefaultMetadataBaseUrl), "DefaultMetadataBaseUrl is empty");
+                Require(!string.IsNullOrEmpty(
+                    NodestoneSdk.NsfidForUrl("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")),
+                    "NsfidForUrl is empty");
+                RequireThrows<NodestoneException>(
+                    () => NodestoneSdk.NsfidForUrl("not-a-url"), "invalid NsfidForUrl");
 
                 Directory.CreateDirectory(cache);
                 Directory.CreateDirectory(download);
@@ -71,18 +75,20 @@ namespace Nodestone.Sdk.Smoke
                     Console.WriteLine("Upload policy seedOnMetered: " + policy.SeedOnMetered);
                     Console.WriteLine("Network cost:               " + cost.Value);
 
-                    RequireThrows<NotSupportedException>(() => client.SetOptions(new NodestoneOptions()), "SetOptions");
-                    RequireThrows<NotSupportedException>(() => client.OptionsJson(), "OptionsJson");
-                    RequireThrows<NotSupportedException>(() => client.Prune(), "Prune");
-                    RequireThrows<NotSupportedException>(() => client.Diagnostics(), "Diagnostics");
-                    RequireThrows<NotSupportedException>(() => client.Shutdown(), "Shutdown");
-                    RequireThrows<NotSupportedException>(() => { var _ = client.UploadLimits; }, "UploadLimits getter");
-                    RequireThrows<NotSupportedException>(() => { var _ = client.RemainingDailyUpload; }, "RemainingDailyUpload");
-                    RequireThrows<NotSupportedException>(
-                        () => NodestoneClient.Create(new Provider("bad", new[] { "https://example.invalid" },
-                            new[] { "RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk" }),
-                            cache, download, new NodestoneOptions { ManifestTtlSeconds = 10 }),
-                        "unsupported option");
+                    Console.WriteLine("OptionsJson:                " + client.OptionsJson());
+                    client.SetOptions(new NodestoneOptions
+                    {
+                        MaxWebSeedConnections = 3,
+                        MaxParallelTorrents = 2,
+                        SourceFilter = SourceFilterMode.OriginOnly,
+                    });
+                    Require(client.OptionsJson().Contains("\"max_web_seed_connections\":3"),
+                        "SetOptions did not update max_web_seed_connections");
+                    client.Prune();
+                    Require(!string.IsNullOrEmpty(client.Diagnostics()), "Diagnostics is empty");
+                    UploadLimits limits = client.UploadLimits;
+                    Require(limits.RateLimit >= 0, "invalid UploadLimits");
+                    client.Shutdown();
                 }
 
                 // Double dispose is idempotent; calls after dispose fail deterministically.
@@ -119,6 +125,12 @@ namespace Nodestone.Sdk.Smoke
                 throw new InvalidOperationException(label + " threw " + ex.GetType().Name + " instead of " + typeof(T).Name);
             }
             throw new InvalidOperationException(label + " did not throw " + typeof(T).Name);
+        }
+
+        private static void Require(bool condition, string message)
+        {
+            if (!condition)
+                throw new InvalidOperationException(message);
         }
     }
 }

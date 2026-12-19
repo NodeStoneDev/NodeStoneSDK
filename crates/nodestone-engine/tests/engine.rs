@@ -15,8 +15,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nodestone_engine::{
-    engine_abi_version, libtorrent_version, parse_torrent, AddTorrentOptions, EngineError,
-    MagnetOptions, Session, SessionConfig, TorrentId, TorrentInfo, TorrentState, TorrentStatus,
+    engine_abi_version, libtorrent_version, parse_torrent, probe_network_cost, AddTorrentOptions,
+    EngineError, MagnetOptions, NetworkCost, ProxyMode, Session, SessionConfig, TorrentId,
+    TorrentInfo, TorrentState, TorrentStatus,
 };
 
 const TORRENT: &[u8] = include_bytes!("fixtures/ns5e-fixture.torrent");
@@ -85,6 +86,7 @@ fn base_config(root: &Path) -> SessionConfig {
         listen_port_end: end,
         enable_dht: false,
         enable_lsd: false,
+        proxy_mode: ProxyMode::Disabled,
         ..SessionConfig::default()
     }
 }
@@ -173,12 +175,30 @@ fn report_versions_and_static_assertions() {
     assert_send_sync::<TorrentInfo>();
     assert_send_sync::<TorrentId>();
 
-    assert_eq!(engine_abi_version(), 1);
+    assert_eq!(engine_abi_version(), 3);
     let version = libtorrent_version();
     assert!(
         version.starts_with("2.1"),
         "unexpected libtorrent version {version:?}"
     );
+}
+
+#[test]
+fn probe_network_cost_reports_platform_cost() {
+    let free = probe_network_cost().expect("free probe");
+    let associated = Session::probe_network_cost().expect("associated probe");
+    assert!(matches!(
+        free,
+        NetworkCost::Unknown | NetworkCost::Unmetered | NetworkCost::Metered
+    ));
+    assert!(matches!(
+        associated,
+        NetworkCost::Unknown | NetworkCost::Unmetered | NetworkCost::Metered
+    ));
+    if !cfg!(windows) {
+        assert_eq!(free, NetworkCost::Unknown);
+        assert_eq!(associated, NetworkCost::Unknown);
+    }
 }
 
 #[test]
@@ -428,6 +448,200 @@ fn file_selection_controls_wanted_bytes() {
     );
 
     session.shutdown().expect("shutdown");
+}
+
+#[test]
+fn session_defaults_match_050_contract() {
+    let config = SessionConfig::default();
+    assert!(config.enable_dht);
+    assert!(!config.enable_lsd);
+    assert_eq!(config.listen_port_start, 0);
+    assert_eq!(config.max_web_seed_connections, 0);
+    assert_eq!(config.web_seed_stall_timeout_seconds, 15);
+    assert_eq!(config.web_seed_stall_rate_bytes, 1);
+    assert_eq!(config.web_seed_dwell_seconds, 8);
+    assert_eq!(config.web_seed_stall_limit, 24);
+    assert_eq!(config.proxy_mode, ProxyMode::Auto);
+    assert!(config.proxy_url.is_none());
+    assert!(config.no_proxy.is_none());
+}
+
+#[test]
+fn session_config_validates_stall_and_proxy_fields() {
+    let temp = TempDir::new("config-validation");
+    let root = temp.path();
+
+    let mut config = base_config(root);
+    config.proxy_mode = ProxyMode::Explicit;
+    assert!(matches!(
+        Session::new(&config),
+        Err(EngineError::InvalidArgument(_))
+    ));
+
+    config.proxy_url = Some(String::new());
+    assert!(matches!(
+        Session::new(&config),
+        Err(EngineError::InvalidArgument(_))
+    ));
+
+    // https:// cannot be spoken to libtorrent as a proxy transport.
+    config.proxy_url = Some("https://proxy.invalid:443".to_owned());
+    match Session::new(&config) {
+        Err(EngineError::InvalidArgument(message)) => {
+            assert!(
+                message.contains("https://"),
+                "unexpected message: {message}"
+            )
+        }
+        Ok(_) => panic!("https proxy should be rejected, but session was created"),
+        Err(error) => panic!("https proxy should be rejected, got {error}"),
+    }
+
+    // SOCKS5 password without a user name cannot be sent.
+    config.proxy_url = Some("socks5://:secret@proxy.invalid:1080".to_owned());
+    assert!(matches!(
+        Session::new(&config),
+        Err(EngineError::InvalidArgument(_))
+    ));
+
+    // Explicit URL and no_proxy are rejected outside explicit mode.
+    let mut config = base_config(root);
+    config.proxy_url = Some("http://127.0.0.1:8080".to_owned());
+    assert!(matches!(
+        Session::new(&config),
+        Err(EngineError::InvalidArgument(_))
+    ));
+    let mut config = base_config(root);
+    config.proxy_mode = ProxyMode::Disabled;
+    config.no_proxy = Some("localhost".to_owned());
+    assert!(matches!(
+        Session::new(&config),
+        Err(EngineError::InvalidArgument(_))
+    ));
+
+    for field in 0..4 {
+        let mut config = base_config(root);
+        match field {
+            0 => config.web_seed_stall_timeout_seconds = -1,
+            1 => config.web_seed_stall_rate_bytes = -1,
+            2 => config.web_seed_dwell_seconds = -1,
+            _ => config.web_seed_stall_limit = -1,
+        }
+        assert!(matches!(
+            Session::new(&config),
+            Err(EngineError::InvalidArgument(_))
+        ));
+    }
+
+    // Valid explicit endpoints (http with credentials, socks5h with remote DNS).
+    let mut config = base_config(root);
+    config.proxy_mode = ProxyMode::Explicit;
+    config.proxy_url = Some("http://user:pass@127.0.0.1:8080".to_owned());
+    config.no_proxy = Some("localhost, .internal".to_owned());
+    config.web_seed_stall_timeout_seconds = 20;
+    config.web_seed_stall_rate_bytes = 2;
+    config.web_seed_dwell_seconds = 5;
+    config.web_seed_stall_limit = 9;
+    let session = Session::new(&config).expect("valid http explicit proxy");
+    session.shutdown().expect("shutdown");
+
+    let mut config = base_config(root);
+    config.proxy_mode = ProxyMode::Explicit;
+    config.proxy_url = Some("socks5h://user:pass@127.0.0.1:1080".to_owned());
+    let session = Session::new(&config).expect("valid socks5h explicit proxy");
+    session.shutdown().expect("shutdown");
+}
+
+#[test]
+fn auto_proxy_reads_environment_and_fails_loudly() {
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let saved: Vec<(&str, Option<std::ffi::OsString>)> = [
+        "https_proxy",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "HTTP_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+    ]
+    .iter()
+    .map(|name| (*name, std::env::var_os(name)))
+    .collect();
+    let restore = || {
+        for (name, value) in &saved {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    };
+
+    let temp = TempDir::new("auto-proxy");
+    let root = temp.path();
+
+    // Malformed auto proxy configuration must fail, not connect directly.
+    std::env::set_var("https_proxy", "https://proxy.invalid:443");
+    let mut config = base_config(root);
+    config.proxy_mode = ProxyMode::Auto;
+    match Session::new(&config) {
+        Err(EngineError::InvalidArgument(message)) => {
+            assert!(
+                message.contains("https://"),
+                "unexpected message: {message}"
+            )
+        }
+        Ok(_) => panic!("malformed auto proxy should fail, but session was created"),
+        Err(error) => panic!("malformed auto proxy should fail, got {error}"),
+    }
+
+    // Disabled ignores the same environment entirely.
+    config.proxy_mode = ProxyMode::Disabled;
+    let session = Session::new(&config).expect("disabled proxy ignores environment");
+    session.shutdown().expect("shutdown");
+
+    // A usable environment endpoint is accepted in auto mode.
+    std::env::set_var("https_proxy", "http://127.0.0.1:9");
+    std::env::set_var("no_proxy", "localhost, .internal");
+    config.proxy_mode = ProxyMode::Auto;
+    let session = Session::new(&config).expect("valid auto proxy");
+    session.shutdown().expect("shutdown");
+    restore();
+}
+
+#[test]
+fn session_totals_empty_and_tracks_torrent_count() {
+    let temp = TempDir::new("session-totals");
+    let root = temp.path();
+    let config = base_config(root);
+    let session = Session::new(&config).expect("session");
+
+    let empty = session.session_totals().expect("empty totals");
+    assert_eq!(empty.torrent_count, 0);
+    assert_eq!(empty.num_peers, 0);
+    assert_eq!(empty.num_seeds, 0);
+    assert_eq!(empty.total_upload, 0);
+    assert_eq!(empty.total_download, 0);
+    assert_eq!(empty.upload_rate, 0);
+    assert_eq!(empty.download_rate, 0);
+
+    let mut options = AddTorrentOptions::new(root.join("download"));
+    options.paused = true;
+    let id = session.add_torrent(TORRENT, &options).expect("add torrent");
+    let totals = session.session_totals().expect("totals with torrent");
+    assert_eq!(totals.torrent_count, 1);
+    assert_eq!(totals.total_download, 0);
+
+    session.remove_torrent(&id, false).expect("remove");
+    let totals = session.session_totals().expect("totals after remove");
+    assert_eq!(totals.torrent_count, 0);
+
+    session.shutdown().expect("shutdown");
+    assert!(matches!(
+        session.session_totals(),
+        Err(EngineError::NotRunning(_))
+    ));
 }
 
 #[test]

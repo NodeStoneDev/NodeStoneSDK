@@ -47,7 +47,7 @@ typedef void (*ns5_log_callback)(void *user, const char *log_json);
 ```
 
 - `op` 必填，长度 1..128 字节；`args` 可省略或为 `null`（视为空对象 `{}`）；`schema_version` 可选，若出现必须为 `1`。
-- 信封、配置、Provider、Options、上传限额与各操作参数对象都拒绝未知字段。未知操作名或畸形参数返回 `InvalidArgument`（1），阶段为 `"parse"`；例外是 `set_options`，它返回 `InvalidArgument`、阶段 `"unknown"` 与固定 message `operation 'set_options' is not supported by nodestone-core 0.5.0-pre.1`。
+- 信封、配置、Provider、Options、上传限额与各操作参数对象都拒绝未知字段。未知操作名或畸形参数返回 `InvalidArgument`（1），阶段为 `"parse"`。
 - 所有成功结果都是 JSON 对象。若核心正常产出了一批结果（即使其中若干项失败），`ns5_client_call` 返回 0，`out_json` 是结果对象；否则返回非零错误码，`out_json` 是错误对象，返回码与错误对象的 `code` 相同。
 - 预取消的取消句柄会在核心操作运行前失败并返回 `Cancelled`（33）；`cancel` 为 NULL 表示本次调用不取消。
 
@@ -129,16 +129,16 @@ Options 对象（字段全部可选，零值或未设置表示核心默认）：
 | --- | --- | --- |
 | `enable_dht` | bool | 核心默认 `true` |
 | `enable_lsd` | bool | 核心默认 `false` |
-| `fail_fast` | bool | 被解析接受，当前尚未生效（批处理逐项继续） |
-| `listen_port_start`、`listen_port_end` | i32 | `0` 表示 libtorrent 默认端口 |
+| `fail_fast` | bool | 默认 `true`；为 `true` 时批次遇到首个失败即中止并返回顶层错误，为 `false` 时继续处理并在 `results` 中保留每个失败项 |
+| `listen_port_start`、`listen_port_end` | i32 | 创建时 `0` 归一化为 `6881` / `6891`；归一化后再校验范围，`options_json` 返回有效值 |
 | `extra_trackers` | string 数组 | 额外 Tracker 列表 |
 | `user_agent` | string | HTTP 用户代理 |
 | `session_state_path` | string | 会话状态目录；未设置时为 `<cache_dir>/session` |
-| `client_id` | string | 被解析接受，当前未被核心使用 |
+| `client_id` | string | 写入 diagnostics 的客户端标识 |
 | `max_web_seed_connections` | i32 >= 0 | `0` 表示默认 32；负值被 ABI 以 `InvalidArgument`（parse）拒绝 |
 | `source_filter` | `"both"` / `"mirror"` / `"origin"` | 默认 `"both"` |
 | `stall_timeout_seconds` | i32 | `0` 表示默认 30；负值关闭；同时约束 HTTP 静默读取与做种停滞判定 |
-| `max_parallel_torrents` | i32 | `0` 默认 8，负值不限；被解析接受，当前尚未生效（批处理按顺序执行） |
+| `max_parallel_torrents` | i32 | `0` 默认 8，负值不限；限制一次批处理中同时活跃的种子下载数，直接文件结果仍按输入顺序返回 |
 | `upload_limits` | 对象 | `{"rate_limit": 0, "daily_limit": 0}`，均为 i64 >= 0，`0` 表示不限；负值被 ABI 以 `InvalidArgument`（parse）拒绝 |
 | `upload_policy` | 对象 | 默认 `{"seed_on_metered": false, "upload_while_downloading": true, "detect_network_cost": true}`，见下文 |
 | `proxy` | 对象 | 默认 `{"mode": "auto"}`；`url` 仅 `explicit` 模式允许，`no_proxy` 仅 `explicit` 模式允许 |
@@ -146,11 +146,11 @@ Options 对象（字段全部可选，零值或未设置表示核心默认）：
 
 `proxy.mode` 取值：`"auto"` 使用代理环境变量与操作系统代理设置（Windows 注册表 / macOS）；`"disabled"` 不使用代理；`"explicit"` 只使用配置的 `url`（`http`、`https`、`socks5`、`socks5h`）及可选 `no_proxy`。显式模式缺少 `url`，或其他模式携带 `url`/`no_proxy` 都会失败。代理设置无效或额外根证书不可读、不是 PEM 时，`ns5_client_open` 返回 `InvalidArgument`。
 
-`upload_policy` 的实际行为：网络计费状态为 `metered` 且 `seed_on_metered` 为 false 时，做种入口被拒绝并返回 `UploadDisabled`（43）；网络计费且 `upload_while_downloading` 为 false，或当日上传额度已用尽时，有效上传限速变为每秒 1 字节；否则使用 `rate_limit`。`detect_network_cost` 字段会被解析与保存，但当前没有自动探测实现，网络计费状态默认 `unknown`，只能由 `set_network_cost` 修改。运行期不能修改其他选项，`set_options` 总是返回不支持错误。
+`upload_policy` 的实际行为：网络计费状态为 `metered` 且 `seed_on_metered` 为 false 时，做种入口被拒绝并返回 `UploadDisabled`（43）；网络计费且 `upload_while_downloading` 为 false，或当日上传额度已用尽时，有效上传限速变为每秒 1 字节；否则使用 `rate_limit`。网络计费状态默认为 `unknown`；`detect_network_cost` 开启且启动器未声明网络类型时，核心会自动探测并按 30 秒节流更新状态，`set_network_cost` 可显式声明或交回自动判断。`set_options` 可在运行期以补丁方式修改除 `session_state_path`、监听端口与 `extra_trackers` 之外的选项；这些固定项传入不同值会返回 `InvalidArgument`。
 
 ## 回调生命周期与并发契约
 
-- 进度回调只对带进度的操作触发：`download_files`、`fetch_files`、`get_files`（scope 为 `file`/`batch`）与 `service_seed`（scope 为 `seed`）。其他操作即使传入 `progress_cb` 也不会调用。
+- 进度回调只对带进度的操作触发：`download_files`、`fetch_files`（scope 为 `file`/`batch`）与 `service_seed`（scope 为 `seed`）。其他操作即使传入 `progress_cb` 也不会调用。
 - 所有回调在调用 `ns5_client_call` 的线程上同步执行，并在该调用返回之前完成。库在调用返回后不保留 `progress_cb`、`log_cb` 或 `user` 指针，也绝不在返回后触发回调。
 - 回调收到的字符串只在回调执行期间有效；需要保留的数据必须由调用方复制。回调中调用 `ns5_cancel_cancel` 或 `ns5_client_close` 是允许的；由于回调是同步的，回调长时间阻塞会阻塞正在执行的操作。
 - 带进度的操作保证收到且仅收到一帧 `terminal: true` 作为最后一帧，错误、取消与提前校验失败路径也一样；终帧之后的事件会被 ABI 抑制。若核心在发出终帧前失败，ABI 会用最后一次观测到的计数合成终帧：scope 为该操作的 scope，`item_index` 为 `null`，`terminal` 为 `true`；如果从未观测到进度，计数全为 0。
@@ -190,16 +190,16 @@ Options 对象（字段全部可选，零值或未设置表示核心默认）：
 | --- | --- | --- | --- | --- |
 | `refresh_manifest` | `{}` | `{"revision": i64}` | 无 | 刷新全部 Provider 清单，支持取消 |
 | `list_torrents` | `{}` | `{"torrents": [TorrentListing]}` | 无 | 清单中广告的种子 |
-| `download_files` | `{"requests": [FileRequest]}` | `{"results": [BatchItem]}` | file/batch | 按输入顺序返回结果；支持取消 |
-| `fetch_files` | `{"urls": [string]}` | `{"results": [BatchItem]}` | file/batch | 等价于按 URL 批量下载；支持取消 |
+| `download_files` | `{"requests": [FileRequest]}` | `{"results": [BatchItem], "files_verified": i32, "files_unverifiable": i32}` | file/batch | 按输入顺序返回结果；支持取消 |
+| `fetch_files` | `{"urls": [string]}` | `{"results": [BatchItem], "files_verified": i32, "files_unverifiable": i32}` | file/batch | 等价于按 URL 批量下载；支持取消 |
 | `get_file` | `{"nsfid_or_url": string}` | `{"local_path": string}` | 无 | 单文件便捷操作；失败为顶层错误；支持取消 |
-| `get_files` | `{"inputs": [string]}` | `{"results": [BatchItem]}` | file/batch | 等价于 `fetch_files`；支持取消 |
+| `get_files` | `{"inputs": [string]}` | `{"results": [BatchItem], "files_verified": 0, "files_unverifiable": 0}` | 无 | 仅解析本地路径；支持取消 |
 | `get_torrent` | `{"torrenthash": string, "target_path": string?}` | `{"delivery": Delivery}` | 无 | `target_path` 仅用于直接文件投递；非 64 位十六进制哈希会拒绝 `target_path` |
 | `get_torrent_for_url` | `{"orig_url": string}` | `{"delivery": Delivery}` | 无 | 按原始 URL 解析投递 |
 | `seed_status` | `{}` | `{"seeds": [SeedStatus]}` | 无 | 当前已知种子状态 |
-| `seed_torrent` | `{"path": string, "content_path": string?}` | `{"torrenthash": string}` | 无 | `path` 为种子文件路径或已缓存的 64 位十六进制哈希 |
+| `seed_torrent` | `{"path": string, "save_path": string?, "content_path": string?}` | `{"torrenthash": string}` | 无 | `path` 为种子文件路径或已缓存的 64 位十六进制哈希；新 hash 的 `save_path` 与 `content_path` 至少提供一个，`content_path` 优先；已在本会话做种的 hash 直接返回 info-hash，不检查目标路径 |
 | `seed_version` | `{"version_json": string, "seed_dir": string?, "assets_dir": string?, "libraries_dir": string?, "fetch_missing_metadata": bool?}` | `{"version_id", "torrents_added", "files_seeded", "files_missing", "files_unknown", "torrent_hashes", "missing", "unknown"}` | 无 | 原地为已安装版本文件做种，不复制文件；默认 `seed_dir` 为 `version_json` 所在目录，`assets_dir`/`libraries_dir` 为 `seed_dir` 下的常规目录，`fetch_missing_metadata` 为 true；支持取消；计费网络被禁时返回 `UploadDisabled`（43） |
-| `service_seed` | `{"torrenthash": string}` | `{}` | seed | 服务至 `seeding`/`finished`；未知哈希返回 `TorrentUnavailable`；支持取消；始终发出终帧；`error`/`stalled` 返回 `DownloadFailed` |
+| `service_seed` | `{"torrenthash": string, "run_for_ms": i32?}` | `{"status": SeedStatus}` | seed | 返回状态快照；`run_for_ms` 默认 1000，负值按 0，最多推进该时长，遇到 `seeding`/`finished` 可提前返回；`error`/`stalled` 作为状态返回；未知哈希返回 `TorrentUnavailable`；支持取消；始终发出终帧 |
 | `seed_state` | `{"torrenthash": string}` | `{"state": "checking"/"downloading"/"seeding"/"finished"/"stalled"/"error"/"unknown"}` | 无 | 状态查询 |
 | `pause_seed` | `{"torrenthash": string}` | `{}` | 无 | 显式暂停 |
 | `resume_seed` | `{"torrenthash": string}` | `{}` | 无 | 恢复；仍受做种准入检查约束 |
@@ -216,9 +216,11 @@ Options 对象（字段全部可选，零值或未设置表示核心默认）：
 | `local_revision` | `{}` | `{"revision": i64}` | 无 | 本地修订号 |
 | `uploaded_today` | `{}` | `{"bytes": i64}` | 无 | 当日已上传字节数 |
 | `cache_size` | `{}` | `{"bytes": u64}` | 无 | 缓存大小 |
-| `set_options` | 忽略 | 错误对象 | 无 | 总是返回 `InvalidArgument`（1）、阶段 `unknown` 与固定 message |
+| `set_options` | Options patch | `{}` | 无 | 按当前选项叠加补丁并立即应用到活动引擎；拒绝未知字段和启动后不可变的选项 |
 
 `seed_version` 的结果字段类型：`version_id` 为字符串；`torrents_added`、`files_seeded`、`files_missing`、`files_unknown` 为整数；`torrent_hashes`、`missing`、`unknown` 为字符串数组。
+
+批量结果中的 `files_verified` 是交付文件里经版本元数据确认的数量，`files_unverifiable` 是元数据无法判定（未覆盖该 URL 或未给出可比较的哈希）但照常接受的数量。未启用元数据校验时两者均为 0，`get_files` 不下载文件也始终为 0。
 
 ### 数据对象
 
@@ -255,7 +257,7 @@ Delivery 对象：
  "local_path": string | null}
 ```
 
-`kind` 为 `direct_file` 时 `local_path` 有值，`meta` 是合成的直接文件元数据（`delivery_kind` 为 `raw_file`、`file_count` 与 `real_file_count` 为 1、`torrent_file` 为空字符串）；`kind` 为 `torrent` 时 `local_path` 为 `null`，`meta` 描述已缓存的种子文件及其文件树。当前磁力链接投递尚未启用：只有磁力链接的种子会返回 `MetadataUnavailable`。
+`kind` 为 `direct_file` 时 `local_path` 有值，`meta` 是合成的直接文件元数据（`delivery_kind` 为 `raw_file`、`file_count` 与 `real_file_count` 为 1、`torrent_file` 为空字符串）；`kind` 为 `torrent` 时 `local_path` 为 `null`，`meta` 描述已缓存的种子文件及其文件树。磁力链接投递已启用：只有磁力链接的种子会通过引擎添加磁力并拉取、校验元数据，再返回缓存后的种子文件信息。
 
 ## 限制与校验
 
@@ -263,7 +265,7 @@ Delivery 对象：
 - 配置、Provider、Options、上传限额、操作信封与各操作参数都拒绝未知字段；`args` 可省略或为 `null`，视为 `{}`。
 - 配置与操作路径字符串会原样传给核心；配置中的 `cache_dir`、`download_dir` 要求非空且不含 NUL。JSON 字符串可使用 `\u0000` 表示 NUL 字符。
 - `max_web_seed_connections` 与 `upload_limits` 的负值在 ABI 解析层被拒绝为 `InvalidArgument`（parse）；其他选项组合由核心打开时校验。
-- 当前批处理按顺序逐项执行，`fail_fast` 与 `max_parallel_torrents` 尚未生效；`client_id` 与 `detect_network_cost` 尚未被核心使用。`set_options` 不受支持。
+- 批处理默认在首个失败处中止（`fail_fast: true`），关闭后逐项收集结果；`max_parallel_torrents` 限制种子并发，`client_id` 出现在 diagnostics，`detect_network_cost` 驱动平台网络成本探测，`set_options` 支持运行期调优（不可变字段除外）。
 - 当前引擎与发布流水线覆盖 Linux x64、Windows x64 与 macOS arm64；其他目标架构未发布。
 
 ## Java 与 .NET 如何使用

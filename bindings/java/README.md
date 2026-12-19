@@ -4,23 +4,23 @@
 
 `io.nodestone.sdk` 是对 Nodestone 5 JSON C ABI（`include/nodestone5/ns5.h`，动态库 `nodestone5`）的 JNI 薄封装：Java 类负责构造配置/参数 JSON 和承载结果，实际工作都在 `src/main/native/nodestone_jni.cpp` 里。`ns5` 库由 Cargo 构建（`cargo build -p nodestone-capi`），不是旧的 `nodestone` CMake 目标。
 
-当前 Java 绑定已迁移到 `nodestone5`，并在 Windows 本地通过编译与 smoke 验证（本地已验证）；尚未纳入 0.5 CI，Linux/macOS 未验证。
+当前 Java 绑定已迁移到 `nodestone5`，由 CI 在 Linux 和 Windows 上构建 JNI、运行 smoke 测试（`.github/workflows/ci.yml`）；`native-release.yml` 还会在 Linux/Windows/macOS 上构建并打包。Windows 本机也已通过编译与 smoke 验证。
 
-构建产物：
+构建产物位于所选构建目录（例如 `build-binding-java`）：
 
-* `build/bindings/java/nodestone_jni.dll`（Windows；目标名特意不带 `lib` 前缀，好让 `System.loadLibrary("nodestone_jni")` 能找到）；CMake 会把 `nodestone5.dll` 复制到它旁边。
-* `build/bindings/java/nodestone-sdk.jar`（只有找到 `jar` 工具时才生成这个目标）。
-* `build/bindings/java/classes` 与 `build/bindings/java/test-classes`。
+* `nodestone_jni.dll`（Windows；目标名特意不带 `lib` 前缀，好让 `System.loadLibrary("nodestone_jni")` 能找到）；CMake 会把 `nodestone5.dll` 复制到它旁边。
+* `nodestone-sdk.jar`（只有找到 `jar` 工具时才生成这个目标）。
+* `classes` 与 `test-classes`。
 
 native 库加载顺序：`-Dnodestone.jni.path=/绝对路径/nodestone_jni.dll` → `System.loadLibrary("nodestone_jni")`（即 `java.library.path`）→ jar 所在目录。三条都失败时 `UnsatisfiedLinkError` 会列出试过的每个位置。
 
 ```bash
 cargo build -p nodestone-capi                 # 先构建 nodestone5（target/debug 或 target/release）
-cmake -S . -B build
-cmake --build build --target nodestone_jni
+cmake -S bindings/java -B build-binding-java -G Ninja
+cmake --build build-binding-java --target nodestone_jni
 ```
 
-需要 JDK 11 或更新（含 JNI 头文件与导入库）；`find_package(JNI)` 找不到 JDK 时 Java 绑定会被跳过，SDK 其余部分照常构建。CMake 在 `target/debug`、`target/release`、`build` 下查找 `nodestone5` 导入库，也可用 `-DNODESTONE5_LIBRARY=<路径>` 指定。
+需要 JDK 11 或更新（CI 使用 17；含 JNI 头文件与导入库）；`find_package(JNI)` 找不到 JDK 时 Java 绑定会被跳过，SDK 其余部分照常构建。CMake 在 `target/debug`、`target/release`、`build` 下查找 `nodestone5` 导入库，也可用 `-DNODESTONE5_LIBRARY=<路径>` 指定。
 
 ## 2. 最小可运行示例
 
@@ -62,27 +62,32 @@ try (NodestoneClient client = NodestoneClient.create(provider, cacheDir, downloa
 
 `FileRequest.of(url)` 让 SDK 从 URL 推导目标路径，`FileRequest.to(url, path)` 用你给的绝对路径；两者可以混在同一个列表里。
 
+`BatchResult.filesVerified()` / `filesUnverifiable()` 来自 ABI 批量结果顶层的 `files_verified` / `files_unverifiable`；未启用元数据校验时两者均为 0。
+
 ## 3. API 表
 
 | 成员 | 用途 |
 | --- | --- |
 | `NodestoneClient.create(provider(s), cacheDir, downloadDir, options?)` | 打开会话，发送一次 `ns5_client_open` 配置 JSON。 |
 | `refreshManifest()` / `localRevision()` | 刷新清单；返回当前修订号。 |
-| `getFile(url)` / `getFile(url, targetPath)` | 解析单个文件，返回落盘路径。带 `targetPath` 时走 `download_files` 单请求。 |
+| `getFile(url)` / `getFile(url, targetPath)` | 解析单个文件，返回落盘路径。带 `targetPath` 时把 `target_path` 传给 `get_file` 作为直接文件目标。 |
 | `getFiles(urls)` / `downloadFiles(requests, listener?)` / `fetchFiles(urls, listener?)` | 批量下载入口；逐项失败保留在 `BatchResult` 中。 |
 | `getTorrentForUrl(url)` / `getTorrent(hash, targetPath?)` | 返回 `DeliveryResult`；`isTorrent()` 区分种子与直接文件。 |
-| `seedTorrent(torrentFile[, savePath][, contentPath])` | 加入做种，见第 6 节；只有传 `contentPath`（或都不传 `savePath`）才受支持。 |
-| `seedStatus` / `serviceSeed(hash)` / `pauseSeed` / `resumeSeed` / `stopSeed` | 做种控制，见第 6 节。`serviceSeed` 会阻塞直到 `seeding`/`finished` 或失败。 |
-| `seedVersion(versionJson, seedDir, fetchMetadata?)` | 按版本批量做种，返回 `SeedVersionResult`，见第 6.1 节。 |
+| `seedTorrent(torrentFile[, savePath][, contentPath])` | 加入做种；新 hash 的 `savePath` 与 `contentPath` 至少提供一个，已在会话中的 hash 直接返回，见第 6 节。 |
+| `planSeed(hash)` / `seedDownloaded(hash)` | 规划本地做种 / 对已下载缓存直接做种。 |
+| `seedStatus` / `serviceSeed(hash[, runForMs])` / `pauseSeed` / `resumeSeed` / `stopSeed` | 做种控制，见第 6 节。`serviceSeed` 最多推进 `runForMs` 毫秒（默认 1000）并返回状态快照。 |
+| `seedVersion(versionJson, seedDir[, fetchMetadata])` | 按版本批量做种，返回 `SeedVersionResult`，见第 6.1 节。 |
 | `listTorrents()` | 按清单顺序列出可解析的种子（不展开文件树），见第 7 节。 |
 | `setUploadLimits(limits)` / `uploadLimits()` / `uploadedToday()` / `remainingDailyUpload()` | 上传限速、每日额度与当日用量；额度值由客户端侧记录。 |
 | `uploadPolicy()` / `setUploadPolicy(policy)` / `networkCost()` / `setNetworkCost(cost)` | 上传策略与网络计费状态（ns5 新增）。 |
-| `cacheSize()` | 缓存字节数（ns5 `cache_size`）。 |
+| `setOptions(options)` / `optionsJson()` | 运行中修改选项（未设置字段保持原值）与读取生效选项 JSON。 |
+| `prune()` / `diagnostics()` / `shutdown()` / `cacheSize()` | 清理过期缓存、诊断 JSON、提前关闭会话、缓存字节数。 |
+| `setLogListener(listener)` | 同步日志监听器。 |
 | `close()` / `isClosed()` | 关闭会话（幂等），取消在飞操作并释放句柄。 |
-| `Nodestone.sdkVersion()` / `libtorrentVersion()` | 进程级版本串（`ns5_version()` / `ns5_libtorrent_version()`）。 |
+| `Nodestone.sdkVersion()` / `ncpVersion()` / `libtorrentVersion()` / `nsfidForUrl(url)` / `defaultCompassUrl()` / `defaultMetadataBaseUrl()` | 进程级版本、NSFID 与默认地址。 |
 | `NodestoneException` | 非受检异常，带 `errorCode()` / `rawCode()` / `origUrl()` / `nsfid()` / `localRevision()`。 |
 
-以下旧成员在 ABI 5 下没有对应操作，调用抛 `UnsupportedOperationException`：`Nodestone.ncpVersion()`、`Nodestone.nsfidForUrl(url)`、`Nodestone.defaultMetadataBaseUrl()`、`client.setOptions(...)`、`client.optionsJson()`、`client.prune()`、`client.diagnostics()`、`client.serviceSeed(hash, runForMs)`；另外 `seedTorrent(file, savePath)` 仅传 `savePath` 时也抛该异常（见第 6 节）。`Nodestone.defaultCompassUrl()` 返回绑定内置的 `https://compass.nodest.one`。
+以上成员均已映射到 ABI 5；`Nodestone.defaultCompassUrl()` 和 `Nodestone.defaultMetadataBaseUrl()` 返回 SDK 内置默认值，`Nodestone.nsfidForUrl(url)` 可直接计算 NSFID。
 
 ## 4. 错误码映射
 
@@ -100,7 +105,7 @@ try (NodestoneClient client = NodestoneClient.create(provider, cacheDir, downloa
 | `NOT_FOUND` | 20 | URL 不在清单 |
 | `TORRENT_UNAVAILABLE` | 30 | 种子取不到，或 `hash` 已不在会话里 |
 | `TORRENT_INVALID` | 31 | `.torrent` 解析失败，或不含 v2 info-hash |
-| `DOWNLOAD_FAILED` | 32 | 下载/做种失败；`service_seed` 出错也映射到这里 |
+| `DOWNLOAD_FAILED` | 32 | 下载失败（`service_seed` 的 error/stalled 作为状态返回） |
 | `CANCELLED` | 33 | 监听器返回 `false`，或传输被取消 |
 | `STORAGE_FAILURE` | 40 | 缓存/目标目录不可写 |
 | `SIGNATURE_FAILURE` | 41 | 清单签名验证失败 |
@@ -123,9 +128,9 @@ try (NodestoneClient client = NodestoneClient.create(provider, cacheDir, downloa
 
 ## 6. 做种
 
-`seedTorrent(torrentFile, contentPath?)` 加入种子，立即返回 v2 info-hash；首次加入或文件指纹失效时会重新哈希磁盘上已有的数据。ABI 5 的 `seed_torrent` 只有 `path` 与可选的 `content_path`，没有 `save_path`：**`seedTorrent(file, savePath)` 在 `savePath != null` 时抛 `UnsupportedOperationException`**，请改用三参数形式（第二参传 `null`）或二参数 `seedTorrent(file)`。
+`seedTorrent(torrentFile, savePath, contentPath)` 加入种子，立即返回 v2 info-hash；首次加入或文件指纹失效时会重新哈希磁盘上已有的数据。`seed_torrent` 的 `save_path` 与 `content_path` 都支持，新 hash 至少提供一个：两个参数都为空（包括单参数 `seedTorrent(file)` 和 `seedTorrent(file, null)`）会以 `InvalidArgument` 拒绝；`content_path` 优先于 `save_path`。已在本会话中做种的 hash 会直接返回其 info-hash，不要求目标路径。
 
-`serviceSeed(hash)` 调用 `service_seed`，阻塞推进直到种子到达 `seeding` 或 `finished`（出错则抛异常），然后读取 `seed_status` 返回快照；`serviceSeed(hash, runForMs)` 的毫秒轮询语义在 ABI 5 没有对应操作，抛 `UnsupportedOperationException`。`seedStatus` 只读；`pauseSeed` / `resumeSeed` 立即生效；`stopSeed` 把种子移出会话，文件留在磁盘。
+`serviceSeed(hash[, runForMs])` 调用 `service_seed`，最多推进 `runForMs` 毫秒（默认 1000）后返回 `SeedStatus` 快照；遇到 `seeding` 或 `finished` 可提前返回，`error`/`stalled` 也会体现在返回的 `state()` 中，未知 hash 抛 `TorrentUnavailable`。`seedStatus` 只读；`pauseSeed` / `resumeSeed` 立即生效；`stopSeed` 把种子移出会话，文件留在磁盘。
 
 `contentPath` 指向**载荷本身**：多文件种子给文件树的根目录，单文件种子给那个文件的绝对路径；重新做种自己下载过的数据时传 `downloadDir`。路径必须是规范化的绝对路径——含 `..` 时 libtorrent 根本不解析，表现为种子加入成功、`progress()` 一直为 `0`。
 
@@ -160,40 +165,55 @@ for (TorrentListing listing : client.listTorrents()) {
 
 每条给出 info-hash、磁力显示名、投递方式（`integrated` / `url` / `magnetic`）、第一个 `.torrent` 地址与磁力链接。它是“清单”，不是 `TorrentMeta`：**不展开文件树**；`totalSize()` 在 `getTorrent(...)` 展开该种子之前可能是 `-1`。数据来自已验签的清单（缓存里没有时先刷新并验签），因此列出来的东西此刻都能被 `getTorrent()` 解析。
 
-`Nodestone.defaultCompassUrl()` 仍是内置常量；旧的 `defaultMetadataBaseUrl()` 已无对应 ABI，调用抛 `UnsupportedOperationException`。
+`Nodestone.defaultCompassUrl()` 与 `Nodestone.defaultMetadataBaseUrl()` 返回 SDK 内置默认地址；`Nodestone.nsfidForUrl(url)` 可直接计算 NSFID。
 
 ## 8. 调参：`Options`
 
-ABI 5 的 `Options` 只接受以下顶层键；未知字段会被核心拒绝（`INVALID_ARGUMENT`）。`Options.builder()` 覆盖这些项：
+ABI 5 的 `Options` 接受与 C ABI 同名的一组顶层键；未知字段会被核心拒绝（`INVALID_ARGUMENT`）。`Options.builder()` 覆盖全部字段，未设置的字段不发送 JSON；`0`、`null` 与 `TriState.DEFAULT` 也按未设置处理：
 
 ```java
 Options options = Options.builder()
+        .manifestTtlSeconds(0)                         // 0 = 默认
+        .connectTimeoutSeconds(10)
+        .requestTimeoutSeconds(20)
+        .maxManifestBytes(33554432L)
+        .maxTorrentBytes(33554432L)
+        .maxSourcesToTry(4)
         .enableDht(Options.TriState.ENABLED)           // DEFAULT / ENABLED / DISABLED
         .enableLsd(Options.TriState.DISABLED)
         .failFast(Options.TriState.DEFAULT)
         .listenPorts(6881, 6889)
-        .extraTrackers("udp://tracker.example:80/announce")
+        .extraTrackers(List.of("udp://tracker.example:80/announce"))
         .sessionStatePath("./state")
         .userAgent("MyClient/1.0")
         .clientId("my-client")
         .maxWebSeedConnections(32)                     // 0 = 默认（32）
-        .sourceFilter(SourceFilter.ALL)                // ALL / MIRRORS_ONLY(->"mirror") / ORIGIN_ONLY(->"origin")
+        .sourceFilter(SourceFilter.ALL)                // ALL / MIRRORS_ONLY / ORIGIN_ONLY
         .stallTimeoutSeconds(45)                       // 0 = 默认（30），<0 = 关闭
         .maxParallelTorrents(4)                        // 0 = 默认（8），<0 = 不限
         .uploadLimits(UploadLimits.of(1024, 0))         // 0 = 不限
         .uploadPolicy(UploadPolicy.of(false, true, true))
+        .metadataVerification(Options.VERIFY_AUTO)      // DISABLED / MOJANG / BMCLAPI / AUTO
+        .metadataBaseUrl("https://example.invalid/metadata")
+        .metadataTimeoutSeconds(15)
+        .versionMetadataIds("1.20.1")
+        .webSeedStallTimeoutSeconds(30)
+        .webSeedStallRateBytes(512)
+        .webSeedDwellSeconds(60)
+        .webSeedStallLimit(3)
+        .proxy("auto", null, null)                     // auto / disabled / explicit
+        .tlsExtraRootCertificates(List.of("/path/ca.pem"))
         .build();
 ```
 
 * `maxWebSeedConnections` 是吞吐的第一杠杆：Nodestone 的种子是纯 HTTP、暴露大量 URL 种子。
-* 四个旧的 `webSeedStall*`、`metadataVerification`、`metadataBaseUrl`、`metadataTimeoutSeconds`、`versionMetadataIds`、`manifestTtlSeconds`、`connectTimeoutSeconds`、`requestTimeoutSeconds`、`maxManifestBytes`、`maxTorrentBytes`、`maxSourcesToTry` 在 ABI 5 已不存在：`Options` 的 getter/setter 还保留着以免调用方源码立刻编译失败，但 **`create()` 会校验并拒绝任何被设成非默认值的旧项**，抛 `UnsupportedOperationException`。`manifestTtlSeconds(0)` 等默认值仍可通过。
 * `sourceFilter` 的 Java 枚举经绑定映射为 `"mirror"` / `"origin"`，`ALL` 不发送该字段（核心默认 `"both"`）。
 * `uploadPolicy` 对应核心 `upload_policy`（`seed_on_metered`、`upload_while_downloading`、`detect_network_cost`）；`Options.uploadPolicy()` 默认 `UploadPolicy.DEFAULT`（`false/true/true`）。
-* 运行中改配置（`setOptions` / `optionsJson`）在 ABI 5 没有操作；`prune`、`diagnostics` 同样没有对应操作。`uploadPolicy` / `networkCost` / `setUploadLimits` 可在运行中修改。
+* `setOptions(options)` 只修改本次设置的字段，`optionsJson()` 返回当前生效的选项 JSON；启动后不可变的字段（如监听端口）在运行期修改会被核心拒绝。`metadataVerification` 使用 `Options.VERIFY_*` 常量，`proxy` 的 `explicit` 模式必须提供 URL 且其他模式拒绝 URL/no_proxy。
 
 ## 9. 与旧版 C ABI 的差异与坑
 
-* **入口在哪。** 没有 `NodestoneClient.builder(...)`，用 `NodestoneClient.create(...)`；`Nodestone` 静态类只放版本串、常量地址和 native 加载。
+* **入口在哪。** 没有 `NodestoneClient.builder(...)`，用 `NodestoneClient.create(...)`；`Nodestone` 静态类放版本串、默认地址、NSFID 和 native 加载。
 * **未知错误码。** `ErrorCode.fromCode(int)` 永不抛，未知数字返回 `UNKNOWN(-1)`；这个常量不会送到 native 层。
 * **三态布尔。** `enableDht` / `enableLsd` / `failFast` 用 `TriState` 区分“用默认值”与“显式关闭”。
 * **字符串编码。** Java `String` 以 UTF-16 取出后转成严格 UTF-8，不走 `GetStringUTFChars` 的 modified UTF-8——后者会破坏 BMP 之外的字符。
@@ -201,7 +221,7 @@ Options options = Options.builder()
 * **监听器异常。** 不会被吞：回调先当中止，异常随后在调用线程重抛，调用方要接住。
 * **取消的边界。** 监听器返回 `false` 或 `close()` 都会取消；ns5 的取消句柄不是终止线程，调用仍需返回后 Java 才能看到结果。
 * **批量语义。** 整个批操作失败（如参数错误）抛 `NodestoneException`；核心返回批结果但某些项失败时，方法正常返回，失败项在 `batch.failures()`。
-* **Windows 运行时。** `nodestone_jni.dll` 除 MinGW 的 `libstdc++-6.dll`、`libgcc_s_seh-1.dll`、`libwinpthread-1.dll` 外，还依赖 `nodestone5.dll`。CMake 会复制 `nodestone5.dll` 到 `nodestone_jni` 旁边；`nodestone5.dll` 自己的依赖（`libtorrent-rasterbar.dll`、OpenSSL 等）仍需位于 `PATH` 上，CMake 的测试路径已包含 `NODESTONE_LIBTORRENT_RUNTIME_DIR`。
+* **Windows 运行时。** `nodestone_jni.dll` 依赖 `nodestone5.dll` 及其依赖（`libtorrent-rasterbar.dll`、OpenSSL 等）。CMake 会复制 `nodestone5.dll` 到 `nodestone_jni` 旁边，但 `nodestone5.dll` 自己的依赖仍需位于 `PATH` 上，CMake 的测试路径已包含 `NODESTONE_LIBTORRENT_RUNTIME_DIR`。
 
 ## 10. 平台与架构
 
@@ -213,7 +233,7 @@ Options options = Options.builder()
 
 ## 11. 本地验证状态
 
-迁移后的 Java 绑定已在 Windows 本地完成编译并运行 smoke 测试通过（本机 JRE，本地已验证）。未纳入 0.5 CI；Linux/macOS 的 JNI 构建与运行尚未验证。构建与 native 依赖要求见第 1 节。
+2026-12-19 在 Windows 本地使用 JDK 17.0.7 编译 `nodestone_jni`，`SmokeTest` 与 `SeedingSmokeTest` 均通过。`.github/workflows/ci.yml` 在 Linux/Windows 构建 JNI 并运行这两个 ctest，`native-release.yml` 在 Linux/Windows/macOS 构建、测试并打包。构建与 native 依赖要求见第 1 节。
 
 ---
 

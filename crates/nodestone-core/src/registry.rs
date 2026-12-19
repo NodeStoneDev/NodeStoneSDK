@@ -154,6 +154,7 @@ pub fn install_nsci(
     http: &HttpClient,
     store: &Store,
     manifest: &mut Manifest,
+    max_manifest_bytes: u64,
     allow_network: bool,
     cancel: &CancelHandle,
 ) -> Result<()> {
@@ -188,7 +189,7 @@ pub fn install_nsci(
                 let mut got = None;
                 let mut last = String::new();
                 for url in entry.delivery.urls.iter().take(MAX_URLS) {
-                    match http.get(url, MANIFEST_LIMIT, cancel) {
+                    match http.get(url, max_manifest_bytes, cancel) {
                         Ok(bytes) => {
                             got = Some(bytes);
                             break;
@@ -276,7 +277,7 @@ pub fn load_cached(store: &Store, http: &HttpClient, state: &mut ProviderState) 
     }
     if manifest.v011 {
         let cancel = CancelHandle::new();
-        match install_nsci(http, store, &mut manifest, false, &cancel) {
+        match install_nsci(http, store, &mut manifest, MANIFEST_LIMIT, false, &cancel) {
             Ok(()) => {}
             Err(error) if error.code == ErrorCode::SourceUnreachable => {}
             Err(error) => {
@@ -314,18 +315,20 @@ pub fn fetch_provider(
     store: &Store,
     provider: &Provider,
     local_revision: i64,
+    max_manifest_bytes: u64,
+    max_sources_to_try: usize,
     cancel: &CancelHandle,
 ) -> Result<(Manifest, Vec<u8>)> {
     let mut last_code = ErrorCode::NoUsableSource;
     let mut last_message = String::from("no manifest source is configured");
     let mut saw_rollback = false;
 
-    for base in provider.urls.iter().take(MAX_URLS) {
+    for base in provider.urls.iter().take(max_sources_to_try) {
         if cancel.is_cancelled() {
             return Err(Error::new(ErrorCode::Cancelled, "download cancelled"));
         }
         let url = manifest_url(base, &provider.namespace);
-        let body = match http.get(&url, MANIFEST_LIMIT, cancel) {
+        let body = match http.get(&url, max_manifest_bytes, cancel) {
             Ok(body) => body,
             Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
             Err(error) => {
@@ -334,7 +337,7 @@ pub fn fetch_provider(
                 continue;
             }
         };
-        let signature_text = match http.get(&format!("{url}.minisig"), MANIFEST_LIMIT, cancel) {
+        let signature_text = match http.get(&format!("{url}.minisig"), max_manifest_bytes, cancel) {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(text) => text,
                 Err(_) => {
@@ -392,7 +395,7 @@ pub fn fetch_provider(
             saw_rollback = true;
             continue;
         }
-        match install_nsci(http, store, &mut manifest, true, cancel) {
+        match install_nsci(http, store, &mut manifest, max_manifest_bytes, true, cancel) {
             Ok(()) => {}
             Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
             Err(error) => {

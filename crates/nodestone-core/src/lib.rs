@@ -10,6 +10,7 @@ pub mod client;
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod metadata;
 pub mod protocol;
 pub mod registry;
 pub mod store;
@@ -19,14 +20,15 @@ pub mod util;
 pub use cancel::CancelHandle;
 pub use client::Client;
 pub use config::{
-    Config, NetworkCost, Options, Provider, ProxyConfig, ProxyMode, SourceFilter, TlsConfig,
-    UploadLimits, UploadPolicy,
+    Config, MetadataVerification, NetworkCost, Options, Provider, ProxyConfig, ProxyMode,
+    SourceFilter, TlsConfig, UploadLimits, UploadPolicy,
 };
 pub use error::{Error, ErrorCode, ErrorPhase, Result};
+pub use metadata::{VerifyOutcome, VerifyVerdict};
 pub use types::{
-    BatchItem, BatchOutcome, Delivery, DeliveryKind, FileFailure, FileOutcome, FileRequest,
-    LogEvent, Progress, ProgressScope, SeedState, SeedStatus, SeedVersionOptions,
-    SeedVersionResult, TorrentFile, TorrentListing, TorrentMeta,
+    BatchItem, BatchOutcome, Delivery, DeliveryKind, Diagnostics, FileFailure, FileOutcome,
+    FileRequest, LogEvent, Progress, ProgressScope, SeedFilePlan, SeedPlan, SeedState, SeedStatus,
+    SeedVersionOptions, SeedVersionResult, TorrentFile, TorrentListing, TorrentMeta,
 };
 
 /// Version of the Rust core crate.

@@ -239,7 +239,13 @@ fn downloads_direct_url_and_integrated_files_with_caller_callbacks() {
         providers: vec![provider],
         cache_dir: temp.cache(),
         download_dir: temp.downloads(),
-        options: Options::default(),
+        options: Options {
+            // The mixed valid/invalid batch below asserts collected
+            // per-item failures, which is the documented `fail_fast = false`
+            // mode; the fail-fast path is asserted at the end of this test.
+            fail_fast: Some(false),
+            ..Options::default()
+        },
     };
     let client = Client::open(config).unwrap();
     assert_eq!(client.refresh_manifest().unwrap(), 1);
@@ -360,4 +366,15 @@ fn downloads_direct_url_and_integrated_files_with_caller_callbacks() {
         .fetch_files(std::slice::from_ref(&file_url), None, Some(cancelled))
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Cancelled);
+
+    client
+        .set_options(Options {
+            fail_fast: Some(true),
+            ..client.options()
+        })
+        .unwrap();
+    let error = client
+        .fetch_files(&["not a url".to_string()], None, None)
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
 }

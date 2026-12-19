@@ -39,12 +39,17 @@
 #include <boost/system/error_code.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -54,6 +59,28 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601 // Network List Manager (Windows 7 API).
+#endif
+#include <windows.h>
+#include <objbase.h>
+#include <initguid.h>
+#include <netlistmgr.h>
+#include <io.h>
+#include <process.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 // The engine is written against the stable libtorrent 2.x ABI.
 #if defined(TORRENT_ABI_VERSION) && TORRENT_ABI_VERSION != 2
@@ -257,42 +284,91 @@ bool write_file_atomic(std::string const& path_utf8, std::string_view data, std:
             return false;
         }
     }
+    // Never share a fixed ".tmp" name: two clients may persist resume data
+    // at the same time, and a crash must never leave a half-written target.
+    static std::atomic<unsigned long long> sequence{0};
     fs::path tmp = target;
-    tmp += ".tmp";
+#ifdef _WIN32
+    unsigned long const pid = static_cast<unsigned long>(_getpid());
+#else
+    unsigned long const pid = static_cast<unsigned long>(::getpid());
+#endif
+    tmp += ".tmp." + std::to_string(pid) + "." +
+           std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
+
+#ifdef _WIN32
+    FILE* file = _wfopen(tmp.c_str(), L"wb");
+#else
+    FILE* file = std::fopen(tmp.c_str(), "wb");
+#endif
+    if (!file)
     {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out)
-        {
-            if (error) *error = "cannot open " + path_utf8 + " for writing";
-            return false;
-        }
-        out.write(data.data(), static_cast<std::streamsize>(data.size()));
-        out.flush();
-        if (!out)
-        {
-            if (error) *error = "cannot write " + path_utf8;
-            out.close();
-            std::error_code cleanup;
-            fs::remove(tmp, cleanup);
-            return false;
-        }
+        if (error) *error = "cannot open temporary file for " + path_utf8;
+        return false;
     }
+    bool ok = data.empty() ||
+              std::fwrite(data.data(), 1, data.size(), file) == data.size();
+    ok = ok && std::fflush(file) == 0;
+#ifdef _WIN32
+    ok = ok && _commit(_fileno(file)) == 0;
+#else
+    ok = ok && ::fsync(fileno(file)) == 0;
+#endif
+    ok = (std::fclose(file) == 0) && ok;
+    if (!ok)
+    {
+        if (error) *error = "cannot sync " + path_utf8;
+        std::error_code cleanup;
+        fs::remove(tmp, cleanup);
+        return false;
+    }
+
+#ifdef _WIN32
+    // MoveFileEx replaces the target atomically; std::filesystem::rename
+    // cannot overwrite an existing file on Windows.
+    if (!MoveFileExW(tmp.c_str(), target.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    {
+        if (error)
+        {
+            *error = "cannot replace " + path_utf8 + ": " +
+                     std::error_code(static_cast<int>(GetLastError()),
+                                     std::system_category())
+                         .message();
+        }
+        std::error_code cleanup;
+        fs::remove(tmp, cleanup);
+        return false;
+    }
+#else
     fs::rename(tmp, target, ec);
     if (ec)
     {
-        // Windows refuses to rename over an existing file.
-        std::error_code ignored;
-        fs::remove(target, ignored);
-        ec.clear();
-        fs::rename(tmp, target, ec);
-        if (ec)
+        if (error) *error = "cannot replace " + path_utf8 + ": " + ec.message();
+        std::error_code cleanup;
+        fs::remove(tmp, cleanup);
+        return false;
+    }
+    // Rename is atomic, but the directory entry itself is not durable until
+    // the parent directory is synced. Best effort for filesystems that do
+    // not support directory fsync.
+    fs::path const parent = target.parent_path().empty() ? fs::path(".")
+                                                          : target.parent_path();
+    int const dir_fd = ::open(parent.c_str(), O_RDONLY);
+    if (dir_fd >= 0)
+    {
+        int const rc = ::fsync(dir_fd);
+        int const saved = errno;
+        ::close(dir_fd);
+        if (rc != 0 && saved != EINVAL && saved != ENOTSUP && saved != EROFS)
         {
-            if (error) *error = "cannot replace " + path_utf8 + ": " + ec.message();
-            std::error_code cleanup;
-            fs::remove(tmp, cleanup);
+            if (error)
+                *error = "cannot sync directory for " + path_utf8 + ": " +
+                         std::error_code(saved, std::generic_category()).message();
             return false;
         }
     }
+#endif
     return true;
 }
 
@@ -519,7 +595,6 @@ int32_t shutdown_locked(ns5e_session& self)
                 }
                 if (!pending.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
-
             try
             {
                 lt::session_params const state = self.session->session_state(lt::save_state_flags_t::all());
@@ -565,6 +640,580 @@ int32_t shutdown_locked(ns5e_session& self)
     return NS5E_OK;
 }
 
+// ---------------------------------------------------------------------------
+// Proxy configuration (environment / Windows system proxy / explicit)
+// ---------------------------------------------------------------------------
+
+std::string trim(std::string_view text)
+{
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
+    return std::string(text);
+}
+
+std::string ascii_lower(std::string text)
+{
+    for (char& c : text)
+    {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return text;
+}
+
+bool starts_with(std::string_view text, std::string_view prefix)
+{
+    return text.size() >= prefix.size() && text.substr(0, prefix.size()) == prefix;
+}
+
+bool ends_with(std::string_view text, std::string_view suffix)
+{
+    return text.size() >= suffix.size() && text.substr(text.size() - suffix.size()) == suffix;
+}
+
+struct EnvValue
+{
+    std::string value;
+    std::string name;
+
+    bool empty() const { return value.empty(); }
+};
+
+std::string env_string(char const* name)
+{
+#ifdef _WIN32
+    std::wstring const wide_name(name, name + std::strlen(name));
+    DWORD const needed = GetEnvironmentVariableW(wide_name.c_str(), nullptr, 0);
+    if (needed == 0) return {};
+    std::wstring buffer(needed, L'\0');
+    DWORD const written = GetEnvironmentVariableW(wide_name.c_str(), buffer.data(), needed);
+    if (written == 0 || written >= needed) return {};
+    buffer.resize(written);
+    int const utf8_len = WideCharToMultiByte(CP_UTF8, 0, buffer.data(),
+        static_cast<int>(buffer.size()), nullptr, 0, nullptr, nullptr);
+    if (utf8_len <= 0) return {};
+    std::string out(static_cast<std::size_t>(utf8_len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, buffer.data(), static_cast<int>(buffer.size()), out.data(),
+        utf8_len, nullptr, nullptr);
+    return out;
+#else
+    char const* const value = std::getenv(name);
+    return value ? std::string(value) : std::string();
+#endif
+}
+
+EnvValue first_env(std::initializer_list<char const*> names)
+{
+    for (char const* name : names)
+    {
+        std::string value = env_string(name);
+        if (value.empty()) continue;
+        return EnvValue{std::move(value), std::string(name)};
+    }
+    return {};
+}
+
+int hex_value(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+std::string percent_decode(std::string const& text)
+{
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i)
+    {
+        if (text[i] == '%' && i + 2 < text.size())
+        {
+            int const hi = hex_value(text[i + 1]);
+            int const lo = hex_value(text[i + 2]);
+            if (hi >= 0 && lo >= 0)
+            {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(text[i]);
+    }
+    return out;
+}
+
+int parse_port(std::string_view text)
+{
+    if (text.empty()) return 0;
+    int value = 0;
+    for (char const c : text)
+    {
+        if (c < '0' || c > '9') return -1;
+        value = value * 10 + (c - '0');
+        if (value > 65535) return -1;
+    }
+    return value == 0 ? -1 : value;
+}
+
+bool split_authority(std::string const& authority, std::string& host, int& port)
+{
+    port = 0;
+    host.clear();
+    if (authority.empty()) return false;
+
+    if (authority.front() == '[')
+    {
+        auto const close = authority.find(']');
+        if (close == std::string::npos) return false;
+        host = authority.substr(1, close - 1);
+        std::string const tail = authority.substr(close + 1);
+        if (tail.empty()) return !host.empty();
+        if (tail.front() != ':') return false;
+        port = parse_port(std::string_view(tail).substr(1));
+        return port >= 0 && !host.empty();
+    }
+
+    auto const colon = authority.rfind(':');
+    if (colon == std::string::npos)
+    {
+        host = authority;
+        return !host.empty();
+    }
+    host = authority.substr(0, colon);
+    port = parse_port(std::string_view(authority).substr(colon + 1));
+    return port >= 0 && !host.empty();
+}
+
+enum class ProxyKind
+{
+    Http,
+    Socks5
+};
+
+struct ProxyEndpoint
+{
+    std::string host;
+    int port = 0;
+    std::string user;
+    std::string password;
+    std::string source;
+    ProxyKind kind = ProxyKind::Http;
+    bool remote_dns = false;
+};
+
+bool parse_proxy_endpoint(std::string const& value, std::string const& source,
+                          ProxyEndpoint& out, std::string& detail)
+{
+    std::string rest = trim(value);
+    std::string scheme = "http";
+    if (auto const marker = rest.find("://"); marker != std::string::npos)
+    {
+        scheme = ascii_lower(rest.substr(0, marker));
+        rest.erase(0, marker + 3);
+    }
+
+    ProxyKind kind = ProxyKind::Http;
+    bool remote_dns = false;
+    int default_port = 80;
+    if (scheme == "http")
+    {
+    }
+    else if (scheme == "socks5" || scheme == "socks5h")
+    {
+        kind = ProxyKind::Socks5;
+        remote_dns = scheme == "socks5h";
+        default_port = 1080;
+    }
+    else
+    {
+        detail = "the proxy in " + source + " uses the \"" + scheme +
+            "://\" scheme, but only http://, socks5:// and socks5h:// proxies are supported";
+        return false;
+    }
+
+    if (auto const cut = rest.find_first_of("/?#"); cut != std::string::npos) rest.erase(cut);
+
+    std::string userinfo;
+    if (auto const at = rest.rfind('@'); at != std::string::npos)
+    {
+        userinfo = rest.substr(0, at);
+        rest.erase(0, at + 1);
+    }
+
+    std::string host;
+    int port = 0;
+    if (!split_authority(rest, host, port))
+    {
+        detail = "the proxy in " + source + " is not a usable \"host[:port]\": " + value;
+        return false;
+    }
+
+    out.host = ascii_lower(host);
+    out.port = port == 0 ? default_port : port;
+    out.user.clear();
+    out.password.clear();
+    out.source = source;
+    out.kind = kind;
+    out.remote_dns = remote_dns;
+    if (!userinfo.empty())
+    {
+        auto const colon = userinfo.find(':');
+        out.user = percent_decode(userinfo.substr(0, colon));
+        if (colon != std::string::npos) out.password = percent_decode(userinfo.substr(colon + 1));
+    }
+
+    if (kind == ProxyKind::Socks5)
+    {
+        if (out.user.size() > 255 || out.password.size() > 255)
+        {
+            detail = "the proxy in " + source +
+                " has credentials longer than the 255 bytes SOCKS5 authentication allows";
+            return false;
+        }
+        if (out.user.empty() && !out.password.empty())
+        {
+            detail = "the proxy in " + source +
+                " carries a password without a user name, which SOCKS5 cannot send";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool parse_windows_proxy_server(std::string const& value, bool tls, std::string& out,
+                                std::string& detail)
+{
+    out.clear();
+    detail.clear();
+    std::string const text = trim(value);
+    if (text.empty()) return true;
+
+    if (text.find('=') == std::string::npos)
+    {
+        if (text.find(';') != std::string::npos || text.find(',') != std::string::npos)
+        {
+            detail = "the Windows system proxy server value is not a single host:port or a "
+                     "scheme=host:port list: " + text;
+            return false;
+        }
+        out = text;
+        return true;
+    }
+
+    std::string const wanted = tls ? "https" : "http";
+    bool socks_seen = false;
+    std::size_t begin = 0;
+    while (begin <= text.size())
+    {
+        auto const semi = text.find(';', begin);
+        std::size_t const end = semi == std::string::npos ? text.size() : semi;
+        std::string const token = trim(text.substr(begin, end - begin));
+        begin = end + 1;
+        if (token.empty()) continue;
+
+        auto const eq = token.find('=');
+        if (eq == std::string::npos)
+        {
+            detail = "the Windows system proxy server value mixes a bare server with "
+                     "scheme=server entries: " + text;
+            return false;
+        }
+        std::string const key = ascii_lower(trim(token.substr(0, eq)));
+        std::string const item = trim(token.substr(eq + 1));
+        if (item.empty()) continue;
+        if (key == "http" || key == "https")
+        {
+            if (key == wanted)
+            {
+                if (!out.empty())
+                {
+                    detail = "the Windows system proxy server value names " + key + " more than once";
+                    return false;
+                }
+                out = item;
+            }
+        }
+        else if (key == "socks")
+        {
+            socks_seen = true;
+        }
+    }
+    if (out.empty() && socks_seen)
+    {
+        detail = "the Windows system proxy uses a socks= server, which this build does not "
+                 "support; configure an HTTP proxy or set http_proxy/https_proxy";
+        return false;
+    }
+    return true;
+}
+
+std::string windows_proxy_no_proxy(std::string const& override_list)
+{
+    std::string out;
+    std::size_t begin = 0;
+    while (begin <= override_list.size())
+    {
+        auto const sep = override_list.find_first_of(";,", begin);
+        std::size_t const end = sep == std::string::npos ? override_list.size() : sep;
+        std::string token = ascii_lower(trim(override_list.substr(begin, end - begin)));
+        begin = end + 1;
+        if (token.empty() || token == "<local>") continue;
+        if (token == "*") return "*";
+        if (starts_with(token, "*.")) token.erase(0, 1);
+        if (!token.empty() && token.front() == '.') token.erase(0, 1);
+        if (token.empty() || token.find('*') != std::string::npos ||
+            token.find('?') != std::string::npos)
+            continue;
+        std::string entry_host;
+        int entry_port = 0;
+        if (!split_authority(token, entry_host, entry_port)) continue;
+        if (!out.empty()) out += ", ";
+        out += token;
+    }
+    return out;
+}
+
+bool system_proxy_opt_out()
+{
+    std::string const raw = env_string("NODESTONE_SYSTEM_PROXY");
+    if (raw.empty()) return false;
+    std::string const value = ascii_lower(trim(raw));
+    return value == "0" || value == "off" || value == "false" || value == "no" ||
+        value == "disable" || value == "disabled";
+}
+
+struct SystemProxySettings
+{
+    bool enabled = false;
+    bool pac = false;
+    std::string server;
+    std::string override_list;
+    std::string detail;
+};
+
+#ifdef _WIN32
+std::string registry_string(HKEY key, wchar_t const* name)
+{
+    DWORD type = 0;
+    DWORD bytes = 0;
+    if (RegQueryValueExW(key, name, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS) return {};
+    if ((type != REG_SZ && type != REG_EXPAND_SZ) || bytes == 0) return {};
+
+    std::wstring buffer(static_cast<std::size_t>(bytes / sizeof(wchar_t)) + 1, L'\0');
+    DWORD size = bytes;
+    if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(buffer.data()),
+                        &size) != ERROR_SUCCESS)
+        return {};
+    buffer.resize(static_cast<std::size_t>(size / sizeof(wchar_t)));
+    while (!buffer.empty() && buffer.back() == L'\0') buffer.pop_back();
+    if (buffer.empty()) return {};
+
+    int const needed = WideCharToMultiByte(CP_UTF8, 0, buffer.data(),
+        static_cast<int>(buffer.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, buffer.data(), static_cast<int>(buffer.size()), out.data(),
+        needed, nullptr, nullptr);
+    return out;
+}
+
+DWORD registry_dword(HKEY key, wchar_t const* name)
+{
+    DWORD type = 0;
+    DWORD value = 0;
+    DWORD bytes = sizeof(value);
+    if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(&value), &bytes) !=
+        ERROR_SUCCESS)
+        return 0;
+    if (type != REG_DWORD || bytes != sizeof(value)) return 0;
+    return value;
+}
+#endif
+
+SystemProxySettings read_system_proxy()
+{
+    SystemProxySettings out;
+    if (system_proxy_opt_out()) return out;
+#ifdef _WIN32
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0,
+            KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+        return out;
+
+    DWORD const enabled = registry_dword(key, L"ProxyEnable");
+    std::string const server = trim(registry_string(key, L"ProxyServer"));
+    std::string const override_list = trim(registry_string(key, L"ProxyOverride"));
+    std::string const pac_url = trim(registry_string(key, L"AutoConfigURL"));
+    RegCloseKey(key);
+
+    if (!pac_url.empty())
+    {
+        out.pac = true;
+        out.detail = "the Windows system proxy is configured by AutoConfigURL (PAC), which this "
+                     "SDK does not evaluate; configure a static ProxyServer, set http_proxy/https_proxy, "
+                     "or set NODESTONE_SYSTEM_PROXY=off to ignore the system proxy";
+        return out;
+    }
+    if (enabled == 0 || server.empty()) return out;
+    out.enabled = true;
+    out.server = server;
+    out.override_list = override_list;
+#endif
+    return out;
+}
+
+struct EngineProxySettings
+{
+    bool enabled = false;
+    ProxyEndpoint endpoint;
+    std::string no_proxy;
+};
+
+bool engine_proxy_settings(int32_t mode, char const* proxy_url, char const* no_proxy,
+                           EngineProxySettings& out, std::string& detail)
+{
+    detail.clear();
+    out = EngineProxySettings{};
+    if (mode == NS5E_PROXY_DISABLED) return true;
+
+    EnvValue const bypass = first_env({"no_proxy", "NO_PROXY"});
+    if (mode == NS5E_PROXY_EXPLICIT)
+    {
+        std::string const value = proxy_url ? std::string(proxy_url) : std::string();
+        if (!parse_proxy_endpoint(value, "proxy_url", out.endpoint, detail)) return false;
+        out.enabled = true;
+        out.no_proxy = no_proxy ? std::string(no_proxy) : std::string();
+        return true;
+    }
+
+    EnvValue const configured =
+        first_env({"https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"});
+    if (!configured.empty())
+    {
+        if (!parse_proxy_endpoint(configured.value, configured.name, out.endpoint, detail))
+            return false;
+        out.enabled = true;
+        SystemProxySettings const system = read_system_proxy();
+        out.no_proxy = !bypass.empty()
+            ? bypass.value
+            : (system.enabled ? windows_proxy_no_proxy(system.override_list) : std::string());
+        return true;
+    }
+
+    SystemProxySettings const system = read_system_proxy();
+    if (system.pac)
+    {
+        detail = system.detail;
+        return false;
+    }
+    if (!system.enabled)
+    {
+        out.no_proxy = !bypass.empty() ? bypass.value : std::string();
+        return true;
+    }
+
+    std::string server;
+    if (!parse_windows_proxy_server(system.server, true, server, detail)) return false;
+    if (server.empty())
+    {
+        server.clear();
+        if (!parse_windows_proxy_server(system.server, false, server, detail)) return false;
+    }
+    if (server.empty())
+    {
+        out.no_proxy = !bypass.empty() ? bypass.value : windows_proxy_no_proxy(system.override_list);
+        return true;
+    }
+    if (!parse_proxy_endpoint(server, "Windows system proxy", out.endpoint, detail)) return false;
+    out.enabled = true;
+    out.no_proxy = !bypass.empty() ? bypass.value : windows_proxy_no_proxy(system.override_list);
+    return true;
+}
+
+void apply_proxy_settings(lt::settings_pack& pack, EngineProxySettings const& proxy)
+{
+    if (!proxy.enabled)
+    {
+        pack.set_int(lt::settings_pack::proxy_type, lt::settings_pack::none);
+        return;
+    }
+    ProxyEndpoint const& endpoint = proxy.endpoint;
+    bool const authenticated = !endpoint.user.empty();
+    if (endpoint.kind == ProxyKind::Socks5)
+    {
+        pack.set_int(lt::settings_pack::proxy_type,
+                     authenticated ? lt::settings_pack::socks5_pw : lt::settings_pack::socks5);
+    }
+    else
+    {
+        pack.set_int(lt::settings_pack::proxy_type,
+                     authenticated ? lt::settings_pack::http_pw : lt::settings_pack::http);
+    }
+    pack.set_str(lt::settings_pack::proxy_hostname, endpoint.host);
+    pack.set_int(lt::settings_pack::proxy_port, endpoint.port);
+    pack.set_str(lt::settings_pack::proxy_username, endpoint.user);
+    pack.set_str(lt::settings_pack::proxy_password, endpoint.password);
+    pack.set_bool(lt::settings_pack::proxy_hostnames, endpoint.remote_dns);
+    pack.set_bool(lt::settings_pack::proxy_peer_connections, true);
+    pack.set_bool(lt::settings_pack::proxy_tracker_connections, true);
+    pack.set_str(lt::settings_pack::ns_no_proxy, proxy.no_proxy);
+}
+
+#ifdef _WIN32
+bool cost_is_metered(DWORD cost)
+{
+    DWORD const expensive = NLM_CONNECTION_COST_FIXED | NLM_CONNECTION_COST_VARIABLE |
+                            NLM_CONNECTION_COST_OVERDATALIMIT |
+                            NLM_CONNECTION_COST_APPROACHINGDATALIMIT |
+                            NLM_CONNECTION_COST_ROAMING;
+    return (cost & expensive) != 0;
+}
+
+uint32_t probe_windows_network_cost()
+{
+    // A library must not assume it owns the thread's COM apartment. Ask for an
+    // MTA; RPC_E_CHANGED_MODE means the host chose STA, which still works for
+    // this in-process object, so carry on without uninitialising for it.
+    HRESULT const started = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool const owned = SUCCEEDED(started);
+    if (FAILED(started) && started != RPC_E_CHANGED_MODE)
+        return NS5E_NETWORK_COST_UNKNOWN;
+
+    uint32_t result = NS5E_NETWORK_COST_UNKNOWN;
+    INetworkListManager* manager = nullptr;
+    INetworkCostManager* cost_manager = nullptr;
+    HRESULT const hr = CoCreateInstance(CLSID_NetworkListManager, nullptr, CLSCTX_ALL,
+                                        IID_INetworkListManager,
+                                        reinterpret_cast<void**>(&manager));
+    if (SUCCEEDED(hr) && manager != nullptr)
+    {
+        VARIANT_BOOL connected = VARIANT_FALSE;
+        if (SUCCEEDED(manager->IsConnectedToInternet(&connected)) && connected == VARIANT_FALSE)
+        {
+            // No link can upload, so an offline machine must never look metered.
+            result = NS5E_NETWORK_COST_UNMETERED;
+        }
+        else if (SUCCEEDED(manager->QueryInterface(
+                     IID_INetworkCostManager, reinterpret_cast<void**>(&cost_manager))) &&
+                 cost_manager != nullptr)
+        {
+            // A null destination asks for the machine's current connection.
+            DWORD cost = NLM_CONNECTION_COST_UNKNOWN;
+            if (SUCCEEDED(cost_manager->GetCost(&cost, nullptr)))
+            {
+                result = cost_is_metered(cost) ? NS5E_NETWORK_COST_METERED
+                                               : NS5E_NETWORK_COST_UNMETERED;
+            }
+        }
+    }
+    if (cost_manager != nullptr) cost_manager->Release();
+    if (manager != nullptr) manager->Release();
+    if (owned) CoUninitialize();
+    return result;
+}
+#endif
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -602,6 +1251,19 @@ const char* ns5e_libtorrent_version(void)
     return LIBTORRENT_VERSION;
 }
 
+int32_t ns5e_probe_network_cost(uint32_t* out_cost)
+{
+    return call<int32_t>([&]() -> int32_t {
+        if (!out_cost) throw_error(NS5E_ERR_INVALID_ARGUMENT, "out_cost is null");
+        uint32_t cost = NS5E_NETWORK_COST_UNKNOWN;
+#ifdef _WIN32
+        cost = probe_windows_network_cost();
+#endif
+        *out_cost = cost;
+        return NS5E_OK;
+    });
+}
+
 int32_t ns5e_session_create(ns5e_session_config const* config, ns5e_session** out_session)
 {
     return call<int32_t>([&]() -> int32_t {
@@ -623,6 +1285,29 @@ int32_t ns5e_session_create(ns5e_session_config const* config, ns5e_session** ou
             throw_error(NS5E_ERR_OUT_OF_RANGE, "source_filter must be 0, 1, or 2");
         if (config->max_web_seed_connections < 0)
             throw_error(NS5E_ERR_OUT_OF_RANGE, "max_web_seed_connections must not be negative");
+        if (config->web_seed_stall_timeout_seconds < 0 ||
+            config->web_seed_stall_rate_bytes < 0 ||
+            config->web_seed_dwell_seconds < 0 ||
+            config->web_seed_stall_limit < 0)
+            throw_error(NS5E_ERR_OUT_OF_RANGE, "web-seed stall settings must not be negative");
+        if (config->proxy_mode < NS5E_PROXY_AUTO || config->proxy_mode > NS5E_PROXY_EXPLICIT)
+            throw_error(NS5E_ERR_INVALID_ARGUMENT, "proxy_mode must be 0 (auto), 1 (disabled), or 2 (explicit)");
+        if (config->proxy_mode == NS5E_PROXY_EXPLICIT)
+        {
+            if (!config->proxy_url || !*config->proxy_url)
+                throw_error(NS5E_ERR_INVALID_ARGUMENT, "proxy_url is required in explicit proxy mode");
+        }
+        else if (config->proxy_url || config->no_proxy)
+        {
+            throw_error(NS5E_ERR_INVALID_ARGUMENT,
+                        "proxy_url and no_proxy must be null unless proxy_mode is explicit");
+        }
+
+        EngineProxySettings proxy_settings;
+        std::string proxy_detail;
+        if (!engine_proxy_settings(config->proxy_mode, config->proxy_url, config->no_proxy,
+                                   proxy_settings, proxy_detail))
+            throw_error(NS5E_ERR_INVALID_ARGUMENT, proxy_detail);
 
         std::vector<std::string> trackers;
         for (int32_t i = 0; i < config->extra_tracker_count; ++i)
@@ -654,21 +1339,27 @@ int32_t ns5e_session_create(ns5e_session_config const* config, ns5e_session** ou
                      lt::alert_category::error | lt::alert_category::status | lt::alert_category::storage);
         pack.set_bool(lt::settings_pack::enable_dht, config->enable_dht != 0);
         pack.set_bool(lt::settings_pack::enable_lsd, config->enable_lsd != 0);
+        // No NAT traversal in the SDK. Besides matching the old SDK's
+        // effective behaviour, UPnP/NAT-PMP can make session teardown wait
+        // about 20 seconds for a router that is not answering.
+        pack.set_bool(lt::settings_pack::enable_upnp, false);
+        pack.set_bool(lt::settings_pack::enable_natpmp, false);
         pack.set_bool(lt::settings_pack::allow_multiple_connections_per_ip, true);
         pack.set_int(lt::settings_pack::ns_source_filter, config->source_filter);
         pack.set_int(lt::settings_pack::max_web_seed_connections,
                      config->max_web_seed_connections > 0
                          ? config->max_web_seed_connections
                          : 32);
-        // Match the 0.4.x web-seed switch defaults for installs built
-        // outside the legacy SDK settings path.
-        pack.set_int(lt::settings_pack::ns_web_seed_stall_timeout, 15);
-        pack.set_int(lt::settings_pack::ns_web_seed_stall_rate, 1);
-        pack.set_int(lt::settings_pack::ns_web_seed_stall_limit, 24);
+        pack.set_int(lt::settings_pack::ns_web_seed_stall_timeout,
+                     config->web_seed_stall_timeout_seconds);
+        pack.set_int(lt::settings_pack::ns_web_seed_stall_rate, config->web_seed_stall_rate_bytes);
+        pack.set_int(lt::settings_pack::ns_web_seed_dwell, config->web_seed_dwell_seconds);
+        pack.set_int(lt::settings_pack::ns_web_seed_stall_limit, config->web_seed_stall_limit);
         if (config->upload_rate_limit > 0)
             pack.set_int(lt::settings_pack::upload_rate_limit, static_cast<int>(config->upload_rate_limit));
         if (config->user_agent && *config->user_agent)
             pack.set_str(lt::settings_pack::user_agent, config->user_agent);
+        apply_proxy_settings(pack, proxy_settings);
 
         lt::session_params params(std::move(pack));
         if (!state_dir.empty())
@@ -743,6 +1434,171 @@ int32_t ns5e_session_set_upload_rate_limit(ns5e_session* session, int64_t bytes_
         lt::settings_pack pack;
         pack.set_int(lt::settings_pack::upload_rate_limit, static_cast<int>(bytes_per_second));
         session->session->apply_settings(pack);
+        return NS5E_OK;
+    });
+}
+
+int32_t ns5e_session_set_connections_limit(ns5e_session* session, int32_t connections_limit)
+{
+    return call<int32_t>([&]() -> int32_t {
+        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
+        if (connections_limit < 0)
+            throw_error(NS5E_ERR_OUT_OF_RANGE, "connections_limit must not be negative");
+        std::lock_guard<std::mutex> lock(session->mutex);
+        if (!session->session) throw_error(NS5E_ERR_NOT_RUNNING, "session is shut down");
+        lt::settings_pack pack;
+        pack.set_int(lt::settings_pack::connections_limit, connections_limit);
+        session->session->apply_settings(pack);
+        return NS5E_OK;
+    });
+}
+
+int32_t ns5e_session_set_proxy(ns5e_session* session, int32_t proxy_mode,
+                               char const* proxy_url, char const* no_proxy)
+{
+    return call<int32_t>([&]() -> int32_t {
+        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
+        if (proxy_mode < NS5E_PROXY_AUTO || proxy_mode > NS5E_PROXY_EXPLICIT)
+            throw_error(NS5E_ERR_INVALID_ARGUMENT, "proxy_mode must be 0 (auto), 1 (disabled), or 2 (explicit)");
+        if (proxy_mode == NS5E_PROXY_EXPLICIT)
+        {
+            if (!proxy_url || !*proxy_url)
+                throw_error(NS5E_ERR_INVALID_ARGUMENT, "proxy_url is required in explicit proxy mode");
+        }
+        else if (proxy_url || no_proxy)
+        {
+            throw_error(NS5E_ERR_INVALID_ARGUMENT,
+                        "proxy_url and no_proxy must be null unless proxy_mode is explicit");
+        }
+
+        EngineProxySettings proxy;
+        std::string detail;
+        if (!engine_proxy_settings(proxy_mode, proxy_url, no_proxy, proxy, detail))
+            throw_error(NS5E_ERR_INVALID_ARGUMENT, detail);
+
+        std::lock_guard<std::mutex> lock(session->mutex);
+        if (!session->session) throw_error(NS5E_ERR_NOT_RUNNING, "session is shut down");
+        lt::settings_pack pack;
+        apply_proxy_settings(pack, proxy);
+        session->session->apply_settings(pack);
+        return NS5E_OK;
+    });
+}
+
+int32_t ns5e_session_apply_settings(ns5e_session* session, ns5e_runtime_settings const* settings)
+{
+    return call<int32_t>([&]() -> int32_t {
+        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
+        if (!settings) throw_error(NS5E_ERR_INVALID_ARGUMENT, "settings is null");
+        if (settings->source_filter < 0 || settings->source_filter > 2)
+            throw_error(NS5E_ERR_OUT_OF_RANGE, "source_filter must be 0, 1, or 2");
+        if (settings->max_web_seed_connections < 0)
+            throw_error(NS5E_ERR_OUT_OF_RANGE, "max_web_seed_connections must not be negative");
+        if (settings->web_seed_stall_timeout_seconds < 0 ||
+            settings->web_seed_stall_rate_bytes < 0 ||
+            settings->web_seed_dwell_seconds < 0 ||
+            settings->web_seed_stall_limit < 0)
+            throw_error(NS5E_ERR_OUT_OF_RANGE, "web-seed stall settings must not be negative");
+        if (settings->connections_limit < 0)
+            throw_error(NS5E_ERR_OUT_OF_RANGE, "connections_limit must not be negative");
+        std::lock_guard<std::mutex> lock(session->mutex);
+        if (!session->session) throw_error(NS5E_ERR_NOT_RUNNING, "session is shut down");
+        lt::settings_pack pack;
+        if (settings->user_agent && *settings->user_agent)
+            pack.set_str(lt::settings_pack::user_agent, settings->user_agent);
+        pack.set_bool(lt::settings_pack::enable_dht, settings->enable_dht != 0);
+        pack.set_bool(lt::settings_pack::enable_lsd, settings->enable_lsd != 0);
+        pack.set_int(lt::settings_pack::ns_source_filter, settings->source_filter);
+        pack.set_int(lt::settings_pack::max_web_seed_connections,
+                     settings->max_web_seed_connections > 0
+                         ? settings->max_web_seed_connections
+                         : 32);
+        pack.set_int(lt::settings_pack::ns_web_seed_stall_timeout,
+                     settings->web_seed_stall_timeout_seconds);
+        pack.set_int(lt::settings_pack::ns_web_seed_stall_rate,
+                     settings->web_seed_stall_rate_bytes);
+        pack.set_int(lt::settings_pack::ns_web_seed_dwell,
+                     settings->web_seed_dwell_seconds);
+        pack.set_int(lt::settings_pack::ns_web_seed_stall_limit,
+                     settings->web_seed_stall_limit);
+        if (settings->connections_limit > 0)
+            pack.set_int(lt::settings_pack::connections_limit, settings->connections_limit);
+        session->session->apply_settings(pack);
+        return NS5E_OK;
+    });
+}
+
+int32_t ns5e_session_totals(ns5e_session* session, ns5e_totals* out_totals)
+{
+    return call<int32_t>([&]() -> int32_t {
+        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
+        if (!out_totals) throw_error(NS5E_ERR_INVALID_ARGUMENT, "out_totals is null");
+        *out_totals = ns5e_totals{};
+        std::lock_guard<std::mutex> lock(session->mutex);
+        if (!session->session) throw_error(NS5E_ERR_NOT_RUNNING, "session is shut down");
+
+        std::int64_t upload_rate = 0;
+        std::int64_t download_rate = 0;
+        std::int64_t total_upload = 0;
+        std::int64_t total_download = 0;
+        std::int64_t num_peers = 0;
+        std::int64_t num_seeds = 0;
+        for (auto const& entry : session->torrents)
+        {
+            if (!entry.second.is_valid()) continue;
+            lt::torrent_status const st = entry.second.status();
+            upload_rate += static_cast<std::int64_t>(st.upload_payload_rate);
+            download_rate += static_cast<std::int64_t>(st.download_payload_rate);
+            total_upload += static_cast<std::int64_t>(st.total_upload);
+            total_download += static_cast<std::int64_t>(st.total_download);
+            num_peers += st.num_peers;
+            num_seeds += st.num_seeds;
+        }
+        out_totals->torrent_count = static_cast<int32_t>(session->torrents.size());
+        out_totals->num_peers = static_cast<int32_t>(num_peers);
+        out_totals->num_seeds = static_cast<int32_t>(num_seeds);
+        out_totals->total_upload = total_upload;
+        out_totals->total_download = total_download;
+        out_totals->upload_rate = upload_rate;
+        out_totals->download_rate = download_rate;
+        return NS5E_OK;
+    });
+}
+
+int32_t ns5e_session_upload_snapshot(ns5e_session* session,
+                                     ns5e_torrent_upload* out_entries,
+                                     int32_t capacity, int32_t* out_count)
+{
+    return call<int32_t>([&]() -> int32_t {
+        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
+        if (!out_count) throw_error(NS5E_ERR_INVALID_ARGUMENT, "out_count is null");
+        if (capacity < 0) throw_error(NS5E_ERR_INVALID_ARGUMENT, "capacity must not be negative");
+        if (capacity > 0 && !out_entries)
+            throw_error(NS5E_ERR_INVALID_ARGUMENT, "out_entries is null");
+
+        std::lock_guard<std::mutex> lock(session->mutex);
+        if (!session->session) throw_error(NS5E_ERR_NOT_RUNNING, "session is shut down");
+
+        std::vector<std::pair<std::string, std::int64_t>> snapshot;
+        snapshot.reserve(session->torrents.size());
+        for (auto const& entry : session->torrents)
+        {
+            if (!entry.second.is_valid()) continue;
+            snapshot.emplace_back(entry.first,
+                                  static_cast<std::int64_t>(entry.second.status().total_upload));
+        }
+        *out_count = static_cast<int32_t>(snapshot.size());
+        if (static_cast<std::size_t>(capacity) < snapshot.size())
+        {
+            return NS5E_ERR_BUFFER_TOO_SMALL;
+        }
+        for (std::size_t i = 0; i < snapshot.size(); ++i)
+        {
+            std::memset(&out_entries[i], 0, sizeof(out_entries[i]));
+            copy_c_string_trunc(snapshot[i].first, out_entries[i].id,
+                                static_cast<int32_t>(sizeof(out_entries[i].id)));
+            out_entries[i].total_upload = snapshot[i].second;
+        }
         return NS5E_OK;
     });
 }
@@ -1048,6 +1904,17 @@ int32_t ns5e_session_torrent_force_recheck(ns5e_session* session, char const* id
         std::lock_guard<std::mutex> lock(session->mutex);
         lt::torrent_handle& handle = find_handle_locked(*session, id);
         handle.force_recheck();
+        return NS5E_OK;
+    });
+}
+
+int32_t ns5e_session_torrent_force_reannounce(ns5e_session* session, char const* id)
+{
+    return call<int32_t>([&]() -> int32_t {
+        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
+        std::lock_guard<std::mutex> lock(session->mutex);
+        lt::torrent_handle& handle = find_handle_locked(*session, id);
+        handle.force_reannounce();
         return NS5E_OK;
     });
 }

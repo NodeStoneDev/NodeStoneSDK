@@ -1,5 +1,6 @@
 //! JSON wire schemas and conversions for the C ABI.
 
+use std::collections::HashSet;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 
@@ -8,23 +9,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use nodestone_core::{
-    BatchItem, BatchOutcome, Delivery, Error, ErrorCode, ErrorPhase, NetworkCost, Options,
-    Progress, ProgressScope, Provider, ProxyConfig, ProxyMode, SourceFilter, TlsConfig,
-    UploadLimits, UploadPolicy,
+    BatchItem, BatchOutcome, Delivery, Error, ErrorCode, ErrorPhase, MetadataVerification,
+    NetworkCost, Options, Progress, ProgressScope, Provider, ProxyConfig, ProxyMode, SourceFilter,
+    TlsConfig, UploadLimits, UploadPolicy,
 };
 
 pub(crate) const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const OP_SCHEMA_VERSION: u32 = 1;
-pub(crate) const INTERNAL_ERROR_JSON: &str = r#"{"code":99,"code_name":"InternalError","message":"failed to encode JSON","phase":"unknown","orig_url":null,"nsfid":null,"retryable":false}"#;
+pub(crate) const INTERNAL_ERROR_JSON: &str = r#"{"code":99,"code_name":"InternalError","message":"failed to encode JSON","phase":"unknown","orig_url":null,"nsfid":null,"retryable":false,"local_revision":-1}"#;
 
-const FALLBACK_PROGRESS_JSON: &str = r#"{"files_done":0,"files_total":0,"bytes_done":0,"bytes_total":0,"rate":0.0,"upload_rate":0.0,"download_rate":0.0,"num_peers":0,"num_seeds":0,"torrent_count":0,"total_upload":0,"total_download":0,"scope":"batch","item_index":null,"terminal":true}"#;
+const FALLBACK_PROGRESS_JSON: &str = r#"{"files_done":0,"files_total":0,"bytes_done":0,"bytes_total":0,"rate":0.0,"upload_rate":0.0,"download_rate":0.0,"num_peers":0,"num_seeds":0,"torrent_count":0,"total_upload":0,"total_download":0,"scope":"batch","item_index":null,"current_nsfid":null,"terminal":true}"#;
 
 pub(crate) fn parse_err(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::InvalidArgument, message).with_phase(ErrorPhase::Parse)
-}
-
-pub(crate) fn unsupported(message: impl Into<String>) -> Error {
-    Error::new(ErrorCode::InvalidArgument, message).with_phase(ErrorPhase::Unknown)
 }
 
 pub(crate) fn internal_panic(boundary: &str) -> Error {
@@ -47,7 +44,7 @@ pub(crate) fn value_to_json(value: &Value) -> Result<String, Error> {
     serde_json::to_string(value).map_err(internal_serialize)
 }
 
-pub(crate) fn error_to_json(error: &Error) -> String {
+pub(crate) fn error_to_json(error: &Error, local_revision: i64) -> String {
     let value = json!({
         "code": error.code.as_i32(),
         "code_name": error.code.name(),
@@ -56,19 +53,9 @@ pub(crate) fn error_to_json(error: &Error) -> String {
         "orig_url": error.orig_url,
         "nsfid": error.nsfid,
         "retryable": error.retryable,
+        "local_revision": local_revision,
     });
     value_to_json(&value).unwrap_or_else(|_| INTERNAL_ERROR_JSON.to_string())
-}
-
-pub(crate) fn phase_from_name(name: &str) -> ErrorPhase {
-    match name {
-        "parse" => ErrorPhase::Parse,
-        "http" => ErrorPhase::Http,
-        "io" => ErrorPhase::Io,
-        "engine" => ErrorPhase::Engine,
-        "verify" => ErrorPhase::Verify,
-        _ => ErrorPhase::Unknown,
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,12 +138,41 @@ impl ProviderWire {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy)]
 enum SourceFilterWire {
     Both,
     Mirror,
     Origin,
+}
+
+impl<'de> Deserialize<'de> for SourceFilterWire {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        match value {
+            Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+                "both" | "origin_and_mirrors" | "originandmirrors" | "all" => Ok(Self::Both),
+                "mirror" | "mirror_only" | "mirrors_only" | "mirrorsonly" => Ok(Self::Mirror),
+                "origin" | "origin_only" | "originonly" => Ok(Self::Origin),
+                other => Err(serde::de::Error::custom(format!(
+                    "unknown source_filter '{other}'; expected both, mirror or origin"
+                ))),
+            },
+            Value::Number(number) => match number.as_i64() {
+                Some(0 | 1) => Ok(Self::Both),
+                Some(2) => Ok(Self::Mirror),
+                Some(3) => Ok(Self::Origin),
+                _ => Err(serde::de::Error::custom(format!(
+                    "unknown source_filter {number}; expected 1 (both), 2 (mirror) or 3 (origin)"
+                ))),
+            },
+            other => Err(serde::de::Error::custom(format!(
+                "source_filter must be a string or old C API constant, got {other}"
+            ))),
+        }
+    }
 }
 
 impl From<SourceFilterWire> for SourceFilter {
@@ -165,6 +181,78 @@ impl From<SourceFilterWire> for SourceFilter {
             SourceFilterWire::Both => SourceFilter::Both,
             SourceFilterWire::Mirror => SourceFilter::MirrorOnly,
             SourceFilterWire::Origin => SourceFilter::OriginOnly,
+        }
+    }
+}
+
+impl SourceFilterWire {
+    fn wire_value(value: SourceFilter) -> i32 {
+        match value {
+            SourceFilter::Both => 1,
+            SourceFilter::MirrorOnly => 2,
+            SourceFilter::OriginOnly => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MetadataVerificationWire {
+    Disabled,
+    Mojang,
+    Bmclapi,
+    Auto,
+}
+
+impl<'de> Deserialize<'de> for MetadataVerificationWire {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        match value {
+            Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+                "disabled" | "off" | "none" => Ok(Self::Disabled),
+                "mojang" => Ok(Self::Mojang),
+                "bmclapi" => Ok(Self::Bmclapi),
+                "auto" => Ok(Self::Auto),
+                other => Err(serde::de::Error::custom(format!(
+                    "unknown metadata_verification '{other}'; expected disabled, mojang, bmclapi or auto"
+                ))),
+            },
+            Value::Number(number) => match number.as_i64() {
+                Some(0 | 4) => Ok(Self::Auto),
+                Some(1) => Ok(Self::Disabled),
+                Some(2) => Ok(Self::Mojang),
+                Some(3) => Ok(Self::Bmclapi),
+                _ => Err(serde::de::Error::custom(format!(
+                    "unknown metadata_verification {number}; expected 1 (disabled), 2 (mojang), 3 (bmclapi) or 4 (auto)"
+                ))),
+            },
+            other => Err(serde::de::Error::custom(format!(
+                "metadata_verification must be a string or old C API constant, got {other}"
+            ))),
+        }
+    }
+}
+
+impl From<MetadataVerificationWire> for MetadataVerification {
+    fn from(value: MetadataVerificationWire) -> Self {
+        match value {
+            MetadataVerificationWire::Disabled => MetadataVerification::Disabled,
+            MetadataVerificationWire::Mojang => MetadataVerification::Mojang,
+            MetadataVerificationWire::Bmclapi => MetadataVerification::Bmclapi,
+            MetadataVerificationWire::Auto => MetadataVerification::Auto,
+        }
+    }
+}
+
+impl MetadataVerificationWire {
+    fn wire_value(value: MetadataVerification) -> i32 {
+        match value {
+            MetadataVerification::Disabled => 1,
+            MetadataVerification::Mojang => 2,
+            MetadataVerification::Bmclapi => 3,
+            MetadataVerification::Auto => 4,
         }
     }
 }
@@ -244,60 +332,248 @@ struct OptionsWire {
     enable_dht: Option<bool>,
     enable_lsd: Option<bool>,
     fail_fast: Option<bool>,
-    listen_port_start: i32,
-    listen_port_end: i32,
-    extra_trackers: Vec<String>,
+    listen_port_start: Option<i32>,
+    listen_port_end: Option<i32>,
+    extra_trackers: Option<Vec<String>>,
     user_agent: Option<String>,
     session_state_path: Option<PathBuf>,
     client_id: Option<String>,
-    max_web_seed_connections: i32,
+    max_web_seed_connections: Option<i32>,
     source_filter: Option<SourceFilterWire>,
-    stall_timeout_seconds: i32,
-    max_parallel_torrents: i32,
+    stall_timeout_seconds: Option<i32>,
+    max_parallel_torrents: Option<i32>,
     upload_limits: Option<UploadLimitsWire>,
     upload_policy: Option<UploadPolicy>,
     proxy: Option<ProxyConfigWire>,
     tls: Option<TlsConfigWire>,
+    manifest_ttl_seconds: Option<i64>,
+    connect_timeout_seconds: Option<i32>,
+    request_timeout_seconds: Option<i32>,
+    max_manifest_bytes: Option<i64>,
+    max_torrent_bytes: Option<i64>,
+    max_sources_to_try: Option<i32>,
+    web_seed_stall_timeout_seconds: Option<i32>,
+    web_seed_stall_rate_bytes: Option<i32>,
+    web_seed_dwell_seconds: Option<i32>,
+    web_seed_stall_limit: Option<i32>,
+    metadata_verification: Option<MetadataVerificationWire>,
+    metadata_base_url: Option<String>,
+    metadata_timeout_seconds: Option<i32>,
+    version_metadata_ids: Option<Vec<String>>,
 }
 
 impl OptionsWire {
-    fn into_options(self) -> Result<Options, Error> {
-        let upload_limits = match self.upload_limits {
-            Some(limits) => limits.into_limits()?,
-            None => UploadLimits::default(),
-        };
-        if self.max_web_seed_connections < 0 {
+    fn apply_to(self, base: Options) -> Result<Options, Error> {
+        let mut options = base;
+        if let Some(value) = self.enable_dht {
+            options.enable_dht = Some(value);
+        }
+        if let Some(value) = self.enable_lsd {
+            options.enable_lsd = Some(value);
+        }
+        if let Some(value) = self.fail_fast {
+            options.fail_fast = Some(value);
+        }
+        if let Some(value) = self.listen_port_start {
+            options.listen_port_start = value;
+        }
+        if let Some(value) = self.listen_port_end {
+            options.listen_port_end = value;
+        }
+        if let Some(value) = self.extra_trackers {
+            options.extra_trackers = value;
+        }
+        if let Some(value) = self.user_agent {
+            options.user_agent = Some(value);
+        }
+        if let Some(value) = self.session_state_path {
+            options.session_state_path = Some(value);
+        }
+        if let Some(value) = self.client_id {
+            options.client_id = Some(value);
+        }
+        if let Some(value) = self.max_web_seed_connections {
+            options.max_web_seed_connections = value;
+        }
+        if let Some(value) = self.source_filter {
+            options.source_filter = SourceFilter::from(value);
+        }
+        if let Some(value) = self.stall_timeout_seconds {
+            options.stall_timeout_seconds = value;
+        }
+        if let Some(value) = self.max_parallel_torrents {
+            options.max_parallel_torrents = value;
+        }
+        if let Some(limits) = self.upload_limits {
+            options.upload_limits = limits.into_limits()?;
+        }
+        if let Some(policy) = self.upload_policy {
+            options.upload_policy = policy;
+        }
+        if let Some(proxy) = self.proxy {
+            options.proxy = proxy.into_proxy_config();
+        }
+        if let Some(tls) = self.tls {
+            options.tls = tls.into_tls_config();
+        }
+        if let Some(value) = self.manifest_ttl_seconds {
+            options.manifest_ttl_seconds = value;
+        }
+        if let Some(value) = self.connect_timeout_seconds {
+            options.connect_timeout_seconds = value;
+        }
+        if let Some(value) = self.request_timeout_seconds {
+            options.request_timeout_seconds = value;
+        }
+        if let Some(value) = self.max_manifest_bytes {
+            options.max_manifest_bytes = value;
+        }
+        if let Some(value) = self.max_torrent_bytes {
+            options.max_torrent_bytes = value;
+        }
+        if let Some(value) = self.max_sources_to_try {
+            options.max_sources_to_try = value;
+        }
+        if let Some(value) = self.web_seed_stall_timeout_seconds {
+            options.web_seed_stall_timeout_seconds = value;
+        }
+        if let Some(value) = self.web_seed_stall_rate_bytes {
+            options.web_seed_stall_rate_bytes = value;
+        }
+        if let Some(value) = self.web_seed_dwell_seconds {
+            options.web_seed_dwell_seconds = value;
+        }
+        if let Some(value) = self.web_seed_stall_limit {
+            options.web_seed_stall_limit = value;
+        }
+        if let Some(value) = self.metadata_verification {
+            options.metadata_verification = MetadataVerification::from(value);
+        }
+        if let Some(value) = self.metadata_base_url {
+            options.metadata_base_url = value;
+        }
+        if let Some(value) = self.metadata_timeout_seconds {
+            options.metadata_timeout_seconds = value;
+        }
+        if let Some(value) = self.version_metadata_ids {
+            options.version_metadata_ids = value;
+        }
+
+        if options.max_web_seed_connections < 0 {
             return Err(parse_err("max_web_seed_connections must not be negative"));
         }
-        Ok(Options {
-            enable_dht: self.enable_dht,
-            enable_lsd: self.enable_lsd,
-            fail_fast: self.fail_fast,
-            listen_port_start: self.listen_port_start,
-            listen_port_end: self.listen_port_end,
-            extra_trackers: self.extra_trackers,
-            user_agent: self.user_agent,
-            session_state_path: self.session_state_path,
-            client_id: self.client_id,
-            max_web_seed_connections: self.max_web_seed_connections,
-            source_filter: self
-                .source_filter
-                .map(SourceFilter::from)
-                .unwrap_or(SourceFilter::Both),
-            stall_timeout_seconds: self.stall_timeout_seconds,
-            max_parallel_torrents: self.max_parallel_torrents,
-            upload_limits,
-            upload_policy: self.upload_policy.unwrap_or_default(),
-            proxy: self
-                .proxy
-                .map(ProxyConfigWire::into_proxy_config)
-                .unwrap_or_default(),
-            tls: self
-                .tls
-                .map(TlsConfigWire::into_tls_config)
-                .unwrap_or_default(),
-        })
+        // C ABI callers use zero for "default" on these numeric knobs, while
+        // core treats non-positive values as disabled/unlimited. Normalize
+        // before handing options to core; negative values keep their meaning.
+        if options.max_web_seed_connections == 0 {
+            options.max_web_seed_connections = 32;
+        }
+        if options.stall_timeout_seconds == 0 {
+            options.stall_timeout_seconds = 30;
+        }
+        if options.max_parallel_torrents == 0 {
+            options.max_parallel_torrents = 8;
+        }
+        // Zero means "use the default port" on the wire. Normalize before the
+        // range check so a start above the defaulted end is rejected instead
+        // of slipping through as an unset value.
+        if options.listen_port_start == 0 {
+            options.listen_port_start = 6881;
+        }
+        if options.listen_port_end == 0 {
+            options.listen_port_end = 6891;
+        }
+        if options.listen_port_start < 0 || options.listen_port_end < 0 {
+            return Err(parse_err("listen ports must not be negative"));
+        }
+        if options.listen_port_start > 0
+            && options.listen_port_end > 0
+            && options.listen_port_start > options.listen_port_end
+        {
+            return Err(parse_err(
+                "listen_port_start must not exceed listen_port_end",
+            ));
+        }
+        Ok(options)
     }
+
+    fn into_options(self) -> Result<Options, Error> {
+        self.apply_to(Options::default())
+    }
+}
+
+/// Applies an already-parsed options object to `base`.
+pub(crate) fn apply_options_patch(value: Value, base: Options) -> Result<Options, Error> {
+    let wire: OptionsWire = serde_json::from_value(value)
+        .map_err(|error| parse_err(format!("invalid options JSON: {error}")))?;
+    wire.apply_to(base)
+}
+
+fn path_json(path: &Path) -> Value {
+    Value::String(path.to_string_lossy().into_owned())
+}
+
+fn optional_string_json(value: &Option<String>) -> Value {
+    match value {
+        Some(text) => Value::String(text.clone()),
+        None => Value::Null,
+    }
+}
+
+/// Emits every option field back in the same vocabulary `options_json` accepts.
+pub(crate) fn options_to_json(options: &Options) -> Value {
+    let upload_policy = serde_json::to_value(options.upload_policy).unwrap_or(Value::Null);
+    json!({
+        "manifest_ttl_seconds": options.manifest_ttl_seconds,
+        "connect_timeout_seconds": options.connect_timeout_seconds,
+        "request_timeout_seconds": options.request_timeout_seconds,
+        "max_manifest_bytes": options.max_manifest_bytes,
+        "max_torrent_bytes": options.max_torrent_bytes,
+        "max_sources_to_try": options.max_sources_to_try,
+        "session_state_path": options.session_state_path.as_deref().map(path_json).unwrap_or(Value::Null),
+        "listen_port_start": options.listen_port_start,
+        "listen_port_end": options.listen_port_end,
+        "extra_trackers": options.extra_trackers,
+        "enable_dht": options.dht_enabled(),
+        "enable_lsd": options.lsd_enabled(),
+        "max_web_seed_connections": options.effective_max_web_seed_connections(),
+        "source_filter": SourceFilterWire::wire_value(options.source_filter),
+        "stall_timeout_seconds": options.effective_stall_timeout_seconds(),
+        "max_parallel_torrents": options.effective_max_parallel_torrents().unwrap_or(-1),
+        "upload_limits": {
+            "rate_limit": options.upload_limits.rate_limit,
+            "daily_limit": options.upload_limits.daily_limit,
+        },
+        "upload_policy": upload_policy,
+        "fail_fast": options.fail_fast_enabled(),
+        "user_agent": options.effective_user_agent(),
+        "client_id": optional_string_json(&options.client_id),
+        "metadata_verification": MetadataVerificationWire::wire_value(options.metadata_verification),
+        "metadata_base_url": options.metadata_base_url,
+        "metadata_timeout_seconds": options.metadata_timeout_seconds,
+        "version_metadata_ids": options.version_metadata_ids,
+        "web_seed_stall_timeout_seconds": options.web_seed_stall_timeout_seconds,
+        "web_seed_stall_rate_bytes": options.web_seed_stall_rate_bytes,
+        "web_seed_dwell_seconds": options.web_seed_dwell_seconds,
+        "web_seed_stall_limit": options.web_seed_stall_limit,
+        "proxy": {
+            "mode": match options.proxy.mode {
+                ProxyMode::Auto => "auto",
+                ProxyMode::Disabled => "disabled",
+                ProxyMode::Explicit => "explicit",
+            },
+            "url": optional_string_json(&options.proxy.url),
+            "no_proxy": optional_string_json(&options.proxy.no_proxy),
+        },
+        "tls": {
+            "extra_root_certificates": options
+                .tls
+                .extra_root_certificates
+                .iter()
+                .map(|path| path_json(path))
+                .collect::<Vec<_>>(),
+        },
+    })
 }
 
 fn validate_path(label: &str, path: &Path) -> Result<(), Error> {
@@ -339,9 +615,19 @@ pub(crate) fn parse_config(text: &str) -> Result<nodestone_core::Config, Error> 
         None => Options::default(),
     };
     let mut providers = Vec::with_capacity(wire.providers.len());
+    if wire.providers.is_empty() {
+        return Err(parse_err("at least one provider must be registered"));
+    }
+    let mut namespaces = HashSet::new();
     for provider in wire.providers {
         let provider = provider.into_provider();
         validate_provider(&provider)?;
+        if !namespaces.insert(provider.namespace.clone()) {
+            return Err(parse_err(format!(
+                "two providers share the namespace '{}'",
+                provider.namespace
+            )));
+        }
         providers.push(provider);
     }
     Ok(nodestone_core::Config {
@@ -368,18 +654,24 @@ pub(crate) struct FileRequestWire {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DownloadFilesArgs {
     pub(crate) requests: Vec<FileRequestWire>,
+    #[serde(default)]
+    pub(crate) version_metadata_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FetchFilesArgs {
     pub(crate) urls: Vec<String>,
+    #[serde(default)]
+    pub(crate) version_metadata_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GetFileArgs {
     pub(crate) nsfid_or_url: String,
+    #[serde(default)]
+    pub(crate) target_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -407,6 +699,8 @@ pub(crate) struct GetTorrentForUrlArgs {
 pub(crate) struct SeedTorrentArgs {
     pub(crate) path: String,
     #[serde(default)]
+    pub(crate) save_path: Option<String>,
+    #[serde(default)]
     pub(crate) content_path: Option<String>,
 }
 
@@ -428,6 +722,14 @@ pub(crate) struct SeedVersionArgs {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TorrentHashArgs {
     pub(crate) torrenthash: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ServiceSeedArgs {
+    pub(crate) torrenthash: String,
+    #[serde(default)]
+    pub(crate) run_for_ms: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -456,8 +758,13 @@ pub(crate) struct ProviderRevisionArgs {
 }
 
 pub(crate) fn batch_outcome_json(outcome: BatchOutcome) -> Result<Value, Error> {
-    let mut results = Vec::with_capacity(outcome.results.len());
-    for item in outcome.results {
+    let BatchOutcome {
+        results: items,
+        files_verified,
+        files_unverifiable,
+    } = outcome;
+    let mut results = Vec::with_capacity(items.len());
+    for item in items {
         match item {
             BatchItem::File(file) => {
                 let mut value = serde_json::to_value(&file).map_err(internal_serialize)?;
@@ -475,7 +782,11 @@ pub(crate) fn batch_outcome_json(outcome: BatchOutcome) -> Result<Value, Error> 
             }
         }
     }
-    Ok(json!({ "results": results }))
+    Ok(json!({
+        "results": results,
+        "files_verified": files_verified,
+        "files_unverifiable": files_unverifiable,
+    }))
 }
 
 pub(crate) fn provider_json(provider: &Provider) -> Result<Value, Error> {
@@ -507,11 +818,12 @@ struct ProgressWire {
     total_download: i64,
     scope: ProgressScope,
     item_index: Option<usize>,
+    current_nsfid: Option<String>,
     terminal: bool,
 }
 
-impl From<Progress> for ProgressWire {
-    fn from(progress: Progress) -> Self {
+impl ProgressWire {
+    fn from_progress(progress: Progress, current_nsfid: Option<String>) -> Self {
         ProgressWire {
             files_done: progress.files_done,
             files_total: progress.files_total,
@@ -527,6 +839,7 @@ impl From<Progress> for ProgressWire {
             total_download: progress.total_download,
             scope: progress.scope,
             item_index: progress.item_index,
+            current_nsfid,
             terminal: progress.terminal,
         }
     }
@@ -538,6 +851,7 @@ pub(crate) struct ProgressEmitter {
     user: *mut c_void,
     fallback_scope: ProgressScope,
     last: Option<Progress>,
+    item_nsfids: Vec<Option<String>>,
     terminal_sent: bool,
 }
 
@@ -552,8 +866,16 @@ impl ProgressEmitter {
             user,
             fallback_scope,
             last: None,
+            item_nsfids: Vec::new(),
             terminal_sent: false,
         }
+    }
+
+    pub(crate) fn set_item_nsfids(&mut self, inputs: Vec<String>) {
+        self.item_nsfids = inputs
+            .into_iter()
+            .map(|input| progress_nsfid_for_input(&input))
+            .collect();
     }
 
     pub(crate) fn emit(&mut self, progress: Progress) {
@@ -567,7 +889,14 @@ impl ProgressEmitter {
             self.terminal_sent = true;
         }
         self.last = Some(progress);
-        let payload = serde_json::to_string(&ProgressWire::from(progress))
+        let current_nsfid = if progress.terminal {
+            None
+        } else {
+            progress
+                .item_index
+                .and_then(|index| self.item_nsfids.get(index).cloned().flatten())
+        };
+        let payload = serde_json::to_string(&ProgressWire::from_progress(progress, current_nsfid))
             .unwrap_or_else(|_| FALLBACK_PROGRESS_JSON.to_owned());
         if let Ok(text) = CString::new(payload) {
             callback(self.user, text.as_ptr());
@@ -607,6 +936,21 @@ impl ProgressEmitter {
     }
 }
 
+fn progress_nsfid_for_input(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let url = trimmed.strip_prefix("url:").unwrap_or(trimmed);
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return nodestone_core::protocol::url::nsfid_from_url(url).ok();
+    }
+    if let Some(nsfid) = trimmed.strip_prefix("nsfid:") {
+        return (!nsfid.is_empty()).then(|| nsfid.to_owned());
+    }
+    Some(trimmed.to_owned())
+}
+
 impl Drop for ProgressEmitter {
     fn drop(&mut self) {
         // If a core panic unwinds past the explicit finish() call, still make
@@ -626,4 +970,55 @@ pub(crate) unsafe fn c_str_to_string(ptr: *const c_char) -> Option<String> {
         .to_str()
         .ok()
         .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listen_ports_normalize_zero_before_validation() {
+        let options = apply_options_patch(
+            json!({"listen_port_start": 0, "listen_port_end": 0}),
+            Options::default(),
+        )
+        .expect("default ports");
+        assert_eq!(options.listen_port_start, 6881);
+        assert_eq!(options.listen_port_end, 6891);
+
+        let options = apply_options_patch(
+            json!({"listen_port_start": 0, "listen_port_end": 7000}),
+            Options::default(),
+        )
+        .expect("start falls back to 6881");
+        assert_eq!(options.listen_port_start, 6881);
+        assert_eq!(options.listen_port_end, 7000);
+
+        let result = apply_options_patch(
+            json!({"listen_port_start": 7000, "listen_port_end": 0}),
+            Options::default(),
+        );
+        assert!(
+            result.is_err(),
+            "a start above the defaulted end must be rejected"
+        );
+    }
+
+    #[test]
+    fn batch_outcome_json_carries_verification_tallies() {
+        let value = batch_outcome_json(BatchOutcome {
+            results: Vec::new(),
+            files_verified: 4,
+            files_unverifiable: 2,
+        })
+        .expect("batch outcome json");
+        assert_eq!(
+            value,
+            json!({
+                "results": [],
+                "files_verified": 4,
+                "files_unverifiable": 2,
+            })
+        );
+    }
 }

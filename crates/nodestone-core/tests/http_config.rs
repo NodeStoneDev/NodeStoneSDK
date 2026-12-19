@@ -211,7 +211,6 @@ fn proxy_validation_rejects_invalid_configurations() {
 fn explicit_proxy_accepts_documented_schemes() {
     for url in [
         "http://127.0.0.1:8080",
-        "https://proxy.example:8443",
         "socks5://127.0.0.1:1080",
         "socks5h://127.0.0.1:1080",
     ] {
@@ -224,6 +223,19 @@ fn explicit_proxy_accepts_documented_schemes() {
         )
         .unwrap_or_else(|error| panic!("{url} should be accepted: {error:?}"));
     }
+
+    let error = match HttpClient::with_config(
+        None,
+        Some(Duration::from_secs(1)),
+        &explicit_proxy(Some("https://proxy.example:8443"), None),
+        &TlsConfig::default(),
+    ) {
+        Ok(_) => panic!("https proxies are not supported"),
+        Err(error) => error,
+    };
+    assert!(error
+        .message
+        .contains("unsupported proxy url scheme 'https'"));
 }
 
 #[test]

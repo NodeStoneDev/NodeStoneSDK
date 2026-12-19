@@ -7,22 +7,20 @@
 ## 已实现能力
 
 - 清单与防回滚：多 Provider 命名空间合并，minisign/Ed25519 验签后才解析，带修订号下限与本地缓存；`refresh_manifest`。
-- 文件解析与下载：按已签名清单把 Mojang 原始 URL 解析为文件落点；支持整文件（直链、内嵌、URL 形式）与 BitTorrent v2 种子；批量请求按输入顺序返回逐项结果，单项失败不终止整批。
+- 文件解析与下载：按已签名清单把 Mojang 原始 URL 解析为文件落点；支持整文件（直链、内嵌、URL 形式）与 BitTorrent v2 种子；批量请求按输入顺序返回逐项结果，支持 `fail_fast`、`max_parallel_torrents` 与磁力元数据投递，单项失败不终止整批（除非开启 `fail_fast`）。
 - BitTorrent 引擎：窄 shim 只负责 libtorrent 会话的机械操作，Rust 侧轮询状态，跨 C ABI 无回调、不保留传入指针。
-- 做种：`seed_torrent`、`seed_version`、`service_seed`；快速恢复（fastresume）带指纹校验；按日上传额度、全局限速、计费网络准入策略；`pause_seed`/`resume_seed`/`stop_seed` 与状态查询。
-- HTTP：reqwest + rustls 系统根证书；系统代理或显式 HTTP/SOCKS5 代理；额外 PEM 根证书；连接与静默读取超时；取消可中断连接与读取。
+- 做种：`seed_torrent`、`seed_version`、`service_seed`；快速恢复（fastresume）带指纹校验；按日上传额度、全局限速、计费网络准入策略与 `detect_network_cost` 自动探测；`pause_seed`/`resume_seed`/`stop_seed` 与状态查询。
+- HTTP：reqwest + rustls 系统根证书；系统代理或显式 HTTP/SOCKS5 代理；额外 PEM 根证书；连接与静默读取超时；取消可中断连接与读取；可重试状态/传输错误按 `Retry-After` 或退避重试，下载带低速与磁盘空间检查。
 - 取消与进度：所有阻塞调用在调用线程同步执行，回调也在调用线程同步触发、返回后不再回调；取消通过 `CancelHandle` 协作式生效，进度最终以 `terminal:true` 帧收尾。
 - 存储：SQLite 缓存（`<cache_dir>/.nodestone/cache/nsci.db`）与种子缓存目录沿用 0.4 布局；记录修订号、每日上传量与展开结果。
 - C ABI：`include/nodestone5/ns5.h` 暴露 JSON 操作与 JSON 结果，供 C、Java（JNI）、.NET 等绑定使用。
 
 ## 预发布已知限制
 
-- 批处理当前按顺序逐项执行；`fail_fast` 与 `max_parallel_torrents` 会被配置解析接受，但尚未生效。
-- `set_options` 操作返回 `InvalidArgument`（不支持）；代理、上传策略等需在启动配置或对应操作中设置。
-- 磁力链接投递暂不支持：整文件若只以磁力链接提供会返回明确错误，`get_torrent` 对仅有磁力链接的种子返回 `MetadataUnavailable`。
-- HTTP 层不做自动重试与退避，只标记 `retryable`。
-- `detect_network_cost` 尚未实现自动探测；网络计费状态默认 `unknown`，需通过 `set_network_cost` 手动设置。
+- 当前版本仍为 `0.5.0-pre.1`，预发布期间 API/ABI 仍可能调整；0.4 的旧 C++ 核心与旧 ABI 仅作历史参考，不与 0.5 混用。
 - BitTorrent 引擎与运行时已在 Linux x64、Windows x64、macOS arm64 的 0.5 CI/发布流水线中构建并通过测试；其他目标架构未发布。
+- Java/.NET 绑定已完成本地与 Linux/Windows CI 冒烟，macOS 仅在 release 流水线构建并 smoke；绑定层压力与跨语言一致性测试仍有限。
+- 真实公网对等节点、Linux/macOS 真实网络下载、性能回归与部分离线端到端矩阵仍是手动或未覆盖项；测试细节见[测试说明](docs/testing.md)。
 
 ## 工作区布局
 
@@ -47,7 +45,7 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-当前工作区的 Rust 测试全部通过。`cargo test --workspace` 覆盖 `nodestone-core` 的单元与集成测试、`nodestone-engine` 集成测试、`nodestone-capi` 测试；测试细节与真实网络矩阵见[测试说明](docs/testing.md)。
+当前工作区的 Rust 测试全部通过。`cargo test --workspace` 覆盖 `nodestone-core` 的单元、与 0.4 对照的 parity 集成测试、`nodestone-engine` 集成测试与 `nodestone-capi` 测试；测试细节与真实网络矩阵见[测试说明](docs/testing.md)。
 
 ## CI 与发布
 

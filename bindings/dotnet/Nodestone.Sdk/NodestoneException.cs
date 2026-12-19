@@ -74,7 +74,10 @@ namespace Nodestone
             if (string.IsNullOrEmpty(message)) message = Json.GetStringOrEmpty(obj, "code_name");
             string origUrl = Json.GetStringOrEmpty(obj, "orig_url");
             string nsfid = Json.GetStringOrEmpty(obj, "nsfid");
-            NodestoneException exception = new NodestoneException(code, message, origUrl, nsfid, -1);
+            long localRevision = obj.ContainsKey("local_revision")
+                ? Json.GetInt64(obj, "local_revision")
+                : -1;
+            NodestoneException exception = new NodestoneException(code, message, origUrl, nsfid, localRevision);
             exception.Phase = Json.GetStringOrEmpty(obj, "phase");
             if (string.IsNullOrEmpty(exception.Phase)) exception.Phase = "unknown";
             if (obj.ContainsKey("retryable")) exception.Retryable = Json.GetBool(obj, "retryable");

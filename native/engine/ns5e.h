@@ -40,7 +40,7 @@ extern "C" {
 #endif
 
 /* Version of this C ABI. Bumped on incompatible layout or signature changes. */
-#define NS5E_ABI_VERSION 1u
+#define NS5E_ABI_VERSION 3u
 
 /*
  * Capacity needed to hold any torrent id (64 hex chars + NUL). Torrent ids
@@ -94,6 +94,25 @@ enum
     NS5E_TORRENT_STATE_UNKNOWN = 6
 };
 
+/* Proxy selection modes for ns5e_session_config::proxy_mode. */
+enum
+{
+    /* Environment variables, then the Windows system proxy when enabled. */
+    NS5E_PROXY_AUTO = 0,
+    /* Never use a proxy and ignore all proxy configuration. */
+    NS5E_PROXY_DISABLED = 1,
+    /* Always use proxy_url (http, socks5 or socks5h) plus optional no_proxy. */
+    NS5E_PROXY_EXPLICIT = 2
+};
+
+/* Network cost reported by ns5e_probe_network_cost. */
+enum
+{
+    NS5E_NETWORK_COST_UNKNOWN = 0,
+    NS5E_NETWORK_COST_UNMETERED = 1,
+    NS5E_NETWORK_COST_METERED = 2
+};
+
 typedef struct ns5e_session ns5e_session;
 typedef struct ns5e_torrent_info ns5e_torrent_info;
 
@@ -122,6 +141,23 @@ typedef struct ns5e_session_config
     int32_t source_filter;
     /* Maximum concurrent web seed connections; 0 uses the SDK default (32). */
     int32_t max_web_seed_connections;
+    /* Web-seed switch cost: seconds without payload progress before a seed is
+     * demoted; 0 disables the stall check. */
+    int32_t web_seed_stall_timeout_seconds;
+    /* Payload bytes per second a web seed must sustain over the stall window. */
+    int32_t web_seed_stall_rate_bytes;
+    /* Seconds a demoted seed stays behind healthy candidates; 0 = no dwell. */
+    int32_t web_seed_dwell_seconds;
+    /* Demotions before a seed is retired; 0 = unlimited. */
+    int32_t web_seed_stall_limit;
+    /* NS5E_PROXY_*. */
+    int32_t proxy_mode;
+    /* Explicit-only: proxy URL (http://, socks5://, socks5h://, optional
+     * user:password@ and port). Must be NULL in auto/disabled mode. */
+    const char *proxy_url;
+    /* Explicit-only: comma-separated no_proxy exemptions for web seeds.
+     * Must be NULL in auto/disabled mode. */
+    const char *no_proxy;
 } ns5e_session_config;
 
 typedef struct ns5e_file_rename
@@ -198,6 +234,44 @@ typedef struct ns5e_torrent_status
     int64_t download_payload_rate;
 } ns5e_torrent_status;
 
+/* Aggregate snapshot over every torrent in the session. */
+typedef struct ns5e_totals
+{
+    int32_t torrent_count;
+    int32_t num_peers;
+    int32_t num_seeds;
+    int64_t total_upload;
+    int64_t total_download;
+    int64_t upload_rate;
+    int64_t download_rate;
+} ns5e_totals;
+
+/* Cumulative upload bytes for one active torrent. The id is a 40/64-byte
+ * lowercase hex string and is NUL-terminated. */
+typedef struct ns5e_torrent_upload
+{
+    char id[NS5E_MAX_ID_LEN];
+    int64_t total_upload;
+} ns5e_torrent_upload;
+
+/* Mutable session tuning knobs (the fields of ns5e_session_config that 0.4
+ * allowed changing through Client::setOptions). */
+typedef struct ns5e_runtime_settings
+{
+    /* NULL/empty leaves the current user agent unchanged. */
+    const char *user_agent;
+    int32_t enable_dht;
+    int32_t enable_lsd;
+    int32_t source_filter;
+    int32_t max_web_seed_connections;
+    int32_t web_seed_stall_timeout_seconds;
+    int32_t web_seed_stall_rate_bytes;
+    int32_t web_seed_dwell_seconds;
+    int32_t web_seed_stall_limit;
+    /* 0 leaves libtorrent's default; callers normally pass the computed cap. */
+    int32_t connections_limit;
+} ns5e_runtime_settings;
+
 /* ------------------------------------------------------------------------ */
 /* Last error (thread-local)                                                 */
 /* ------------------------------------------------------------------------ */
@@ -218,6 +292,14 @@ uint32_t ns5e_abi_version(void);
 /* Static libtorrent version string (e.g. "2.1.3.0"); never NULL. */
 const char *ns5e_libtorrent_version(void);
 
+/* Probe the platform's current network cost and store one of
+ * NS5E_NETWORK_COST_* in *out_cost. On Windows this asks the Network List
+ * Manager (INetworkCostManager::GetCost); an offline machine is Unmetered,
+ * and COM/NLM failures are Unknown. Other platforms always report Unknown.
+ * Returns NS5E_ERR_INVALID_ARGUMENT when out_cost is NULL, otherwise
+ * NS5E_OK. The probe has no session and may be called from any thread. */
+int32_t ns5e_probe_network_cost(uint32_t *out_cost);
+
 /* ------------------------------------------------------------------------ */
 /* Session                                                                   */
 /* ------------------------------------------------------------------------ */
@@ -235,6 +317,25 @@ void ns5e_session_destroy(ns5e_session *session);
 int32_t ns5e_session_listen_port(ns5e_session *session);
 /* Apply a new session-wide upload rate limit (bytes/second, 0 = unlimited). */
 int32_t ns5e_session_set_upload_rate_limit(ns5e_session *session, int64_t bytes_per_second);
+/* Apply the runtime-mutable subset of ns5e_session_config. */
+int32_t ns5e_session_apply_settings(ns5e_session *session,
+                                    const ns5e_runtime_settings *settings);
+/* Apply proxy settings to a running session. mode is NS5E_PROXY_*.
+ * proxy_url and no_proxy must be NULL unless mode is NS5E_PROXY_EXPLICIT. */
+int32_t ns5e_session_set_proxy(ns5e_session *session, int32_t proxy_mode,
+                               const char *proxy_url, const char *no_proxy);
+/* Apply a new session-wide connection limit. 0 restores libtorrent's default. */
+int32_t ns5e_session_set_connections_limit(ns5e_session *session, int32_t connections_limit);
+/* Aggregate rates, transfer totals and swarm counts over all torrents. */
+int32_t ns5e_session_totals(ns5e_session *session, ns5e_totals *out_totals);
+/* Snapshot the cumulative upload counter of every active torrent. On entry
+ * *out_count receives the number of active torrents. If out_entries is NULL
+ * or capacity is smaller than that count, no entries are written and the
+ * function returns NS5E_ERR_BUFFER_TOO_SMALL; pass a buffer of at least
+ * *out_count entries and call again. */
+int32_t ns5e_session_upload_snapshot(ns5e_session *session,
+                                     ns5e_torrent_upload *out_entries,
+                                     int32_t capacity, int32_t *out_count);
 
 /* Add a .torrent (from bytes) or magnet URI. id_buffer must hold at least
  * NS5E_MAX_ID_LEN bytes and receives the new torrent's id. Duplicate add is
@@ -264,6 +365,8 @@ int32_t ns5e_session_torrent_pause(ns5e_session *session, const char *id);
 int32_t ns5e_session_torrent_resume(ns5e_session *session, const char *id);
 /* Force a full hash check of all files. */
 int32_t ns5e_session_torrent_force_recheck(ns5e_session *session, const char *id);
+/* Request an immediate tracker reannounce. */
+int32_t ns5e_session_torrent_force_reannounce(ns5e_session *session, const char *id);
 /* Set file priorities: selected files get default priority, all others
  * dont_download. NULL selected_files selects every file; a non-NULL array
  * with selected_count 0 selects no file. */
