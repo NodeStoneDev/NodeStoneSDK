@@ -1606,6 +1606,25 @@ fn available_disk_space(path: &Path) -> Option<u64> {
     use std::os::raw::{c_char, c_int, c_ulong};
     use std::os::unix::ffi::OsStrExt;
 
+    // Darwin defines fsblkcnt_t as 32-bit; Linux uses 64-bit. The remaining
+    // fields keep the FFI buffer layout intact for the platform's statvfs.
+    #[cfg(target_vendor = "apple")]
+    #[repr(C)]
+    struct StatVfs {
+        f_bsize: c_ulong,
+        f_frsize: c_ulong,
+        f_blocks: u32,
+        f_bfree: u32,
+        f_bavail: u32,
+        f_files: u32,
+        f_ffree: u32,
+        f_favail: u32,
+        f_fsid: c_ulong,
+        f_flag: c_ulong,
+        f_namemax: c_ulong,
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
     #[repr(C)]
     struct StatVfs {
         f_bsize: c_ulong,
@@ -1631,7 +1650,7 @@ fn available_disk_space(path: &Path) -> Option<u64> {
     } else {
         buffer.f_bsize as u64
     };
-    Some(buffer.f_bavail.saturating_mul(block_size))
+    Some((buffer.f_bavail as u64).saturating_mul(block_size))
 }
 
 #[cfg(not(any(windows, unix)))]
