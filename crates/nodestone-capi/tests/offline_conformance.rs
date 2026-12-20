@@ -1392,11 +1392,7 @@ fn cross_thread_cancel_stops_in_flight_operations() {
         let cancel = CancelPtr(nodestone_cancel_new());
         let c = client;
         let worker = thread::spawn(move || {
-            call_with_cancel(
-                c,
-                r#"{"op":"fetch_files","args":{"urls":["not-a-url"]}}"#,
-                cancel,
-            )
+            call_with_cancel(c, r#"{"op":"refresh_manifest","args":{}}"#, cancel)
         });
         let cancel2 = CancelPtr(cancel.0);
         let canceller = thread::spawn(move || {
@@ -1405,8 +1401,8 @@ fn cross_thread_cancel_stops_in_flight_operations() {
         });
         canceller.join().expect("canceller panicked");
         let res = worker.join().expect("fetch worker panicked");
-        // Either the precheck or the in-flight check reports Cancelled; the
-        // call must never report success or crash.
+        // Whether the cancellation lands before or during the in-flight
+        // refresh, the call must report Cancelled and never succeed or crash.
         expect_error(&res, 33, "Cancelled");
         nodestone_cancel_free(cancel.0);
 
