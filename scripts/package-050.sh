@@ -337,7 +337,7 @@ strip_runtime_libs() {
 # every shared object; macOS sets the install name on the real C ABI library
 # and rewrites dependencies present in the same directory to @loader_path.
 fix_runtime_paths() {
-    local dir="$1" file dep base
+    local dir="$1" file dep base needed
     case "$os" in
         linux)
             if ! command -v patchelf >/dev/null 2>&1; then
@@ -351,6 +351,14 @@ fix_runtime_paths() {
                     patchelf --set-soname "$native_file" "$file"
                 fi
                 patchelf --set-rpath '$ORIGIN' "$file" 2>/dev/null || true
+                needed="$(patchelf --print-needed "$file" 2>/dev/null || true)"
+                while IFS= read -r dep; do
+                    [ -z "$dep" ] && continue
+                    base="${dep##*/}"
+                    if [ -e "$dir/$base" ] && [ "$dep" != "$base" ]; then
+                        patchelf --replace-needed "$dep" "$base" "$file" 2>/dev/null || true
+                    fi
+                done <<< "$needed"
             done
             ;;
         macos)
@@ -360,6 +368,7 @@ fix_runtime_paths() {
                 if [ "$(basename "$file")" = "$native_file" ]; then
                     install_name_tool -id "@rpath/$native_file" "$file"
                 fi
+                needed="$(otool -L "$file" 2>/dev/null | awk 'NR>1 {print $1}')"
                 while IFS= read -r dep; do
                     [ -z "$dep" ] && continue
                     base="${dep##*/}"
@@ -367,7 +376,7 @@ fix_runtime_paths() {
                     if [ -e "$dir/$base" ] && [ "$dep" != "@loader_path/$base" ]; then
                         install_name_tool -change "$dep" "@loader_path/$base" "$file" 2>/dev/null || true
                     fi
-                done < <(otool -L "$file" 2>/dev/null | awk 'NR>1 {print $1}')
+                done <<< "$needed"
             done
             ;;
     esac
@@ -505,7 +514,7 @@ case "$kind" in
 
 - \`nodestone-sdk-${version}.jar\`：Java 类库
 - 同目录的 \`$jni_file\`：JNI 原生库
-- C ABI 库 \`nodestone\`（$native_layout），以及同目录的运行时依赖库
+- C ABI 库 \`nodestone\`（${native_layout}），以及同目录的运行时依赖库
 
 把 jar 与所有原生库放在同一目录，然后：
 
@@ -539,7 +548,7 @@ EOF
 # NodeStone SDK ${version} .NET binding (${os}-${arch})
 
 - \`lib/netstandard2.0/Nodestone.Sdk.dll\`：.NET Standard 2.0 托管程序集
-- \`bin/\`：C ABI 原生库 \`nodestone\`（$native_layout），以及运行时依赖库
+- \`bin/\`：C ABI 原生库 \`nodestone\`（${native_layout}），以及运行时依赖库
 
 引用 \`Nodestone.Sdk.dll\`。原生库按 P/Invoke 名 \`nodestone\` 解析：
 把所有 \`bin/\` 中的文件复制到应用输出目录，或者把 \`bin\` 加入 \`PATH\`。
