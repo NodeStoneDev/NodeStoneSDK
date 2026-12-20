@@ -20,8 +20,16 @@ env:
 
 jobs:
   linux:
-    name: linux-x64
-    runs-on: ubuntu-latest
+    name: linux-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
@@ -215,10 +223,27 @@ jobs:
           "$DOTNET" run --project "$SEED" --no-build -- "$FIXTURE"
 
   macos:
-    name: macos-arm64
-    runs-on: macos-15
+    name: macos-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -268,3 +293,30 @@ jobs:
             -Ltarget/debug -lnodestone -Wl,-rpath,"$PWD/target/debug" \
             -o "$RUNNER_TEMP/c-smoke"
           "$RUNNER_TEMP/c-smoke" "$RUNNER_TEMP/smoke-root"
+
+      - name: Java binding smoke
+        run: |
+          set -euo pipefail
+          cmake -S bindings/java -B "$RUNNER_TEMP/build-java" -G Ninja \
+            -DNODESTONE_LIBRARY="$PWD/target/debug/libnodestone.dylib"
+          cmake --build "$RUNNER_TEMP/build-java" --target \
+            nodestone_jni nodestone_java_classes nodestone_java_test_classes
+          DYLD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${DYLD_LIBRARY_PATH:-}" \
+            ctest --test-dir "$RUNNER_TEMP/build-java" --output-on-failure
+
+      - name: .NET binding smoke
+        run: |
+          set -euo pipefail
+          SDK="bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj"
+          SMOKE="bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj"
+          SEED="bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj"
+          FIXTURE="bindings/test-fixtures/seeding"
+          VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          NODE_LIBS="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${NODESTONE_OPENSSL_PREFIX}/lib:${NODESTONE_BOOST_PREFIX}/lib"
+          dotnet build "$SDK" -p:NodestoneSdkVersion="$VERSION"
+          dotnet build "$SMOKE" -p:NodestoneSdkVersion="$VERSION"
+          DYLD_LIBRARY_PATH="$NODE_LIBS:${DYLD_LIBRARY_PATH:-}" \
+            dotnet run --project "$SMOKE" --no-build
+          dotnet build "$SEED" -p:NodestoneSdkVersion="$VERSION"
+          DYLD_LIBRARY_PATH="$NODE_LIBS:${DYLD_LIBRARY_PATH:-}" \
+            dotnet run --project "$SEED" --no-build -- "$FIXTURE"
