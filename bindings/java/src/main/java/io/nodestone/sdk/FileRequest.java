@@ -6,7 +6,8 @@
 package io.nodestone.sdk;
 
 /**
- * One entry of a batch download request, mirroring {@code NodestoneFileRequest}.
+ * One entry of a batch download request, serialized as an item of the
+ * {@code requests} array in the operation JSON.
  *
  * <p>{@link #identifier()} accepts either an origin URL or an NSFID — the SDK
  * recognises which — but URLs handed to the SDK must be the <em>official

@@ -152,8 +152,7 @@ fn rules_allow(entry: &Value, os_name: &str, os_arch: &str) -> bool {
                 }
             }
             if os.get("version").and_then(Value::as_str).is_some() {
-                // Java regex over os.version: not evaluated; the old SDK never
-                // matched these either.
+                // Java regex over os.version is not evaluated.
                 matches = false;
             }
         }

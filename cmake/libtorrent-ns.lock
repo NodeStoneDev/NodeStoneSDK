@@ -1,102 +1,22 @@
 # Pinned build input: the Nodestone libtorrent fork.
 #
-# This file is the single source of truth for WHICH libtorrent source tree a
-# release bundle is built from. Both jobs of .github/workflows/native-release.yml
-# (and .github/workflows/ci.yml) source it and then hard-assert that the checked
-# out tree matches NS_LIBTORRENT_COMMIT; a mismatch fails the build. Nothing is
-# built from the branch tip anymore, so the same tag rebuilt later on ANY date
-# consumes byte-identical libtorrent sources.
+# This file is the single source of truth for which libtorrent source tree CI
+# and releases build from. Workflows source it and scripts/fetch-libtorrent.sh
+# hard-asserts that the checked-out tree matches NS_LIBTORRENT_COMMIT; a
+# mismatch fails the build.
 #
 # Format: plain POSIX-shell assignments, so a workflow can do
 #     set -a; . cmake/libtorrent-ns.lock; set +a
 # and a human can read it as key=value. No quoting, no spaces in values.
 #
 # To move the pin: edit NS_LIBTORRENT_COMMIT, commit, and rebuild. The commit
-# must exist on the fork's NS branch; scripts/fetch-libtorrent.sh records the
-# branch tip it observed at build time into native.json so reviewers can see
-# whether the pin has fallen behind.
+# must exist on the fork's NS branch.
 
 NS_LIBTORRENT_REPOSITORY=https://github.com/NodeStoneDev/libtorrent-ns
 NS_LIBTORRENT_BRANCH=NS
 
-# 405eed1a8 — "fix(build): pin asio's thread backend on mingw to stop the random
-# crashes". Supersedes cfdf9e5b6, which was this pin before 2026-12-01.
-#
-# Why not d5b8ee6 (the commit the native-v0.1.3 bundle was built from): the SDK
-# calls lt::settings_pack::ns_source_filter (src/torrent_engine.cpp:236, exposed
-# via ClientOptions::SourceFilter), and that setting does not exist before
-# 98567a1db. Building against d5b8ee6 headers is a hard compile error.
-# 98567a1db is the minimum; 405eed1a8 is the NS tip that contains it plus the
-# fork's own regression tests, CI, and the asio thread-backend fix below, so the
-# pin also carries a test surface.
-#
-# 405eed1a8 is what makes the end-to-end suite reliable. Before it, mingw-w64
-# builds of libtorrent mixed Boost.Asio's posix_thread and win_thread backends
-# within one library -- the choice depends on include order there -- and a
-# thread created through one backend and joined through the other corrupted the
-# heap, which surfaced as a random 0xC0000005 at thread exit roughly one run in
-# two. The fix pins BOOST_ASIO_HAS_PTHREADS=1 from libtorrent's CMake as a PUBLIC
-# definition. The SDK compiles asio code of its own (src/http.cpp) and links the
-# archive by path rather than through that CMake target, so CMakeLists.txt sets
-# the same macro; both sides must agree or the mismatch comes back.
-#
-# This commit also folds in what cmake/fork-pending/libtorrent-abi2-test.patch
-# used to carry, which is why that patch is gone.
-#
-# 7e53019e7 — "fix(ssl): import the Windows ROOT store into the context's store
-# instead of replacing it". This is what cmake/fork-pending/
-# libtorrent-cert-store.patch used to carry, and that patch is gone with it.
-# start_session() ran set_default_verify_paths() and then installed a private
-# store over the top with SSL_CTX_set_cert_store(), which replaces rather than
-# merges: 121 anchors became 56 on a normal Windows account, and zero when
-# CertOpenSystemStoreA() itself fails (restricted or non-interactive account,
-# GetLastError() == 5) -- every HTTPS web seed then fails the handshake on
-# exactly the machines least able to diagnose it. The commit imports into the
-# store the context already has and only builds its own when there is none.
-#
-# 5bf5eafb4 — "feat(web_seed): exempt hosts listed in ns_no_proxy from the
-# session proxy". Proxies are session-wide in libtorrent and there is no
-# per-torrent override, but a Nodestone torrent names one HTTP source per host
-# (its origin plus every ns-mirrors prefix) and a session may hold torrents from
-# several origins at once. The new string setting ns_no_proxy uses curl's syntax
-# and is applied where each web seed is classified, so an exempted host is
-# reached directly -- without the absolute-URI request line or the proxy
-# credentials a proxied seed would carry. src/torrent_engine.cpp sets it from
-# the environment, so a launcher's no_proxy now covers web-seed traffic too.
-#
-# ebe7ef592 — "fix(ssl): drop the CA bundle environment loop the SDK no longer
-# feeds". d5b8ee6 added a loop over NODESTONE_CA_BUNDLE / CURL_CA_BUNDLE /
-# SSL_CERT_FILE, on the premise that the compiled-in default path is wrong once
-# the binary moves to another drive. The premise was wrong: the path OpenSSL
-# burns in is absolute, and the relative one anybody measured belonged to
-# libcurl's CURLINFO_CAINFO -- so step 1 of start_session() already yields 121
-# anchors on this toolchain, and the ROOT import adds the rest. NodeStoneSDK
-# 0.3.0 then deleted ca_bundle_path() and the once-per-process _putenv_s() in
-# src/torrent_engine.cpp that fed the variable (d14e31c), leaving a branch that
-# could only fire for a deployment setting one by hand while the comment above
-# it still claimed the SDK points the session at a bundle it ships. No
-# capability is lost by deleting it: SSL_CERT_FILE is OpenSSL's own variable and
-# set_default_verify_paths() honours it.
-#
-# fc9e4963c — "feat(web_seed): switch away from a source that stops
-# delivering". Adds ns_web_seed_stall_timeout / ns_web_seed_stall_rate /
-# ns_web_seed_dwell / ns_web_seed_stall_limit, and the torrent::check_web_seed_stalls()
-# sweep that disconnects a URL seed which has produced no payload for the
-# timeout. NodeStoneSDK 0.4.0 sets all four unconditionally (they are what makes
-# "switch to the next source instead of waiting" real), so headers older than
-# this commit are a hard configure error — CMakeLists.txt probes
-# ns_web_seed_stall_timeout and says so.
-#
-# f61b2fbf0 — "fix(web_seed): stop have_files from downgrading a seed that
-# serves every file". The last fork-pending patch, merged upstream: an empty
-# have_files means "this seed has every file", so the old add_ns_web_seeds()
-# silently downgraded an url-list seed that the caller had already supplied at
-# the same URL (resizing its bitfield to "only this file") and, in the other
-# direction, only ever marked file #1 on the seeds it created, because from file
-# #2 on the "did this call create it" test is false. Both cases make
-# web_peer_connection::on_connected() clear every other file's pieces, so those
-# files quietly fall back to BT peers with no alert. The fix tracks the URLs the
-# function itself created and leaves pre-existing seeds alone.
+# fc9e4963c adds the ns_web_seed_stall_* settings the SDK requires; older
+# libtorrent headers fail configure.
 NS_LIBTORRENT_COMMIT=fc9e4963cd60d3cdc67d9aef35bfbe71ff695536
 
 # Only deps/try_signal is initialised (webtorrent is off, and OpenSSL is used

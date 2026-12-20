@@ -171,7 +171,7 @@ fn open_rejects_malformed_providers() {
 }
 
 #[test]
-fn options_defaults_and_user_agent_fallback_match_cpp() {
+fn options_defaults_and_user_agent_fallback() {
     let temp = TempRoot::new("defaults");
     let options = Options::default();
     assert_eq!(options.listen_port_start, 6881);

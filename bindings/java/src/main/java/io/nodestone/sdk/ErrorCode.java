@@ -6,7 +6,8 @@
 package io.nodestone.sdk;
 
 /**
- * Mirrors {@code NodestoneErrorCode} from {@code nodestone/c_api.h}.
+ * The error codes defined by the {@code nodestone} C ABI
+ * ({@code include/nodestone/nodestone.h}).
  *
  * <p>The numeric values are part of the SDK's ABI: launchers switch on them, so
  * they are reproduced here exactly and must never be renumbered. New codes are

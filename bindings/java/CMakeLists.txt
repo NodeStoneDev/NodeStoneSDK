@@ -12,23 +12,17 @@
 # without a JDK on PATH as long as the JNI headers are reachable.
 #
 
-# The 0.5 Rust workspace has no CMake project around this directory; CI (and
-# anyone building only the binding) configures this file standalone:
+# The binding is configured standalone:
 #   cmake -S bindings/java -B build-binding-java -G Ninja
-# When included from the legacy top-level CMake build, the guard is false.
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    cmake_minimum_required(VERSION 3.20)
-    project(NodestoneJavaBinding LANGUAGES CXX)
-    enable_testing()
-endif()
+cmake_minimum_required(VERSION 3.20)
+project(NodestoneJavaBinding LANGUAGES CXX)
+enable_testing()
 
 # ---------------------------------------------------------------------------
 # Locate the JDK
 # ---------------------------------------------------------------------------
 #
-# bindings/CMakeLists.txt has already probed for JNI and only adds this
-# directory when it succeeded, so the discovery here is a plain lookup; the
-# REQUIRED is a guard against being included some other way.
+# JNI headers and the JVM library come from the installed JDK.
 find_package(JNI REQUIRED)
 
 # JAVA_HOME, when set, is where `javac` and `jar` are looked for below.
@@ -80,47 +74,49 @@ set_target_properties(nodestone_jni PROPERTIES
     CXX_STANDARD_REQUIRED ON
     CXX_EXTENSIONS OFF)
 
-set(NODESTONE5_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
-set(NODESTONE5_RUNTIME_DIR "")
-find_library(NODESTONE5_LIBRARY
-    NAMES nodestone5
+set(NODESTONE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+set(NODESTONE_RUNTIME_DIR "")
+set(NODESTONE_LIBTORRENT_RUNTIME_DIR "" CACHE PATH
+    "Optional directory containing the libtorrent runtime libraries (prepended to test PATH)")
+find_library(NODESTONE_LIBRARY
+    NAMES nodestone
     HINTS
-        "${NODESTONE5_ROOT}/target/debug"
-        "${NODESTONE5_ROOT}/target/release"
-        "${NODESTONE5_ROOT}/build"
-    DOC "The nodestone5 C ABI v5 import library (built by cargo)")
-if(NOT NODESTONE5_LIBRARY)
+        "${NODESTONE_ROOT}/target/debug"
+        "${NODESTONE_ROOT}/target/release"
+        "${NODESTONE_ROOT}/build"
+    DOC "The nodestone C ABI import library (built by cargo)")
+if(NOT NODESTONE_LIBRARY)
     message(FATAL_ERROR
-        "nodestone5 library not found. Build it first with "
-        "`cargo build -p nodestone-capi`, or pass -DNODESTONE5_LIBRARY=<path>.")
+        "nodestone library not found. Build it first with "
+        "`cargo build -p nodestone-capi`, or pass -DNODESTONE_LIBRARY=<path>.")
 endif()
-get_filename_component(NODESTONE5_LIBRARY_DIR "${NODESTONE5_LIBRARY}" DIRECTORY)
+get_filename_component(NODESTONE_LIBRARY_DIR "${NODESTONE_LIBRARY}" DIRECTORY)
 
-set(NODESTONE5_RUNTIME_NAME "")
+set(NODESTONE_RUNTIME_NAME "")
 if(WIN32)
-    set(NODESTONE5_RUNTIME_NAME "nodestone5.dll")
+    set(NODESTONE_RUNTIME_NAME "nodestone.dll")
 elseif(APPLE)
-    set(NODESTONE5_RUNTIME_NAME "libnodestone5.dylib")
+    set(NODESTONE_RUNTIME_NAME "libnodestone.dylib")
 else()
-    set(NODESTONE5_RUNTIME_NAME "libnodestone5.so")
+    set(NODESTONE_RUNTIME_NAME "libnodestone.so")
 endif()
-find_file(NODESTONE5_RUNTIME_LIBRARY
-    NAMES "${NODESTONE5_RUNTIME_NAME}"
-    HINTS "${NODESTONE5_LIBRARY_DIR}" "${NODESTONE5_ROOT}/target/debug"
-          "${NODESTONE5_ROOT}/target/release")
-if(NODESTONE5_RUNTIME_LIBRARY)
-    get_filename_component(NODESTONE5_RUNTIME_DIR
-        "${NODESTONE5_RUNTIME_LIBRARY}" DIRECTORY)
+find_file(NODESTONE_RUNTIME_LIBRARY
+    NAMES "${NODESTONE_RUNTIME_NAME}"
+    HINTS "${NODESTONE_LIBRARY_DIR}" "${NODESTONE_ROOT}/target/debug"
+          "${NODESTONE_ROOT}/target/release")
+if(NODESTONE_RUNTIME_LIBRARY)
+    get_filename_component(NODESTONE_RUNTIME_DIR
+        "${NODESTONE_RUNTIME_LIBRARY}" DIRECTORY)
 endif()
 
 target_link_libraries(nodestone_jni PRIVATE
-    "${NODESTONE5_LIBRARY}"
+    "${NODESTONE_LIBRARY}"
     ${NODESTONE_JVM_LIBRARY})
 
 target_include_directories(nodestone_jni PRIVATE
     ${JNI_INCLUDE_DIRS}
-    "${NODESTONE5_ROOT}/include"
-    "${NODESTONE5_ROOT}/third_party")
+    "${NODESTONE_ROOT}/include"
+    "${NODESTONE_ROOT}/third_party")
 
 # The SDK sets a hidden visibility preset; the JNI entry points carry
 # JNIEXPORT, but saying so here keeps the exports visible under any toolchain.
@@ -144,7 +140,7 @@ else()
 endif()
 
 # A JNI library is loaded into an existing process, so it must not pull in a
-# C++ runtime copy of its own beyond what the SDK already needs; on MinGW the
+# native runtime copy of its own beyond what the SDK already needs; on MinGW the
 # static variant avoids a second libstdc++ in the launcher's address space.
 #
 # The whole MinGW runtime is linked statically. Left dynamic, libwinpthread and
@@ -158,15 +154,15 @@ if(MINGW)
     target_link_options(nodestone_jni PRIVATE -static)
 endif()
 
-# nodestone5 is built by Cargo, so CMake cannot copy it through a target
+# nodestone is built by Cargo, so CMake cannot copy it through a target
 # expression. Copy the runtime library next to nodestone_jni when it is found,
 # so System.load() of nodestone_jni resolves its dependency without PATH help.
-if(WIN32 AND NODESTONE5_RUNTIME_LIBRARY)
+if(WIN32 AND NODESTONE_RUNTIME_LIBRARY)
     add_custom_command(TARGET nodestone_jni POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${NODESTONE5_RUNTIME_LIBRARY}"
+                "${NODESTONE_RUNTIME_LIBRARY}"
                 "$<TARGET_FILE_DIR:nodestone_jni>"
-        COMMENT "Copying nodestone5.dll next to nodestone_jni")
+        COMMENT "Copying nodestone.dll next to nodestone_jni")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -238,7 +234,7 @@ if(Java_JAVAC_EXECUTABLE)
             set(_nodestone_java_sep ":")
         endif()
         set(_nodestone_java_test_path
-            "$<TARGET_FILE_DIR:nodestone_jni>${_nodestone_java_sep}${NODESTONE5_RUNTIME_DIR}${_nodestone_java_sep}${NODESTONE_LIBTORRENT_RUNTIME_DIR}${_nodestone_java_sep}$ENV{PATH}")
+            "$<TARGET_FILE_DIR:nodestone_jni>${_nodestone_java_sep}${NODESTONE_RUNTIME_DIR}${_nodestone_java_sep}${NODESTONE_LIBTORRENT_RUNTIME_DIR}${_nodestone_java_sep}$ENV{PATH}")
         set(_nodestone_java_test_cp
             "${NODESTONE_JAVA_TEST_CLASSES_DIR}${_nodestone_java_sep}${NODESTONE_JAVA_CLASSES_DIR}")
 

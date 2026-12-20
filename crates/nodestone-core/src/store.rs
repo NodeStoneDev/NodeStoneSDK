@@ -1,4 +1,4 @@
-//! Durable client state: the SQLite schema shared with the 0.4 cache format.
+//! Durable client state: the SQLite schema backing the persistent cache.
 //!
 //! The path is `<cache_dir>/.nodestone/cache/nsci.db` and cached torrents
 //! live in `<cache_dir>/.nodestone/torrents`. Keeping the layout and the

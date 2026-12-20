@@ -9,9 +9,9 @@ package io.nodestone.sdk;
 /**
  * Caps on what this client may upload.
  *
- * <p>Mirrors {@code nodestone::UploadLimits} in C++ and
- * {@code NodestoneUploadLimits} in the C ABI: a rate ceiling in bytes per second
- * and a daily ceiling in bytes, both {@code 0} meaning "unlimited".
+ * <p>A rate ceiling in bytes per second and a daily ceiling in bytes, both
+ * {@code 0} meaning "unlimited". On the wire this is the {@code upload_limits}
+ * JSON object with {@code rate_limit} and {@code daily_limit} fields.
  *
  * <p>Seeding is on by default — what a client downloads it also keeps available
  * to other peers. That is what makes the protocol cheap for everyone, but it is
@@ -43,9 +43,9 @@ public final class UploadLimits {
      * @param dailyLimit payload bytes allowed per UTC day; {@code 0} for
      *                   unlimited
      * @return the budget
-     * @throws IllegalArgumentException when either value is negative, because the
-     *         C struct cannot express "negative" and would silently treat it as
-     *         something else
+     * @throws IllegalArgumentException when either value is negative; both limits
+     *         are non-negative byte counts (0 = unlimited), so a negative value is
+     *         rejected instead of being silently coerced
      */
     public static UploadLimits of(long rateLimit, long dailyLimit) {
         if (rateLimit < 0 || dailyLimit < 0) {

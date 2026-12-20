@@ -169,7 +169,7 @@ impl<'de> Deserialize<'de> for SourceFilterWire {
                 ))),
             },
             other => Err(serde::de::Error::custom(format!(
-                "source_filter must be a string or old C API constant, got {other}"
+                "source_filter must be a string or numeric enum value, got {other}"
             ))),
         }
     }
@@ -229,7 +229,7 @@ impl<'de> Deserialize<'de> for MetadataVerificationWire {
                 ))),
             },
             other => Err(serde::de::Error::custom(format!(
-                "metadata_verification must be a string or old C API constant, got {other}"
+                "metadata_verification must be a string or numeric enum value, got {other}"
             ))),
         }
     }

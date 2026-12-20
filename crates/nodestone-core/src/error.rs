@@ -3,8 +3,6 @@
 use std::fmt;
 
 /// Numeric constants for callers that match on SDK error codes directly.
-///
-/// The names match the 0.4 Rust wrapper so existing launchers keep compiling.
 pub mod codes {
     pub const OK: i32 = 0;
     pub const INVALID_ARGUMENT: i32 = 1;
@@ -59,7 +57,7 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    /// Stable symbolic name, matching the 0.4 table for existing codes.
+    /// Stable symbolic name for the error code.
     pub fn name(self) -> &'static str {
         match self {
             ErrorCode::Ok => "Ok",
@@ -167,8 +165,7 @@ impl Error {
         }
     }
 
-    /// Compatibility constructor for local/launcher errors. Keeps the 0.4
-    /// Rust wrapper's `Error::local` spelling while the client migrates.
+    /// Constructor for local/launcher errors.
     pub fn local(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::InternalError, message)
     }

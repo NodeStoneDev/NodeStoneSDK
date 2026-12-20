@@ -1,7 +1,7 @@
-// ns5e_engine.cpp - the narrow, callback-free C++ shim over libtorrent.
+// nse_engine.cpp - the narrow, callback-free native shim over libtorrent.
 //
-// See ns5e.h for the ABI contract. This file contains only mechanics:
-//   * one libtorrent session per ns5e_session handle,
+// See nse.h for the ABI contract. This file contains only mechanics:
+//   * one libtorrent session per nse_session handle,
 //   * adding / removing / pausing / resuming / rechecking torrents,
 //   * file priorities, add-time renames, initial peers, file listing,
 //   * polling snapshots and a bounded fastresume/session-state save on stop.
@@ -10,7 +10,7 @@
 // after a call returns, or implements product policy (selection, seeding state
 // machine, upload quota, fastresume fingerprints).
 
-#include "ns5e.h"
+#include "nse.h"
 
 #include <libtorrent/add_torrent_params.hpp>
 #include <libtorrent/alert.hpp>
@@ -84,19 +84,19 @@
 
 // The engine is written against the stable libtorrent 2.x ABI.
 #if defined(TORRENT_ABI_VERSION) && TORRENT_ABI_VERSION != 2
-#error "ns5e_engine.cpp requires libtorrent built with TORRENT_ABI_VERSION=2"
+#error "nse_engine.cpp requires libtorrent built with TORRENT_ABI_VERSION=2"
 #endif
 
 namespace lt = libtorrent;
 namespace fs = std::filesystem;
 
-// Opaque handles named by ns5e.h. They live in the global namespace so the
+// Opaque handles named by nse.h. They live in the global namespace so the
 // Rust side can treat them as plain pointers.
-struct ns5e_torrent_info
+struct nse_torrent_info
 {
     struct FileRow
     {
-        ns5e_file_entry entry;
+        nse_file_entry entry;
         std::string path; // relative to save path, '/' separators
     };
 
@@ -108,7 +108,7 @@ struct ns5e_torrent_info
     std::vector<FileRow> files;
 };
 
-struct ns5e_session
+struct nse_session
 {
     // Serializes every call on this handle. libtorrent's own session is
     // thread-safe, but the torrent table and the shutdown transition are not.
@@ -168,15 +168,15 @@ R call(Fn&& fn)
     }
     catch (std::system_error const& e)
     {
-        return static_cast<R>(set_error(NS5E_ERR_LIBTORRENT, std::string("libtorrent operation failed: ") + e.what()));
+        return static_cast<R>(set_error(NSE_ERR_LIBTORRENT, std::string("libtorrent operation failed: ") + e.what()));
     }
     catch (std::exception const& e)
     {
-        return static_cast<R>(set_error(NS5E_ERR_INTERNAL, std::string("engine operation failed: ") + e.what()));
+        return static_cast<R>(set_error(NSE_ERR_INTERNAL, std::string("engine operation failed: ") + e.what()));
     }
     catch (...)
     {
-        return static_cast<R>(set_error(NS5E_ERR_INTERNAL, "engine operation failed: unknown C++ exception"));
+        return static_cast<R>(set_error(NSE_ERR_INTERNAL, "engine operation failed: unknown native exception"));
     }
 }
 
@@ -226,14 +226,14 @@ void copy_c_string_trunc(std::string const& s, char* buffer, int32_t capacity)
     buffer[n] = '\0';
 }
 
-// Implements the string copy convention from ns5e.h. Validation of the
+// Implements the string copy convention from nse.h. Validation of the
 // buffer happens here; on a bad capacity the error is stored and returned.
 int32_t copy_string_result(std::string const& s, char* buffer, int32_t capacity)
 {
-    if (capacity < 0) return set_error(NS5E_ERR_INVALID_ARGUMENT, "buffer capacity must be non-negative");
-    if (capacity > 0 && !buffer) return set_error(NS5E_ERR_INVALID_ARGUMENT, "buffer is null");
+    if (capacity < 0) return set_error(NSE_ERR_INVALID_ARGUMENT, "buffer capacity must be non-negative");
+    if (capacity > 0 && !buffer) return set_error(NSE_ERR_INVALID_ARGUMENT, "buffer is null");
     if (s.size() > static_cast<std::size_t>(INT32_MAX))
-        return set_error(NS5E_ERR_OUT_OF_RANGE, "string is too long for a 32-bit length");
+        return set_error(NSE_ERR_OUT_OF_RANGE, "string is too long for a 32-bit length");
     copy_c_string_trunc(s, buffer, capacity);
     return static_cast<int32_t>(s.size());
 }
@@ -456,19 +456,19 @@ int32_t map_state(lt::torrent_status::state_t state)
 {
     switch (state)
     {
-        case lt::torrent_status::checking_files: return NS5E_TORRENT_STATE_CHECKING_FILES;
-        case lt::torrent_status::checking_resume_data: return NS5E_TORRENT_STATE_CHECKING_RESUME_DATA;
-        case lt::torrent_status::downloading_metadata: return NS5E_TORRENT_STATE_DOWNLOADING_METADATA;
-        case lt::torrent_status::downloading: return NS5E_TORRENT_STATE_DOWNLOADING;
-        case lt::torrent_status::finished: return NS5E_TORRENT_STATE_FINISHED;
-        case lt::torrent_status::seeding: return NS5E_TORRENT_STATE_SEEDING;
-        default: return NS5E_TORRENT_STATE_UNKNOWN;
+        case lt::torrent_status::checking_files: return NSE_TORRENT_STATE_CHECKING_FILES;
+        case lt::torrent_status::checking_resume_data: return NSE_TORRENT_STATE_CHECKING_RESUME_DATA;
+        case lt::torrent_status::downloading_metadata: return NSE_TORRENT_STATE_DOWNLOADING_METADATA;
+        case lt::torrent_status::downloading: return NSE_TORRENT_STATE_DOWNLOADING;
+        case lt::torrent_status::finished: return NSE_TORRENT_STATE_FINISHED;
+        case lt::torrent_status::seeding: return NSE_TORRENT_STATE_SEEDING;
+        default: return NSE_TORRENT_STATE_UNKNOWN;
     }
 }
 
-std::unique_ptr<ns5e_torrent_info> make_torrent_info(lt::torrent_info const& ti)
+std::unique_ptr<nse_torrent_info> make_torrent_info(lt::torrent_info const& ti)
 {
-    auto out = std::make_unique<ns5e_torrent_info>();
+    auto out = std::make_unique<nse_torrent_info>();
     out->name = ti.name();
     lt::info_hash_t const& hashes = ti.info_hashes();
     if (hashes.has_v1()) out->hash_v1 = hex_of(hashes.v1.to_string());
@@ -478,7 +478,7 @@ std::unique_ptr<ns5e_torrent_info> make_torrent_info(lt::torrent_info const& ti)
     lt::file_storage const& fs = ti.layout();
     for (lt::file_index_t const index : fs.file_range())
     {
-        ns5e_torrent_info::FileRow row;
+        nse_torrent_info::FileRow row;
         row.entry.index = static_cast<int32_t>(static_cast<int>(index));
         row.entry.pad_file = fs.pad_file_at(index) ? 1 : 0;
         row.entry.offset = static_cast<int64_t>(fs.file_offset(index));
@@ -492,22 +492,22 @@ std::unique_ptr<ns5e_torrent_info> make_torrent_info(lt::torrent_info const& ti)
 }
 
 // Look up a live torrent handle or throw a descriptive shim_error.
-lt::torrent_handle& find_handle_locked(ns5e_session& self, char const* id)
+lt::torrent_handle& find_handle_locked(nse_session& self, char const* id)
 {
-    if (!self.session) throw_error(NS5E_ERR_NOT_RUNNING, "session is shut down");
-    if (!id) throw_error(NS5E_ERR_INVALID_ARGUMENT, "torrent id is null");
+    if (!self.session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
+    if (!id) throw_error(NSE_ERR_INVALID_ARGUMENT, "torrent id is null");
     auto it = self.torrents.find(std::string(id));
-    if (it == self.torrents.end()) throw_error(NS5E_ERR_NOT_FOUND, std::string("torrent not found: ") + id);
-    if (!it->second.is_valid()) throw_error(NS5E_ERR_NOT_FOUND, std::string("torrent handle is no longer valid: ") + id);
+    if (it == self.torrents.end()) throw_error(NSE_ERR_NOT_FOUND, std::string("torrent not found: ") + id);
+    if (!it->second.is_valid()) throw_error(NSE_ERR_NOT_FOUND, std::string("torrent handle is no longer valid: ") + id);
     return it->second;
 }
 
 // Stop the session: ask every live torrent for fresh resume data (bounded
 // wait, at most 1 second), write <state_dir>/fastresume/<id>.resume and
 // session.state, release all handles and destroy the lt::session. Idempotent.
-int32_t shutdown_locked(ns5e_session& self)
+int32_t shutdown_locked(nse_session& self)
 {
-    if (self.shut_down) return NS5E_OK;
+    if (self.shut_down) return NSE_OK;
     self.shut_down = true;
     bool persist_ok = true;
     std::string persist_error;
@@ -636,8 +636,8 @@ int32_t shutdown_locked(ns5e_session& self)
     }
 
     if (!persist_ok)
-        return set_error(NS5E_ERR_IO, "session state could not be saved: " + persist_error);
-    return NS5E_OK;
+        return set_error(NSE_ERR_IO, "session state could not be saved: " + persist_error);
+    return NSE_OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -1075,10 +1075,10 @@ bool engine_proxy_settings(int32_t mode, char const* proxy_url, char const* no_p
 {
     detail.clear();
     out = EngineProxySettings{};
-    if (mode == NS5E_PROXY_DISABLED) return true;
+    if (mode == NSE_PROXY_DISABLED) return true;
 
     EnvValue const bypass = first_env({"no_proxy", "NO_PROXY"});
-    if (mode == NS5E_PROXY_EXPLICIT)
+    if (mode == NSE_PROXY_EXPLICIT)
     {
         std::string const value = proxy_url ? std::string(proxy_url) : std::string();
         if (!parse_proxy_endpoint(value, "proxy_url", out.endpoint, detail)) return false;
@@ -1178,9 +1178,9 @@ uint32_t probe_windows_network_cost()
     HRESULT const started = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool const owned = SUCCEEDED(started);
     if (FAILED(started) && started != RPC_E_CHANGED_MODE)
-        return NS5E_NETWORK_COST_UNKNOWN;
+        return NSE_NETWORK_COST_UNKNOWN;
 
-    uint32_t result = NS5E_NETWORK_COST_UNKNOWN;
+    uint32_t result = NSE_NETWORK_COST_UNKNOWN;
     INetworkListManager* manager = nullptr;
     INetworkCostManager* cost_manager = nullptr;
     HRESULT const hr = CoCreateInstance(CLSID_NetworkListManager, nullptr, CLSCTX_ALL,
@@ -1192,7 +1192,7 @@ uint32_t probe_windows_network_cost()
         if (SUCCEEDED(manager->IsConnectedToInternet(&connected)) && connected == VARIANT_FALSE)
         {
             // No link can upload, so an offline machine must never look metered.
-            result = NS5E_NETWORK_COST_UNMETERED;
+            result = NSE_NETWORK_COST_UNMETERED;
         }
         else if (SUCCEEDED(manager->QueryInterface(
                      IID_INetworkCostManager, reinterpret_cast<void**>(&cost_manager))) &&
@@ -1202,8 +1202,8 @@ uint32_t probe_windows_network_cost()
             DWORD cost = NLM_CONNECTION_COST_UNKNOWN;
             if (SUCCEEDED(cost_manager->GetCost(&cost, nullptr)))
             {
-                result = cost_is_metered(cost) ? NS5E_NETWORK_COST_METERED
-                                               : NS5E_NETWORK_COST_UNMETERED;
+                result = cost_is_metered(cost) ? NSE_NETWORK_COST_METERED
+                                               : NSE_NETWORK_COST_UNMETERED;
             }
         }
     }
@@ -1222,84 +1222,84 @@ uint32_t probe_windows_network_cost()
 
 extern "C" {
 
-uint32_t ns5e_last_error_code(void)
+uint32_t nse_last_error_code(void)
 {
     return t_last_error_code;
 }
 
-int32_t ns5e_last_error_message(char* buffer, int32_t capacity)
+int32_t nse_last_error_message(char* buffer, int32_t capacity)
 {
-    if (capacity < 0) return NS5E_ERR_INVALID_ARGUMENT;
-    if (capacity > 0 && !buffer) return NS5E_ERR_INVALID_ARGUMENT;
-    if (t_last_error_message.size() > static_cast<std::size_t>(INT32_MAX)) return NS5E_ERR_OUT_OF_RANGE;
+    if (capacity < 0) return NSE_ERR_INVALID_ARGUMENT;
+    if (capacity > 0 && !buffer) return NSE_ERR_INVALID_ARGUMENT;
+    if (t_last_error_message.size() > static_cast<std::size_t>(INT32_MAX)) return NSE_ERR_OUT_OF_RANGE;
     copy_c_string_trunc(t_last_error_message, buffer, capacity);
     return static_cast<int32_t>(t_last_error_message.size());
 }
 
-void ns5e_last_error_clear(void)
+void nse_last_error_clear(void)
 {
     clear_last_error();
 }
 
-uint32_t ns5e_abi_version(void)
+uint32_t nse_abi_version(void)
 {
-    return NS5E_ABI_VERSION;
+    return NSE_ABI_VERSION;
 }
 
-const char* ns5e_libtorrent_version(void)
+const char* nse_libtorrent_version(void)
 {
     return LIBTORRENT_VERSION;
 }
 
-int32_t ns5e_probe_network_cost(uint32_t* out_cost)
+int32_t nse_probe_network_cost(uint32_t* out_cost)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!out_cost) throw_error(NS5E_ERR_INVALID_ARGUMENT, "out_cost is null");
-        uint32_t cost = NS5E_NETWORK_COST_UNKNOWN;
+        if (!out_cost) throw_error(NSE_ERR_INVALID_ARGUMENT, "out_cost is null");
+        uint32_t cost = NSE_NETWORK_COST_UNKNOWN;
 #ifdef _WIN32
         cost = probe_windows_network_cost();
 #endif
         *out_cost = cost;
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_session_create(ns5e_session_config const* config, ns5e_session** out_session)
+int32_t nse_session_create(nse_session_config const* config, nse_session** out_session)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!out_session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "out_session is null");
+        if (!out_session) throw_error(NSE_ERR_INVALID_ARGUMENT, "out_session is null");
         *out_session = nullptr;
-        if (!config) throw_error(NS5E_ERR_INVALID_ARGUMENT, "config is null");
+        if (!config) throw_error(NSE_ERR_INVALID_ARGUMENT, "config is null");
         if (!config->download_dir || !*config->download_dir)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "download_dir is required");
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "download_dir is required");
         if (config->extra_tracker_count < 0)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "extra_tracker_count must be non-negative");
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "extra_tracker_count must be non-negative");
         if (config->extra_tracker_count > 0 && !config->extra_trackers)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "extra_trackers is null");
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "extra_trackers is null");
         if (config->listen_port_start < 0 || config->listen_port_start > 65535 ||
             config->listen_port_end < 0 || config->listen_port_end > 65535)
-            throw_error(NS5E_ERR_OUT_OF_RANGE, "listen port must be within 0..=65535");
+            throw_error(NSE_ERR_OUT_OF_RANGE, "listen port must be within 0..=65535");
         if (config->upload_rate_limit < 0 || config->upload_rate_limit > static_cast<std::int64_t>(INT32_MAX))
-            throw_error(NS5E_ERR_OUT_OF_RANGE, "upload_rate_limit must be within 0..=2147483647");
+            throw_error(NSE_ERR_OUT_OF_RANGE, "upload_rate_limit must be within 0..=2147483647");
         if (config->source_filter < 0 || config->source_filter > 2)
-            throw_error(NS5E_ERR_OUT_OF_RANGE, "source_filter must be 0, 1, or 2");
+            throw_error(NSE_ERR_OUT_OF_RANGE, "source_filter must be 0, 1, or 2");
         if (config->max_web_seed_connections < 0)
-            throw_error(NS5E_ERR_OUT_OF_RANGE, "max_web_seed_connections must not be negative");
+            throw_error(NSE_ERR_OUT_OF_RANGE, "max_web_seed_connections must not be negative");
         if (config->web_seed_stall_timeout_seconds < 0 ||
             config->web_seed_stall_rate_bytes < 0 ||
             config->web_seed_dwell_seconds < 0 ||
             config->web_seed_stall_limit < 0)
-            throw_error(NS5E_ERR_OUT_OF_RANGE, "web-seed stall settings must not be negative");
-        if (config->proxy_mode < NS5E_PROXY_AUTO || config->proxy_mode > NS5E_PROXY_EXPLICIT)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "proxy_mode must be 0 (auto), 1 (disabled), or 2 (explicit)");
-        if (config->proxy_mode == NS5E_PROXY_EXPLICIT)
+            throw_error(NSE_ERR_OUT_OF_RANGE, "web-seed stall settings must not be negative");
+        if (config->proxy_mode < NSE_PROXY_AUTO || config->proxy_mode > NSE_PROXY_EXPLICIT)
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "proxy_mode must be 0 (auto), 1 (disabled), or 2 (explicit)");
+        if (config->proxy_mode == NSE_PROXY_EXPLICIT)
         {
             if (!config->proxy_url || !*config->proxy_url)
-                throw_error(NS5E_ERR_INVALID_ARGUMENT, "proxy_url is required in explicit proxy mode");
+                throw_error(NSE_ERR_INVALID_ARGUMENT, "proxy_url is required in explicit proxy mode");
         }
         else if (config->proxy_url || config->no_proxy)
         {
-            throw_error(NS5E_ERR_INVALID_ARGUMENT,
+            throw_error(NSE_ERR_INVALID_ARGUMENT,
                         "proxy_url and no_proxy must be null unless proxy_mode is explicit");
         }
 
@@ -1307,14 +1307,14 @@ int32_t ns5e_session_create(ns5e_session_config const* config, ns5e_session** ou
         std::string proxy_detail;
         if (!engine_proxy_settings(config->proxy_mode, config->proxy_url, config->no_proxy,
                                    proxy_settings, proxy_detail))
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, proxy_detail);
+            throw_error(NSE_ERR_INVALID_ARGUMENT, proxy_detail);
 
         std::vector<std::string> trackers;
         for (int32_t i = 0; i < config->extra_tracker_count; ++i)
         {
             char const* tracker = config->extra_trackers[i];
             if (!tracker || !*tracker)
-                throw_error(NS5E_ERR_INVALID_ARGUMENT, "extra_trackers contains an empty entry");
+                throw_error(NSE_ERR_INVALID_ARGUMENT, "extra_trackers contains an empty entry");
             trackers.emplace_back(tracker);
         }
 
@@ -1323,10 +1323,10 @@ int32_t ns5e_session_create(ns5e_session_config const* config, ns5e_session** ou
 
         std::string err;
         if (!ensure_directory(config->download_dir, &err))
-            throw_error(NS5E_ERR_IO, err);
+            throw_error(NSE_ERR_IO, err);
         std::string const state_dir = config->state_dir && *config->state_dir ? std::string(config->state_dir) : std::string();
         if (!state_dir.empty() && !ensure_directory(state_dir, &err))
-            throw_error(NS5E_ERR_IO, err);
+            throw_error(NSE_ERR_IO, err);
 
         lt::settings_pack pack;
         pack.set_str(lt::settings_pack::listen_interfaces,
@@ -1339,10 +1339,8 @@ int32_t ns5e_session_create(ns5e_session_config const* config, ns5e_session** ou
                      lt::alert_category::error | lt::alert_category::status | lt::alert_category::storage);
         pack.set_bool(lt::settings_pack::enable_dht, config->enable_dht != 0);
         pack.set_bool(lt::settings_pack::enable_lsd, config->enable_lsd != 0);
-        // No NAT traversal in the SDK. Besides matching the old SDK's
-        // effective behaviour, UPnP/NAT-PMP can make session teardown wait
-        // about 20 seconds for a router that is not answering.
-        pack.set_bool(lt::settings_pack::enable_upnp, false);
+        // No NAT traversal in the SDK. UPnP/NAT-PMP can make session teardown
+        // wait about 20 seconds for a router that is not answering.
         pack.set_bool(lt::settings_pack::enable_natpmp, false);
         pack.set_bool(lt::settings_pack::allow_multiple_connections_per_ip, true);
         pack.set_int(lt::settings_pack::ns_source_filter, config->source_filter);
@@ -1382,25 +1380,25 @@ int32_t ns5e_session_create(ns5e_session_config const* config, ns5e_session** ou
             }
         }
 
-        auto created = std::make_unique<ns5e_session>();
+        auto created = std::make_unique<nse_session>();
         created->state_dir = state_dir;
         created->extra_trackers = std::move(trackers);
         created->session = std::make_unique<lt::session>(std::move(params));
         *out_session = created.release();
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_session_shutdown(ns5e_session* session)
+int32_t nse_session_shutdown(nse_session* session)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
         std::lock_guard<std::mutex> lock(session->mutex);
         return shutdown_locked(*session);
     });
 }
 
-void ns5e_session_destroy(ns5e_session* session)
+void nse_session_destroy(nse_session* session)
 {
     if (!session) return;
     {
@@ -1412,97 +1410,97 @@ void ns5e_session_destroy(ns5e_session* session)
     delete session;
 }
 
-int32_t ns5e_session_listen_port(ns5e_session* session)
+int32_t nse_session_listen_port(nse_session* session)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
         std::lock_guard<std::mutex> lock(session->mutex);
-        if (!session->session) throw_error(NS5E_ERR_NOT_RUNNING, "session is shut down");
+        if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
         unsigned short const port = session->session->listen_port();
         return static_cast<int32_t>(port);
     });
 }
 
-int32_t ns5e_session_set_upload_rate_limit(ns5e_session* session, int64_t bytes_per_second)
+int32_t nse_session_set_upload_rate_limit(nse_session* session, int64_t bytes_per_second)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
         if (bytes_per_second < 0 || bytes_per_second > static_cast<std::int64_t>(INT32_MAX))
-            throw_error(NS5E_ERR_OUT_OF_RANGE, "upload rate limit must be within 0..=2147483647");
+            throw_error(NSE_ERR_OUT_OF_RANGE, "upload rate limit must be within 0..=2147483647");
         std::lock_guard<std::mutex> lock(session->mutex);
-        if (!session->session) throw_error(NS5E_ERR_NOT_RUNNING, "session is shut down");
+        if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
         lt::settings_pack pack;
         pack.set_int(lt::settings_pack::upload_rate_limit, static_cast<int>(bytes_per_second));
         session->session->apply_settings(pack);
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_session_set_connections_limit(ns5e_session* session, int32_t connections_limit)
+int32_t nse_session_set_connections_limit(nse_session* session, int32_t connections_limit)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
         if (connections_limit < 0)
-            throw_error(NS5E_ERR_OUT_OF_RANGE, "connections_limit must not be negative");
+            throw_error(NSE_ERR_OUT_OF_RANGE, "connections_limit must not be negative");
         std::lock_guard<std::mutex> lock(session->mutex);
-        if (!session->session) throw_error(NS5E_ERR_NOT_RUNNING, "session is shut down");
+        if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
         lt::settings_pack pack;
         pack.set_int(lt::settings_pack::connections_limit, connections_limit);
         session->session->apply_settings(pack);
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_session_set_proxy(ns5e_session* session, int32_t proxy_mode,
+int32_t nse_session_set_proxy(nse_session* session, int32_t proxy_mode,
                                char const* proxy_url, char const* no_proxy)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
-        if (proxy_mode < NS5E_PROXY_AUTO || proxy_mode > NS5E_PROXY_EXPLICIT)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "proxy_mode must be 0 (auto), 1 (disabled), or 2 (explicit)");
-        if (proxy_mode == NS5E_PROXY_EXPLICIT)
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        if (proxy_mode < NSE_PROXY_AUTO || proxy_mode > NSE_PROXY_EXPLICIT)
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "proxy_mode must be 0 (auto), 1 (disabled), or 2 (explicit)");
+        if (proxy_mode == NSE_PROXY_EXPLICIT)
         {
             if (!proxy_url || !*proxy_url)
-                throw_error(NS5E_ERR_INVALID_ARGUMENT, "proxy_url is required in explicit proxy mode");
+                throw_error(NSE_ERR_INVALID_ARGUMENT, "proxy_url is required in explicit proxy mode");
         }
         else if (proxy_url || no_proxy)
         {
-            throw_error(NS5E_ERR_INVALID_ARGUMENT,
+            throw_error(NSE_ERR_INVALID_ARGUMENT,
                         "proxy_url and no_proxy must be null unless proxy_mode is explicit");
         }
 
         EngineProxySettings proxy;
         std::string detail;
         if (!engine_proxy_settings(proxy_mode, proxy_url, no_proxy, proxy, detail))
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, detail);
+            throw_error(NSE_ERR_INVALID_ARGUMENT, detail);
 
         std::lock_guard<std::mutex> lock(session->mutex);
-        if (!session->session) throw_error(NS5E_ERR_NOT_RUNNING, "session is shut down");
+        if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
         lt::settings_pack pack;
         apply_proxy_settings(pack, proxy);
         session->session->apply_settings(pack);
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_session_apply_settings(ns5e_session* session, ns5e_runtime_settings const* settings)
+int32_t nse_session_apply_settings(nse_session* session, nse_runtime_settings const* settings)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
-        if (!settings) throw_error(NS5E_ERR_INVALID_ARGUMENT, "settings is null");
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        if (!settings) throw_error(NSE_ERR_INVALID_ARGUMENT, "settings is null");
         if (settings->source_filter < 0 || settings->source_filter > 2)
-            throw_error(NS5E_ERR_OUT_OF_RANGE, "source_filter must be 0, 1, or 2");
+            throw_error(NSE_ERR_OUT_OF_RANGE, "source_filter must be 0, 1, or 2");
         if (settings->max_web_seed_connections < 0)
-            throw_error(NS5E_ERR_OUT_OF_RANGE, "max_web_seed_connections must not be negative");
+            throw_error(NSE_ERR_OUT_OF_RANGE, "max_web_seed_connections must not be negative");
         if (settings->web_seed_stall_timeout_seconds < 0 ||
             settings->web_seed_stall_rate_bytes < 0 ||
             settings->web_seed_dwell_seconds < 0 ||
             settings->web_seed_stall_limit < 0)
-            throw_error(NS5E_ERR_OUT_OF_RANGE, "web-seed stall settings must not be negative");
+            throw_error(NSE_ERR_OUT_OF_RANGE, "web-seed stall settings must not be negative");
         if (settings->connections_limit < 0)
-            throw_error(NS5E_ERR_OUT_OF_RANGE, "connections_limit must not be negative");
+            throw_error(NSE_ERR_OUT_OF_RANGE, "connections_limit must not be negative");
         std::lock_guard<std::mutex> lock(session->mutex);
-        if (!session->session) throw_error(NS5E_ERR_NOT_RUNNING, "session is shut down");
+        if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
         lt::settings_pack pack;
         if (settings->user_agent && *settings->user_agent)
             pack.set_str(lt::settings_pack::user_agent, settings->user_agent);
@@ -1524,18 +1522,18 @@ int32_t ns5e_session_apply_settings(ns5e_session* session, ns5e_runtime_settings
         if (settings->connections_limit > 0)
             pack.set_int(lt::settings_pack::connections_limit, settings->connections_limit);
         session->session->apply_settings(pack);
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_session_totals(ns5e_session* session, ns5e_totals* out_totals)
+int32_t nse_session_totals(nse_session* session, nse_totals* out_totals)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
-        if (!out_totals) throw_error(NS5E_ERR_INVALID_ARGUMENT, "out_totals is null");
-        *out_totals = ns5e_totals{};
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        if (!out_totals) throw_error(NSE_ERR_INVALID_ARGUMENT, "out_totals is null");
+        *out_totals = nse_totals{};
         std::lock_guard<std::mutex> lock(session->mutex);
-        if (!session->session) throw_error(NS5E_ERR_NOT_RUNNING, "session is shut down");
+        if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
 
         std::int64_t upload_rate = 0;
         std::int64_t download_rate = 0;
@@ -1561,23 +1559,23 @@ int32_t ns5e_session_totals(ns5e_session* session, ns5e_totals* out_totals)
         out_totals->total_download = total_download;
         out_totals->upload_rate = upload_rate;
         out_totals->download_rate = download_rate;
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_session_upload_snapshot(ns5e_session* session,
-                                     ns5e_torrent_upload* out_entries,
+int32_t nse_session_upload_snapshot(nse_session* session,
+                                     nse_torrent_upload* out_entries,
                                      int32_t capacity, int32_t* out_count)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
-        if (!out_count) throw_error(NS5E_ERR_INVALID_ARGUMENT, "out_count is null");
-        if (capacity < 0) throw_error(NS5E_ERR_INVALID_ARGUMENT, "capacity must not be negative");
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        if (!out_count) throw_error(NSE_ERR_INVALID_ARGUMENT, "out_count is null");
+        if (capacity < 0) throw_error(NSE_ERR_INVALID_ARGUMENT, "capacity must not be negative");
         if (capacity > 0 && !out_entries)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "out_entries is null");
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "out_entries is null");
 
         std::lock_guard<std::mutex> lock(session->mutex);
-        if (!session->session) throw_error(NS5E_ERR_NOT_RUNNING, "session is shut down");
+        if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
 
         std::vector<std::pair<std::string, std::int64_t>> snapshot;
         snapshot.reserve(session->torrents.size());
@@ -1590,7 +1588,7 @@ int32_t ns5e_session_upload_snapshot(ns5e_session* session,
         *out_count = static_cast<int32_t>(snapshot.size());
         if (static_cast<std::size_t>(capacity) < snapshot.size())
         {
-            return NS5E_ERR_BUFFER_TOO_SMALL;
+            return NSE_ERR_BUFFER_TOO_SMALL;
         }
         for (std::size_t i = 0; i < snapshot.size(); ++i)
         {
@@ -1599,58 +1597,58 @@ int32_t ns5e_session_upload_snapshot(ns5e_session* session,
                                 static_cast<int32_t>(sizeof(out_entries[i].id)));
             out_entries[i].total_upload = snapshot[i].second;
         }
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_session_add_torrent(ns5e_session* session, ns5e_add_torrent_params const* params,
+int32_t nse_session_add_torrent(nse_session* session, nse_add_torrent_params const* params,
                                  char* id_buffer, int32_t id_capacity)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
-        if (!params) throw_error(NS5E_ERR_INVALID_ARGUMENT, "params is null");
-        if (!id_buffer) throw_error(NS5E_ERR_INVALID_ARGUMENT, "id_buffer is null");
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        if (!params) throw_error(NSE_ERR_INVALID_ARGUMENT, "params is null");
+        if (!id_buffer) throw_error(NSE_ERR_INVALID_ARGUMENT, "id_buffer is null");
         // Validate the output buffer before adding anything: a torrent that
         // was added but whose id the caller cannot learn would be unreachable.
-        if (id_capacity < NS5E_MAX_ID_LEN)
-            throw_error(NS5E_ERR_BUFFER_TOO_SMALL, "id_buffer must hold at least NS5E_MAX_ID_LEN bytes");
+        if (id_capacity < NSE_MAX_ID_LEN)
+            throw_error(NSE_ERR_BUFFER_TOO_SMALL, "id_buffer must hold at least NSE_MAX_ID_LEN bytes");
         id_buffer[0] = '\0';
 
         bool const has_bytes = params->torrent_bytes != nullptr;
         if (has_bytes && params->torrent_bytes_len <= 0)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "torrent_bytes_len must be positive");
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "torrent_bytes_len must be positive");
         if (!has_bytes && params->torrent_bytes_len != 0)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "torrent_bytes_len is set but torrent_bytes is null");
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "torrent_bytes_len is set but torrent_bytes is null");
         bool const has_magnet = params->magnet_uri && *params->magnet_uri;
         if (has_bytes == has_magnet)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "provide exactly one of torrent_bytes and magnet_uri");
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "provide exactly one of torrent_bytes and magnet_uri");
         if (!params->save_path || !*params->save_path)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "save_path is required");
-        if (params->flags & ~(NS5E_ADD_PAUSED | NS5E_ADD_SEED_MODE | NS5E_ADD_FORCE_RECHECK))
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "unknown add flag bits");
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "save_path is required");
+        if (params->flags & ~(NSE_ADD_PAUSED | NSE_ADD_SEED_MODE | NSE_ADD_FORCE_RECHECK))
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "unknown add flag bits");
         if (params->selected_file_count < 0)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "selected_file_count must be non-negative");
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "selected_file_count must be non-negative");
         if (params->selected_file_count > 0 && !params->selected_files)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "selected_files is null");
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "selected_files is null");
         if (params->rename_count < 0)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "rename_count must be non-negative");
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "rename_count must be non-negative");
         if (params->rename_count > 0 && !params->renames)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "renames is null");
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "renames is null");
         if (params->resume_data_len < 0)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "resume_data_len must be non-negative");
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "resume_data_len must be non-negative");
         if (params->resume_data_len > 0 && !params->resume_data)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "resume_data is null");
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "resume_data is null");
         if (params->initial_peer_count < 0)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "initial_peer_count must be non-negative");
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "initial_peer_count must be non-negative");
         if (params->initial_peer_count > 0 && !params->initial_peers)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "initial_peers is null");
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "initial_peers is null");
 
         std::lock_guard<std::mutex> lock(session->mutex);
-        ns5e_session& self = *session;
-        if (!self.session) throw_error(NS5E_ERR_NOT_RUNNING, "session is shut down");
+        nse_session& self = *session;
+        if (!self.session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
 
         std::string err;
-        if (!ensure_directory(params->save_path, &err)) throw_error(NS5E_ERR_IO, err);
+        if (!ensure_directory(params->save_path, &err)) throw_error(NSE_ERR_IO, err);
 
         lt::add_torrent_params atp;
         if (has_bytes)
@@ -1662,7 +1660,7 @@ int32_t ns5e_session_add_torrent(ns5e_session* session, ns5e_add_torrent_params 
                                      static_cast<std::size_t>(params->torrent_bytes_len)),
                 ec, limits);
             if (ec || !atp.ti || !atp.ti->is_valid())
-                throw_error(NS5E_ERR_INVALID_TORRENT,
+                throw_error(NSE_ERR_INVALID_TORRENT,
                             "invalid torrent: " + (ec ? error_code_message(ec) : std::string("missing torrent info")));
             if (!atp.info_hashes.has_v1() && !atp.info_hashes.has_v2())
                 atp.info_hashes = atp.ti->info_hashes();
@@ -1675,40 +1673,40 @@ int32_t ns5e_session_add_torrent(ns5e_session* session, ns5e_add_torrent_params 
                 {
                     int32_t const index = params->selected_files[i];
                     if (index < 0 || index >= num_files)
-                        throw_error(NS5E_ERR_OUT_OF_RANGE, "selected file index out of range: " + std::to_string(index));
+                        throw_error(NSE_ERR_OUT_OF_RANGE, "selected file index out of range: " + std::to_string(index));
                     atp.file_priorities[static_cast<std::size_t>(index)] = lt::default_priority;
                 }
             }
             for (int32_t i = 0; i < params->rename_count; ++i)
             {
-                ns5e_file_rename const& rename = params->renames[i];
+                nse_file_rename const& rename = params->renames[i];
                 if (rename.file_index < 0 || rename.file_index >= num_files)
-                    throw_error(NS5E_ERR_OUT_OF_RANGE, "rename file index out of range: " + std::to_string(rename.file_index));
+                    throw_error(NSE_ERR_OUT_OF_RANGE, "rename file index out of range: " + std::to_string(rename.file_index));
                 if (!rename.target_path || !*rename.target_path)
-                    throw_error(NS5E_ERR_INVALID_ARGUMENT, "rename target_path is empty");
-                if (!ensure_parent_directory(rename.target_path, &err)) throw_error(NS5E_ERR_IO, err);
+                    throw_error(NSE_ERR_INVALID_ARGUMENT, "rename target_path is empty");
+                if (!ensure_parent_directory(rename.target_path, &err)) throw_error(NSE_ERR_IO, err);
                 atp.renamed_files[lt::file_index_t(static_cast<int>(rename.file_index))] = rename.target_path;
             }
         }
         else
         {
-            if (params->flags & NS5E_ADD_SEED_MODE)
-                throw_error(NS5E_ERR_INVALID_ARGUMENT, "seed_mode requires a .torrent (a magnet has no metadata)");
-            if (params->flags & NS5E_ADD_FORCE_RECHECK)
-                throw_error(NS5E_ERR_INVALID_ARGUMENT, "force_recheck requires a .torrent");
+            if (params->flags & NSE_ADD_SEED_MODE)
+                throw_error(NSE_ERR_INVALID_ARGUMENT, "seed_mode requires a .torrent (a magnet has no metadata)");
+            if (params->flags & NSE_ADD_FORCE_RECHECK)
+                throw_error(NSE_ERR_INVALID_ARGUMENT, "force_recheck requires a .torrent");
             if (params->selected_files != nullptr || params->selected_file_count > 0)
-                throw_error(NS5E_ERR_INVALID_ARGUMENT, "file selection requires a .torrent");
+                throw_error(NSE_ERR_INVALID_ARGUMENT, "file selection requires a .torrent");
             if (params->rename_count > 0)
-                throw_error(NS5E_ERR_INVALID_ARGUMENT, "renames require a .torrent");
+                throw_error(NSE_ERR_INVALID_ARGUMENT, "renames require a .torrent");
             if (params->resume_data_len > 0)
-                throw_error(NS5E_ERR_INVALID_ARGUMENT, "resume data requires a .torrent");
+                throw_error(NSE_ERR_INVALID_ARGUMENT, "resume data requires a .torrent");
 
             lt::error_code ec;
             atp = lt::parse_magnet_uri(std::string_view(params->magnet_uri), ec);
             if (ec)
-                throw_error(NS5E_ERR_INVALID_TORRENT, "invalid magnet URI: " + error_code_message(ec));
+                throw_error(NSE_ERR_INVALID_TORRENT, "invalid magnet URI: " + error_code_message(ec));
             if (!atp.info_hashes.has_v1() && !atp.info_hashes.has_v2())
-                throw_error(NS5E_ERR_INVALID_TORRENT, "magnet URI contains no info-hash");
+                throw_error(NSE_ERR_INVALID_TORRENT, "magnet URI contains no info-hash");
         }
 
         atp.save_path = params->save_path;
@@ -1721,9 +1719,9 @@ int32_t ns5e_session_add_torrent(ns5e_session* session, ns5e_add_torrent_params 
                                      static_cast<std::size_t>(params->resume_data_len)),
                 ec);
             if (ec)
-                throw_error(NS5E_ERR_RESUME_INVALID, "invalid resume data: " + error_code_message(ec));
+                throw_error(NSE_ERR_RESUME_INVALID, "invalid resume data: " + error_code_message(ec));
             if (!(resume.info_hashes == atp.info_hashes))
-                throw_error(NS5E_ERR_RESUME_INVALID, "resume data info-hash does not match the torrent");
+                throw_error(NSE_ERR_RESUME_INVALID, "resume data info-hash does not match the torrent");
             // A resume blob is untrusted input: keep only completion/verification
             // state. Save path, renames, priorities and trackers stay as passed.
             atp.have_pieces = std::move(resume.have_pieces);
@@ -1737,11 +1735,11 @@ int32_t ns5e_session_add_torrent(ns5e_session* session, ns5e_add_torrent_params 
         for (int32_t i = 0; i < params->initial_peer_count; ++i)
         {
             char const* peer = params->initial_peers[i];
-            if (!peer) throw_error(NS5E_ERR_INVALID_ARGUMENT, "initial_peers contains a null entry");
+            if (!peer) throw_error(NSE_ERR_INVALID_ARGUMENT, "initial_peers contains a null entry");
             boost::asio::ip::tcp::endpoint endpoint;
             std::string peer_error;
             if (!parse_numeric_endpoint(peer, &endpoint, &peer_error))
-                throw_error(NS5E_ERR_INVALID_ARGUMENT, peer_error);
+                throw_error(NSE_ERR_INVALID_ARGUMENT, peer_error);
             atp.peers.push_back(endpoint);
         }
 
@@ -1754,19 +1752,19 @@ int32_t ns5e_session_add_torrent(ns5e_session* session, ns5e_add_torrent_params 
         atp.flags |= lt::torrent_flags::duplicate_is_error;
         atp.flags &= ~lt::torrent_flags::paused;
         atp.flags &= ~lt::torrent_flags::auto_managed;
-        if (params->flags & NS5E_ADD_PAUSED) atp.flags |= lt::torrent_flags::paused;
-        if (params->flags & NS5E_ADD_SEED_MODE) atp.flags |= lt::torrent_flags::seed_mode;
+        if (params->flags & NSE_ADD_PAUSED) atp.flags |= lt::torrent_flags::paused;
+        if (params->flags & NSE_ADD_SEED_MODE) atp.flags |= lt::torrent_flags::seed_mode;
 
         std::string const id = id_from_hashes(atp.info_hashes);
-        if (self.torrents.count(id)) throw_error(NS5E_ERR_DUPLICATE, "torrent is already added: " + id);
+        if (self.torrents.count(id)) throw_error(NSE_ERR_DUPLICATE, "torrent is already added: " + id);
 
         lt::error_code ec;
         lt::torrent_handle handle = self.session->add_torrent(std::move(atp), ec);
         if (ec)
         {
             if (ec.value() == static_cast<int>(lt::errors::duplicate_torrent))
-                throw_error(NS5E_ERR_DUPLICATE, "torrent is already added: " + id);
-            throw_error(NS5E_ERR_INVALID_TORRENT, "torrent could not be added: " + error_code_message(ec));
+                throw_error(NSE_ERR_DUPLICATE, "torrent is already added: " + id);
+            throw_error(NSE_ERR_INVALID_TORRENT, "torrent could not be added: " + error_code_message(ec));
         }
 
         std::string const key = id_from_hashes(handle.info_hashes());
@@ -1774,33 +1772,33 @@ int32_t ns5e_session_add_torrent(ns5e_session* session, ns5e_add_torrent_params 
         {
             // libtorrent handed back an already-present torrent (a v1/v2 alias
             // of one of ours); reject without touching the existing entry.
-            throw_error(NS5E_ERR_DUPLICATE, "torrent is already added: " + key);
+            throw_error(NSE_ERR_DUPLICATE, "torrent is already added: " + key);
         }
 
-        if (params->flags & NS5E_ADD_FORCE_RECHECK) handle.force_recheck();
+        if (params->flags & NSE_ADD_FORCE_RECHECK) handle.force_recheck();
         self.torrents.emplace(key, handle);
 
-        if (key.size() >= static_cast<std::size_t>(NS5E_MAX_ID_LEN))
-            throw_error(NS5E_ERR_INTERNAL, "torrent id is longer than NS5E_MAX_ID_LEN");
+        if (key.size() >= static_cast<std::size_t>(NSE_MAX_ID_LEN))
+            throw_error(NSE_ERR_INTERNAL, "torrent id is longer than NSE_MAX_ID_LEN");
         std::memcpy(id_buffer, key.data(), key.size());
         id_buffer[key.size()] = '\0';
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_session_torrent_status(ns5e_session* session, char const* id,
-                                    ns5e_torrent_status* out_status, char* error_buffer,
+int32_t nse_session_torrent_status(nse_session* session, char const* id,
+                                    nse_torrent_status* out_status, char* error_buffer,
                                     int32_t error_capacity)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
-        if (!id) throw_error(NS5E_ERR_INVALID_ARGUMENT, "torrent id is null");
-        if (!out_status) throw_error(NS5E_ERR_INVALID_ARGUMENT, "out_status is null");
-        if (error_capacity < 0) throw_error(NS5E_ERR_INVALID_ARGUMENT, "error_capacity must be non-negative");
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        if (!id) throw_error(NSE_ERR_INVALID_ARGUMENT, "torrent id is null");
+        if (!out_status) throw_error(NSE_ERR_INVALID_ARGUMENT, "out_status is null");
+        if (error_capacity < 0) throw_error(NSE_ERR_INVALID_ARGUMENT, "error_capacity must be non-negative");
         if (error_capacity > 0 && !error_buffer)
-            throw_error(NS5E_ERR_INVALID_ARGUMENT, "error_buffer is null with non-zero capacity");
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "error_buffer is null with non-zero capacity");
         if (error_buffer && error_capacity > 0) error_buffer[0] = '\0';
-        *out_status = ns5e_torrent_status{};
+        *out_status = nse_torrent_status{};
 
         std::lock_guard<std::mutex> lock(session->mutex);
         lt::torrent_handle& handle = find_handle_locked(*session, id);
@@ -1829,35 +1827,35 @@ int32_t ns5e_session_torrent_status(ns5e_session* session, char const* id,
         out_status->download_payload_rate = st.download_payload_rate;
         std::string const message = st.errc ? error_code_message(st.errc) : std::string();
         copy_c_string_trunc(message, error_buffer, error_capacity);
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_session_torrent_info(ns5e_session* session, char const* id, ns5e_torrent_info** out_info)
+int32_t nse_session_torrent_info(nse_session* session, char const* id, nse_torrent_info** out_info)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
-        if (!out_info) throw_error(NS5E_ERR_INVALID_ARGUMENT, "out_info is null");
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        if (!out_info) throw_error(NSE_ERR_INVALID_ARGUMENT, "out_info is null");
         *out_info = nullptr;
         std::lock_guard<std::mutex> lock(session->mutex);
         lt::torrent_handle& handle = find_handle_locked(*session, id);
         std::shared_ptr<lt::torrent_info const> const ti = handle.torrent_file();
-        if (!ti) throw_error(NS5E_ERR_NO_METADATA, std::string("torrent has no metadata yet: ") + id);
+        if (!ti) throw_error(NSE_ERR_NO_METADATA, std::string("torrent has no metadata yet: ") + id);
         *out_info = make_torrent_info(*ti).release();
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int64_t ns5e_session_torrent_export(ns5e_session* session, char const* id, uint8_t* buffer, int64_t capacity)
+int64_t nse_session_torrent_export(nse_session* session, char const* id, uint8_t* buffer, int64_t capacity)
 {
     return call<int64_t>([&]() -> int64_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
-        if (capacity < 0) throw_error(NS5E_ERR_INVALID_ARGUMENT, "capacity must be non-negative");
-        if (capacity > 0 && !buffer) throw_error(NS5E_ERR_INVALID_ARGUMENT, "buffer is null");
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        if (capacity < 0) throw_error(NSE_ERR_INVALID_ARGUMENT, "capacity must be non-negative");
+        if (capacity > 0 && !buffer) throw_error(NSE_ERR_INVALID_ARGUMENT, "buffer is null");
         std::lock_guard<std::mutex> lock(session->mutex);
         lt::torrent_handle& handle = find_handle_locked(*session, id);
         std::shared_ptr<lt::torrent_info const> const ti = handle.torrent_file();
-        if (!ti) throw_error(NS5E_ERR_NO_METADATA, std::string("torrent has no metadata yet: ") + id);
+        if (!ti) throw_error(NSE_ERR_NO_METADATA, std::string("torrent has no metadata yet: ") + id);
 
         lt::add_torrent_params tmp;
         tmp.ti = std::const_pointer_cast<lt::torrent_info>(ti);
@@ -1872,64 +1870,64 @@ int64_t ns5e_session_torrent_export(ns5e_session* session, char const* id, uint8
     });
 }
 
-int32_t ns5e_session_torrent_pause(ns5e_session* session, char const* id)
+int32_t nse_session_torrent_pause(nse_session* session, char const* id)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
         std::lock_guard<std::mutex> lock(session->mutex);
         lt::torrent_handle& handle = find_handle_locked(*session, id);
         handle.pause();
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_session_torrent_resume(ns5e_session* session, char const* id)
+int32_t nse_session_torrent_resume(nse_session* session, char const* id)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
         std::lock_guard<std::mutex> lock(session->mutex);
         lt::torrent_handle& handle = find_handle_locked(*session, id);
         // The SDK drives torrents itself; libtorrent's queue must not resume a
         // torrent the caller paused.
         handle.unset_flags(lt::torrent_flags::auto_managed);
         handle.resume();
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_session_torrent_force_recheck(ns5e_session* session, char const* id)
+int32_t nse_session_torrent_force_recheck(nse_session* session, char const* id)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
         std::lock_guard<std::mutex> lock(session->mutex);
         lt::torrent_handle& handle = find_handle_locked(*session, id);
         handle.force_recheck();
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_session_torrent_force_reannounce(ns5e_session* session, char const* id)
+int32_t nse_session_torrent_force_reannounce(nse_session* session, char const* id)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
         std::lock_guard<std::mutex> lock(session->mutex);
         lt::torrent_handle& handle = find_handle_locked(*session, id);
         handle.force_reannounce();
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_session_torrent_set_file_priorities(ns5e_session* session, char const* id,
+int32_t nse_session_torrent_set_file_priorities(nse_session* session, char const* id,
                                                  int32_t const* selected_files, int32_t selected_count)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
-        if (selected_count < 0) throw_error(NS5E_ERR_INVALID_ARGUMENT, "selected_count must be non-negative");
-        if (selected_count > 0 && !selected_files) throw_error(NS5E_ERR_INVALID_ARGUMENT, "selected_files is null");
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        if (selected_count < 0) throw_error(NSE_ERR_INVALID_ARGUMENT, "selected_count must be non-negative");
+        if (selected_count > 0 && !selected_files) throw_error(NSE_ERR_INVALID_ARGUMENT, "selected_files is null");
         std::lock_guard<std::mutex> lock(session->mutex);
         lt::torrent_handle& handle = find_handle_locked(*session, id);
         std::shared_ptr<lt::torrent_info const> const ti = handle.torrent_file();
-        if (!ti) throw_error(NS5E_ERR_NO_METADATA, std::string("torrent has no metadata yet: ") + id);
+        if (!ti) throw_error(NSE_ERR_NO_METADATA, std::string("torrent has no metadata yet: ") + id);
         int32_t const num_files = ti->num_files();
         std::vector<lt::download_priority_t> priorities(static_cast<std::size_t>(num_files), lt::dont_download);
         if (!selected_files)
@@ -1942,41 +1940,41 @@ int32_t ns5e_session_torrent_set_file_priorities(ns5e_session* session, char con
             {
                 int32_t const index = selected_files[i];
                 if (index < 0 || index >= num_files)
-                    throw_error(NS5E_ERR_OUT_OF_RANGE, "selected file index out of range: " + std::to_string(index));
+                    throw_error(NSE_ERR_OUT_OF_RANGE, "selected file index out of range: " + std::to_string(index));
                 priorities[static_cast<std::size_t>(index)] = lt::default_priority;
             }
         }
         handle.prioritize_files(priorities);
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_session_torrent_rename_file(ns5e_session* session, char const* id,
+int32_t nse_session_torrent_rename_file(nse_session* session, char const* id,
                                          int32_t file_index, char const* target_path)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
-        if (file_index < 0) throw_error(NS5E_ERR_OUT_OF_RANGE, "file_index must be non-negative");
-        if (!target_path || !*target_path) throw_error(NS5E_ERR_INVALID_ARGUMENT, "target_path is empty");
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        if (file_index < 0) throw_error(NSE_ERR_OUT_OF_RANGE, "file_index must be non-negative");
+        if (!target_path || !*target_path) throw_error(NSE_ERR_INVALID_ARGUMENT, "target_path is empty");
         std::string err;
-        if (!ensure_parent_directory(target_path, &err)) throw_error(NS5E_ERR_IO, err);
+        if (!ensure_parent_directory(target_path, &err)) throw_error(NSE_ERR_IO, err);
         std::lock_guard<std::mutex> lock(session->mutex);
         lt::torrent_handle& handle = find_handle_locked(*session, id);
         std::shared_ptr<lt::torrent_info const> const ti = handle.torrent_file();
-        if (!ti) throw_error(NS5E_ERR_NO_METADATA, std::string("torrent has no metadata yet: ") + id);
+        if (!ti) throw_error(NSE_ERR_NO_METADATA, std::string("torrent has no metadata yet: ") + id);
         if (file_index >= ti->num_files())
-            throw_error(NS5E_ERR_OUT_OF_RANGE, "file index out of range: " + std::to_string(file_index));
+            throw_error(NSE_ERR_OUT_OF_RANGE, "file index out of range: " + std::to_string(file_index));
         // Asynchronous inside libtorrent; completion is reported via alerts
         // that this callback-free shim intentionally does not surface.
         handle.rename_file(lt::file_index_t(static_cast<int>(file_index)), std::string(target_path));
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_session_torrent_remove(ns5e_session* session, char const* id, int32_t delete_files)
+int32_t nse_session_torrent_remove(nse_session* session, char const* id, int32_t delete_files)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!session) throw_error(NS5E_ERR_INVALID_ARGUMENT, "session is null");
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
         std::lock_guard<std::mutex> lock(session->mutex);
         lt::torrent_handle& handle = find_handle_locked(*session, id);
         if (delete_files)
@@ -1984,84 +1982,84 @@ int32_t ns5e_session_torrent_remove(ns5e_session* session, char const* id, int32
         else
             session->session->remove_torrent(handle);
         session->torrents.erase(std::string(id));
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_torrent_parse(uint8_t const* bytes, int64_t length, ns5e_torrent_info** out_info)
+int32_t nse_torrent_parse(uint8_t const* bytes, int64_t length, nse_torrent_info** out_info)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!out_info) throw_error(NS5E_ERR_INVALID_ARGUMENT, "out_info is null");
+        if (!out_info) throw_error(NSE_ERR_INVALID_ARGUMENT, "out_info is null");
         *out_info = nullptr;
-        if (!bytes) throw_error(NS5E_ERR_INVALID_ARGUMENT, "bytes is null");
-        if (length <= 0) throw_error(NS5E_ERR_INVALID_TORRENT, "torrent bytes are empty");
+        if (!bytes) throw_error(NSE_ERR_INVALID_ARGUMENT, "bytes is null");
+        if (length <= 0) throw_error(NSE_ERR_INVALID_TORRENT, "torrent bytes are empty");
         lt::error_code ec;
         lt::load_torrent_limits limits{};
         lt::add_torrent_params const atp = lt::load_torrent_buffer(
             lt::span<char const>(reinterpret_cast<char const*>(bytes), static_cast<std::size_t>(length)),
             ec, limits);
         if (ec || !atp.ti || !atp.ti->is_valid())
-            throw_error(NS5E_ERR_INVALID_TORRENT,
+            throw_error(NSE_ERR_INVALID_TORRENT,
                         "invalid torrent: " + (ec ? error_code_message(ec) : std::string("missing torrent info")));
         *out_info = make_torrent_info(*atp.ti).release();
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-void ns5e_torrent_info_free(ns5e_torrent_info* info)
+void nse_torrent_info_free(nse_torrent_info* info)
 {
     delete info;
 }
 
-const char* ns5e_torrent_info_name(ns5e_torrent_info const* info)
+const char* nse_torrent_info_name(nse_torrent_info const* info)
 {
     return info ? info->name.c_str() : "";
 }
 
-const char* ns5e_torrent_info_hash_v1(ns5e_torrent_info const* info)
+const char* nse_torrent_info_hash_v1(nse_torrent_info const* info)
 {
     return info ? info->hash_v1.c_str() : "";
 }
 
-const char* ns5e_torrent_info_hash_v2(ns5e_torrent_info const* info)
+const char* nse_torrent_info_hash_v2(nse_torrent_info const* info)
 {
     return info ? info->hash_v2.c_str() : "";
 }
 
-int64_t ns5e_torrent_info_total_size(ns5e_torrent_info const* info)
+int64_t nse_torrent_info_total_size(nse_torrent_info const* info)
 {
     return info ? info->total_size : 0;
 }
 
-int32_t ns5e_torrent_info_piece_length(ns5e_torrent_info const* info)
+int32_t nse_torrent_info_piece_length(nse_torrent_info const* info)
 {
     return info ? info->piece_length : 0;
 }
 
-int32_t ns5e_torrent_info_num_files(ns5e_torrent_info const* info)
+int32_t nse_torrent_info_num_files(nse_torrent_info const* info)
 {
     return info ? static_cast<int32_t>(info->files.size()) : 0;
 }
 
-int32_t ns5e_torrent_info_file(ns5e_torrent_info const* info, int32_t file_index, ns5e_file_entry* out_entry)
+int32_t nse_torrent_info_file(nse_torrent_info const* info, int32_t file_index, nse_file_entry* out_entry)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!info) throw_error(NS5E_ERR_INVALID_ARGUMENT, "torrent info is null");
-        if (!out_entry) throw_error(NS5E_ERR_INVALID_ARGUMENT, "out_entry is null");
+        if (!info) throw_error(NSE_ERR_INVALID_ARGUMENT, "torrent info is null");
+        if (!out_entry) throw_error(NSE_ERR_INVALID_ARGUMENT, "out_entry is null");
         if (file_index < 0 || file_index >= static_cast<int32_t>(info->files.size()))
-            throw_error(NS5E_ERR_OUT_OF_RANGE, "file index out of range: " + std::to_string(file_index));
+            throw_error(NSE_ERR_OUT_OF_RANGE, "file index out of range: " + std::to_string(file_index));
         *out_entry = info->files[static_cast<std::size_t>(file_index)].entry;
-        return NS5E_OK;
+        return NSE_OK;
     });
 }
 
-int32_t ns5e_torrent_info_file_path(ns5e_torrent_info const* info, int32_t file_index,
+int32_t nse_torrent_info_file_path(nse_torrent_info const* info, int32_t file_index,
                                     char* buffer, int32_t capacity)
 {
     return call<int32_t>([&]() -> int32_t {
-        if (!info) throw_error(NS5E_ERR_INVALID_ARGUMENT, "torrent info is null");
+        if (!info) throw_error(NSE_ERR_INVALID_ARGUMENT, "torrent info is null");
         if (file_index < 0 || file_index >= static_cast<int32_t>(info->files.size()))
-            throw_error(NS5E_ERR_OUT_OF_RANGE, "file index out of range: " + std::to_string(file_index));
+            throw_error(NSE_ERR_OUT_OF_RANGE, "file index out of range: " + std::to_string(file_index));
         return copy_string_result(info->files[static_cast<std::size_t>(file_index)].path, buffer, capacity);
     });
 }

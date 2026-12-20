@@ -21,7 +21,7 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         let serial = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
         let path = std::env::temp_dir().join(format!(
-            "nodestone5-capi-{}-{}-{}",
+            "nodestone-capi-{}-{}-{}",
             std::process::id(),
             tag,
             serial
@@ -70,12 +70,12 @@ unsafe fn take_output(ptr: *mut c_char) -> String {
         .expect("output must be UTF-8")
         .to_owned();
     unsafe {
-        ns5_string_free(ptr);
+        nodestone_string_free(ptr);
     }
     text
 }
 
-unsafe fn open_client(temp: &TempDir) -> *mut ns5_client {
+unsafe fn open_client(temp: &TempDir) -> *mut nodestone_client {
     unsafe {
         open_client_with(&config_json(
             temp,
@@ -87,10 +87,10 @@ unsafe fn open_client(temp: &TempDir) -> *mut ns5_client {
     }
 }
 
-unsafe fn open_client_with(config: &str) -> *mut ns5_client {
+unsafe fn open_client_with(config: &str) -> *mut nodestone_client {
     let config = CString::new(config).expect("config CString");
     let mut error_json: *mut c_char = 1 as *mut c_char; // sentinel: success must clear it
-    let client = unsafe { ns5_client_open(config.as_ptr(), &mut error_json) };
+    let client = unsafe { nodestone_client_open(config.as_ptr(), &mut error_json) };
     if client.is_null() {
         let message = if error_json.is_null() {
             "NULL".to_string()
@@ -107,16 +107,17 @@ unsafe fn open_client_with(config: &str) -> *mut ns5_client {
 }
 
 unsafe fn call_op(
-    client: *mut ns5_client,
+    client: *mut nodestone_client,
     op_json: &str,
     progress: ProgressCallback,
     user: *mut c_void,
-    cancel: *mut ns5_cancel,
+    cancel: *mut nodestone_cancel,
 ) -> (i32, Value) {
     let op = CString::new(op_json).expect("op CString");
     let mut out: *mut c_char = ptr::null_mut();
-    let rc =
-        unsafe { ns5_client_call(client, op.as_ptr(), progress, None, user, cancel, &mut out) };
+    let rc = unsafe {
+        nodestone_client_call(client, op.as_ptr(), progress, None, user, cancel, &mut out)
+    };
     assert!(!out.is_null(), "out_json must always be populated");
     let text = unsafe { take_output(out) };
     let value: Value = serde_json::from_str(&text).expect("output must be JSON");
@@ -181,12 +182,12 @@ fn progress_keys_present(value: &Value) {
 struct Collector {
     events: Vec<Value>,
     threads: Vec<ThreadId>,
-    cancel: *mut ns5_cancel,
+    cancel: *mut nodestone_cancel,
     cancel_on_first: bool,
 }
 
 impl Collector {
-    fn new(cancel: *mut ns5_cancel, cancel_on_first: bool) -> Self {
+    fn new(cancel: *mut nodestone_cancel, cancel_on_first: bool) -> Self {
         Collector {
             events: Vec::new(),
             threads: Vec::new(),
@@ -210,7 +211,7 @@ extern "C" fn collect_progress(user: *mut c_void, progress_json: *const c_char) 
     collector.threads.push(std::thread::current().id());
     if collector.cancel_on_first && collector.events.len() == 1 && !collector.cancel.is_null() {
         unsafe {
-            ns5_cancel_cancel(collector.cancel);
+            nodestone_cancel_cancel(collector.cancel);
         }
     }
 }
@@ -237,31 +238,31 @@ extern "C" fn collect_log(user: *mut c_void, log_json: *const c_char) {
 
 #[test]
 fn abi_and_version_strings() {
-    assert_eq!(ns5_abi_version(), 5);
-    let version = unsafe { CStr::from_ptr(ns5_version()) }
+    assert_eq!(nodestone_abi_version(), 0);
+    let version = unsafe { CStr::from_ptr(nodestone_version()) }
         .to_str()
         .expect("SDK version is UTF-8");
     assert_eq!(version, env!("CARGO_PKG_VERSION"));
-    let libtorrent = unsafe { CStr::from_ptr(ns5_libtorrent_version()) }
+    let libtorrent = unsafe { CStr::from_ptr(nodestone_libtorrent_version()) }
         .to_str()
         .expect("libtorrent version is UTF-8");
     assert_eq!(libtorrent, nodestone_core::libtorrent_version());
     assert!(!libtorrent.is_empty());
     assert_ne!(libtorrent, "unknown");
     assert_eq!(
-        unsafe { CStr::from_ptr(ns5_error_code_name(33)) }
+        unsafe { CStr::from_ptr(nodestone_error_code_name(33)) }
             .to_str()
             .unwrap(),
         "Cancelled"
     );
     assert_eq!(
-        unsafe { CStr::from_ptr(ns5_error_code_name(45)) }
+        unsafe { CStr::from_ptr(nodestone_error_code_name(45)) }
             .to_str()
             .unwrap(),
         "DiskFull"
     );
     assert_eq!(
-        unsafe { CStr::from_ptr(ns5_error_code_name(123456)) }
+        unsafe { CStr::from_ptr(nodestone_error_code_name(123456)) }
             .to_str()
             .unwrap(),
         "Unknown"
@@ -305,7 +306,7 @@ fn diagnostics_reports_options_providers_and_manifest_fields() {
     assert!(diagnostics["rate_limit"].is_i64());
     assert!(diagnostics["daily_limit"].is_i64());
     assert!(diagnostics["shut_down"].is_boolean());
-    unsafe { ns5_client_close(client) };
+    unsafe { nodestone_client_close(client) };
 
     let identified = TempDir::new("diagnostics-client-id");
     let client = unsafe {
@@ -325,7 +326,7 @@ fn diagnostics_reports_options_providers_and_manifest_fields() {
     };
     assert_eq!(rc, 0);
     assert_eq!(value["diagnostics"]["sdk_version"], "custom-client/1.2");
-    unsafe { ns5_client_close(client) };
+    unsafe { nodestone_client_close(client) };
 }
 
 #[test]
@@ -539,8 +540,7 @@ fn open_basic_operations_and_structured_errors() {
     assert_eq!(value["code"], json!(1));
     assert_eq!(value["phase"], json!("parse"));
 
-    // Strings may be cleared only by changing an explicit patch? Old ABI
-    // kept them when NULL; verify non-object and unknown fields fail.
+    // Unknown fields fail.
     let (rc, value) = unsafe {
         call_op(
             client,
@@ -737,7 +737,7 @@ fn open_basic_operations_and_structured_errors() {
     }
 
     unsafe {
-        ns5_client_close(client);
+        nodestone_client_close(client);
     }
 }
 
@@ -797,7 +797,7 @@ fn download_files_reports_ordered_results_and_terminal_progress() {
         .iter()
         .all(|thread| *thread == calling_thread));
 
-    // No callback may run after ns5_client_call has returned.
+    // No callback may run after nodestone_client_call has returned.
     let event_count = collector.events.len();
     std::thread::sleep(Duration::from_millis(25));
     assert_eq!(collector.events.len(), event_count);
@@ -829,7 +829,7 @@ fn download_files_reports_ordered_results_and_terminal_progress() {
     assert_eq!(value["results"][0]["input"], json!("ftp://example.com/a"));
 
     unsafe {
-        ns5_client_close(client);
+        nodestone_client_close(client);
     }
 }
 
@@ -838,13 +838,13 @@ fn cancellation_handle_precheck_and_callback_cancellation() {
     let temp = TempDir::new("cancel");
     let client = unsafe { open_client(&temp) };
 
-    let cancel = ns5_cancel_new();
+    let cancel = nodestone_cancel_new();
     assert!(!cancel.is_null());
-    assert_eq!(unsafe { ns5_cancel_is_cancelled(cancel) }, 0);
+    assert_eq!(unsafe { nodestone_cancel_is_cancelled(cancel) }, 0);
     unsafe {
-        ns5_cancel_cancel(cancel);
+        nodestone_cancel_cancel(cancel);
     }
-    assert_eq!(unsafe { ns5_cancel_is_cancelled(cancel) }, 1);
+    assert_eq!(unsafe { nodestone_cancel_is_cancelled(cancel) }, 1);
 
     // A pre-cancelled handle is rejected before any of these operations run.
     for op in [
@@ -862,7 +862,7 @@ fn cancellation_handle_precheck_and_callback_cancellation() {
 
     // Cancellation from inside the first progress callback stops the batch;
     // the emitter still supplies exactly one terminal frame.
-    let cancel2 = ns5_cancel_new();
+    let cancel2 = nodestone_cancel_new();
     let mut collector = Collector::new(cancel2, true);
     let (rc, value) = unsafe {
         call_op(
@@ -893,21 +893,21 @@ fn cancellation_handle_precheck_and_callback_cancellation() {
 
     // NULL handles are treated as unusable/absent without crashing.
     unsafe {
-        ns5_cancel_cancel(ptr::null_mut());
-        ns5_cancel_free(ptr::null_mut());
-        ns5_cancel_free(cancel);
-        ns5_cancel_free(cancel2);
+        nodestone_cancel_cancel(ptr::null_mut());
+        nodestone_cancel_free(ptr::null_mut());
+        nodestone_cancel_free(cancel);
+        nodestone_cancel_free(cancel2);
     }
-    assert_eq!(unsafe { ns5_cancel_is_cancelled(ptr::null_mut()) }, 1);
+    assert_eq!(unsafe { nodestone_cancel_is_cancelled(ptr::null_mut()) }, 1);
 
     unsafe {
-        ns5_client_close(client);
+        nodestone_client_close(client);
     }
 }
 
 #[derive(Debug)]
 struct CloseCollector {
-    client: *mut ns5_client,
+    client: *mut nodestone_client,
     events: Vec<Value>,
 }
 
@@ -925,7 +925,7 @@ extern "C" fn collect_and_close(user: *mut c_void, progress_json: *const c_char)
     let client = std::mem::replace(&mut collector.client, ptr::null_mut());
     if !client.is_null() {
         unsafe {
-            ns5_client_close(client);
+            nodestone_client_close(client);
         }
     }
 }
@@ -968,7 +968,7 @@ fn null_invalid_utf8_malformed_json_and_huge_input_are_handled() {
 
     // Invalid open calls return NULL and a caller-owned error JSON string.
     let mut err: *mut c_char = ptr::null_mut();
-    assert!(unsafe { ns5_client_open(ptr::null(), &mut err) }.is_null());
+    assert!(unsafe { nodestone_client_open(ptr::null(), &mut err) }.is_null());
     let text = unsafe { take_output(err) };
     let mut value: Value = serde_json::from_str(&text).expect("open error JSON");
     assert_error_shape(&value, 1);
@@ -979,7 +979,7 @@ fn null_invalid_utf8_malformed_json_and_huge_input_are_handled() {
 
     let bad_utf8 = [0xffu8, 0u8];
     let mut err = ptr::null_mut();
-    assert!(unsafe { ns5_client_open(bad_utf8.as_ptr().cast(), &mut err) }.is_null());
+    assert!(unsafe { nodestone_client_open(bad_utf8.as_ptr().cast(), &mut err) }.is_null());
     value = serde_json::from_str(&unsafe { take_output(err) }).expect("open error JSON");
     assert_error_shape(&value, 1);
     assert!(value["message"]
@@ -989,7 +989,7 @@ fn null_invalid_utf8_malformed_json_and_huge_input_are_handled() {
 
     let empty = CString::new("").expect("empty CString");
     let mut err = ptr::null_mut();
-    assert!(unsafe { ns5_client_open(empty.as_ptr(), &mut err) }.is_null());
+    assert!(unsafe { nodestone_client_open(empty.as_ptr(), &mut err) }.is_null());
     value = serde_json::from_str(&unsafe { take_output(err) }).expect("open error JSON");
     assert_error_shape(&value, 1);
 
@@ -1028,7 +1028,7 @@ fn null_invalid_utf8_malformed_json_and_huge_input_are_handled() {
         let bad = CString::new(bad_config.clone()).expect("bad config CString");
         let mut err = ptr::null_mut();
         assert!(
-            unsafe { ns5_client_open(bad.as_ptr(), &mut err) }.is_null(),
+            unsafe { nodestone_client_open(bad.as_ptr(), &mut err) }.is_null(),
             "config should be rejected: {bad_config}"
         );
         let text = unsafe { take_output(err) };
@@ -1038,9 +1038,9 @@ fn null_invalid_utf8_malformed_json_and_huge_input_are_handled() {
 
     // A valid config without an options object and with explicit options both open.
     let minimal = CString::new(config_json(&temp, None)).expect("minimal config");
-    let minimal_client = unsafe { ns5_client_open(minimal.as_ptr(), ptr::null_mut()) };
+    let minimal_client = unsafe { nodestone_client_open(minimal.as_ptr(), ptr::null_mut()) };
     assert!(!minimal_client.is_null());
-    unsafe { ns5_client_close(minimal_client) };
+    unsafe { nodestone_client_close(minimal_client) };
     let explicit = CString::new(config_json(
         &temp,
         Some(json!({
@@ -1052,21 +1052,21 @@ fn null_invalid_utf8_malformed_json_and_huge_input_are_handled() {
         })),
     ))
     .expect("explicit config");
-    let explicit_client = unsafe { ns5_client_open(explicit.as_ptr(), ptr::null_mut()) };
+    let explicit_client = unsafe { nodestone_client_open(explicit.as_ptr(), ptr::null_mut()) };
     assert!(!explicit_client.is_null());
-    unsafe { ns5_client_close(explicit_client) };
+    unsafe { nodestone_client_close(explicit_client) };
 
     // NULL error_json is accepted when the caller does not want error details.
-    assert!(unsafe { ns5_client_open(ptr::null(), ptr::null_mut()) }.is_null());
-    unsafe { ns5_client_close(ptr::null_mut()) };
-    unsafe { ns5_string_free(ptr::null_mut()) };
+    assert!(unsafe { nodestone_client_open(ptr::null(), ptr::null_mut()) }.is_null());
+    unsafe { nodestone_client_close(ptr::null_mut()) };
+    unsafe { nodestone_string_free(ptr::null_mut()) };
 
     let client = unsafe { open_client(&temp) };
     let list = CString::new(r#"{"op":"list_torrents"}"#).expect("op");
 
     // NULL out_json is rejected without dereferencing it.
     let rc = unsafe {
-        ns5_client_call(
+        nodestone_client_call(
             client,
             list.as_ptr(),
             None,
@@ -1101,7 +1101,7 @@ fn null_invalid_utf8_malformed_json_and_huge_input_are_handled() {
     ] {
         let mut out: *mut c_char = ptr::null_mut();
         let rc = unsafe {
-            ns5_client_call(
+            nodestone_client_call(
                 client,
                 bad_op.as_ref().map_or(ptr::null(), |op| op.as_ptr()),
                 None,
@@ -1120,7 +1120,7 @@ fn null_invalid_utf8_malformed_json_and_huge_input_are_handled() {
     let mut out: *mut c_char = ptr::null_mut();
     let bad_utf8 = [0xffu8, 0u8];
     let rc = unsafe {
-        ns5_client_call(
+        nodestone_client_call(
             client,
             bad_utf8.as_ptr().cast(),
             None,
@@ -1144,7 +1144,7 @@ fn null_invalid_utf8_malformed_json_and_huge_input_are_handled() {
     let mut collector = Collector::new(ptr::null_mut(), false);
     let mut out: *mut c_char = ptr::null_mut();
     let rc = unsafe {
-        ns5_client_call(
+        nodestone_client_call(
             client,
             malformed.as_ptr(),
             Some(collect_progress),
@@ -1164,7 +1164,7 @@ fn null_invalid_utf8_malformed_json_and_huge_input_are_handled() {
     let mut collector = Collector::new(ptr::null_mut(), false);
     let mut out: *mut c_char = ptr::null_mut();
     let rc = unsafe {
-        ns5_client_call(
+        nodestone_client_call(
             ptr::null_mut(),
             download_op.as_ptr(),
             Some(collect_progress),
@@ -1230,7 +1230,7 @@ fn null_invalid_utf8_malformed_json_and_huge_input_are_handled() {
     let huge_ptr = huge.as_ptr().cast::<c_char>();
     let mut out: *mut c_char = ptr::null_mut();
     let rc = unsafe {
-        ns5_client_call(
+        nodestone_client_call(
             client,
             huge_ptr,
             None,
@@ -1250,7 +1250,7 @@ fn null_invalid_utf8_malformed_json_and_huge_input_are_handled() {
         .contains("exceeds"));
 
     unsafe {
-        ns5_client_close(client);
+        nodestone_client_close(client);
     }
 }
 
@@ -1264,11 +1264,11 @@ fn shared_client_handle_supports_concurrent_calls() {
     for _ in 0..2 {
         let op = Arc::clone(&op);
         handles.push(std::thread::spawn(move || {
-            let handle = address as *mut ns5_client;
+            let handle = address as *mut nodestone_client;
             for _ in 0..25 {
                 let mut out: *mut c_char = ptr::null_mut();
                 let rc = unsafe {
-                    ns5_client_call(
+                    nodestone_client_call(
                         handle,
                         op.as_ptr(),
                         None,
@@ -1289,7 +1289,7 @@ fn shared_client_handle_supports_concurrent_calls() {
         handle.join().expect("worker thread");
     }
     unsafe {
-        ns5_client_close(client);
+        nodestone_client_close(client);
     }
 }
 
@@ -1330,7 +1330,7 @@ fn seed_version_operation_is_wired_and_validates_its_input() {
         .contains("version document not found"));
 
     unsafe {
-        ns5_client_close(client);
+        nodestone_client_close(client);
     }
 }
 
@@ -1432,7 +1432,7 @@ fn upload_policy_and_network_cost_operations_are_wired() {
     assert_error_shape(&value, rc);
 
     unsafe {
-        ns5_client_close(client);
+        nodestone_client_close(client);
     }
 }
 
@@ -1447,7 +1447,7 @@ fn log_callback_receives_synchronous_events_and_nothing_after_return() {
     let mut out: *mut c_char = ptr::null_mut();
 
     let rc = unsafe {
-        ns5_client_call(
+        nodestone_client_call(
             client,
             op.as_ptr(),
             None,
@@ -1484,7 +1484,7 @@ fn log_callback_receives_synchronous_events_and_nothing_after_return() {
     assert_eq!(logs.events.len(), count);
 
     unsafe {
-        ns5_client_close(client);
+        nodestone_client_close(client);
     }
 }
 
@@ -1501,7 +1501,7 @@ fn proxy_and_tls_options_are_parsed_and_validated() {
         })),
     );
     let client = unsafe { open_client_with(&config) };
-    unsafe { ns5_client_close(client) };
+    unsafe { nodestone_client_close(client) };
 
     // Explicit proxy with url and no_proxy parses.
     let config = config_json(
@@ -1515,7 +1515,7 @@ fn proxy_and_tls_options_are_parsed_and_validated() {
         })),
     );
     let client = unsafe { open_client_with(&config) };
-    unsafe { ns5_client_close(client) };
+    unsafe { nodestone_client_close(client) };
 
     // Both wire parse errors and core open validation errors are InvalidArgument.
     for bad_options in [
@@ -1534,7 +1534,7 @@ fn proxy_and_tls_options_are_parsed_and_validated() {
             .expect("bad config CString");
         let mut err = ptr::null_mut();
         assert!(
-            unsafe { ns5_client_open(bad.as_ptr(), &mut err) }.is_null(),
+            unsafe { nodestone_client_open(bad.as_ptr(), &mut err) }.is_null(),
             "options should be rejected: {bad_options}"
         );
         let text = unsafe { take_output(err) };

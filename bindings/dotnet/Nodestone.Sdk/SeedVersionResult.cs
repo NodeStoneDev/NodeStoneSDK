@@ -15,21 +15,18 @@ namespace Nodestone
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Mirrors the C ABI's <c>NodestoneSeedVersionResult</c>. Every string is
-    /// copied out of native memory before
-    /// <c>nodestone_seed_version_result_free()</c> runs, so nothing here points
-    /// back into a native buffer and the object is safe to keep and to hand to
-    /// another thread.
+    /// Decoded from the <c>seed_version</c> JSON result. Every string is copied
+    /// into managed memory while parsing, so nothing here points back into a
+    /// native buffer and the object is safe to keep and to hand to another
+    /// thread.
     /// </para>
     /// <para>
-    /// <b>Why this type also has Free().</b> The C struct needs an explicit
-    /// release call, and a launcher ported from the C API will already have that
-    /// call in the right place. Publishing it here — plus
-    /// <see cref="IDisposable"/>, so a <c>using</c> block also works — keeps such a
-    /// port compiling and correct instead of forcing the caller to learn that this
-    /// binding owns the lifetime. Both are idempotent no-ops: the native result is
-    /// released inside <see cref="NodestoneClient.SeedVersion"/> on every path,
-    /// including the ones that throw.
+    /// <b>About <see cref="Free"/>.</b> <see cref="IDisposable"/> is supported
+    /// so callers can use a <c>using</c> block. Both <see cref="Free"/> and
+    /// <see cref="Dispose"/> are idempotent no-ops: there is nothing to release,
+    /// because the native JSON result is freed inside
+    /// <see cref="NodestoneClient.SeedVersion"/> on every path, including the
+    /// ones that throw.
     /// </para>
     /// </remarks>
     public sealed class SeedVersionResult : IDisposable
@@ -126,7 +123,7 @@ namespace Nodestone
         public string[] Unknown { get; }
 
         /// <summary>
-        /// Releases the native result. Kept for callers ported from the C API;
+        /// Does nothing. Kept for callers that prefer to release explicitly;
         /// the native memory is already released by
         /// <see cref="NodestoneClient.SeedVersion"/>, so this is a no-op.
         /// </summary>

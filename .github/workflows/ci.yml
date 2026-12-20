@@ -1,8 +1,7 @@
 name: ci
 
-# 0.5 Rust-core CI. The old C++ SDK pipeline was replaced together with the
-# 0.4 product: this workflow builds the pinned libtorrent fork, runs the Rust
-# core/engine/C ABI suites, the plain-C 0.5 smoke test and the language
+# Rust-core CI: builds the pinned libtorrent fork, runs the Rust
+# core/engine/C ABI suites, the plain-C C ABI smoke test and the language
 # bindings on every change. No "skip bindings" switch: a binding regression is
 # a red build.
 
@@ -53,7 +52,7 @@ jobs:
           LT_PREFIX="$RUNNER_TEMP/lt-install"
           scripts/fetch-libtorrent.sh "$LT_SRC"
           cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
             -DCMAKE_INSTALL_PREFIX="$LT_PREFIX" \
             -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=ON \
@@ -77,7 +76,7 @@ jobs:
           cargo build -p nodestone-capi
           mkdir -p "$RUNNER_TEMP/smoke-root"
           gcc -std=c11 -Wall -Wextra -Werror c/tests/smoke.c -Iinclude \
-            -Ltarget/debug -lnodestone5 -Wl,-rpath,"$PWD/target/debug" \
+            -Ltarget/debug -lnodestone -Wl,-rpath,"$PWD/target/debug" \
             -o "$RUNNER_TEMP/c-smoke"
           "$RUNNER_TEMP/c-smoke" "$RUNNER_TEMP/smoke-root"
 
@@ -97,11 +96,12 @@ jobs:
           SMOKE="bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj"
           SEED="bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj"
           FIXTURE="bindings/test-fixtures/seeding"
-          dotnet build "$SDK" -p:NodestoneSdkVersion=0.5.0-pre.1
-          dotnet build "$SMOKE" -p:NodestoneSdkVersion=0.5.0-pre.1
+          VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          dotnet build "$SDK" -p:NodestoneSdkVersion="$VERSION"
+          dotnet build "$SMOKE" -p:NodestoneSdkVersion="$VERSION"
           LD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
             dotnet run --project "$SMOKE" --no-build
-          dotnet build "$SEED" -p:NodestoneSdkVersion=0.5.0-pre.1
+          dotnet build "$SEED" -p:NodestoneSdkVersion="$VERSION"
           LD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
             dotnet run --project "$SEED" --no-build -- "$FIXTURE"
 
@@ -152,7 +152,7 @@ jobs:
           LT_PREFIX_WIN="$(cygpath -m "$RUNNER_TEMP")/lt-install"
           scripts/fetch-libtorrent.sh "$LT_SRC"
           cmake -S "$(cygpath -m "$LT_SRC")" -B "$(cygpath -m "$LT_BUILD")" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
             -DCMAKE_INSTALL_PREFIX="$LT_PREFIX_WIN" \
             -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=ON \
@@ -180,7 +180,7 @@ jobs:
           cargo build -p nodestone-capi
           mkdir -p "$RUNNER_TEMP/smoke-root"
           gcc -std=c11 -Wall -Wextra -Werror c/tests/smoke.c -Iinclude \
-            -Ltarget/debug -lnodestone5 -o "$RUNNER_TEMP/c-smoke.exe"
+            -Ltarget/debug -lnodestone -o "$RUNNER_TEMP/c-smoke.exe"
           PATH="$PWD/target/debug:$LT_PREFIX_WIN/bin:/ucrt64/bin:$PATH" \
             "$RUNNER_TEMP/c-smoke.exe" "$(cygpath -w "$RUNNER_TEMP/smoke-root")"
 
@@ -190,7 +190,7 @@ jobs:
           export JAVA_HOME="$(cygpath -m "$JAVA_HOME")"
           export PATH="$PWD/target/debug:$LT_PREFIX_WIN/bin:/ucrt64/bin:$PATH"
           cmake -S bindings/java -B "$(cygpath -m "$RUNNER_TEMP/build-java")" -G Ninja \
-            -DNODESTONE5_LIBRARY="$(cygpath -m "$PWD/target/debug/libnodestone5.dll.a")"
+            -DNODESTONE_LIBRARY="$(cygpath -m "$PWD/target/debug/libnodestone.dll.a")"
           cmake --build "$(cygpath -m "$RUNNER_TEMP/build-java")" --target \
             nodestone_jni nodestone_java_classes nodestone_java_test_classes
           ctest --test-dir "$(cygpath -m "$RUNNER_TEMP/build-java")" --output-on-failure
@@ -206,10 +206,11 @@ jobs:
           FIXTURE="$(cygpath -w "$PWD/bindings/test-fixtures/seeding")"
           DOTNET="$(cygpath -u "${DOTNET_ROOT:-C:/Program Files/dotnet}")/dotnet.exe"
           if [ ! -x "$DOTNET" ]; then DOTNET="$(command -v dotnet)"; fi
-          "$DOTNET" build "$SDK" -p:NodestoneSdkVersion=0.5.0-pre.1
-          "$DOTNET" build "$SMOKE" -p:NodestoneSdkVersion=0.5.0-pre.1
+          VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          "$DOTNET" build "$SDK" -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" build "$SMOKE" -p:NodestoneSdkVersion="$VERSION"
           "$DOTNET" run --project "$SMOKE" --no-build
-          "$DOTNET" build "$SEED" -p:NodestoneSdkVersion=0.5.0-pre.1
+          "$DOTNET" build "$SEED" -p:NodestoneSdkVersion="$VERSION"
           "$DOTNET" run --project "$SEED" --no-build -- "$FIXTURE"
 
   macos:
@@ -237,7 +238,7 @@ jobs:
           LT_PREFIX="$RUNNER_TEMP/lt-install"
           scripts/fetch-libtorrent.sh "$LT_SRC"
           cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
             -DCMAKE_INSTALL_PREFIX="$LT_PREFIX" \
             -DBUILD_SHARED_LIBS=ON \
             -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF \
@@ -263,6 +264,6 @@ jobs:
           cargo build -p nodestone-capi
           mkdir -p "$RUNNER_TEMP/smoke-root"
           clang -std=c11 -Wall -Wextra -Werror c/tests/smoke.c -Iinclude \
-            -Ltarget/debug -lnodestone5 -Wl,-rpath,"$PWD/target/debug" \
+            -Ltarget/debug -lnodestone -Wl,-rpath,"$PWD/target/debug" \
             -o "$RUNNER_TEMP/c-smoke"
           "$RUNNER_TEMP/c-smoke" "$RUNNER_TEMP/smoke-root"

@@ -1,9 +1,9 @@
-// JNI bridge between the Java binding and the Nodestone 5 JSON C ABI.
+// JNI bridge between the Java binding and the Nodestone JSON C ABI.
 // SPDX-License-Identifier: Apache-2.0
 
 #include <jni.h>
 
-#include <nodestone5/ns5.h>
+#include <nodestone/nodestone.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -518,10 +518,10 @@ jbooleanArray new_bool_array(JNIEnv* env, const std::vector<jboolean>& values) {
 // ---------------------------------------------------------------------------
 
 struct ClientContext {
-    ns5_client* client = nullptr;
+    nodestone_client* client = nullptr;
     std::mutex mutex;
     jobject log_listener = nullptr;
-    std::vector<ns5_cancel*> active;
+    std::vector<nodestone_cancel*> active;
     bool closing = false;
 };
 
@@ -538,7 +538,7 @@ ClientContext* lookup_client(jlong handle) {
 }
 
 // ---------------------------------------------------------------------------
-// Callback plumbing. The callbacks run synchronously inside ns5_client_call
+// Callback plumbing. The callbacks run synchronously inside nodestone_client_call
 // on the calling thread, so the saved JNIEnv is valid for their lifetime.
 // ---------------------------------------------------------------------------
 
@@ -548,7 +548,7 @@ struct CallState {
     jmethodID log_method = nullptr;
     jobject progress_listener = nullptr;
     jmethodID progress_method = nullptr;
-    ns5_cancel* cancel = nullptr;
+    nodestone_cancel* cancel = nullptr;
     bool aborted = false;
     jthrowable pending = nullptr;
     std::string internal_error;
@@ -598,7 +598,7 @@ void JNICALL progress_callback(void* user, const char* progress_json) {
         }
         if (frame == nullptr) {
             capture_callback_exception(state);
-            if (state->cancel != nullptr) ns5_cancel_cancel(state->cancel);
+            if (state->cancel != nullptr) nodestone_cancel_cancel(state->cancel);
             return;
         }
         const jboolean keep =
@@ -607,18 +607,18 @@ void JNICALL progress_callback(void* user, const char* progress_json) {
         state->env->DeleteLocalRef(frame);
         if (state->env->ExceptionCheck()) {
             capture_callback_exception(state);
-            if (state->cancel != nullptr) ns5_cancel_cancel(state->cancel);
+            if (state->cancel != nullptr) nodestone_cancel_cancel(state->cancel);
             return;
         }
         if (keep == JNI_FALSE) {
             state->aborted = true;
             if (state->cancel != nullptr) {
-                ns5_cancel_cancel(state->cancel);
+                nodestone_cancel_cancel(state->cancel);
             }
         }
     } catch (...) {
         state->internal_error = "failed to decode progress callback JSON";
-        if (state->cancel != nullptr) ns5_cancel_cancel(state->cancel);
+        if (state->cancel != nullptr) nodestone_cancel_cancel(state->cancel);
     }
 }
 
@@ -657,7 +657,7 @@ struct CallResult {
 
 struct CancelGuard {
     ClientContext* ctx = nullptr;
-    ns5_cancel* cancel = nullptr;
+    nodestone_cancel* cancel = nullptr;
     ~CancelGuard() {
         if (ctx != nullptr) {
             std::lock_guard<std::mutex> lock(ctx->mutex);
@@ -667,7 +667,7 @@ struct CancelGuard {
             }
         }
         if (cancel != nullptr) {
-            ns5_cancel_free(cancel);
+            nodestone_cancel_free(cancel);
         }
     }
 };
@@ -686,7 +686,7 @@ struct OutStringGuard {
     char* raw = nullptr;
     ~OutStringGuard() {
         if (raw != nullptr) {
-            ns5_string_free(raw);
+            nodestone_string_free(raw);
         }
     }
 };
@@ -704,14 +704,14 @@ CallResult call_operation(JNIEnv* env, ClientContext* ctx, const std::string& op
     }
     LocalRefGuard log_guard{env, log_listener};
 
-    ns5_cancel* cancel = ns5_cancel_new();
+    nodestone_cancel* cancel = nodestone_cancel_new();
     if (cancel == nullptr) {
-        throw JavaError(99, "ns5_cancel_new() returned null");
+        throw JavaError(99, "nodestone_cancel_new() returned null");
     }
     {
         std::lock_guard<std::mutex> lock(ctx->mutex);
         if (ctx->closing) {
-            ns5_cancel_cancel(cancel);
+            nodestone_cancel_cancel(cancel);
         }
         ctx->active.push_back(cancel);
     }
@@ -731,10 +731,10 @@ CallResult call_operation(JNIEnv* env, ClientContext* ctx, const std::string& op
     const std::string request = envelope.dump();
 
     OutStringGuard output;
-    const ns5_progress_callback progress_cb =
+    const nodestone_progress_callback progress_cb =
             progress_listener != nullptr ? progress_callback : nullptr;
-    const ns5_log_callback log_cb = log_listener != nullptr ? log_callback : nullptr;
-    result.rc = ns5_client_call(ctx->client, request.c_str(), progress_cb, log_cb, &state,
+    const nodestone_log_callback log_cb = log_listener != nullptr ? log_callback : nullptr;
+    result.rc = nodestone_client_call(ctx->client, request.c_str(), progress_cb, log_cb, &state,
                                 cancel, &output.raw);
 
     result.aborted = state.aborted;
@@ -750,7 +750,7 @@ CallResult call_operation(JNIEnv* env, ClientContext* ctx, const std::string& op
             result.out = json::parse(output.raw);
         } catch (...) {
             if (result.rc == 0) {
-                result.error = JavaError(99, "ns5_client_call returned malformed JSON");
+                result.error = JavaError(99, "nodestone_client_call returned malformed JSON");
                 result.rc = 99;
             }
         }
@@ -769,7 +769,7 @@ CallResult call_operation(JNIEnv* env, ClientContext* ctx, const std::string& op
             result.error = error_from_json(result.out);
         }
     } else if (output.raw == nullptr) {
-        result.error = JavaError(99, "ns5_client_call returned no output JSON");
+        result.error = JavaError(99, "nodestone_client_call returned no output JSON");
         result.rc = 99;
     }
     return result;
@@ -1106,31 +1106,31 @@ extern "C" {
 
 JNIEXPORT jstring JNICALL
 Java_io_nodestone_sdk_Nodestone_nativeSdkVersion(JNIEnv* env, jclass) {
-    const char* version = ns5_version();
+    const char* version = nodestone_version();
     return utf8_to_jstring(env, version != nullptr ? version : "");
 }
 
 JNIEXPORT jstring JNICALL
 Java_io_nodestone_sdk_Nodestone_nativeLibtorrentVersion(JNIEnv* env, jclass) {
-    const char* version = ns5_libtorrent_version();
+    const char* version = nodestone_libtorrent_version();
     return utf8_to_jstring(env, version != nullptr ? version : "");
 }
 
 JNIEXPORT jstring JNICALL
 Java_io_nodestone_sdk_Nodestone_nativeNcpVersion(JNIEnv* env, jclass) {
-    const char* version = ns5_ncp_version();
+    const char* version = nodestone_ncp_version();
     return utf8_to_jstring(env, version != nullptr ? version : "");
 }
 
 JNIEXPORT jstring JNICALL
 Java_io_nodestone_sdk_Nodestone_nativeDefaultCompassUrl(JNIEnv* env, jclass) {
-    const char* url = ns5_default_compass_url();
+    const char* url = nodestone_default_compass_url();
     return utf8_to_jstring(env, url != nullptr ? url : "");
 }
 
 JNIEXPORT jstring JNICALL
 Java_io_nodestone_sdk_Nodestone_nativeDefaultMetadataBaseUrl(JNIEnv* env, jclass) {
-    const char* url = ns5_default_metadata_base_url();
+    const char* url = nodestone_default_metadata_base_url();
     return utf8_to_jstring(env, url != nullptr ? url : "");
 }
 
@@ -1143,28 +1143,28 @@ Java_io_nodestone_sdk_Nodestone_nativeNsfidForUrl(JNIEnv* env, jclass, jstring o
         const std::string url = jstring_to_string(env, orig_url);
         char* nsfid = nullptr;
         char* error_raw = nullptr;
-        const int32_t code = ns5_nsfid_for_url(url.c_str(), &nsfid, &error_raw);
+        const int32_t code = nodestone_nsfid_for_url(url.c_str(), &nsfid, &error_raw);
         if (error_raw != nullptr) {
-            JavaError error(1, "ns5_nsfid_for_url failed");
+            JavaError error(1, "nodestone_nsfid_for_url failed");
             try {
                 error = error_from_json(json::parse(error_raw));
             } catch (...) {
                 error.message = error_raw;
             }
-            ns5_string_free(error_raw);
+            nodestone_string_free(error_raw);
             if (nsfid != nullptr) {
-                ns5_string_free(nsfid);
+                nodestone_string_free(nsfid);
             }
             throw error;
         }
         if (code != 0 || nsfid == nullptr) {
             if (nsfid != nullptr) {
-                ns5_string_free(nsfid);
+                nodestone_string_free(nsfid);
             }
-            throw JavaError(code != 0 ? code : 99, "ns5_nsfid_for_url failed");
+            throw JavaError(code != 0 ? code : 99, "nodestone_nsfid_for_url failed");
         }
         jstring result = utf8_to_jstring(env, nsfid);
-        ns5_string_free(nsfid);
+        nodestone_string_free(nsfid);
         return result;
     } catch (const JavaError& error) {
         throw_nodestone(env, error);
@@ -1188,29 +1188,29 @@ Java_io_nodestone_sdk_NodestoneClient_nativeCreate(JNIEnv* env, jclass, jstring 
         return 0;
     }
     try {
-        const uint32_t abi = ns5_abi_version();
-        if (abi != NS5_ABI_VERSION) {
-            throw JavaError(99, "nodestone5 ABI " + std::to_string(abi)
+        const uint32_t abi = nodestone_abi_version();
+        if (abi != NODESTONE_ABI_VERSION) {
+            throw JavaError(99, "nodestone ABI " + std::to_string(abi)
                                         + " is not supported (expected "
-                                        + std::to_string(NS5_ABI_VERSION) + ")");
+                                        + std::to_string(NODESTONE_ABI_VERSION) + ")");
         }
         const std::string config = jstring_to_string(env, config_json);
         char* error_raw = nullptr;
-        ns5_client* client = ns5_client_open(config.c_str(), &error_raw);
+        nodestone_client* client = nodestone_client_open(config.c_str(), &error_raw);
         if (client == nullptr) {
-            JavaError error(1, "ns5_client_open failed");
+            JavaError error(1, "nodestone_client_open failed");
             if (error_raw != nullptr) {
                 try {
                     error = error_from_json(json::parse(error_raw));
                 } catch (...) {
                     error.message = error_raw;
                 }
-                ns5_string_free(error_raw);
+                nodestone_string_free(error_raw);
             }
             throw error;
         }
         if (error_raw != nullptr) {
-            ns5_string_free(error_raw);
+            nodestone_string_free(error_raw);
         }
         auto* ctx = new ClientContext();
         ctx->client = client;
@@ -1252,15 +1252,15 @@ Java_io_nodestone_sdk_NodestoneClient_nativeDestroy(JNIEnv* env, jclass, jlong h
         listener = ctx->log_listener;
         ctx->log_listener = nullptr;
         ctx->closing = true;
-        for (ns5_cancel* cancel : ctx->active) {
-            ns5_cancel_cancel(cancel);
+        for (nodestone_cancel* cancel : ctx->active) {
+            nodestone_cancel_cancel(cancel);
         }
     }
     if (listener != nullptr) {
         env->DeleteGlobalRef(listener);
     }
     if (ctx->client != nullptr) {
-        ns5_client_close(ctx->client);
+        nodestone_client_close(ctx->client);
     }
     delete ctx;
 }
@@ -1271,8 +1271,8 @@ Java_io_nodestone_sdk_NodestoneClient_nativeCancelAll(JNIEnv*, jclass, jlong han
         ClientContext* ctx = lookup_client(handle);
         std::lock_guard<std::mutex> lock(ctx->mutex);
         ctx->closing = true;
-        for (ns5_cancel* cancel : ctx->active) {
-            ns5_cancel_cancel(cancel);
+        for (nodestone_cancel* cancel : ctx->active) {
+            nodestone_cancel_cancel(cancel);
         }
     } catch (const JavaError&) {
         // close() must look like an idempotent void call even if the handle

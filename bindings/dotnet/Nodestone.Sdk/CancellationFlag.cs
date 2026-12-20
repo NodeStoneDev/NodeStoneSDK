@@ -12,7 +12,7 @@ namespace Nodestone
 {
     /// <summary>
     /// A reusable cancellation flag passed to SDK operations. When
-    /// <see cref="Cancel"/> is called, in-flight calls receive a C ABI 5 cancel
+    /// <see cref="Cancel"/> is called, in-flight calls receive a cancel
     /// handle that has already been cancelled; <see cref="Reset"/> clears the
     /// flag for reuse after the call returns.
     /// </summary>
@@ -67,7 +67,7 @@ namespace Nodestone
         internal IDisposable Register(IntPtr cancelHandle)
         {
             if (cancelHandle == IntPtr.Zero) return NoopDisposable.Instance;
-            Action action = () => NativeMethods.ns5_cancel_cancel(cancelHandle);
+            Action action = () => NativeMethods.nodestone_cancel_cancel(cancelHandle);
             bool runNow = false;
             lock (m_gate)
             {

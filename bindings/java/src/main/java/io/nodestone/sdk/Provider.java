@@ -20,8 +20,8 @@ import java.util.Objects;
  * makes the protocol's signature check meaningful rather than decorative.
  *
  * <p>Instances are immutable, so one provider can safely be shared between
- * clients. The C++ side copies everything out of it during
- * {@code Client::create()}, so a provider is never retained natively.
+ * clients. The provider values are copied into the client configuration when
+ * the client opens, so nothing is retained natively.
  */
 public final class Provider {
 

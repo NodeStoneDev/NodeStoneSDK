@@ -1,7 +1,7 @@
 //! Minecraft version metadata verification.
 //!
-//! Mirrors the 0.4 C++ client: version documents are fetched from Mojang's
-//! `piston-meta` host, BMCLAPI, or an explicit base URL and cached under
+//! Version documents are fetched from Mojang's `piston-meta` host, BMCLAPI,
+//! or an explicit base URL and cached under
 //! `<store root>/metadata/<host>/`. Downloaded files are then checked against
 //! the SHA-256 or SHA-1 digest the document publishes for the original URL.
 //! A SHA-1 result is cached in `<download dir>/.nsverify.json` keyed by path,
@@ -359,7 +359,7 @@ impl MetadataState {
     }
 
     /// Persists the verification cache when it changed. Called at the end of
-    /// every batch, including failed batches, matching the C++ flush-on-scope.
+    /// every batch, including failed batches.
     pub fn flush(&mut self, download_dir: &Path, log: &mut dyn FnMut(u8, String)) {
         if !self.verification_loaded || !self.verification_dirty {
             return;

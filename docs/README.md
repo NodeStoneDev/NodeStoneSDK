@@ -1,28 +1,55 @@
-# NodeStone SDK 文档索引
+# NodeStone SDK 文档
 
-本仓库同时保存 0.5 预发布的新文档与 0.4 时期的遗留文档。0.5 状态以 `2026-12-19` 为准；0.5 的构建、测试与发布不使用 0.4 的 C++ 核心、旧 C ABI（`nodestone`）与旧 CMake 构建，遗留文档仅作历史参考。
+本目录收录 NodeStone SDK 的接入指南、构建与发布说明、C ABI 参考、测试与设计文档，面向接入 C ABI 0 的调用方与维护者。
 
-## 0.5 文档（`0.5.0-pre.1` 预发布）
+## 入门与接入
 
-- [架构说明](architecture.md)：Rust 核心边界、libtorrent 引擎 shim、存储、HTTP、清单/签名/版本、线程与回调契约、取消、批量结果、做种与快速恢复。
-- [测试说明](testing.md)：测试分层、环境准备、真实命令、当前覆盖范围与已知缺口。
-- [C ABI v5 参考](c-api-v5.md)：`nodestone5` 的 ABI/版本、通用 JSON 操作、配置/选项 schema、回调生命周期、操作表、错误码、限制及 Java/.NET 接入方式。
-- [0.5 重写路线与状态](rewrite-0.5.md)：阶段状态、已完成与剩余工作、已知缺口。
-- [项目首页](../README.md)：0.5 预发布概览、已实现能力、工作区布局与快速构建/测试。
+| 文档 | 内容 |
+| --- | --- |
+| [../README.md](../README.md) | 项目概览、仓库结构与快速命令 |
+| [building.md](building.md) | 环境前置、固定提交 libtorrent、Rust/C/Java/.NET 构建与测试 |
+| [client-guide.md](client-guide.md) | C ABI 0 客户端配置、操作信封、错误处理、回调、取消与完整示例 |
+| [launcher-integration.md](launcher-integration.md) | 启动器调用顺序、清单刷新、下载接口选型、缓存清理与做种准备 |
+| [seeding.md](seeding.md) | 做种准入、本地校验、版本目录做种、上传限速与每日额度 |
 
-## 0.4 遗留文档
+## 参考与维护
 
-以下内容描述冻结的 0.4 C++ 实现，其中提到的 C++ 源码、`nodestone` C ABI、CMake 构建与旧绑定命令行均不代表 0.5 行为。
+| 文档 | 内容 |
+| --- | --- |
+| [architecture.md](architecture.md) | Rust 核心、引擎垫片、C ABI 边界、绑定与数据流 |
+| [c-api-v0.md](c-api-v0.md) | C ABI 0 头文件、函数、JSON 模式、错误码与并发规则 |
+| [testing.md](testing.md) | 测试分层、工具链要求与本地验证命令 |
+| [release-playbook.md](release-playbook.md) | 版本发布、三平台打包、产物布局与失败处理 |
+| [reproducible-build.md](reproducible-build.md) | 可复现构建范围、验证流程与已知不确定因素 |
+| [roadmap.md](roadmap.md) | 已完成能力、平台覆盖现状与后续待办 |
+| [libtorrent-patch.md](libtorrent-patch.md) | libtorrent 固定提交来源、补丁目录与升级流程 |
+| [../cmake/fork-pending/README.md](../cmake/fork-pending/README.md) | 补丁应用与解锁流程 |
 
-- 用户文档：[launcher-integration.md](launcher-integration.md)、[seeding.md](seeding.md)、[c-api.md](c-api.md)、[client-guide.md](client-guide.md)。
-- 维护者文档：[building.md](building.md)、[libtorrent-patch.md](libtorrent-patch.md)、[release-playbook.md](release-playbook.md)、[reproducible-build.md](reproducible-build.md)。
-- 设计文档：[design/](design/) 目录下的清单、Web 种子、HTTP 栈、解析、多提供方、协议映射与测试说明。
+## 设计与协议
+
+| 文档 | 内容 |
+| --- | --- |
+| [design/protocol-mapping.md](design/protocol-mapping.md) | Compass、NCP 概念到核心模块与 C ABI 0 操作、字段的映射 |
+| [design/manifest.md](design/manifest.md) | 清单格式、签名校验、修订号与缓存恢复 |
+| [design/multi-provider.md](design/multi-provider.md) | 多提供方注册、清单并集、回退与优先级 |
+| [design/resolution.md](design/resolution.md) | NSFID、URL 规范化、条目解析与路径决策 |
+| [design/webseed.md](design/webseed.md) | web seed、HTTP 来源、校验与失败处理 |
+| [design/http-stack.md](design/http-stack.md) | HTTP 客户端、代理、超时、重定向与取消 |
+
+## 术语约定
+
+- **NCP**：NodeStone Compass Protocol，清单与内容定位协议，当前修订见 `nodestone_ncp_version()`。
+- **NSFID**：由规范化 URL 派生的内容标识，格式为 `url:` 加 URL 的 Base64。
+- **C ABI 0**：公开 C 接口，头文件为 `include/nodestone/nodestone.h`，共享库名为 `nodestone`。SDK 尚未发布稳定版本，ABI 版本固定为 0，由 `NODESTONE_ABI_VERSION` 与 `nodestone_abi_version()` 报告。
+- **核心**：`crates/nodestone-core`，负责清单、HTTP、存储、下载编排与做种策略。
+- **引擎垫片**：`native/engine/` 与 `crates/nodestone-engine`，通过私有边界封装 libtorrent 会话。
 
 ## 编写约定
 
-- 中文正文，API 标识符与代码保留英文，中英文之间留半角空格；文件使用相对链接，本地目标必须可解析。
-- 代码围栏只使用 `cpp`、`c`、`csharp`、`java`、`bash`、`cmake`、`json`、`text`、`markdown`。
-- 文档末尾使用页脚 `适用 SDK <版本> · 最后核对 YYYY-MM-DD`。
-- 提交前运行 `python3 scripts/docs-lint.py` 检查行数预算、围栏语言、链接、英文段落、版本字面量与页脚。
+- 文档使用简体中文叙述，表格、命令与代码示例使用原文。
+- 每篇文档末尾保留一行版本与核对日期：`适用 SDK <SDK 版本> · 最后核对 YYYY-MM-DD`。
+- 文档中的本地链接必须是相对路径且指向存在的文件或锚点。
+- 修改文档后运行 `python3 scripts/docs-lint.py` 检查行数预算、链接、围栏语言与术语。
+- 对外版本号以 `Cargo.toml` 工作区版本为准，引用时使用 `<SDK 版本>` 或完整预发布版本字符串。
 
-适用 SDK 0.5.0-pre.1 · 最后核对 2026-12-19
+适用 SDK 0.5.0-pre.1 · 最后核对 2026-12-20

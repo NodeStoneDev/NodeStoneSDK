@@ -13,16 +13,16 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * The SDK handle: one client per cache directory, backed by the Nodestone 5
- * JSON C ABI ({@code include/nodestone5/ns5.h}).
+ * The SDK handle: one client per cache directory, backed by the Nodestone
+ * JSON C ABI ({@code include/nodestone/nodestone.h}).
  *
  * <p>Every operation is a JSON request/response through
- * {@code ns5_client_call()}. Progress and log callbacks are synchronous on the
+ * {@code nodestone_client_call()}. Progress and log callbacks are synchronous on the
  * calling thread and never fire after the native call returns.
  *
  * <p><b>Lifetime.</b> {@code create()} opens a native client. {@link #close()}
  * is idempotent, cancels all in-flight operations through
- * {@code ns5_cancel_cancel}, and lets the native handle be closed once the
+ * {@code nodestone_cancel_cancel}, and lets the native handle be closed once the
  * last in-flight Java call has returned. Calls made after {@code close()} throw
  * {@link IllegalStateException} rather than touching freed memory.
  */
@@ -33,7 +33,7 @@ public final class NodestoneClient implements AutoCloseable {
     /** Guards {@link #handle}, {@link #inFlight} and {@link #closeRequested}. */
     private final Object lifecycle = new Object();
 
-    /** The native {@code ns5_client*}, or 0 once destroyed. */
+    /** The native {@code nodestone_client*}, or 0 once destroyed. */
     private long handle;
 
     /** Number of native calls currently executing for this client. */
@@ -540,7 +540,7 @@ public final class NodestoneClient implements AutoCloseable {
      * Closes the client.
      *
      * <p>Idempotent. Cancels in-flight operations through the native cancel
-     * handles, then calls {@code ns5_client_close} once the last in-flight call
+     * handles, then calls {@code nodestone_client_close} once the last in-flight call
      * has returned. A call already inside native code is interrupted rather than
      * left to run to completion. Do not call this from a progress or log
      * listener: waiting for the current call to unwind there would deadlock.

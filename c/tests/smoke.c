@@ -1,7 +1,7 @@
 /*
- * Minimal C consumer of the nodestone5 ABI.
+ * Minimal C consumer of the nodestone ABI.
  *
- * This file is deliberately built as plain C (not C++) so CI catches a public
+ * This file is deliberately built as plain C so CI catches a public
  * header that stops compiling as C or a symbol that C callers cannot link.
  * It does not touch the network: it opens a client with one unreachable
  * fixture provider, checks scalar versions, performs JSON round trips, and
@@ -12,7 +12,7 @@
  * The directory must already exist; the client creates its cache/store under
  * it.
  */
-#include "nodestone5/ns5.h"
+#include "nodestone/nodestone.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -84,15 +84,15 @@ static void on_progress(void *user, const char *progress_json)
     }
 }
 
-static int call_ok(ns5_client *client, const char *op_json, const char *expected)
+static int call_ok(nodestone_client *client, const char *op_json, const char *expected)
 {
     char *out = NULL;
-    int32_t rc = ns5_client_call(client, op_json, NULL, NULL, NULL, NULL, &out);
+    int32_t rc = nodestone_client_call(client, op_json, NULL, NULL, NULL, NULL, &out);
     if (rc != 0) {
         fprintf(stderr, "FAIL: %s returned %d: %s\n", op_json, (int)rc,
                 out ? out : "(null)");
         failures++;
-        ns5_string_free(out);
+        nodestone_string_free(out);
         return 0;
     }
     if (!out) {
@@ -105,7 +105,7 @@ static int call_ok(ns5_client *client, const char *op_json, const char *expected
                 out);
         failures++;
     }
-    ns5_string_free(out);
+    nodestone_string_free(out);
     return 1;
 }
 
@@ -115,7 +115,7 @@ int main(int argc, char **argv)
     char escaped_root[4096];
     char config[8192];
     char *error_json = NULL;
-    ns5_client *client;
+    nodestone_client *client;
     int config_len;
 
     if (!json_escape(root, escaped_root, sizeof(escaped_root))) {
@@ -134,20 +134,20 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    printf("nodestone5 C smoke test\n");
-    CHECK(ns5_abi_version() == NS5_ABI_VERSION, "ns5_abi_version matches header");
-    CHECK(ns5_version() != NULL && ns5_version()[0] != '\0',
-          "ns5_version is nonempty");
-    CHECK(ns5_libtorrent_version() != NULL &&
-              strcmp(ns5_libtorrent_version(), "unknown") != 0,
-          "ns5_libtorrent_version identifies the linked engine");
-    printf("  abi=%u sdk=%s libtorrent=%s\n", (unsigned)ns5_abi_version(),
-           ns5_version(), ns5_libtorrent_version());
+    printf("nodestone C smoke test\n");
+    CHECK(nodestone_abi_version() == NODESTONE_ABI_VERSION, "nodestone_abi_version matches header");
+    CHECK(nodestone_version() != NULL && nodestone_version()[0] != '\0',
+          "nodestone_version is nonempty");
+    CHECK(nodestone_libtorrent_version() != NULL &&
+              strcmp(nodestone_libtorrent_version(), "unknown") != 0,
+          "nodestone_libtorrent_version identifies the linked engine");
+    printf("  abi=%u sdk=%s libtorrent=%s\n", (unsigned)nodestone_abi_version(),
+           nodestone_version(), nodestone_libtorrent_version());
 
-    client = ns5_client_open(config, &error_json);
+    client = nodestone_client_open(config, &error_json);
     if (!client) {
         fprintf(stderr, "FAIL: open: %s\n", error_json ? error_json : "(null)");
-        ns5_string_free(error_json);
+        nodestone_string_free(error_json);
         return 1;
     }
     CHECK(error_json == NULL, "successful open clears error_json");
@@ -160,7 +160,7 @@ int main(int argc, char **argv)
     {
         struct progress_state state = {0, 0};
         char *out = NULL;
-        int32_t rc = ns5_client_call(
+        int32_t rc = nodestone_client_call(
             client,
             "{\"op\":\"download_files\",\"args\":{\"requests\":[]}}",
             on_progress, NULL, &state, NULL, &out);
@@ -168,22 +168,22 @@ int main(int argc, char **argv)
         CHECK(state.calls >= 1, "progress callback invoked");
         CHECK(state.terminal_seen == 1,
               "progress stream has exactly one terminal frame");
-        ns5_string_free(out);
+        nodestone_string_free(out);
     }
 
     {
         char *out = NULL;
-        int32_t rc = ns5_client_call(client, "{\"op\":\"no_such_op\",\"args\":{}}",
+        int32_t rc = nodestone_client_call(client, "{\"op\":\"no_such_op\",\"args\":{}}",
                                      NULL, NULL, NULL, NULL, &out);
         CHECK(rc != 0, "unknown operation returns nonzero");
         CHECK(out != NULL && strstr(out, "\"code\":") != NULL,
               "unknown operation returns JSON error object");
-        ns5_string_free(out);
+        nodestone_string_free(out);
     }
 
-    ns5_client_close(client);
-    ns5_client_close(NULL);
-    ns5_cancel_free(NULL);
+    nodestone_client_close(client);
+    nodestone_client_close(NULL);
+    nodestone_cancel_free(NULL);
 
     if (failures != 0) {
         fprintf(stderr, "%d C smoke check(s) failed\n", failures);

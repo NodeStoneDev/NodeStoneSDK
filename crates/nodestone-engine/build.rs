@@ -1,9 +1,9 @@
 //! Build script for `nodestone-engine`.
 //!
-//! Compiles the callback-free C++ shim (`native/engine/ns5e_engine.cpp`) with
+//! Compiles the callback-free native shim (`native/engine/nse_engine.cpp`) with
 //! `cc` against a prebuilt libtorrent 2.x / Boost / OpenSSL toolchain and links
 //! the import libraries dynamically. On Windows GNU targets it also stages the
-//! runtime DLLs (libtorrent, OpenSSL, the MinGW C++ runtime) into
+//! runtime DLLs (libtorrent, OpenSSL, the MinGW runtime) into
 //! `<target>/<profile>` and `<target>/<profile>/deps`, which is where cargo
 //! puts this crate's test binaries and the workspace test binaries.
 //!
@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 const DEFAULT_TOOLCHAIN_ROOT: &str = "C:/Users/Redstix/Code/NodeStone/Client/_toolchain";
 
 /// Static library name produced by `cc`.
-const SHIM_LIB_NAME: &str = "nodestone_engine_ns5e";
+const SHIM_LIB_NAME: &str = "nodestone_engine_nse";
 
 fn main() {
     println!("cargo:rerun-if-env-changed=NODESTONE_TOOLCHAIN_ROOT");
@@ -107,8 +107,8 @@ fn main() {
         }
     });
 
-    require(&native_dir.join("ns5e.h"), "shim header");
-    require(&native_dir.join("ns5e_engine.cpp"), "shim source");
+    require(&native_dir.join("nse.h"), "shim header");
+    require(&native_dir.join("nse_engine.cpp"), "shim source");
     require(
         &lt_prefix
             .join("include")
@@ -142,7 +142,7 @@ fn main() {
     let mut build = cc::Build::new();
     build
         .cpp(true)
-        .file(native_dir.join("ns5e_engine.cpp"))
+        .file(native_dir.join("nse_engine.cpp"))
         .std("c++17")
         .include(&native_dir)
         .include(lt_prefix.join("include"))
@@ -206,7 +206,7 @@ fn main() {
         }
         // Win32 import libraries the linked object files reference. (sqlite3 and z
         // are statically linked into libtorrent-rasterbar.dll and have no import
-        // library in the old toolchain layout.)
+        // library in this toolchain layout.)
         for lib in [
             "ws2_32", "crypt32", "iphlpapi", "mswsock", "bcrypt", "ole32", "oleaut32", "advapi32",
             "winmm",
@@ -261,11 +261,11 @@ fn main() {
         }
         dlls.extend(found);
     }
-    // MinGW C++ runtime matching the compiler cc actually used.
+    // MinGW runtime matching the compiler cc actually used.
     let compiler = cxx.clone().unwrap_or_else(|| "g++".to_string());
     let compiler_path = resolve_program(compiler.trim()).unwrap_or_else(|| {
         panic!(
-            "nodestone-engine: cannot locate C++ compiler `{}` on PATH; set CXX to the full \
+            "nodestone-engine: cannot locate compiler `{}` on PATH; set CXX to the full \
              path of the g++ that built the shim",
             compiler.trim()
         )

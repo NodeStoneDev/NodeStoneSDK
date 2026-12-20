@@ -51,7 +51,7 @@ namespace Nodestone.Sdk.SeedingSmoke
             {
                 Console.Error.WriteLine("Native library could not be loaded: " + exception.Message);
                 Console.Error.WriteLine(
-                    "Place nodestone5.dll next to this exe, or set NATIVE_DLL_SEARCH_DIRECTORIES. " +
+                    "Place nodestone.dll next to this exe, or set NATIVE_DLL_SEARCH_DIRECTORIES. " +
                     "See bindings/dotnet/README.md.");
                 return ExitNativeMissing;
             }

@@ -6,8 +6,8 @@
 package io.nodestone.sdk;
 
 /**
- * What seeding one manifest version achieved, mirroring
- * {@code NodestoneSeedVersionResult}.
+ * What seeding one manifest version achieved, decoded from the
+ * {@code seed_version} JSON result.
  *
  * <p>Seeding a version is a best-effort operation: the counts here say how much
  * of the version actually became seedable, and the {@link #missing()},
@@ -15,10 +15,10 @@ package io.nodestone.sdk;
  * not. Nothing in this class is a failure by itself — the call only throws when
  * the version could not be read at all.
  *
- * <p>The arrays are capped by the C ABI (currently 32 entries each) while the
- * counts are not, so a large version reports more problems than it lists. The
- * JNI layer copies every string out of the result before freeing it, so an
- * instance is safe to keep after the call returns.
+ * <p>The arrays are capped (currently 32 entries each) while the counts are
+ * not, so a large version reports more problems than it lists. Every string is
+ * copied out while parsing the JSON, so an instance is safe to keep after the
+ * call returns.
  */
 public final class SeedVersionResult {
 
@@ -45,8 +45,8 @@ public final class SeedVersionResult {
     }
 
     /**
-     * Builds a result from the fields the JNI layer reads out of
-     * {@code NodestoneSeedVersionResult}.
+     * Builds a result from the fields the JNI layer decodes from the
+     * {@code seed_version} JSON result.
      *
      * <p>Present so the JNI glue needs no reflective field access, following the
      * same pattern as {@link BatchResult#fromNative}.

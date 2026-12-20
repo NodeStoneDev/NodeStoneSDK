@@ -10,8 +10,12 @@
 ## 2. 最小可运行示例
 
 ```bash
-ctest --test-dir build -R nodestone.dotnet.seeding --output-on-failure
-ctest --test-dir build -R nodestone.java.seeding --output-on-failure
+# Java 绑定（bindings/java 的独立 CMake 构建目录）
+ctest --test-dir build-java -R nodestone.java.seeding --output-on-failure
+
+# .NET 绑定
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -p:NodestoneSdkVersion=0.5.0-pre.1
+dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj --no-build -- bindings/test-fixtures/seeding
 ```
 
 测试把 `payload/` 的绝对路径交给 `seedTorrent`，轮询 `serviceSeed` 到 `state()` 为 `seeding` 即通过；夹具缺失时打印 `SKIP` 并以 0 退出。
@@ -23,7 +27,7 @@ ctest --test-dir build -R nodestone.java.seeding --output-on-failure
 | `fixture.torrent` | 夹具种子：两个文件、v2 info-hash 见 `torrenthash.txt`。 |
 | `payload/libraries.minecraft.net/fixture/alpha.txt` | 第一个文件的 33 字节载荷。 |
 | `payload/piston-meta.mojang.com/fixture/beta.txt` | 第二个文件的 32 字节载荷。 |
-| `tests/fixture_gen.cpp` | 一次性生成器，重建上面三件产物。 |
+| `torrenthash.txt` | 夹具种子的 v2 info-hash（十六进制，单行）。 |
 
 ## 4. 错误码映射
 
@@ -43,11 +47,11 @@ ctest --test-dir build -R nodestone.java.seeding --output-on-failure
 
 `contentPath` 传 `payload/` 的绝对路径——它是载荷根，不是保存目录；`savePath` 用测试自己的临时目录。传成非规范路径时种子照样加入，但 `state()` 永远 `downloading`、`progress()` 为 `0`。详见 [做种文档](../../../docs/seeding.md)。
 
-## 7. 与 C++ 的差异与坑
+## 7. 夹具约束与注意点
 
 * **按域名铺开是故意的。** Nodestone 种子按 `<host>/<子路径>` 索引相对路径；夹具照抄这个形状，才走到真实清单的同一条代码路径。
-* **生成器自己算哈希。** `tests/fixture_gen.cpp` 不调 `create_torrent::set_piece_hashes()`——补丁版 libtorrent 的 disk-io 线程池会在短命进程里破坏堆；同样的逻辑见 `tests/e2e/e2e_test.cpp`。
-* **不在 CMake 里。** 生成器是一次性工具，按需用 g++ 手工编译（Windows 上额外链 `-lws2_32 -lwsock32`）；重生成后要同步两个 README 与 Java 测试引用的 hash。
+* **固定哈希。** `fixture.torrent` 与 `payload/` 的字节共同决定 info-hash；改动任一侧都要同步重新生成 `torrenthash.txt`，并更新测试与文档中引用的值。
+* **直接签入、不重新生成。** 夹具作为固定二进制放在仓库里，构建流程不生成也不改写它；测试只读使用。
 
 ## 8. 平台与架构
 
@@ -56,4 +60,4 @@ ctest --test-dir build -R nodestone.java.seeding --output-on-failure
 
 ---
 
-適用 SDK <SDK 版本> · 最后核对 2026-12-07
+适用 SDK 0.5.0-pre.1 · 最后核对 2026-12-19

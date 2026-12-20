@@ -3,16 +3,15 @@
 # Fetch and pin the Nodestone libtorrent fork at the commit recorded in
 # cmake/libtorrent-ns.lock.
 #
-# Every workflow (native-release.yml on both platforms, ci.yml on both platforms)
-# goes through this script instead of `git clone --branch NS`, so there is exactly
+# Every workflow goes through this script instead of `git clone --branch NS`, so there is exactly
 # one place where the build input is decided, and one place that can fail loudly.
 #
 # Usage:
 #   scripts/fetch-libtorrent.sh <destination-dir>
 #
-# On success it writes <destination-dir>/.pin.json with the facts the release
-# metadata needs, and prints the same key=value pairs on stdout for callers that
-# would rather capture them directly:
+# On success it writes <destination-dir>/.pin.json with the facts the build needs,
+# and prints the same key=value pairs on stdout for callers that would rather
+# capture them directly:
 #
 #   libtorrent_commit=<40-hex>
 #   libtorrent_branch_tip=<40-hex>      # tip of NS as observed right now
@@ -110,7 +109,7 @@ fi
 # would make the two builds of the same tag diverge with nothing in the metadata
 # to explain why. So the patches are applied in a fixed (lexicographic, byte
 # order) sequence, a failed application is fatal, and every applied file is
-# recorded by name and sha256 in .pin.json and native.json.
+# recorded by name and sha256 in .pin.json.
 #
 # An empty directory yields an empty array rather than an absent key: "there
 # were no patches" is itself a fact worth being able to see in a shipped
@@ -169,10 +168,10 @@ PY
 # ---------------------------------------------------------------------------
 # libtorrent's own version, read from the pinned tree's header.
 #
-# The released native.json used to carry a hardcoded "2.1.3.0" literal. That is
-# not evidence of anything: a fork can change code without touching its version
-# header, and a typo in the workflow would never be caught. Reading the header
-# makes the reported version a property of the pinned commit.
+# A hardcoded "2.1.3.0" literal is not evidence of anything: a fork can change
+# code without touching its version header, and a typo in the workflow would
+# never be caught. Reading the header makes the reported version a property of
+# the pinned commit.
 # ---------------------------------------------------------------------------
 VERSION_HPP="$DEST/include/libtorrent/version.hpp"
 [[ -f "$VERSION_HPP" ]] || die "missing $VERSION_HPP in the pinned tree"

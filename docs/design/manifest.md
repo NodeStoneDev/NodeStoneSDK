@@ -1,96 +1,52 @@
-# 清单与签名
+# 清单格式、签名与刷新
 
-清单（manifest）是 SDK 信任的唯一起点：它列出某个命名空间这一版发布了哪些文件、
-每个文件的字节该长什么样、字节该从哪里取。本篇讲它的两层结构、签名怎么验、
-刷新时机与降级行为。接入层不必自己安排刷新：查找未命中时 SDK 会按需刷新，
-显式调用 `refreshManifest()` 只是把这件事提前（见本文「刷新时机与降级」）。
+本文说明 `nodestone-core` 解析的 Compass 清单结构、交付条目、签名校验、缓存刷新与来源拒绝规则。公开操作名和错误码见 [C ABI 0 参考](../c-api-v0.md)，模块划分见 [架构说明](../architecture.md)。
 
-## 两层结构
+## 获取路径与格式标识
 
-| 层 | 文件 | 作用 |
-| --- | --- | --- |
-| 清单 | `<base>/v011/<namespace>/latest.json` | 身份、修订号、容器、签名 |
-| 条目索引 | `nsci` 字段指向的文档，按 `sha256:<64 位小写十六进制>` 命名 | NSFID → 目标哈希 |
+每个提供方按 `namespace` 请求 `<base>/v011/<namespace>/latest.json`，并在同一路径追加 `.minisig` 获取分离签名。`base` 是提供方注册时配置的来源 URL，去掉末尾斜杠后使用；来源按配置顺序尝试，最多尝试 `max_sources_to_try` 个（默认 4，非正数按 4 处理）。清单与签名响应都受 `max_manifest_bytes` 限制，默认 32 MiB，非正数按 32 MiB 处理；缓存恢复阶段为条目索引的网络获取设置 16 MiB 上限。
 
-清单里不放完整映射，而是给一个摘要。这样一份清单的字节数是常数级，发布方的
-签名代价不随文件数增长；代价是解析一次需要多取一份文档，且必须先校验它的哈希，
-再解析它的内容（`parse_nsci_document()` 刻意不填 `sha256`，由调用方在算过哈希
-之后补上，解析器无法替一份没验过的文档背书）。
+`filetype` 只接受两个值：
 
-v0.11 与 v0.10 的差别是结构性的，不是措辞上的：v0.11 用摘要引用条目索引、把
-容器拆成 `assets.torrents` 与 `assets.direct_file`；v0.10 把映射内联在同一份文件
-里。`filetype` 决定走哪条解析路径（`nscl/v0.11` 与 legacy 的 `nscl`），混用会
-得到一个调用方展开不了的清单，因此两种形状各自整体解析，不做字段级兼容。
+- `nscl/v0.11`：当前结构，顶层 `nsci` 为 `sha256:<64 位小写十六进制>` 引用，交付条目索引放在 `assets` 中。
+- `nscl`：兼容结构，顶层 `nsci` 是对象，`nsci.raw_kv` 内联 NSFID 到哈希的映射；`assets` 可省略，出现时与当前结构一样解析 `torrents` 与 `direct_file` 容器。
 
-## `latest.json` 的字段
+顶层公共字段：`filetype`、`namespace`、`revision`、`generatedBy`、`generateDate`。`namespace` 去除首尾空白后不能为空，且必须等于提供方配置的命名空间；`revision` 必须是非负整数；`generatedBy` 与 `generateDate` 必须是字符串。`nscl/v0.11` 还必须有 `nsci` 字符串与 `assets` 对象；`assets.direct_file` 必须存在，发布空对象也合法，`assets.torrents` 可省略。
 
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `filetype` | 字符串 | `nscl/v0.11` 或 `nscl`；其他值直接拒绝 |
-| `namespace` | 字符串 | 命名空间，不能为空 |
-| `generatedBy` | 字符串 | 生成器标识，仅用于诊断 |
-| `generateDate` | 字符串 | 生成时间，仅用于诊断 |
-| `revision` | 整数 | 修订号，负数拒绝；回滚检测靠它 |
-| `nsci` | 字符串 | `sha256:<hex>`，指向条目索引文档 |
-| `assets.torrents` | 对象 | 键是 BT v2 信息哈希 |
-| `assets.direct_file` | 对象 | 键是整文件 SHA-256；缺这个键按协议错误拒绝 |
+## 交付条目与资产引用
 
-`assets.torrents` 可以缺席（缺席与 `{}` 都表示"没有种子"），`assets.direct_file`
-必须出现：空对象是显式的"没有直接文件"，而整个键缺席通常意味着发布方在 v0.11
-文件里塞进了 v0.11 之前的形状，这时拒绝比猜更安全。
+`assets.torrents` 与 `assets.direct_file` 都是“64 位小写十六进制 SHA-256 哈希 → 条目对象”的映射。同一个哈希同时出现在两个容器中时，整份清单被拒绝。`assets.direct_file.<hash>` 可带可选整数 `size`；省略或缺失时记为 `-1`，不允许负数。
 
-## 交付形态
+每个条目通过 `delivery` 描述获取方式，且只能属于以下三种形态之一：
 
-一个交付至少带 `integrated`、`url`、`magnetic` 三者之一：
+- `integrated`：内嵌对象，包含非空合法 Base64 的 `payload`，可选 `type`；若填写 `type`，必须与容器推导值一致（`assets.torrents` 为 `torrent`，`assets.direct_file` 为 `raw_file`）。
+- `url`：单个非空字符串或非空字符串数组；数组中出现空项即拒绝。
+- `magnetic`：以 `magnet:?` 开头的磁力链接字符串；`assets.direct_file` 中不允许出现。
 
-- `integrated` 与另外两种**互斥**：字节内联进清单和字节要另取，是两种不同的
-  交付承诺，同时出现意味着发布方自己也没想清楚该信哪一份。
-- `url` 与 `magnetic` 可以**同时**出现。此时 `kind` 报告 `url`，`magnet` 仍然填
-  好，让偏好 swarm 的调用方自己选。
-- `integrated` 的载荷类型由所在容器决定，不由条目自报：`assets.torrents` 里是
-  `.torrent` 字节，`assets.direct_file` 里是文件本体。v0.11 删掉了原先的 `type`
-  字段，就是为了不让载荷类型脱离容器被单独声明。
+`delivery` 不能为空，也不能同时出现 `integrated` 与 `url` 或 `magnetic`。`url` 与 `magnetic` 同时存在时保留 `url` 作为交付类型，同时记录磁力链接。清单解析不按扩展名猜测载荷类型。
 
-同一哈希出现在两个容器里会让"这是种子还是直接文件"变成不可回答的问题，因此整份
-清单被拒绝，而不是按优先级取其一。
+`raw_kv` 的键只能是 `url:` 或 `sha256:` 前缀标识，值必须是 64 位小写十六进制哈希，且每个目标都必须出现在资产容器中。`nscl/v0.11` 的条目索引必须指向 `assets.direct_file` 中由 `nsci` 摘要标识的条目：优先复用状态库中摘要匹配的缓存索引，否则从内嵌载荷或 URL 交付获取；索引交付不允许使用磁力，获取到的字节必须与 `nsci` 的 SHA-256 一致后才解析并缓存 `raw_kv`。索引文档的 `raw_kv` 键值与清单相同，可带可选 `filetype` 与 `revision`。
 
-## 签名怎么验
+## 签名校验与提供方配置
 
-一份 `.minisig` 是四行文本：
+分离签名按行解析：首行以 `untrusted comment:` 开头，第二行是 Base64 签名块，长度固定为 `2 + 8 + 64` 字节，包含算法标识、8 字节 key id 与 64 字节签名；可选第三行 `trusted comment:` 与第四行 64 字节全局签名。支持算法 `ED`（对清单字节的 BLAKE2b-512 摘要签名）与 `Ed`；`Ed` 仅在提供方 `allow_legacy_signatures` 为真时接受。`nscl/v0.11` 校验要求可信注释非空、全局签名存在，且可信注释包含提供方命名空间；缺失全局签名或注释不匹配都会失败。
 
-```text
-untrusted comment: <自由文本>
-<base64: 算法[2] || 密钥 ID[8] || 签名[64]>
-trusted comment: <自由文本>
-<base64: 对前一条签名与受信注释的签名[64]>
-```
+提供方配置包含 `namespace`、`urls`、`keys` 与 `allow_legacy_signatures`（默认 false）。`urls` 至少一项，每项必须是 `http` 或 `https` 绝对 URL 且不重复；`keys` 至少一项，每项必须是可解码为 8 字节 key id 和 32 字节公钥的 Base64 minisign 公钥且不重复；`namespace` 不能为空或带首尾空白。内置 `minecraft` 提供方使用 `https://compass.nodest.one` 与随版本发布的一把公钥，不启用兼容签名。
 
-第一条签名覆盖消息本身，第二条覆盖"第一条签名 + 受信注释"。第二条不是可选的：
-协议把命名空间写进受信注释，不验它，一份为别的命名空间签的清单就能被重放到这里。
+校验顺序固定：先获取清单与签名并验证签名，再检查 UTF-8、解析 JSON、核对命名空间与修订号下限、安装条目索引。签名失败或 key id 不匹配返回 `SignatureFailure`；清单结构、命名空间或可信注释问题返回 `ManifestRejected`；索引摘要不符返回 `IntegrityFailure`。任一清单来源失败时可以继续尝试下一个来源，但错误码反映最后一次失败的原因。
 
-算法字段决定签什么，两个名字很容易记反：
+## 修订号、生成信息与缓存
 
-- `ED` 签的是 `BLAKE2b-512(消息)`。这是 minisign 当前的默认，官方清单用的就是它。
-- `Ed` 直接签消息字节，是 `minisign -S -l` 的旧形式。v0.11 拒绝它，除非该
-  Provider 显式打开 `allow_legacy_signatures`。原因很实际：能改写 `latest.json`
-  的攻击者会乐于把一份真签名留在原地，而旧形式正好允许他这么做。
+`generatedBy`、`generateDate` 原样保存在每份已加载清单中，可通过 `diagnostics` 读取 `manifest_generated_by`、`manifest_generate_date` 与 `manifest_nsci`。聚合清单采用首个有清单提供方的身份与生成信息，修订号取所有已加载提供方的最大值。
 
-验证顺序是：算法与受信注释 → 受信注释里的命名空间与 Provider 声明一致 → 消息
-签名 → 受信注释的全局签名。任一步失败都报 `SignatureFailure`（41），且错误信息
-指名失败在哪一步——签名问题的诊断成本高，错误文本要能直接告诉发布方改哪。
+刷新遵守单调修订号：来源清单 `revision` 小于该提供方缓存的修订号时拒绝该来源并记录 `RevisionRollback`，继续尝试后续来源；若全部来源都因回滚失败，返回 `RevisionRollback`。成功后提供方修订号取旧值与新值的最大值，同时更新 `fetched_at` 并清除 `last_error`。刷新期间只有刷新操作互斥，清单拉取不受普通直链下载阻塞；取消检查发生在每个来源、每次索引请求与 HTTP 轮询中，取消返回 `Cancelled`。
 
-## 刷新时机与降级
+状态库以 `manifest.<namespace>.json`、`source_url`、`revision`、`fetched_at` 保存每个提供方的已校验清单和来源；启动或注册提供方时尽力恢复缓存清单，损坏或命名空间不符的缓存文件会被清空而不会阻止启动。聚合结果另存全局 `revision` 与 `revision_fetched_at` 供 TTL 判定和 `local_revision` 使用。持久化失败不会使已加载到内存的清单失效，只记录错误。
 
-- 清单缓存为空、或缓存已超过 `manifest_ttl_seconds`（默认 60 秒）时自动刷新；
-  显式调用 `refreshManifest()` 只是提前做同一件事。
-- 一个 Provider 的清单取失败时，**保留它已有的缓存**并继续下一个。启动器不能
-  因为某个源挂了就起不来，这是注册 Provider 的全部意义。
-- 只有所有源都不可用、且一条缓存都没有时才抛错，且抛的是**第一个** Provider 的
-  错误码——那是调用方最可能配置错的那个。
-- 修订号回滚（服务端返回更低的 `revision`）是**拒绝**，不是故障。它不会让客户端
-  变成不可用（缓存还在），但它必须可见，否则一个回退的镜像就能悄悄把命名空间钉在
-  旧版本上。只有"一个源都没刷成功、且其中出现过回滚"时，回滚才作为致命错误抛出。
+## 刷新触发与不可用来源回退
 
----
+`refresh_manifest` 主动刷新全部已注册提供方并返回聚合修订号；任一提供方成功即算刷新成功，其余提供方的失败记录到各自 `last_error`，全部失败才向调用方返回最后错误。`list_torrents`、未知标识解析，以及目标既非直链条目又未展开缓存种子的 `get_torrent` 会触发按需刷新。
 
-适用 SDK <SDK 版本> · 最后核对 2026-12-07
+按需刷新由 `manifest_ttl_seconds` 决定（默认 60 秒）：`0` 表示每次检查都刷新，负值关闭按时间过期，聚合清单为空、从未记录刷新时间或距上次刷新达到 TTL 时视为过期。尚无任何已加载清单时，按需刷新失败会直接返回错误；已有清单时刷新失败被忽略并继续在现有清单与缓存中查找，已知缓存标识也会在刷新后复查缓存。单次提供方内，清单、签名、签名校验、解析、命名空间核对与索引安装依次尝试，来源不可达、签名缺失或不可信、格式不符合约定、命名空间不符、修订号回退和索引完整性失败分别转换为对应错误；取消立即终止当前刷新，不会在后续来源上重试。
+
+适用 SDK 0.5.0-pre.1 · 最后核对 2026-12-20

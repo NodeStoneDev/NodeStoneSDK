@@ -1,6 +1,6 @@
 [package]
 name = "nodestone-engine"
-description = "Private C++ boundary around libtorrent for nodestone-core"
+description = "Private libtorrent engine boundary for nodestone-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,9 +1,8 @@
 //! Nodestone core: NCP protocol, HTTP, downloads, seeding and client state.
 //!
-//! The crate is split by concern, but the public names are kept close to the
-//! 0.4 C++ API where that API was sound. The new invariants are stronger:
-//! callbacks run on the caller's thread, cancellation is explicit, and no
-//! callback is invoked after its operation returns.
+//! The crate is split by concern. Callbacks run on the caller's thread,
+//! cancellation is explicit, and no callback is invoked after its operation
+//! returns.
 
 pub mod cancel;
 pub mod client;
@@ -37,12 +36,12 @@ pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// NCP revision implemented by this core.
 pub const NCP_VERSION: &str = "0.12.0";
 
-/// SDK crate version (compatibility with the 0.4 wrapper).
+/// SDK crate version.
 pub fn sdk_version() -> &'static str {
     SDK_VERSION
 }
 
-/// NCP revision string (compatibility with the 0.4 wrapper).
+/// NCP revision string.
 pub fn ncp_version() -> &'static str {
     NCP_VERSION
 }

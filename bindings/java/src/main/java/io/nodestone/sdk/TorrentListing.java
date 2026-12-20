@@ -6,8 +6,8 @@
 package io.nodestone.sdk;
 
 /**
- * One entry of {@link NodestoneClient#listTorrents()}, mirroring
- * {@code NodestoneTorrentListing}.
+ * One entry of {@link NodestoneClient#listTorrents()}, decoded from a
+ * {@code torrents} item in the {@code list_torrents} JSON result.
  *
  * <p>A listing is deliberately thinner than {@link TorrentMeta}: the SDK reads
  * it straight out of the verified manifest without expanding the file tree or

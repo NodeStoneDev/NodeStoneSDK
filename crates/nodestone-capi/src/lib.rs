@@ -1,4 +1,4 @@
-//! Opaque C ABI v5 for `nodestone-core`.
+//! Opaque C ABI 0 for `nodestone-core`.
 //!
 //! The ABI exposes only opaque handles, scalar return codes and NUL-terminated
 //! UTF-8 JSON strings. No callback pointer or caller-provided context is
@@ -18,8 +18,8 @@ use nodestone_core::{
     CancelHandle, Client, Error, ErrorCode, ErrorPhase, LogEvent, Progress, ProgressScope, Result,
 };
 
-/// The ABI generation implemented by this crate.
-pub const ABI_VERSION: u32 = 5;
+/// The ABI version implemented by this crate.
+pub const ABI_VERSION: u32 = 0;
 
 /// C callback receiving one JSON event. The string is valid only for the
 /// duration of the callback invocation.
@@ -30,13 +30,13 @@ pub type LogCallback = Option<extern "C" fn(user: *mut c_void, log_json: *const 
 
 /// Opaque client handle. The C header exposes this only as an incomplete type.
 #[allow(non_camel_case_types)]
-pub struct ns5_client {
+pub struct nodestone_client {
     inner: Arc<Client>,
 }
 
 /// Opaque cancellation handle. Clones share one cancellation flag.
 #[allow(non_camel_case_types)]
-pub struct ns5_cancel {
+pub struct nodestone_cancel {
     inner: CancelHandle,
 }
 
@@ -87,15 +87,15 @@ pub const fn schema_version() -> u32 {
     wire::OP_SCHEMA_VERSION
 }
 
-/// Returns the ABI generation (5).
+/// Returns the ABI version (0).
 #[no_mangle]
-pub extern "C" fn ns5_abi_version() -> u32 {
+pub extern "C" fn nodestone_abi_version() -> u32 {
     catch_unwind(|| ABI_VERSION).unwrap_or(ABI_VERSION)
 }
 
 /// Returns the SDK version as a static NUL-terminated string.
 #[no_mangle]
-pub extern "C" fn ns5_version() -> *const c_char {
+pub extern "C" fn nodestone_version() -> *const c_char {
     catch_unwind(|| VERSION_C.as_ptr() as *const c_char)
         .unwrap_or(EMPTY_C.as_ptr() as *const c_char)
 }
@@ -103,7 +103,7 @@ pub extern "C" fn ns5_version() -> *const c_char {
 /// Returns the linked libtorrent version, or `"unknown"` when the engine shim
 /// is not linked through the core (the current pre-release state).
 #[no_mangle]
-pub extern "C" fn ns5_libtorrent_version() -> *const c_char {
+pub extern "C" fn nodestone_libtorrent_version() -> *const c_char {
     catch_unwind(|| {
         LIBTORRENT_VERSION_C
             .get_or_init(|| {
@@ -125,7 +125,7 @@ pub extern "C" fn ns5_libtorrent_version() -> *const c_char {
 /// Returns the stable symbolic name of a numeric core error code as a static
 /// NUL-terminated string. Unknown codes return `"Unknown"`.
 #[no_mangle]
-pub extern "C" fn ns5_error_code_name(code: i32) -> *const c_char {
+pub extern "C" fn nodestone_error_code_name(code: i32) -> *const c_char {
     catch_unwind(|| match ErrorCode::from_i32(code) {
         Some(ErrorCode::Ok) => b"Ok\0".as_ptr() as *const c_char,
         Some(ErrorCode::InvalidArgument) => b"InvalidArgument\0".as_ptr() as *const c_char,
@@ -154,14 +154,14 @@ pub extern "C" fn ns5_error_code_name(code: i32) -> *const c_char {
 
 /// Returns the implemented NCP revision as a static NUL-terminated string.
 #[no_mangle]
-pub extern "C" fn ns5_ncp_version() -> *const c_char {
+pub extern "C" fn nodestone_ncp_version() -> *const c_char {
     catch_unwind(|| cached_c_string(&NCP_VERSION_C, || nodestone_core::ncp_version().to_owned()))
         .unwrap_or(EMPTY_C.as_ptr() as *const c_char)
 }
 
 /// Returns the built-in Compass source URL as a static NUL-terminated string.
 #[no_mangle]
-pub extern "C" fn ns5_default_compass_url() -> *const c_char {
+pub extern "C" fn nodestone_default_compass_url() -> *const c_char {
     catch_unwind(|| {
         cached_c_string(&DEFAULT_COMPASS_URL_C, || {
             nodestone_core::Provider::minecraft()
@@ -177,7 +177,7 @@ pub extern "C" fn ns5_default_compass_url() -> *const c_char {
 /// Returns the built-in Mojang metadata base URL as a static NUL-terminated
 /// string.
 #[no_mangle]
-pub extern "C" fn ns5_default_metadata_base_url() -> *const c_char {
+pub extern "C" fn nodestone_default_metadata_base_url() -> *const c_char {
     catch_unwind(|| {
         cached_c_string(&DEFAULT_METADATA_BASE_URL_C, || {
             nodestone_core::metadata::MOJANG_METADATA_BASE.to_owned()
@@ -190,7 +190,7 @@ pub extern "C" fn ns5_default_metadata_base_url() -> *const c_char {
 /// caller-owned string to `*out_nsfid`, writes NULL to `*error_json` when
 /// non-NULL, and returns 0. On failure leaves `*out_nsfid` NULL, writes an
 /// error JSON object to `*error_json` when non-NULL, and returns the error
-/// code. The caller frees the successful string with `ns5_string_free`.
+/// code. The caller frees the successful string with `nodestone_string_free`.
 ///
 /// # Safety
 ///
@@ -198,7 +198,7 @@ pub extern "C" fn ns5_default_metadata_base_url() -> *const c_char {
 /// `out_nsfid` must be a valid writable `char *` slot (it may not be NULL).
 /// `error_json` must be NULL or a valid writable `char *` slot.
 #[no_mangle]
-pub unsafe extern "C" fn ns5_nsfid_for_url(
+pub unsafe extern "C" fn nodestone_nsfid_for_url(
     orig_url: *const c_char,
     out_nsfid: *mut *mut c_char,
     error_json: *mut *mut c_char,
@@ -219,7 +219,8 @@ pub unsafe extern "C" fn ns5_nsfid_for_url(
         }
         let url = read_c_string(orig_url, "orig_url")?;
         let nsfid = nodestone_core::protocol::url::nsfid_from_url(url.trim())?;
-        let text = CString::new(nsfid).map_err(|_| wire::internal_panic("ns5_nsfid_for_url"))?;
+        let text =
+            CString::new(nsfid).map_err(|_| wire::internal_panic("nodestone_nsfid_for_url"))?;
         unsafe {
             *out_nsfid = text.into_raw();
         }
@@ -234,7 +235,7 @@ pub unsafe extern "C" fn ns5_nsfid_for_url(
             error.code.as_i32()
         }
         Err(_) => {
-            let error = wire::internal_panic("ns5_nsfid_for_url");
+            let error = wire::internal_panic("nodestone_nsfid_for_url");
             unsafe {
                 write_error_output(error_json, &error);
             }
@@ -248,15 +249,15 @@ pub unsafe extern "C" fn ns5_nsfid_for_url(
 ///
 /// # Safety
 ///
-/// `string` must be NULL or a pointer returned by `ns5_client_open`'s
-/// `error_json`, by `ns5_client_call`'s `out_json`, by `ns5_nsfid_for_url`'s
+/// `string` must be NULL or a pointer returned by `nodestone_client_open`'s
+/// `error_json`, by `nodestone_client_call`'s `out_json`, by `nodestone_nsfid_for_url`'s
 /// `out_nsfid` or `error_json`, or by this library's allocation routines, and
 /// must not have been freed previously. Static strings returned by
-/// `ns5_version` / `ns5_ncp_version` / `ns5_libtorrent_version` /
-/// `ns5_default_compass_url` / `ns5_default_metadata_base_url` must not be
+/// `nodestone_version` / `nodestone_ncp_version` / `nodestone_libtorrent_version` /
+/// `nodestone_default_compass_url` / `nodestone_default_metadata_base_url` must not be
 /// passed here.
 #[no_mangle]
-pub unsafe extern "C" fn ns5_string_free(string: *mut c_char) {
+pub unsafe extern "C" fn nodestone_string_free(string: *mut c_char) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if string.is_null() {
             return;
@@ -326,20 +327,20 @@ unsafe fn write_error_output_with_revision(
 /// that stays readable for the call. `error_json` must be NULL or a valid,
 /// aligned, writable `char *` slot.
 #[no_mangle]
-pub unsafe extern "C" fn ns5_client_open(
+pub unsafe extern "C" fn nodestone_client_open(
     config_json: *const c_char,
     error_json: *mut *mut c_char,
-) -> *mut ns5_client {
+) -> *mut nodestone_client {
     if !error_json.is_null() {
         unsafe {
             *error_json = ptr::null_mut();
         }
     }
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<*mut ns5_client> {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<*mut nodestone_client> {
         let text = read_c_string(config_json, "config_json")?;
         let config = wire::parse_config(&text)?;
         let client = Client::open(config)?;
-        Ok(Box::into_raw(Box::new(ns5_client {
+        Ok(Box::into_raw(Box::new(nodestone_client {
             inner: Arc::new(client),
         })))
     }));
@@ -352,7 +353,7 @@ pub unsafe extern "C" fn ns5_client_open(
             ptr::null_mut()
         }
         Err(_) => {
-            let error = wire::internal_panic("ns5_client_open");
+            let error = wire::internal_panic("nodestone_client_open");
             unsafe {
                 write_error_output(error_json, &error);
             }
@@ -367,10 +368,10 @@ pub unsafe extern "C" fn ns5_client_open(
 ///
 /// # Safety
 ///
-/// `client` must be NULL or a live handle returned by `ns5_client_open` that
+/// `client` must be NULL or a live handle returned by `nodestone_client_open` that
 /// has not already been closed, and callers must synchronize concurrent closes.
 #[no_mangle]
-pub unsafe extern "C" fn ns5_client_close(client: *mut ns5_client) {
+pub unsafe extern "C" fn nodestone_client_close(client: *mut nodestone_client) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if client.is_null() {
             return;
@@ -385,9 +386,9 @@ pub unsafe extern "C" fn ns5_client_close(client: *mut ns5_client) {
 /// Creates a cancellation handle. Returns NULL only if allocation failed or a
 /// panic was caught.
 #[no_mangle]
-pub extern "C" fn ns5_cancel_new() -> *mut ns5_cancel {
+pub extern "C" fn nodestone_cancel_new() -> *mut nodestone_cancel {
     match catch_unwind(|| {
-        Box::into_raw(Box::new(ns5_cancel {
+        Box::into_raw(Box::new(nodestone_cancel {
             inner: CancelHandle::new(),
         }))
     }) {
@@ -401,10 +402,10 @@ pub extern "C" fn ns5_cancel_new() -> *mut ns5_cancel {
 ///
 /// # Safety
 ///
-/// `cancel` must be NULL or a live handle returned by `ns5_cancel_new` that has
+/// `cancel` must be NULL or a live handle returned by `nodestone_cancel_new` that has
 /// not been freed.
 #[no_mangle]
-pub unsafe extern "C" fn ns5_cancel_cancel(cancel: *mut ns5_cancel) {
+pub unsafe extern "C" fn nodestone_cancel_cancel(cancel: *mut nodestone_cancel) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if cancel.is_null() {
             return;
@@ -420,10 +421,10 @@ pub unsafe extern "C" fn ns5_cancel_cancel(cancel: *mut ns5_cancel) {
 ///
 /// # Safety
 ///
-/// `cancel` must be NULL or a live handle returned by `ns5_cancel_new` that has
+/// `cancel` must be NULL or a live handle returned by `nodestone_cancel_new` that has
 /// not been freed.
 #[no_mangle]
-pub unsafe extern "C" fn ns5_cancel_is_cancelled(cancel: *mut ns5_cancel) -> i32 {
+pub unsafe extern "C" fn nodestone_cancel_is_cancelled(cancel: *mut nodestone_cancel) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if cancel.is_null() {
             return 1;
@@ -442,10 +443,10 @@ pub unsafe extern "C" fn ns5_cancel_is_cancelled(cancel: *mut ns5_cancel) -> i32
 ///
 /// # Safety
 ///
-/// `cancel` must be NULL or a live handle returned by `ns5_cancel_new` that has
+/// `cancel` must be NULL or a live handle returned by `nodestone_cancel_new` that has
 /// not already been freed.
 #[no_mangle]
-pub unsafe extern "C" fn ns5_cancel_free(cancel: *mut ns5_cancel) {
+pub unsafe extern "C" fn nodestone_cancel_free(cancel: *mut nodestone_cancel) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if cancel.is_null() {
             return;
@@ -465,7 +466,7 @@ pub unsafe extern "C" fn ns5_cancel_free(cancel: *mut ns5_cancel) {
 ///
 /// # Safety
 ///
-/// `client` must be NULL or a live handle returned by `ns5_client_open`.
+/// `client` must be NULL or a live handle returned by `nodestone_client_open`.
 /// `op_json` must be NULL or a valid NUL-terminated string readable for the
 /// call. `progress_cb` / `log_cb` must be NULL or valid C-ABI function
 /// pointers that do not unwind across the boundary. `user` must be safe to
@@ -474,13 +475,13 @@ pub unsafe extern "C" fn ns5_cancel_free(cancel: *mut ns5_cancel) {
 /// `char *` slot. Concurrent calls and closes must synchronize on handle
 /// lifetime as described in the C header.
 #[no_mangle]
-pub unsafe extern "C" fn ns5_client_call(
-    client: *mut ns5_client,
+pub unsafe extern "C" fn nodestone_client_call(
+    client: *mut nodestone_client,
     op_json: *const c_char,
     progress_cb: ProgressCallback,
     log_cb: LogCallback,
     user: *mut c_void,
-    cancel: *mut ns5_cancel,
+    cancel: *mut nodestone_cancel,
     out_json: *mut *mut c_char,
 ) -> i32 {
     if out_json.is_null() {
@@ -596,7 +597,7 @@ pub unsafe extern "C" fn ns5_client_call(
     match result {
         Ok(code) => code,
         Err(_) => {
-            let error = wire::internal_panic("ns5_client_call");
+            let error = wire::internal_panic("nodestone_client_call");
             let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
                 write_error_output_with_revision(out_json, &error, known_revision);
             }));
