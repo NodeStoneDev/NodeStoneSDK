@@ -486,7 +486,12 @@ jobjectArray new_string_array(JNIEnv* env, jclass cls, const std::vector<std::st
 }
 
 jobjectArray new_string_array(JNIEnv* env, const std::vector<std::string>& values) {
-    return new_string_array(env, g_cache.string_array_class, values);
+    // Element class must be java.lang.String: passing the String[] class here
+    // would build a String[][] and every SetObjectArrayElement(jstring) would
+    // throw ArrayStoreException. Callers that need a String[][] outer array
+    // (e.g. provider records) use NewObjectArray with g_cache.string_array_class
+    // directly and fill rows with this helper.
+    return new_string_array(env, g_cache.string_class, values);
 }
 
 jintArray new_int_array(JNIEnv* env, const std::vector<jint>& values) {
@@ -1108,6 +1113,11 @@ JNIEXPORT jstring JNICALL
 Java_io_nodestone_sdk_Nodestone_nativeSdkVersion(JNIEnv* env, jclass) {
     const char* version = nodestone_version();
     return utf8_to_jstring(env, version != nullptr ? version : "");
+}
+
+JNIEXPORT jint JNICALL
+Java_io_nodestone_sdk_Nodestone_nativeAbiVersion(JNIEnv*, jclass) {
+    return static_cast<jint>(nodestone_abi_version());
 }
 
 JNIEXPORT jstring JNICALL

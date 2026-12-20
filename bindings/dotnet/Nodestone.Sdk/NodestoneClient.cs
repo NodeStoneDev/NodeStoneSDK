@@ -584,6 +584,13 @@ namespace Nodestone
 
                 string outJson = outPtr != IntPtr.Zero ? Utf8Helper.TakeOutputString(outPtr) : string.Empty;
                 if (callbackError != null) ExceptionDispatchInfo.Capture(callbackError).Throw();
+                // A progress callback that returned false or set Cancel aborts
+                // the batch. On short batches (for example an empty fetch) the
+                // native call can finish successfully after emitting its final
+                // progress frame, before it observes the cancelled handle, so
+                // the documented Cancelled result must be surfaced here.
+                if (rc == 0 && state != null && state.Stopped)
+                    throw new NodestoneException(ErrorCode.Cancelled, "operation cancelled by progress callback");
                 if (rc != 0)
                 {
                     if (string.IsNullOrEmpty(outJson))

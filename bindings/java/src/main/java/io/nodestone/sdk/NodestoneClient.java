@@ -53,7 +53,7 @@ public final class NodestoneClient implements AutoCloseable {
      * Creates a client with the default {@link Options}.
      *
      * @param provider    the trust root, typically {@link Provider#minecraft()}
-     * @param cacheDir    where the SDK keeps {@code .nodestone/}; created if absent
+     * @param cacheDir    where the SDK keeps its cache, session and torrent data; created if absent
      * @param downloadDir where resolved files are written; created if absent
      * @throws NodestoneException when the arguments are unusable or the cache
      *         cannot be opened
@@ -66,7 +66,7 @@ public final class NodestoneClient implements AutoCloseable {
      * Creates a client.
      *
      * @param provider    the trust root, typically {@link Provider#minecraft()}
-     * @param cacheDir    where the SDK keeps {@code .nodestone/}; created if absent
+     * @param cacheDir    where the SDK keeps its cache, session and torrent data; created if absent
      * @param downloadDir where resolved files are written; created if absent
      * @param options     tuning, or null for the defaults
      * @throws NodestoneException when the arguments are unusable or the cache
@@ -92,7 +92,7 @@ public final class NodestoneClient implements AutoCloseable {
      * without either being able to impersonate the other.
      *
      * @param providers   the providers to serve, in resolution order; at least one
-     * @param cacheDir    where the SDK keeps {@code .nodestone/}; created if absent
+     * @param cacheDir    where the SDK keeps its cache, session and torrent data; created if absent
      * @param downloadDir where resolved files are written; created if absent
      * @param options     tuning, or null for the defaults
      * @throws IllegalArgumentException when the list is empty or holds a null entry

@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to stamp into artifacts (e.g. 0.5.0-pre.1)"
+        description: "Version to stamp into artifacts (e.g. 0.5.0-pre.2)"
         required: true
-        default: "0.5.0-pre.1"
+        default: "0.5.0-pre.2"
 
 permissions:
   contents: read
@@ -128,6 +128,7 @@ jobs:
           SDK="bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj"
           SMOKE="bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj"
           SEED="bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj"
+          OFFLINE="bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj"
           FIXTURE="bindings/test-fixtures/seeding"
           dotnet build "$SDK" -c Release -p:NodestoneSdkVersion="$VERSION"
           dotnet build "$SMOKE" -c Release -p:NodestoneSdkVersion="$VERSION"
@@ -136,6 +137,9 @@ jobs:
           dotnet build "$SEED" -c Release -p:NodestoneSdkVersion="$VERSION"
           LD_LIBRARY_PATH="$PWD/target/release:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
             dotnet run --project "$SEED" -c Release --no-build -- "$FIXTURE"
+          dotnet build "$OFFLINE" -c Release -p:NodestoneSdkVersion="$VERSION"
+          LD_LIBRARY_PATH="$PWD/target/release:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            dotnet run --project "$OFFLINE" -c Release --no-build
 
       - name: Package artifacts
         env:
@@ -151,7 +155,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-linux-x64
+          name: release-linux-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
 
@@ -269,6 +273,7 @@ jobs:
           SDK="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj")"
           SMOKE="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj")"
           SEED="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj")"
+          OFFLINE="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj")"
           FIXTURE="$(cygpath -w "$PWD/bindings/test-fixtures/seeding")"
           DOTNET="$(cygpath -u "${DOTNET_ROOT:-C:/Program Files/dotnet}")/dotnet.exe"
           if [ ! -x "$DOTNET" ]; then DOTNET="$(command -v dotnet)"; fi
@@ -277,6 +282,8 @@ jobs:
           "$DOTNET" run --project "$SMOKE" -c Release --no-build
           "$DOTNET" build "$SEED" -c Release -p:NodestoneSdkVersion="$VERSION"
           "$DOTNET" run --project "$SEED" -c Release --no-build -- "$FIXTURE"
+          "$DOTNET" build "$OFFLINE" -c Release -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" run --project "$OFFLINE" -c Release --no-build
 
       - name: Package artifacts
         env:
@@ -402,6 +409,7 @@ jobs:
           SDK="bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj"
           SMOKE="bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj"
           SEED="bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj"
+          OFFLINE="bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj"
           FIXTURE="bindings/test-fixtures/seeding"
           NODE_LIBS="$PWD/target/release:${NODESTONE_LIBTORRENT_PREFIX}/lib:$(brew --prefix openssl@3)/lib:$(brew --prefix boost)/lib"
           dotnet build "$SDK" -c Release -p:NodestoneSdkVersion="$VERSION"
@@ -411,6 +419,9 @@ jobs:
           dotnet build "$SEED" -c Release -p:NodestoneSdkVersion="$VERSION"
           DYLD_LIBRARY_PATH="$NODE_LIBS:${DYLD_LIBRARY_PATH:-}" \
             dotnet run --project "$SEED" -c Release --no-build -- "$FIXTURE"
+          dotnet build "$OFFLINE" -c Release -p:NodestoneSdkVersion="$VERSION"
+          DYLD_LIBRARY_PATH="$NODE_LIBS:${DYLD_LIBRARY_PATH:-}" \
+            dotnet run --project "$OFFLINE" -c Release --no-build
 
       - name: Package artifacts
         env:

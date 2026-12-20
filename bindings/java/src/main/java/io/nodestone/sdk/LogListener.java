@@ -13,10 +13,12 @@ package io.nodestone.sdk;
  * downloaded, and so on. A launcher should wire this to its normal logger,
  * because these messages are what makes a bug report actionable.
  *
- * <p>Invoked on SDK-internal threads. Implementations must be non-blocking and
- * must not call back into the client that emitted the message; the message
- * itself is only valid for the duration of the call, so copy it if it must
- * outlive the callback (Java does this automatically).
+ * <p>Invoked synchronously on the thread that called the operation, before the
+ * native call returns. Implementations must be non-blocking and must not call
+ * back into the client that emitted the message; the message itself is only
+ * valid for the duration of the call, so copy it if it must outlive the
+ * callback (Java does this automatically). Exceptions thrown by the listener
+ * are discarded so a broken logger cannot fail the SDK call.
  */
 @FunctionalInterface
 public interface LogListener {

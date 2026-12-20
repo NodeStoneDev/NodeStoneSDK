@@ -35,11 +35,11 @@
 
 | 位置 | 内容与生命周期 |
 | --- | --- |
-| `cache_dir` | 存储库、清单与元数据缓存、默认会话目录 `cache_dir/session`、种子缓存 `cache_dir/.nodestone/torrents` |
+| `cache_dir` | 存储库、清单与元数据缓存、默认会话目录 `cache_dir/session`、种子缓存 `cache_dir/torrents` |
 | `download_dir` | 最终交付文件、下载中的隐藏 `.part` 文件、版本校验缓存 `.nsverify.json` |
 | `session_state_path` | 覆盖默认会话恢复目录；未设置时使用 `cache_dir/session` |
 
-`prune` 先应用当前聚合清单，再只删除 `cache_dir/.nodestone/torrents` 下哈希已不在已知种子集合中的 `*.torrent` 文件，不触碰其他缓存或下载目录。`cache_size` 递归统计整个 `cache_dir` 的字节数。
+`prune` 先应用当前聚合清单，再只删除 `cache_dir/torrents` 下哈希已不在已知种子集合中的 `*.torrent` 文件，不触碰其他缓存或下载目录。`cache_size` 递归统计整个 `cache_dir` 的字节数。
 
 ## 取消、超时与并发
 
@@ -49,4 +49,4 @@
 
 `max_parallel_torrents` 默认 8，控制单次批量下载中同时推进的种子数量；取值不大于 0 表示不限制。直链文件在批量中按解析结果串行交付，版本元数据校验与种子分组会改变实际完成顺序，但结果仍按请求顺序返回。
 
-适用 SDK 0.5.0-pre.1 · 最后核对 2026-12-20
+适用 SDK 0.5.0-pre.2 · 最后核对 2026-12-20

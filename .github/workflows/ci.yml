@@ -103,6 +103,7 @@ jobs:
           SDK="bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj"
           SMOKE="bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj"
           SEED="bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj"
+          OFFLINE="bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj"
           FIXTURE="bindings/test-fixtures/seeding"
           VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
           dotnet build "$SDK" -p:NodestoneSdkVersion="$VERSION"
@@ -112,6 +113,9 @@ jobs:
           dotnet build "$SEED" -p:NodestoneSdkVersion="$VERSION"
           LD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
             dotnet run --project "$SEED" --no-build -- "$FIXTURE"
+          dotnet build "$OFFLINE" -p:NodestoneSdkVersion="$VERSION"
+          LD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            dotnet run --project "$OFFLINE" --no-build
 
   windows:
     name: windows-x64
@@ -212,6 +216,7 @@ jobs:
           SDK="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj")"
           SMOKE="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj")"
           SEED="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj")"
+          OFFLINE="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj")"
           FIXTURE="$(cygpath -w "$PWD/bindings/test-fixtures/seeding")"
           DOTNET="$(cygpath -u "${DOTNET_ROOT:-C:/Program Files/dotnet}")/dotnet.exe"
           if [ ! -x "$DOTNET" ]; then DOTNET="$(command -v dotnet)"; fi
@@ -221,6 +226,8 @@ jobs:
           "$DOTNET" run --project "$SMOKE" --no-build
           "$DOTNET" build "$SEED" -p:NodestoneSdkVersion="$VERSION"
           "$DOTNET" run --project "$SEED" --no-build -- "$FIXTURE"
+          "$DOTNET" build "$OFFLINE" -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" run --project "$OFFLINE" --no-build
 
   macos:
     name: macos-${{ matrix.arch }}
@@ -310,6 +317,7 @@ jobs:
           SDK="bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj"
           SMOKE="bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj"
           SEED="bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj"
+          OFFLINE="bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj"
           FIXTURE="bindings/test-fixtures/seeding"
           VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
           NODE_LIBS="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${NODESTONE_OPENSSL_PREFIX}/lib:${NODESTONE_BOOST_PREFIX}/lib"
@@ -320,3 +328,6 @@ jobs:
           dotnet build "$SEED" -p:NodestoneSdkVersion="$VERSION"
           DYLD_LIBRARY_PATH="$NODE_LIBS:${DYLD_LIBRARY_PATH:-}" \
             dotnet run --project "$SEED" --no-build -- "$FIXTURE"
+          dotnet build "$OFFLINE" -p:NodestoneSdkVersion="$VERSION"
+          DYLD_LIBRARY_PATH="$NODE_LIBS:${DYLD_LIBRARY_PATH:-}" \
+            dotnet run --project "$OFFLINE" --no-build

@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Nodestone Client SDK — .NET binding offline consistency/stress tests.
+    Copyright (c) Nodestone contributors
+    SPDX-License-Identifier: Apache-2.0
+
+    A self-contained net8.0 console program (no NuGet test framework) that
+    exercises the real nodestone.dll through the managed SDK using only
+    loopback that either refuses connections or stalls locally. It covers the
+    same offline error matrix as the Java tests, callback isolation, shared
+    client concurrency, cross-thread cancellation, large UTF-8 batches and the
+    shutdown race. `dotnet run` exits 0 only when every test passes.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Nodestone.Sdk.OfflineTests</RootNamespace>
+    <AssemblyName>Nodestone.Sdk.OfflineTests</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <!-- Roll forward so a machine with only .NET 10 installed can still run it. -->
+    <RollForward>LatestMajor</RollForward>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Nodestone.Sdk\Nodestone.Sdk.csproj" />
+  </ItemGroup>
+
+  <!--
+    Optional: set NODESTONE_NATIVE_DIR to a directory containing nodestone.dll and
+    it is copied next to the built exe, which is where the loader looks first.
+    Left undefined, the exe can still find the library through
+    NATIVE_DLL_SEARCH_DIRECTORIES or the system PATH.
+  -->
+  <ItemGroup Condition="'$(NODESTONE_NATIVE_DIR)' != ''">
+    <None Include="$(NODESTONE_NATIVE_DIR)\nodestone.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

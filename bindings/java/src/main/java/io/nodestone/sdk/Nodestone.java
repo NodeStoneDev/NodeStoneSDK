@@ -128,7 +128,7 @@ public final class Nodestone {
 
     /**
      * The SDK version this native library was built as, as reported by
-     * {@code nodestone_version()} (e.g. {@code "0.5.0-pre.1"}).
+     * {@code nodestone_version()} (e.g. {@code "0.5.0-pre.2"}).
      *
      * <p>Goes through {@link #ensureLoaded()} first: a native method called
      * before the library loaded raises a bare {@code UnsatisfiedLinkError}
@@ -142,6 +142,19 @@ public final class Nodestone {
     }
 
     private static native String nativeSdkVersion();
+
+    /**
+     * The C ABI version this binding was compiled against and that the loaded
+     * native library reports. The two must match for the JNI bridge to be
+     * safe to use; this accessor exposes the negotiated value so callers (and
+     * tests) can assert it without a client.
+     */
+    public static int abiVersion() {
+        ensureLoaded();
+        return nativeAbiVersion();
+    }
+
+    private static native int nativeAbiVersion();
 
     /**
      * The NCP revision this SDK implements.

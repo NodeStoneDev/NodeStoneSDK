@@ -23,8 +23,9 @@ cargo test --workspace
 
 - **核心单元测试**：位于 `crates/nodestone-core/src` 各模块内，覆盖 URL 规范化与 NSFID、清单解析与签名、种子元数据、存储事务、配置合并、HTTP 重试与取消、上传策略等。
 - **核心集成测试**：位于 `crates/nodestone-core/tests/`，包括 `client_direct`、`client_parity`、`client_seed`、`client_torrent`、`config_parity`、`http_config`、`http_parity`、`metadata_parity`、`torrent_protocol`；使用本地夹具与回环 HTTP 服务模拟清单源、直链与种子下载。
+- **离线端到端测试**：`e2e_offline_matrix` 与 `e2e_recovery` 组合多个提供方、清单缓存、代理策略、限速、计费网络、上传额度、批量并发与做种策略，并验证损坏的 `.resume`、指纹不匹配重检、跨进程重启、反复创建销毁与磁盘空间不足预检；`e2e_recovery` 通过子进程 helper 模拟重启。
 - **引擎测试**：`crates/nodestone-engine/tests/engine.rs` 使用真实 libtorrent 会话与本地构造的种子文件，覆盖会话生命周期、文件选择、代理配置、统计与状态轮询。
-- **C ABI 测试**：`crates/nodestone-capi/src/tests.rs` 直接调用导出函数，覆盖 ABI 与版本字符串、错误对象结构、批量结果顺序、进度终态帧、取消、回调内关闭句柄、并发句柄、同步日志回调以及代理与 TLS 选项校验。
+- **C ABI 测试**：`crates/nodestone-capi/src/tests.rs` 直接调用导出函数，覆盖 ABI 与版本字符串、错误对象结构、批量结果顺序、进度终态帧、取消、回调内关闭句柄、并发句柄、同步日志回调以及代理与 TLS 选项校验；`crates/nodestone-capi/tests/` 下的集成测试编译真实的 C 调用入口并覆盖离线一致性、字符串释放与重复调用。
 
 ### C 冒烟测试
 
@@ -49,38 +50,52 @@ ctest --test-dir build/java --output-on-failure
 
 - `SmokeTest`：无网络、无夹具，验证 JNI 库加载与基本调用。
 - `SeedingSmokeTest`：基于 `bindings/test-fixtures/seeding` 验证做种相关接口。
+- `OfflineConsistencyTest`：通过本地回环服务与夹具校验 Java 与 C ABI 的 ABI 版本、静态信息、错误码、NSFID 规范化、离线失败矩阵与设置项回显。
+- `StressTest`：覆盖同一与多个客户端的并发调用、跨线程取消、关闭竞态、回调隔离、大 JSON 与字符串释放路径。
 
 运行 ctest 时需把 `target/debug` 与 libtorrent 依赖库目录加入加载器搜索路径；Windows 使用 `PATH`，Linux 使用 `LD_LIBRARY_PATH`。若 `nodestone` 不在 `target/debug` 或 `target/release`，配置时传入 `-DNODESTONE_LIBRARY=<路径>`。
 
 ### .NET 绑定测试
 
 ```bash
-dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.1
-dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.1
-dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.1
+dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.2
+dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.2
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.2
+dotnet build bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.2
 dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke --no-build
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bindings/test-fixtures/seeding
+dotnet run --project bindings/dotnet/Nodestone.Sdk.OfflineTests --no-build
 ```
 
-`Nodestone.Sdk.Smoke` 验证 ABI 版本为 0、基本调用与错误映射；`Nodestone.Sdk.SeedingSmoke` 使用做种夹具验证做种控制面。运行前需让 `nodestone` 动态库位于加载器搜索路径；Windows 上可设置 `NODESTONE_NATIVE_DIR=target/debug`，构建冒烟测试时会把 `nodestone.dll` 复制到输出目录。
+`Nodestone.Sdk.Smoke` 验证 ABI 版本为 0、基本调用与错误映射；`Nodestone.Sdk.SeedingSmoke` 使用做种夹具验证做种控制面；`Nodestone.Sdk.OfflineTests` 是不依赖测试框架的离线一致性与压力测试程序，退出码为 0 表示全部用例通过，覆盖 ABI/静态信息、离线错误矩阵、设置项、Unicode 大批量、回调隔离、并发、取消与关闭竞态。运行前需让 `nodestone` 动态库位于加载器搜索路径；Windows 上可设置 `NODESTONE_NATIVE_DIR=target/debug`，构建时会把 `nodestone.dll` 复制到输出目录。
+
+### 性能基线
+
+`scripts/benchmark.sh` 运行离线基准示例（回环 HTTP 直链下载与回环 libtorrent 做种/下载），输出或保存 JSON 报告；它不会由 `cargo test` 编译或执行，也不会访问公网：
+
+```bash
+scripts/benchmark.sh -o baseline.json -- --http-iterations 3 --loopback-iterations 3 --download-mib 8
+```
+
+基准只用于本地对比与趋势观察，当前不作为 CI 门槛。测量应固定硬件、工具链与参数；命令参数见脚本 `--help`。
 
 ## 持续集成
 
-`.github/workflows/ci.yml` 包含三个任务：
+`.github/workflows/ci.yml` 包含五个平台任务：
 
 | 任务 | 运行内容 |
 | --- | --- |
-| `linux-x64` | 拉取并构建锁定版本 libtorrent；`cargo fmt`、`cargo clippy`、`cargo test --workspace`；C 冒烟测试；Java 绑定构建与 ctest；.NET 绑定构建与冒烟测试 |
+| `linux-x64`、`linux-arm64` | 拉取并构建锁定版本 libtorrent；`cargo fmt`、`cargo clippy`、`cargo test --workspace`；C 冒烟测试；Java 绑定构建与 ctest；.NET 绑定构建、冒烟与离线一致性测试 |
 | `windows-x64` | MSYS2 UCRT64 环境执行与 Linux 相同的 Rust、C、Java、.NET 步骤 |
-| `macos-arm64` | Homebrew 安装依赖并构建 libtorrent；运行 Rust 检查与测试以及 C 冒烟测试 |
+| `macos-arm64`、`macos-x64` | Homebrew 安装依赖并构建 libtorrent；运行 Rust 检查与测试、C 冒烟测试以及 Java 与 .NET 绑定构建、冒烟与离线一致性测试 |
 
-发布工作流 `.github/workflows/native-release.yml` 在 `native-v*` 标签上执行三平台构建、测试与打包，详见根目录 [README.md](../README.md)。
+发布工作流 `.github/workflows/native-release.yml` 在 `native-v*` 标签上执行五个平台的构建、测试与打包，随后由 `verify` 任务解包校验每个平台的归档，全部通过后才发布。详见 [release-playbook.md](release-playbook.md)。
 
 ## 本地环境
 
 - **Windows**：在 MSYS2 UCRT64 中安装 `gcc`、`cmake`、`ninja`、`openssl`、`sqlite3`、`zlib`、`boost` 与 Rust GNU 工具链。libtorrent 依赖目录中默认使用 `_toolchain`，也可用 `NODESTONE_TOOLCHAIN_ROOT` 指向自定义目录；跨平台构建时设置 `NODESTONE_LIBTORRENT_PREFIX` 等前缀变量。
 - **Linux**：准备 `build-essential`、`cmake`、`ninja-build`、`git`、`pkg-config`、`libboost-dev`、`libssl-dev`、`libsqlite3-dev` 与 `zlib1g-dev` 等开发包；设置 `NODESTONE_LIBTORRENT_PREFIX`，必要时设置 `NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`。
-- **macOS**：通过 Homebrew 安装 `cmake`、`ninja`、`boost`、`openssl@3`；环境变量同上。当前 macOS 持续集成任务只运行 Rust 测试与 C 冒烟测试，Java 与 .NET 绑定测试在 Linux 与 Windows 上执行。
+- **macOS**：通过 Homebrew 安装 `cmake`、`ninja`、`boost`、`openssl@3`，并为绑定测试安装 JDK 17 与 .NET 8；环境变量同上。持续集成在 macOS 上同样执行 Java 与 .NET 绑定测试。
 - 本地开发时可在 `PATH` 前端加入 `target/debug` 与 libtorrent 依赖的 `bin` 目录，避免运行时找不到动态库。
 
 ## 文档检查
@@ -96,4 +111,4 @@ python3 scripts/docs-lint.py --list
 
 脚本检查行数预算、代码围栏语言、中文占比、纯英文段落、本地链接与锚点、禁止出现的术语、版本字面量以及文档末尾的版本/日期页脚。
 
-适用 SDK 0.5.0-pre.1 · 最后核对 2026-12-20
+适用 SDK 0.5.0-pre.2 · 最后核对 2026-12-20

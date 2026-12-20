@@ -20,7 +20,7 @@
 
 SDK 尚未发布稳定版本，当前 ABI 版本固定为 0：宏 `NODESTONE_ABI_VERSION` 的值为 `0u`，`nodestone_abi_version()` 返回同一数值。ABI 0 是预发布阶段的稳定契约，同一 ABI 版本内的导出符号与 JSON 结构保持兼容；任何不兼容的调整都必须提升 ABI 版本，并同步更新各平台的库名、SONAME、install name 与 Windows DLL 命名规则。
 
-`nodestone_version()` 返回产品版本字符串（如 `0.5.0-pre.1`），它是软件版本而非 ABI 版本；集成方判断二进制兼容性时应检查 `nodestone_abi_version()` 是否等于编译期宏 `NODESTONE_ABI_VERSION`。
+`nodestone_version()` 返回产品版本字符串（如 `0.5.0-pre.2`），它是软件版本而非 ABI 版本；集成方判断二进制兼容性时应检查 `nodestone_abi_version()` 是否等于编译期宏 `NODESTONE_ABI_VERSION`。
 
 ## 类型与回调
 
@@ -70,7 +70,7 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 - `nodestone_version()`：返回产品版本字符串的静态指针，不得释放。
 - `nodestone_libtorrent_version()`：返回所链接 libtorrent 的版本字符串；未链接或无法获取时返回 `"unknown"`，不得释放。
 - `nodestone_error_code_name(code)`：返回错误码的符号名，未知数值返回 `"Unknown"`，不得释放。
-- `nodestone_ncp_version()`：返回实现的 NCP 修订（例如 `0.12.0`），不得释放。
+- `nodestone_ncp_version()`：返回实现的 NCP 修订（例如 `v0.11`），不得释放。
 - `nodestone_default_compass_url()` 与 `nodestone_default_metadata_base_url()`：返回内置清单源与 Mojang 元数据镜像地址，不得释放。
 - `nodestone_nsfid_for_url()`：计算输入 URL 的 NSFID（`url:` 加规范化 HTTP(S) URL 的 Base64），忽略首尾空白。成功时向 `out_nsfid` 写入由 `nodestone_string_free` 释放的字符串，将非空的 `error_json` 置为 `NULL` 并返回 0；失败时将 `out_nsfid` 置为 `NULL`，在非空的 `error_json` 中写入错误对象并返回错误码。`out_nsfid` 必须是有效非空指针，`error_json` 可为 `NULL`。
 - `nodestone_string_free()`：释放通过 `char **` 输出或由 `nodestone_nsfid_for_url` 返回的字符串；传入 `NULL` 无操作。不得用于释放静态字符串，也不得重复释放。
@@ -347,4 +347,4 @@ int main(void) {
 }
 ```
 
-适用 SDK 0.5.0-pre.1 · 最后核对 2026-12-20
+适用 SDK 0.5.0-pre.2 · 最后核对 2026-12-20

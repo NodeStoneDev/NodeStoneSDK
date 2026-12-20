@@ -245,7 +245,9 @@ if(Java_JAVAC_EXECUTABLE)
 
         foreach(_nodestone_java_test
                 "io.nodestone.sdk.SmokeTest;nodestone.java.smoke"
-                "io.nodestone.sdk.SeedingSmokeTest;nodestone.java.seeding")
+                "io.nodestone.sdk.SeedingSmokeTest;nodestone.java.seeding"
+                "io.nodestone.sdk.OfflineConsistencyTest;nodestone.java.consistency"
+                "io.nodestone.sdk.StressTest;nodestone.java.stress")
             list(GET _nodestone_java_test 0 _test_class)
             list(GET _nodestone_java_test 1 _test_name)
             add_test(NAME "${_test_name}"

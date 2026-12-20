@@ -306,9 +306,14 @@ for archive in "$dist"/nodestone-sdk-*; do
             ;;
     esac
     if [ "$os" != windows ]; then
-        if find "$dir" -type f \( -name '*.dll' -o -name '*.exe' \) | grep -q .; then
-            fail "Windows binary in non-Windows archive $base"
-        fi
+        while IFS= read -r -d '' file; do
+            rel="${file#"$dir"/}"
+            # The .NET package ships a managed PE assembly on every platform.
+            case "$rel" in
+                lib/netstandard2.0/Nodestone.Sdk.dll) continue ;;
+            esac
+            fail "Windows binary in non-Windows archive $base: $rel"
+        done < <(find "$dir" -type f \( -name '*.dll' -o -name '*.exe' \) -print0)
         if [ "$os" = linux ]; then
             find "$dir" -type f -name '*.so*' -print0 | while IFS= read -r -d '' file; do
                 [ -L "$file" ] && continue

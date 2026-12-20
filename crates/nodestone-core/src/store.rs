@@ -1,8 +1,8 @@
 //! Durable client state: the SQLite schema backing the persistent cache.
 //!
-//! The path is `<cache_dir>/.nodestone/cache/nsci.db` and cached torrents
-//! live in `<cache_dir>/.nodestone/torrents`. Keeping the layout and the
-//! table names stable lets an upgraded launcher reuse existing state.
+//! The path is `<cache_dir>/cache/nsci.db` and cached torrents
+//! live in `<cache_dir>/torrents`. The layout and table names are
+//! stable across runs of the same generation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

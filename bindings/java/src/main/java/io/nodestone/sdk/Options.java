@@ -660,7 +660,15 @@ public final class Options {
         }
 
         public Builder manifestTtlSeconds(int seconds) {
-            this.manifestTtlSeconds = requireNonNegative(seconds, "manifestTtlSeconds");
+            // Negative TTLs are accepted by the C ABI options schema (and by
+            // the .NET binding) to disable automatic manifest refresh; keep
+            // that available to Java callers as well while still rejecting
+            // other negative values.
+            if (seconds < -1) {
+                throw new IllegalArgumentException(
+                        "manifestTtlSeconds must be >= 0 or -1 (disable refresh)");
+            }
+            this.manifestTtlSeconds = seconds;
             return this;
         }
 
