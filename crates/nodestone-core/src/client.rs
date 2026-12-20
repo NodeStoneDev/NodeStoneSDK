@@ -109,6 +109,37 @@ mod target_tests {
     }
 }
 
+fn direct_hash_of(nsfid: &str) -> Option<String> {
+    let hash = nsfid.strip_prefix("sha256:")?;
+    if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Some(hash.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+struct ManifestRetry;
+
+impl ManifestRetry {
+    /// A cold client has no cached manifest to serve, so a very short cooldown
+    /// keeps repeated misses from paying the same connect timeout again while
+    /// still letting the next user action notice a recovered source quickly.
+    fn cold_delay() -> Duration {
+        Duration::from_secs(1)
+    }
+
+    /// Matches the historical floor and ceiling: at least a minute between
+    /// retries against a source that just failed, at most fifteen.
+    fn after_failure(ttl_seconds: i64) -> Duration {
+        let requested = if ttl_seconds > 0 {
+            ttl_seconds as u64
+        } else {
+            60
+        };
+        Duration::from_secs(requested.clamp(60, 900))
+    }
+}
+
 fn utc_day_now() -> i64 {
     now_secs().div_euclid(86_400)
 }
@@ -597,6 +628,10 @@ pub struct Client {
     metadata: Mutex<MetadataState>,
     registry: Mutex<RegistryState>,
     refresh_gate: Mutex<()>,
+    /// The last failed manifest refresh and the instant until which an
+    /// implicit freshness check must not repeat it. An explicit
+    /// `refresh_manifest` call bypasses this.
+    manifest_failure: Mutex<Option<(Instant, Error)>>,
     upload_limits: Mutex<UploadLimits>,
     engine: Mutex<Option<Arc<Session>>>,
     seeds: Mutex<BTreeMap<String, SeedEntry>>,
@@ -674,6 +709,7 @@ impl Client {
                 manifest,
             }),
             refresh_gate: Mutex::new(()),
+            manifest_failure: Mutex::new(None),
             upload_limits: Mutex::new(upload_limits),
             engine: Mutex::new(None),
             seeds: Mutex::new(BTreeMap::new()),
@@ -1272,6 +1308,12 @@ impl Client {
             .refresh_gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let was_empty = self
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .manifest
+            .is_none();
         let snapshot = self
             .registry
             .lock()
@@ -1346,12 +1388,25 @@ impl Client {
             }
         }
         if !any_ok {
-            return Err(last_error.unwrap_or_else(|| {
+            let error = last_error.unwrap_or_else(|| {
                 Error::new(
                     ErrorCode::NoUsableSource,
                     "no manifest provider is configured",
                 )
-            }));
+            });
+            if error.code != ErrorCode::Cancelled {
+                let delay = if was_empty {
+                    ManifestRetry::cold_delay()
+                } else {
+                    ManifestRetry::after_failure(options.manifest_ttl_seconds)
+                };
+                *self
+                    .manifest_failure
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some((Instant::now() + delay, error.clone()));
+            }
+            return Err(error);
         }
         let merged = union_manifest(&registry.providers);
         if let Some(manifest) = merged {
@@ -1365,6 +1420,10 @@ impl Client {
             .or_else(|| registry.providers.iter().map(|state| state.revision).max())
             .unwrap_or(-1);
         drop(registry);
+        *self
+            .manifest_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         for (level, message) in logs {
             self.emit_log(level, message);
         }
@@ -1392,6 +1451,22 @@ impl Client {
         };
         if !stale {
             return Ok(());
+        }
+        let now = Instant::now();
+        {
+            let failure = self
+                .manifest_failure
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((until, error)) = failure.as_ref() {
+                if now < *until {
+                    return if was_empty {
+                        Err(error.clone())
+                    } else {
+                        Ok(())
+                    };
+                }
+            }
         }
         match self.refresh_manifest_with_cancel(cancel) {
             Ok(_) => Ok(()),
@@ -1464,31 +1539,61 @@ impl Client {
             return Ok(row);
         }
 
-        let mut direct_hash: Option<String> = None;
-        if let Some(hash) = nsfid.strip_prefix("sha256:") {
-            if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                direct_hash = Some(hash.to_ascii_lowercase());
-            }
-        }
+        let direct_hash = direct_hash_of(nsfid);
         self.ensure_manifest_fresh(cancel)?;
+        self.finish_resolve(nsfid, direct_hash.as_deref(), None)
+    }
+
+    /// Resolves an entry for a batch whose single freshness decision has
+    /// already been made. The batch passes the refresh error so an unresolvable
+    /// entry reports why the manifest could not be confirmed instead of a
+    /// misleading "not found".
+    fn resolve_batch(&self, nsfid: &str, refresh_error: Option<&Error>) -> Result<NsciRow> {
+        if let Some(row) = self.store.lookup(nsfid)? {
+            return Ok(row);
+        }
+        let direct_hash = direct_hash_of(nsfid);
+        self.finish_resolve(nsfid, direct_hash.as_deref(), refresh_error)
+    }
+
+    fn finish_resolve(
+        &self,
+        nsfid: &str,
+        direct_hash: Option<&str>,
+        refresh_error: Option<&Error>,
+    ) -> Result<NsciRow> {
         if let Some(row) = self.store.lookup(nsfid)? {
             return Ok(row);
         }
         if let Some(hash) = direct_hash {
-            if self.direct_source(&hash, None).is_some() {
+            if self.direct_source(hash, None).is_some() {
                 return Ok(NsciRow {
                     nsfid: nsfid.to_string(),
-                    torrenthash: hash,
+                    torrenthash: hash.to_string(),
                     rel_path: None,
                     orig_url: None,
                 });
             }
+        }
+        if let Some(error) = refresh_error {
+            return Err(error.clone());
         }
         Err(Error::new(
             ErrorCode::NotFound,
             "no cached or published file matches the identifier",
         )
         .with_nsfid(nsfid))
+    }
+
+    /// One freshness decision for a whole batch. Cancellation still ends the
+    /// operation; any other refresh failure is returned for the batch entries
+    /// that cannot be resolved from the cached manifest.
+    fn ensure_manifest_for_batch(&self, cancel: &CancelHandle) -> Result<Option<Error>> {
+        match self.ensure_manifest_fresh(cancel) {
+            Ok(()) => Ok(None),
+            Err(error) if error.code == ErrorCode::Cancelled => Err(error),
+            Err(error) => Ok(Some(error)),
+        }
     }
 
     fn direct_source(&self, hash: &str, _nsfid: Option<&str>) -> Option<(ManifestDelivery, i64)> {
@@ -1779,6 +1884,11 @@ impl Client {
         let mut prepared: Vec<Option<PreparedFile>> = Vec::with_capacity(requests.len());
         let mut failures_at: Vec<Option<FileFailure>> = vec![None; requests.len()];
         let mut bytes_total = 0i64;
+        let ensure_error = if requests.is_empty() {
+            None
+        } else {
+            self.ensure_manifest_for_batch(&cancel)?
+        };
 
         for (index, request) in requests.iter().enumerate() {
             check_cancel(&cancel)?;
@@ -1796,9 +1906,8 @@ impl Client {
                     continue;
                 }
             };
-            let row = match self.resolve(&nsfid, &cancel) {
+            let row = match self.resolve_batch(&nsfid, ensure_error.as_ref()) {
                 Ok(row) => row,
-                Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
                 Err(error) => {
                     failures_at[index] = Some(failure_from_error(input, &nsfid, &error));
                     finished_count += 1;
@@ -2999,6 +3108,15 @@ impl Client {
         check_cancel(cancel)?;
         let nsfid = nsfid_from_url_or_id(input)?;
         let row = self.resolve(&nsfid, cancel)?;
+        self.obtain_local_path_for_row(row, target, cancel)
+    }
+
+    fn obtain_local_path_for_row(
+        &self,
+        row: NsciRow,
+        target: Option<&str>,
+        cancel: &CancelHandle,
+    ) -> Result<FileOutcome> {
         let orig_url = row
             .orig_url
             .clone()
@@ -3079,11 +3197,21 @@ impl Client {
         self.require_running()?;
         let cancel = self.with_shutdown_cancel(cancel);
         let cancel = &cancel;
+        let ensure_error = if inputs.is_empty() {
+            None
+        } else {
+            self.ensure_manifest_for_batch(cancel)?
+        };
         let mut results = Vec::with_capacity(inputs.len());
         for input in inputs {
             check_cancel(cancel)?;
             let key = nsfid_from_url_or_id(input).unwrap_or_else(|_| input.clone());
-            match self.obtain_local_path(input, None, cancel) {
+            let outcome = (|| -> Result<FileOutcome> {
+                let nsfid = nsfid_from_url_or_id(input)?;
+                let row = self.resolve_batch(&nsfid, ensure_error.as_ref())?;
+                self.obtain_local_path_for_row(row, None, cancel)
+            })();
+            match outcome {
                 Ok(outcome) => results.push(BatchItem::File(outcome)),
                 Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
                 Err(error) => {
@@ -3824,9 +3952,27 @@ impl Client {
         options.renames = renames;
         options.force_recheck = resume.is_none();
         options.resume_data = resume;
-        let id = session
-            .add_torrent(&bytes, &options)
-            .map_err(|error| engine_failure("cannot add torrent for seeding", error, &hash))?;
+        let id = match session.add_torrent(&bytes, &options) {
+            Ok(id) => id,
+            Err(EngineError::ResumeInvalid(_)) if options.resume_data.is_some() => {
+                // The fingerprint passed, but libtorrent could not parse the
+                // saved resume blob. Drop both files and retry with a full
+                // recheck instead of failing seeding permanently.
+                discard_seed_resume(&state_dir, &hash);
+                options.resume_data = None;
+                options.force_recheck = true;
+                session.add_torrent(&bytes, &options).map_err(|error| {
+                    engine_failure("cannot add torrent for seeding", error, &hash)
+                })?
+            }
+            Err(error) => {
+                return Err(engine_failure(
+                    "cannot add torrent for seeding",
+                    error,
+                    &hash,
+                ));
+            }
+        };
         if let Some(expected) = &fingerprint {
             if let Err(error) = write_seed_fingerprint(&state_dir, expected) {
                 self.emit_log(

@@ -16,7 +16,7 @@
 - **系统依赖未固定。** libtorrent 使用锁定的源码，但它通过 CMake 查找并链接宿主机的 Boost、OpenSSL、SQLite 与 zlib；具体版本、编译选项和库路径由各平台环境决定。Rust 构建脚本通过 `NODESTONE_BOOST_PREFIX`、`NODESTONE_OPENSSL_PREFIX` 或 pkg-config/系统搜索路径定位 Boost 与 OpenSSL，并链接系统的 sqlite3、zlib 等库；Windows 还会从编译器目录复制 MinGW 运行库，Linux 与 macOS 会从系统库目录收集 `.so`/`.dylib`。打包时的 `ldd`、`otool` 或运行库收集结果会受这些版本影响。
 - **归档元数据。** tar 会保存文件修改时间、属主、权限与目录项顺序，zip 会保存时间戳；脚本没有设置 `SOURCE_DATE_EPOCH`，也没有对条目顺序、mtime 或属主做统一归一化，仅依赖 `gzip -n` 去掉 gzip 头中的时间。因此即使共享库字节一致，两次打包得到的归档也可能不同，`.sha256` 随之变化。
 - **主机与路径状态。** 检出目录、依赖前缀、临时暂存目录和编译器绝对路径可能进入调试信息、RPATH 或构建缓存；不同机器上的用户名、挂载点与文件系统时间也会影响归档内容。当前没有容器化的固定构建环境，也没有对产物计算构建证明。
-- **范围限制。** 现有工作流仅验证 Linux x64、Windows x64（GNU 工具链）与 macOS arm64；其他平台未经验证，不提供可复现性承诺。
+- **范围限制。** 现有工作流验证 Linux x64、Linux arm64、Windows x64（GNU 工具链）、macOS arm64 与 macOS x64；其他平台（例如 Windows arm64）未经验证，不提供可复现性承诺。
 
 ## 验证两次构建
 
@@ -61,4 +61,4 @@ python3 -m json.tool /tmp/nodestone-lt-pin-check/.pin.json
 4. **修改构建、打包或工作流。** 如果改动会影响编译器参数、依赖收集、剥离或归档方式，至少在对应平台执行一次双构建比较，并在变更说明中记录工具链版本、系统依赖版本、比较命令与结果。涉及发布工作流时，按 [release-playbook.md](release-playbook.md) 先做手动试运行。
 5. **保持产物可追溯。** 不在打包后手工替换归档；需要修正时修改源码、脚本或工作流并重新运行。若新增构建元数据或固定工具链机制，应同步更新本页，而不是依赖未写入仓库的约定。
 
-适用 SDK 0.5.0-pre.1 · 最后核对 2026-12-20
+适用 SDK 0.5.0-pre.2 · 最后核对 2026-12-20

@@ -14,18 +14,14 @@ package io.nodestone.sdk;
  * {@code downloadFiles()} call that is already running, since the call blocks
  * the calling thread.
  *
- * <p><b>Threading.</b> Implementations are invoked on the SDK's libtorrent
- * thread, not on the caller's. Two consequences follow:
+ * <p><b>Threading.</b> Implementations are invoked synchronously on the thread
+ * that called the batch operation, before that call returns. Keep the callback
+ * short: the operation waits for it. Do not call back into the same
+ * {@link NodestoneClient} from the listener.
  *
- * <ul>
- *   <li>Do not touch Swing/JavaFX/Android UI directly; marshal to the UI thread.
- *   <li>Do not call back into the same {@link NodestoneClient}. It serialises
- *       its batch operations, so a re-entrant call deadlocks.
- * </ul>
- *
- * <p>An exception thrown by an implementation is swallowed, logged by the JNI
- * layer, and treated as {@code false} (abort), because letting it propagate
- * across the FFI boundary would be undefined behaviour.
+ * <p>An exception thrown by an implementation is captured by the JNI layer,
+ * treated as an abort, and rethrown on the calling thread when the native call
+ * unwinds; it never crosses the FFI boundary directly.
  */
 @FunctionalInterface
 public interface ProgressListener {

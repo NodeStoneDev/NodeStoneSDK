@@ -237,4 +237,4 @@ Options options = Options.builder()
 
 ---
 
-适用 SDK 0.5.0-pre.1（C ABI 0） · 最后核对 2026-12-19
+适用 SDK 0.5.0-pre.2（C ABI 0） · 最后核对 2026-12-19

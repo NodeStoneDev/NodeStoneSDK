@@ -81,9 +81,9 @@ ctest --test-dir build/java --output-on-failure
 .NET 绑定构建 `Nodestone.Sdk` 及冒烟测试工程，版本号通过 `-p:NodestoneSdkVersion` 传入：
 
 ```bash
-dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.1
-dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.1
-dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.1
+dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.2
+dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.2
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.2
 dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke --no-build
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bindings/test-fixtures/seeding
 ```
@@ -94,7 +94,7 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bi
 
 `scripts/package-050.sh` 负责把已经构建好的产物整理为发布包，不执行编译。用法为 `scripts/package-050.sh <native|java|dotnet> <版本> [输出目录]`。native 包包含共享库、导入库（Windows）与头文件 `include/nodestone/nodestone.h`；java 包包含 JNI 库与 JAR；dotnet 包包含托管程序集与原生库。
 
-持续集成由 `.github/workflows/ci.yml` 执行，覆盖 Linux x64、Windows x64 与 macOS arm64：运行 Rust 格式检查、Clippy、工作区测试、C 冒烟测试，并在 Linux 与 Windows 上运行 Java 与 .NET 测试。推送 `native-v*` 标签会触发 `.github/workflows/native-release.yml`，构建并测试三平台产物，调用打包脚本后发布 GitHub Release。
+持续集成由 `.github/workflows/ci.yml` 执行，覆盖 Linux x64、Linux arm64、Windows x64、macOS arm64 与 macOS x64：运行 Rust 格式检查、Clippy、工作区测试、C 冒烟测试，并在全部平台运行 Java 与 .NET 测试。推送 `native-v*` 标签会触发 `.github/workflows/native-release.yml`，构建并测试五个平台的产物，调用打包脚本、校验归档后发布 GitHub Release。
 
 ## 文档
 
@@ -108,4 +108,4 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bi
 
 本项目基于 Apache License 2.0 发布，详见 [LICENSE](LICENSE)。
 
-适用 SDK 0.5.0-pre.1 · 最后核对 2026-12-20
+适用 SDK 0.5.0-pre.2 · 最后核对 2026-12-20

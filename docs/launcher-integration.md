@@ -64,7 +64,7 @@
 | 下载一组原始直链 | `fetch_files` | 以 URL 列表发起，同样返回批量结果 |
 | 交给引擎做种 | `seed_torrent`、`seed_version` | 见 [seeding.md](seeding.md) |
 
-直链请求会被完整校验大小与摘要后落盘；种子请求由引擎加入会话并优先使用 `<cache_dir>/.nodestone/torrents/` 中缓存的 `.torrent`，缺少时再按清单地址获取或使用磁力链接。`get_file` 即使带 `target_path` 也只解析路径；`get_torrent` 的 `target_path` 仅对直链文件有效，种子交付会忽略它，而直链交付会下载并校验该文件。需要下载一批文件时使用批量接口：
+直链请求会被完整校验大小与摘要后落盘；种子请求由引擎加入会话并优先使用 `<cache_dir>/torrents/` 中缓存的 `.torrent`，缺少时再按清单地址获取或使用磁力链接。`get_file` 即使带 `target_path` 也只解析路径；`get_torrent` 的 `target_path` 仅对直链文件有效，种子交付会忽略它，而直链交付会下载并校验该文件。需要下载一批文件时使用批量接口：
 
 ```json
 {
@@ -89,7 +89,7 @@
 
 ## 6. 缓存、存储与清理
 
-`cache_size` 返回缓存占用字节数，`prune` 清理过期且未被使用的缓存条目，不会删除 `download_dir` 中已交付的文件。会话恢复数据位于 `session_state_path`（默认由核心决定），种子 `.torrent` 缓存位于 `<cache_dir>/.nodestone/torrents/`，校验数据库位于 `<cache_dir>/.nodestone/cache/`。删除缓存目录应只在客户端关闭后手工进行；运行期间清空会破坏状态数据库。
+`cache_size` 返回缓存占用字节数，`prune` 清理过期且未被使用的缓存条目，不会删除 `download_dir` 中已交付的文件。会话恢复数据位于 `session_state_path`（默认由核心决定），种子 `.torrent` 缓存位于 `<cache_dir>/torrents/`，校验数据库位于 `<cache_dir>/cache/`。删除缓存目录应只在客户端关闭后手工进行；运行期间清空会破坏状态数据库。
 
 路径参数使用规范化绝对路径，避免 `..` 与符号链接歧义；向无权限目录写入、磁盘空间不足或目标被占用时，批量项会以 `StorageFailure`（40）或 `DiskFull`（45）失败。网络错误通常标记为可重试；可在 UI 中按错误码与 `retryable` 决定是否允许重试。代理与 TLS 选项在打开或 `set_options` 时校验，额外根证书必须可读且为 PEM。
 
@@ -133,4 +133,4 @@ static int32_t run_download(nodestone_client *client, const char *op_json, char 
 
 若用户点击取消，界面线程应对同一个取消句柄调用 `nodestone_cancel_cancel()`；调用返回后再释放句柄。若不需要进度与取消，可向 `nodestone_client_call()` 传入 `NULL`。
 
-适用 SDK 0.5.0-pre.1 · 最后核对 2026-12-20
+适用 SDK 0.5.0-pre.2 · 最后核对 2026-12-20

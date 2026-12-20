@@ -105,7 +105,7 @@ nodestone_jni   Nodestone.Sdk         |
 
 1. 解析输入并定位交付条目：直链文件、`integrated` 种子、`url` 种子或 `magnetic` 种子。
 2. 直链文件按清单记录的大小与摘要下载并校验，落盘到 `download_dir` 或调用方指定的 `target_path`。
-3. 种子优先使用 `<cache_dir>/.nodestone/torrents/` 中的缓存 `.torrent`，缺失时通过 HTTP 或磁力元数据获取；随后交给引擎垫片添加并轮询状态。
+3. 种子优先使用 `<cache_dir>/torrents/` 中的缓存 `.torrent`，缺失时通过 HTTP 或磁力元数据获取；随后交给引擎垫片添加并轮询状态。
 4. 下载过程按文件与批次发出进度帧；启用元数据校验时，`download_files` 与 `fetch_files` 的结果附带已校验与无法校验的文件数量。
 5. `get_file`、`get_files`、`get_torrent` 与 `get_torrent_for_url` 只解析路径或交付元数据，不主动下载文件负载。
 
@@ -115,14 +115,14 @@ nodestone_jni   Nodestone.Sdk         |
 
 准入控制由网络计费状态与上传策略共同决定：当网络被判定为计费且策略禁止计费网络做种时，操作返回 `UploadDisabled`（43）。上传速率由手动限速、每日配额与策略共同计算；达到每日配额或处于受限策略时，上传限速降为最低值。已上传字节数持久化在状态库中。
 
-引擎会话恢复状态保存在 `session_state_path` 下的 `fastresume` 目录，每个种子对应 `.resume` 与指纹文件；指纹不匹配时丢弃恢复数据并强制重新校验。
+引擎会话恢复状态保存在 `session_state_path` 下的 `fastresume` 目录，每个种子对应 `.resume` 与指纹文件；指纹不匹配、恢复数据损坏或引擎拒绝解析时丢弃恢复数据并强制重新校验。
 
 ## 存储布局
 
 | 路径 | 内容 |
 | --- | --- |
-| `<cache_dir>/.nodestone/cache/nsci.db` | SQLite 状态库 |
-| `<cache_dir>/.nodestone/torrents/<hash>.torrent` | 缓存的种子元数据 |
+| `<cache_dir>/cache/nsci.db` | SQLite 状态库 |
+| `<cache_dir>/torrents/<hash>.torrent` | 缓存的种子元数据 |
 | `<session_state_path>/fastresume/` | 引擎会话恢复数据与指纹 |
 | `download_dir` | 默认下载目录，可在每个请求中覆盖目标路径 |
 
@@ -141,4 +141,4 @@ nodestone_jni   Nodestone.Sdk         |
 
 版本元数据校验支持 `disabled`、`mojang`、`bmclapi` 与 `auto` 四种模式；`auto` 按可用性选择镜像，`metadata_base_url` 为空时使用内置镜像地址。
 
-适用 SDK 0.5.0-pre.1 · 最后核对 2026-12-20
+适用 SDK 0.5.0-pre.2 · 最后核对 2026-12-20

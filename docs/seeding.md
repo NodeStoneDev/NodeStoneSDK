@@ -16,7 +16,7 @@
 {
   "op": "seed_torrent",
   "args": {
-    "path": "C:/Nodestone/cache/.nodestone/torrents/6f1d2c9a4b8e7f0a1b2c3d4e5f60718293a4b5c6d7e8f901234567890abcdef1.torrent",
+    "path": "C:/Nodestone/cache/torrents/6f1d2c9a4b8e7f0a1b2c3d4e5f60718293a4b5c6d7e8f901234567890abcdef1.torrent",
     "content_path": "C:/Nodestone/downloads"
   }
 }
@@ -85,7 +85,7 @@
 
 ## 7. 恢复数据与文件指纹
 
-恢复数据保存在 `session_state_path` 配置的目录，默认由核心决定；单个种子对应 `fastresume/<hash>.resume` 与 `fastresume/<hash>.fingerprint.json`。指纹记录版本、种子哈希以及每个目标文件的索引、相对路径、绝对路径、大小与修改时间纳秒值。只有目标文件全部存在且大小匹配时才会写入指纹；启动加载时仅当指纹一致且恢复数据大小在 1 到 32 MiB 之间才使用恢复数据，否则丢弃并强制重新校验。文件被移动、替换或修改时间变化会使指纹失效，做过种内容移动后首次校验可能较慢，这是预期行为。不要在客户端运行期间手工编辑或删除这些文件；需要重置时先停止对应种子或关闭客户端。
+恢复数据保存在 `session_state_path` 配置的目录，默认由核心决定；单个种子对应 `fastresume/<hash>.resume` 与 `fastresume/<hash>.fingerprint.json`。指纹记录版本、种子哈希以及每个目标文件的索引、相对路径、绝对路径、大小与修改时间纳秒值。只有目标文件全部存在且大小匹配时才会写入指纹；启动加载时仅当指纹一致且恢复数据大小在 1 到 32 MiB 之间才尝试使用恢复数据；若引擎判定恢复数据无法解析，会丢弃它并回退到强制重新校验。文件被移动、替换或修改时间变化会使指纹失效，做过种内容移动后首次校验可能较慢，这是预期行为。不要在客户端运行期间手工编辑或删除这些文件；需要重置时先停止对应种子或关闭客户端。
 
 ```json
 {"op": "seed_status", "args": {}}
@@ -109,4 +109,4 @@ Java 绑定通过 `seedTorrent(path, savePath, contentPath)` 添加种子，`pla
 4. 周期性调用 `service_seed` 驱动会话并更新界面；需要暂停时调用 `pause_seed`，结束时调用 `stop_seed`。
 5. 退出前停止所有做种并关闭客户端；恢复数据会在下次添加同一内容时自动尝试复用。
 
-适用 SDK 0.5.0-pre.1 · 最后核对 2026-12-20
+适用 SDK 0.5.0-pre.2 · 最后核对 2026-12-20
