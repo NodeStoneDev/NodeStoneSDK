@@ -1,11 +1,11 @@
 /*
- * Nodestone Client SDK — .NET binding smoke test (C ABI 5 / nodestone5).
+ * Nodestone Client SDK — .NET binding smoke test (nodestone).
  * Copyright (c) Nodestone contributors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Exercises everything that does not need the network: load nodestone5,
+ * Exercises everything that does not need the network: load nodestone,
  * check the ABI version, create and dispose a client, read basic state and
- * verify that operations absent from ABI 5 fail deterministically.
+ * verify that unavailable operations fail deterministically.
  */
 
 using System;
@@ -25,8 +25,8 @@ namespace Nodestone.Sdk.Smoke
             {
                 try
                 {
-                    if (NodestoneSdk.AbiVersion != 5u)
-                        throw new InvalidOperationException("Expected C ABI version 5, got " + NodestoneSdk.AbiVersion);
+                    if (NodestoneSdk.AbiVersion != 0u)
+                        throw new InvalidOperationException("Expected C ABI version 0, got " + NodestoneSdk.AbiVersion);
                     if (string.IsNullOrEmpty(NodestoneSdk.SdkVersion))
                         throw new InvalidOperationException("SdkVersion is empty");
                     if (string.IsNullOrEmpty(NodestoneSdk.LibtorrentVersion))
@@ -34,7 +34,7 @@ namespace Nodestone.Sdk.Smoke
                 }
                 catch (Exception ex) when (ex is DllNotFoundException || ex is EntryPointNotFoundException)
                 {
-                    Console.Error.WriteLine("Native nodestone5 library is not loadable: " + ex.Message);
+                    Console.Error.WriteLine("Native nodestone library is not loadable: " + ex.Message);
                     return 2;
                 }
 

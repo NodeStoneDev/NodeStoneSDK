@@ -6,11 +6,11 @@
 package io.nodestone.sdk;
 
 /**
- * The failure of one SDK call: an {@link ErrorCode} plus the diagnostics the
- * C {@code NodestoneError} struct carries.
+ * The failure of one SDK call: an {@link ErrorCode} plus the diagnostics from
+ * the error JSON object returned by the SDK.
  *
- * <p>It is unchecked on purpose. The C++ API reports everything by throwing
- * {@code nodestone::Error}, and requiring a checked exception here would force
+ * <p>It is unchecked on purpose. Every SDK failure arrives as a
+ * {@code NodestoneException}, and requiring a checked exception here would force
  * {@code try}/{@code catch} around every asset-index lookup while adding no
  * safety; a launcher that ignores a failure wants a crash with a readable
  * message, not a swallowed one.
@@ -32,7 +32,7 @@ public class NodestoneException extends RuntimeException {
     /**
      * The constructor the JNI layer uses.
      *
-     * @param code          the raw {@code NodestoneErrorCode} value
+     * @param code          the raw numeric ABI error code
      * @param message       the SDK's human-readable message, never null
      * @param origUrl       the Mojang-original URL, or null
      * @param nsfid         the NSFID that could not be resolved, or null
@@ -117,7 +117,7 @@ public class NodestoneException extends RuntimeException {
         return text.toString();
     }
 
-    /** The C struct fills unused fields with "", which is not useful in Java. */
+    /** The error JSON may use an empty string for an absent field; normalize it to null. */
     private static String blankToNull(String value) {
         return value == null || value.isEmpty() ? null : value;
     }

@@ -1,74 +1,74 @@
-//! Raw declarations for the private `ns5e` C ABI.
+//! Raw declarations for the private `nse` C ABI.
 //!
-//! Keep this file in lockstep with `native/engine/ns5e.h`. Both sides are
+//! Keep this file in lockstep with `native/engine/nse.h`. Both sides are
 //! compiled from this repository at the same time; `Session::new` refuses to
-//! run against a shim whose `NS5E_ABI_VERSION` differs from the constant here.
+//! run against a shim whose `NSE_ABI_VERSION` differs from the constant here.
 
 #![allow(dead_code)]
 
 use std::os::raw::c_char;
 
-/// Must match `NS5E_ABI_VERSION` in `ns5e.h`.
-pub const NS5E_ABI_VERSION: u32 = 3;
+/// Must match `NSE_ABI_VERSION` in `nse.h`.
+pub const NSE_ABI_VERSION: u32 = 0;
 
 /// Bytes needed for any torrent id (64 hex chars + NUL).
-pub const NS5E_MAX_ID_LEN: usize = 65;
+pub const NSE_MAX_ID_LEN: usize = 65;
 
 // Error codes (all failures are negative; 0 is success).
-pub const NS5E_OK: i32 = 0;
-pub const NS5E_ERR_INVALID_ARGUMENT: i32 = -1;
-pub const NS5E_ERR_NOT_FOUND: i32 = -2;
-pub const NS5E_ERR_DUPLICATE: i32 = -3;
-pub const NS5E_ERR_INVALID_TORRENT: i32 = -4;
-pub const NS5E_ERR_LIBTORRENT: i32 = -5;
-pub const NS5E_ERR_NOT_RUNNING: i32 = -6;
-pub const NS5E_ERR_NO_METADATA: i32 = -7;
-pub const NS5E_ERR_OUT_OF_RANGE: i32 = -8;
-pub const NS5E_ERR_UNSUPPORTED: i32 = -9;
-pub const NS5E_ERR_INTERNAL: i32 = -10;
-pub const NS5E_ERR_RESUME_INVALID: i32 = -11;
-pub const NS5E_ERR_IO: i32 = -12;
-pub const NS5E_ERR_BUFFER_TOO_SMALL: i32 = -13;
+pub const NSE_OK: i32 = 0;
+pub const NSE_ERR_INVALID_ARGUMENT: i32 = -1;
+pub const NSE_ERR_NOT_FOUND: i32 = -2;
+pub const NSE_ERR_DUPLICATE: i32 = -3;
+pub const NSE_ERR_INVALID_TORRENT: i32 = -4;
+pub const NSE_ERR_LIBTORRENT: i32 = -5;
+pub const NSE_ERR_NOT_RUNNING: i32 = -6;
+pub const NSE_ERR_NO_METADATA: i32 = -7;
+pub const NSE_ERR_OUT_OF_RANGE: i32 = -8;
+pub const NSE_ERR_UNSUPPORTED: i32 = -9;
+pub const NSE_ERR_INTERNAL: i32 = -10;
+pub const NSE_ERR_RESUME_INVALID: i32 = -11;
+pub const NSE_ERR_IO: i32 = -12;
+pub const NSE_ERR_BUFFER_TOO_SMALL: i32 = -13;
 
-// Bit flags for `Ns5eAddTorrentParams::flags`.
-pub const NS5E_ADD_PAUSED: i32 = 1 << 0;
-pub const NS5E_ADD_SEED_MODE: i32 = 1 << 1;
-pub const NS5E_ADD_FORCE_RECHECK: i32 = 1 << 2;
+// Bit flags for `NseAddTorrentParams::flags`.
+pub const NSE_ADD_PAUSED: i32 = 1 << 0;
+pub const NSE_ADD_SEED_MODE: i32 = 1 << 1;
+pub const NSE_ADD_FORCE_RECHECK: i32 = 1 << 2;
 
-// `Ns5eTorrentStatus::state` values.
-pub const NS5E_TORRENT_STATE_CHECKING_FILES: i32 = 0;
-pub const NS5E_TORRENT_STATE_CHECKING_RESUME_DATA: i32 = 1;
-pub const NS5E_TORRENT_STATE_DOWNLOADING_METADATA: i32 = 2;
-pub const NS5E_TORRENT_STATE_DOWNLOADING: i32 = 3;
-pub const NS5E_TORRENT_STATE_FINISHED: i32 = 4;
-pub const NS5E_TORRENT_STATE_SEEDING: i32 = 5;
-pub const NS5E_TORRENT_STATE_UNKNOWN: i32 = 6;
+// `NseTorrentStatus::state` values.
+pub const NSE_TORRENT_STATE_CHECKING_FILES: i32 = 0;
+pub const NSE_TORRENT_STATE_CHECKING_RESUME_DATA: i32 = 1;
+pub const NSE_TORRENT_STATE_DOWNLOADING_METADATA: i32 = 2;
+pub const NSE_TORRENT_STATE_DOWNLOADING: i32 = 3;
+pub const NSE_TORRENT_STATE_FINISHED: i32 = 4;
+pub const NSE_TORRENT_STATE_SEEDING: i32 = 5;
+pub const NSE_TORRENT_STATE_UNKNOWN: i32 = 6;
 
-// `Ns5eSessionConfig::proxy_mode` values.
-pub const NS5E_PROXY_AUTO: i32 = 0;
-pub const NS5E_PROXY_DISABLED: i32 = 1;
-pub const NS5E_PROXY_EXPLICIT: i32 = 2;
+// `NseSessionConfig::proxy_mode` values.
+pub const NSE_PROXY_AUTO: i32 = 0;
+pub const NSE_PROXY_DISABLED: i32 = 1;
+pub const NSE_PROXY_EXPLICIT: i32 = 2;
 
-// `ns5e_probe_network_cost` results.
-pub const NS5E_NETWORK_COST_UNKNOWN: u32 = 0;
-pub const NS5E_NETWORK_COST_UNMETERED: u32 = 1;
-pub const NS5E_NETWORK_COST_METERED: u32 = 2;
+// `nse_probe_network_cost` results.
+pub const NSE_NETWORK_COST_UNKNOWN: u32 = 0;
+pub const NSE_NETWORK_COST_UNMETERED: u32 = 1;
+pub const NSE_NETWORK_COST_METERED: u32 = 2;
 
 /// Opaque engine session handle.
 #[repr(C)]
-pub struct Ns5eSession {
+pub struct NseSession {
     _private: [u8; 0],
 }
 
 /// Opaque torrent-info object owned by the caller.
 #[repr(C)]
-pub struct Ns5eTorrentInfo {
+pub struct NseTorrentInfo {
     _private: [u8; 0],
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct Ns5eSessionConfig {
+pub struct NseSessionConfig {
     pub download_dir: *const c_char,
     pub state_dir: *const c_char,
     pub user_agent: *const c_char,
@@ -90,7 +90,7 @@ pub struct Ns5eSessionConfig {
     pub no_proxy: *const c_char,
 }
 
-impl Default for Ns5eSessionConfig {
+impl Default for NseSessionConfig {
     fn default() -> Self {
         Self {
             download_dir: std::ptr::null(),
@@ -118,14 +118,14 @@ impl Default for Ns5eSessionConfig {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct Ns5eFileRename {
+pub struct NseFileRename {
     pub file_index: i32,
     pub target_path: *const c_char,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct Ns5eAddTorrentParams {
+pub struct NseAddTorrentParams {
     pub torrent_bytes: *const u8,
     pub torrent_bytes_len: i64,
     pub magnet_uri: *const c_char,
@@ -133,7 +133,7 @@ pub struct Ns5eAddTorrentParams {
     pub flags: i32,
     pub selected_files: *const i32,
     pub selected_file_count: i32,
-    pub renames: *const Ns5eFileRename,
+    pub renames: *const NseFileRename,
     pub rename_count: i32,
     pub resume_data: *const u8,
     pub resume_data_len: i64,
@@ -141,7 +141,7 @@ pub struct Ns5eAddTorrentParams {
     pub initial_peer_count: i32,
 }
 
-impl Default for Ns5eAddTorrentParams {
+impl Default for NseAddTorrentParams {
     fn default() -> Self {
         Self {
             torrent_bytes: std::ptr::null(),
@@ -163,7 +163,7 @@ impl Default for Ns5eAddTorrentParams {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Ns5eFileEntry {
+pub struct NseFileEntry {
     pub index: i32,
     pub pad_file: i32,
     pub offset: i64,
@@ -172,7 +172,7 @@ pub struct Ns5eFileEntry {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Ns5eTorrentStatus {
+pub struct NseTorrentStatus {
     pub state: i32,
     pub has_metadata: i32,
     pub is_seeding: i32,
@@ -196,7 +196,7 @@ pub struct Ns5eTorrentStatus {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Ns5eSessionTotals {
+pub struct NseSessionTotals {
     pub torrent_count: i32,
     pub num_peers: i32,
     pub num_seeds: i32,
@@ -208,15 +208,15 @@ pub struct Ns5eSessionTotals {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct Ns5eTorrentUpload {
-    pub id: [c_char; NS5E_MAX_ID_LEN],
+pub struct NseTorrentUpload {
+    pub id: [c_char; NSE_MAX_ID_LEN],
     pub total_upload: i64,
 }
 
-impl Default for Ns5eTorrentUpload {
+impl Default for NseTorrentUpload {
     fn default() -> Self {
         Self {
-            id: [0; NS5E_MAX_ID_LEN],
+            id: [0; NSE_MAX_ID_LEN],
             total_upload: 0,
         }
     }
@@ -224,7 +224,7 @@ impl Default for Ns5eTorrentUpload {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct Ns5eRuntimeSettings {
+pub struct NseRuntimeSettings {
     pub user_agent: *const c_char,
     pub enable_dht: i32,
     pub enable_lsd: i32,
@@ -237,7 +237,7 @@ pub struct Ns5eRuntimeSettings {
     pub connections_limit: i32,
 }
 
-impl Default for Ns5eRuntimeSettings {
+impl Default for NseRuntimeSettings {
     fn default() -> Self {
         Self {
             user_agent: std::ptr::null(),
@@ -256,120 +256,115 @@ impl Default for Ns5eRuntimeSettings {
 
 extern "C" {
     // Last error (thread-local).
-    pub fn ns5e_last_error_code() -> u32;
-    pub fn ns5e_last_error_message(buffer: *mut c_char, capacity: i32) -> i32;
-    pub fn ns5e_last_error_clear();
+    pub fn nse_last_error_code() -> u32;
+    pub fn nse_last_error_message(buffer: *mut c_char, capacity: i32) -> i32;
+    pub fn nse_last_error_clear();
 
     // Engine identity.
-    pub fn ns5e_abi_version() -> u32;
-    pub fn ns5e_libtorrent_version() -> *const c_char;
-    pub fn ns5e_probe_network_cost(out_cost: *mut u32) -> i32;
+    pub fn nse_abi_version() -> u32;
+    pub fn nse_libtorrent_version() -> *const c_char;
+    pub fn nse_probe_network_cost(out_cost: *mut u32) -> i32;
 
     // Session.
-    pub fn ns5e_session_create(
-        config: *const Ns5eSessionConfig,
-        out_session: *mut *mut Ns5eSession,
+    pub fn nse_session_create(
+        config: *const NseSessionConfig,
+        out_session: *mut *mut NseSession,
     ) -> i32;
-    pub fn ns5e_session_shutdown(session: *mut Ns5eSession) -> i32;
-    pub fn ns5e_session_destroy(session: *mut Ns5eSession);
-    pub fn ns5e_session_listen_port(session: *mut Ns5eSession) -> i32;
-    pub fn ns5e_session_set_upload_rate_limit(
-        session: *mut Ns5eSession,
+    pub fn nse_session_shutdown(session: *mut NseSession) -> i32;
+    pub fn nse_session_destroy(session: *mut NseSession);
+    pub fn nse_session_listen_port(session: *mut NseSession) -> i32;
+    pub fn nse_session_set_upload_rate_limit(
+        session: *mut NseSession,
         bytes_per_second: i64,
     ) -> i32;
-    pub fn ns5e_session_set_connections_limit(
-        session: *mut Ns5eSession,
+    pub fn nse_session_set_connections_limit(
+        session: *mut NseSession,
         connections_limit: i32,
     ) -> i32;
-    pub fn ns5e_session_apply_settings(
-        session: *mut Ns5eSession,
-        settings: *const Ns5eRuntimeSettings,
+    pub fn nse_session_apply_settings(
+        session: *mut NseSession,
+        settings: *const NseRuntimeSettings,
     ) -> i32;
-    pub fn ns5e_session_set_proxy(
-        session: *mut Ns5eSession,
+    pub fn nse_session_set_proxy(
+        session: *mut NseSession,
         proxy_mode: i32,
         proxy_url: *const c_char,
         no_proxy: *const c_char,
     ) -> i32;
-    pub fn ns5e_session_totals(
-        session: *mut Ns5eSession,
-        out_totals: *mut Ns5eSessionTotals,
-    ) -> i32;
-    pub fn ns5e_session_upload_snapshot(
-        session: *mut Ns5eSession,
-        out_entries: *mut Ns5eTorrentUpload,
+    pub fn nse_session_totals(session: *mut NseSession, out_totals: *mut NseSessionTotals) -> i32;
+    pub fn nse_session_upload_snapshot(
+        session: *mut NseSession,
+        out_entries: *mut NseTorrentUpload,
         capacity: i32,
         out_count: *mut i32,
     ) -> i32;
-    pub fn ns5e_session_add_torrent(
-        session: *mut Ns5eSession,
-        params: *const Ns5eAddTorrentParams,
+    pub fn nse_session_add_torrent(
+        session: *mut NseSession,
+        params: *const NseAddTorrentParams,
         id_buffer: *mut c_char,
         id_capacity: i32,
     ) -> i32;
-    pub fn ns5e_session_torrent_status(
-        session: *mut Ns5eSession,
+    pub fn nse_session_torrent_status(
+        session: *mut NseSession,
         id: *const c_char,
-        out_status: *mut Ns5eTorrentStatus,
+        out_status: *mut NseTorrentStatus,
         error_buffer: *mut c_char,
         error_capacity: i32,
     ) -> i32;
-    pub fn ns5e_session_torrent_info(
-        session: *mut Ns5eSession,
+    pub fn nse_session_torrent_info(
+        session: *mut NseSession,
         id: *const c_char,
-        out_info: *mut *mut Ns5eTorrentInfo,
+        out_info: *mut *mut NseTorrentInfo,
     ) -> i32;
-    pub fn ns5e_session_torrent_export(
-        session: *mut Ns5eSession,
+    pub fn nse_session_torrent_export(
+        session: *mut NseSession,
         id: *const c_char,
         buffer: *mut u8,
         capacity: i64,
     ) -> i64;
-    pub fn ns5e_session_torrent_pause(session: *mut Ns5eSession, id: *const c_char) -> i32;
-    pub fn ns5e_session_torrent_resume(session: *mut Ns5eSession, id: *const c_char) -> i32;
-    pub fn ns5e_session_torrent_force_recheck(session: *mut Ns5eSession, id: *const c_char) -> i32;
-    pub fn ns5e_session_torrent_force_reannounce(
-        session: *mut Ns5eSession,
-        id: *const c_char,
-    ) -> i32;
-    pub fn ns5e_session_torrent_set_file_priorities(
-        session: *mut Ns5eSession,
+    pub fn nse_session_torrent_pause(session: *mut NseSession, id: *const c_char) -> i32;
+    pub fn nse_session_torrent_resume(session: *mut NseSession, id: *const c_char) -> i32;
+    pub fn nse_session_torrent_force_recheck(session: *mut NseSession, id: *const c_char) -> i32;
+    pub fn nse_session_torrent_force_reannounce(session: *mut NseSession, id: *const c_char)
+        -> i32;
+    pub fn nse_session_torrent_set_file_priorities(
+        session: *mut NseSession,
         id: *const c_char,
         selected_files: *const i32,
         selected_count: i32,
     ) -> i32;
-    pub fn ns5e_session_torrent_rename_file(
-        session: *mut Ns5eSession,
+    pub fn nse_session_torrent_rename_file(
+        session: *mut NseSession,
         id: *const c_char,
         file_index: i32,
         target_path: *const c_char,
     ) -> i32;
-    pub fn ns5e_session_torrent_remove(
-        session: *mut Ns5eSession,
+    pub fn nse_session_torrent_remove(
+        session: *mut NseSession,
         id: *const c_char,
         delete_files: i32,
     ) -> i32;
 
     // Torrent info objects.
-    pub fn ns5e_torrent_parse(
+    pub fn nse_torrent_parse(
         bytes: *const u8,
         length: i64,
-        out_info: *mut *mut Ns5eTorrentInfo,
+        out_info: *mut *mut NseTorrentInfo,
     ) -> i32;
-    pub fn ns5e_torrent_info_free(info: *mut Ns5eTorrentInfo);
-    pub fn ns5e_torrent_info_name(info: *const Ns5eTorrentInfo) -> *const c_char;
-    pub fn ns5e_torrent_info_hash_v1(info: *const Ns5eTorrentInfo) -> *const c_char;
-    pub fn ns5e_torrent_info_hash_v2(info: *const Ns5eTorrentInfo) -> *const c_char;
-    pub fn ns5e_torrent_info_total_size(info: *const Ns5eTorrentInfo) -> i64;
-    pub fn ns5e_torrent_info_piece_length(info: *const Ns5eTorrentInfo) -> i32;
-    pub fn ns5e_torrent_info_num_files(info: *const Ns5eTorrentInfo) -> i32;
-    pub fn ns5e_torrent_info_file(
-        info: *const Ns5eTorrentInfo,
+    pub fn nse_torrent_info_free(info: *mut NseTorrentInfo);
+    pub fn nse_torrent_info_name(info: *const NseTorrentInfo) -> *const c_char;
+    pub fn nse_torrent_info_hash_v1(info: *const NseTorrentInfo) -> *const c_char;
+    pub fn nse_torrent_info_hash_v2(info: *const NseTorrentInfo) -> *const c_char;
+    pub fn nse_torrent_info_total_size(info: *const NseTorrentInfo) -> i64;
+    pub fn nse_torrent_info_piece_length(info: *const NseTorrentInfo) -> i32;
+    pub fn nse_torrent_info_num_files(info: *const NseTorrentInfo) -> i32;
+    pub fn nse_torrent_info_file(
+        info: *const NseTorrentInfo,
         file_index: i32,
-        out_entry: *mut Ns5eFileEntry,
+        out_entry: *mut NseFileEntry,
     ) -> i32;
-    pub fn ns5e_torrent_info_file_path(
-        info: *const Ns5eTorrentInfo,
+    pub fn nse_torrent_info_file_path(
+        info: *const NseTorrentInfo,
         file_index: i32,
         buffer: *mut c_char,
         capacity: i32,

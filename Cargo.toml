@@ -1,15 +1,24 @@
 [workspace]
-# 0.5 replaces the old C ABI wrapper with a Rust core. The 0.4 Rust wrappers
-# remain in bindings/rust for the frozen 0.4.x branch and are deliberately not
-# workspace members: their package names (`nodestone-core` in particular) now
-# belong to the real core crate.
 members = [
     "crates/nodestone-core",
     "crates/nodestone-engine",
     "crates/nodestone-capi",
 ]
-exclude = ["bindings/rust"]
 resolver = "2"
+
+# Release artifacts are shipped in the native, Java and .NET SDK packages, so
+# optimize for size. `panic = "unwind"` is required: the C ABI boundary catches
+# panics with `catch_unwind` instead of aborting the host process. Symbol
+# stripping of the packaged shared libraries (with an ad-hoc re-sign on macOS)
+# happens in scripts/package-050.sh.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug = false
+strip = "debuginfo"
+incremental = false
 
 [workspace.package]
 version = "0.5.0-pre.1"

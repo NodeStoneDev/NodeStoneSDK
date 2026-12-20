@@ -1,5 +1,5 @@
 /*
- * Nodestone Client SDK — .NET binding: C ABI 5 (nodestone5) interop.
+ * Nodestone Client SDK — .NET binding: C ABI (nodestone) interop.
  * Copyright (c) Nodestone contributors
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -12,13 +12,13 @@ using System.Text;
 namespace Nodestone
 {
     /// <summary>
-    /// P/Invoke declarations for the opaque JSON-based C ABI generation 5.
+    /// P/Invoke declarations for the opaque JSON-based C ABI.
     /// Every call passes configuration and operation arguments as UTF-8 JSON
     /// and receives JSON back; no native structs cross the boundary.
     /// </summary>
     internal static class NativeMethods
     {
-        private const string Library = "nodestone5";
+        private const string Library = "nodestone";
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate void ProgressCallbackNative(IntPtr user, IntPtr progressJson);
@@ -27,38 +27,38 @@ namespace Nodestone
         internal delegate void LogCallbackNative(IntPtr user, IntPtr logJson);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern uint ns5_abi_version();
+        internal static extern uint nodestone_abi_version();
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern IntPtr ns5_version();
+        internal static extern IntPtr nodestone_version();
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern IntPtr ns5_libtorrent_version();
+        internal static extern IntPtr nodestone_libtorrent_version();
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern IntPtr ns5_ncp_version();
+        internal static extern IntPtr nodestone_ncp_version();
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern IntPtr ns5_default_compass_url();
+        internal static extern IntPtr nodestone_default_compass_url();
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern IntPtr ns5_default_metadata_base_url();
+        internal static extern IntPtr nodestone_default_metadata_base_url();
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern int ns5_nsfid_for_url(
+        internal static extern int nodestone_nsfid_for_url(
             IntPtr origUrl, out IntPtr outNsfid, out IntPtr errorJson);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern void ns5_string_free(IntPtr text);
+        internal static extern void nodestone_string_free(IntPtr text);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern IntPtr ns5_client_open(IntPtr configJson, out IntPtr errorJson);
+        internal static extern IntPtr nodestone_client_open(IntPtr configJson, out IntPtr errorJson);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern void ns5_client_close(IntPtr client);
+        internal static extern void nodestone_client_close(IntPtr client);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern int ns5_client_call(
+        internal static extern int nodestone_client_call(
             IntPtr client,
             IntPtr opJson,
             ProgressCallbackNative? progressCallback,
@@ -68,16 +68,16 @@ namespace Nodestone
             out IntPtr outJson);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern IntPtr ns5_cancel_new();
+        internal static extern IntPtr nodestone_cancel_new();
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern void ns5_cancel_cancel(IntPtr cancel);
+        internal static extern void nodestone_cancel_cancel(IntPtr cancel);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern int ns5_cancel_is_cancelled(IntPtr cancel);
+        internal static extern int nodestone_cancel_is_cancelled(IntPtr cancel);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern void ns5_cancel_free(IntPtr cancel);
+        internal static extern void nodestone_cancel_free(IntPtr cancel);
     }
 
     /// <summary>UTF-8 allocation and decoding helpers for the C ABI.</summary>
@@ -109,7 +109,7 @@ namespace Nodestone
             return pointer == IntPtr.Zero ? null! : ReadUtf8(pointer);
         }
 
-        /// <summary>Reads a library-owned output string and frees it with ns5_string_free.</summary>
+        /// <summary>Reads a library-owned output string and frees it with nodestone_string_free.</summary>
         internal static string TakeOutputString(IntPtr pointer)
         {
             if (pointer == IntPtr.Zero) return string.Empty;
@@ -119,7 +119,7 @@ namespace Nodestone
             }
             finally
             {
-                NativeMethods.ns5_string_free(pointer);
+                NativeMethods.nodestone_string_free(pointer);
             }
         }
 

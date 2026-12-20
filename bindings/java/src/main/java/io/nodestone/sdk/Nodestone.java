@@ -7,13 +7,13 @@ package io.nodestone.sdk;
 
 /**
  * Static entry points: version strings and the default endpoints available
- * through the Nodestone 5 JSON C ABI.
+ * through the Nodestone JSON C ABI.
  *
  * <p>Also owns loading of the {@code nodestone_jni} native library, so that
  * every other class can rely on it being loaded first.
  *
  * <p>Loading order is: the {@code nodestone.jni.path} system property (an
- * absolute path to the DLL), then {@code java.library.path} via
+ * absolute path to the native library), then {@code java.library.path} via
  * {@link System#loadLibrary(String)}, then a few well-known locations relative
  * to the jar. An explicit property is tried first because launchers commonly
  * ship the DLL next to their own executable rather than on
@@ -128,7 +128,7 @@ public final class Nodestone {
 
     /**
      * The SDK version this native library was built as, as reported by
-     * {@code ns5_version()} (e.g. {@code "0.5.0-pre.1"}).
+     * {@code nodestone_version()} (e.g. {@code "0.5.0-pre.1"}).
      *
      * <p>Goes through {@link #ensureLoaded()} first: a native method called
      * before the library loaded raises a bare {@code UnsatisfiedLinkError}

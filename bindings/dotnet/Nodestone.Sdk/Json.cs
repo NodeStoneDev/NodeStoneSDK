@@ -1,5 +1,5 @@
 /*
- * Nodestone Client SDK — .NET binding: small JSON helper for the opaque C ABI 5.
+ * Nodestone Client SDK — .NET binding: small JSON helper for the opaque C ABI.
  * Copyright (c) Nodestone contributors
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -13,7 +13,7 @@ using System.Text;
 namespace Nodestone
 {
     /// <summary>
-    /// Minimal JSON reader/writer used by the C ABI 5 binding. The managed
+    /// Minimal JSON reader/writer used by the C ABI binding. The managed
     /// binding targets netstandard2.0 and does not take a package dependency on
     /// System.Text.Json, so this covers exactly the JSON shapes the ABI uses:
     /// null, bool, numbers, strings, arrays and objects.

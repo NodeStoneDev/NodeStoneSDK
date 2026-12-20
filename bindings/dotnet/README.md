@@ -1,12 +1,12 @@
 # Nodestone Client SDK — .NET 绑定
 
-`Nodestone.Sdk` 是 Nodestone Client SDK **C ABI 5（`nodestone5`）** 的托管 C# 封装，目标框架为 `netstandard2.0`；同一个程序集可被 .NET Framework 4.7.2+ 以及 .NET 6/7/8 的启动器加载。
+`Nodestone.Sdk` 是 Nodestone Client SDK **C ABI（`nodestone`）** 的托管 C# 封装，目标框架为 `netstandard2.0`；同一个程序集可被 .NET Framework 4.7.2+ 以及 .NET 6/7/8 的启动器加载。
 
 ## 1. 原生库与加载
 
-* native 库：`nodestone5.dll`（Windows）、`libnodestone5.so`（Linux）、`libnodestone5.dylib`（macOS），由 `crates/nodestone-capi`（ABI generation 5）构建。
-* 托管代码按裸名 P/Invoke（`[DllImport("nodestone5")]`），由运行时套用各平台前缀/后缀；`NodestoneSdk.AbiVersion` 应返回 `5`。
-* OS 必须能找到 native 库及其依赖（libtorrent 等）。构建或测试时设置 `NODESTONE_NATIVE_DIR` 可让 smoke 的 csproj 把 `nodestone5.dll` 复制到输出目录；也可使用 `NATIVE_DLL_SEARCH_DIRECTORIES` 或 `PATH` / `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`。找不到库抛 `DllNotFoundException`，缺符号抛 `EntryPointNotFoundException`。
+* native 库：`nodestone.dll`（Windows）、`libnodestone.so`（Linux）、`libnodestone.dylib`（macOS），由 `crates/nodestone-capi` 构建。
+* 托管代码按裸名 P/Invoke（`[DllImport("nodestone")]`），由运行时套用各平台前缀/后缀；`NodestoneSdk.AbiVersion` 应返回 `0`。
+* OS 必须能找到 native 库及其依赖（libtorrent 等）。构建或测试时设置 `NODESTONE_NATIVE_DIR` 可让 smoke 的 csproj 把 `nodestone.dll` 复制到输出目录；也可使用 `NATIVE_DLL_SEARCH_DIRECTORIES` 或 `PATH` / `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`。找不到库抛 `DllNotFoundException`，缺符号抛 `EntryPointNotFoundException`。
 
 ## 2. 构建
 
@@ -14,15 +14,15 @@
 dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -p:NodestoneSdkVersion=0.5.0-pre.1
 ```
 
-CMake 仍提供 `nodestone_dotnet` 等自定义 target（`EXCLUDE_FROM_ALL`）；`dotnet` 不存在时自动跳过。CMake 侧在存在 `nodestone5` 共享库 target 时使用其输出目录，否则接受 `-DNODESTONE_NATIVE_DIR=<目录>`。
+`NodestoneSdkVersion` 建议显式传成根 `Cargo.toml` 的 workspace 版本（上例为 `0.5.0-pre.1`）；不传时构建只发警告，程序集不带版本号。smoke 项目可通过 `-p:NODESTONE_NATIVE_DIR=<目录>`（或同名环境变量）把 `nodestone.dll` 复制到输出目录。
 
-## 3. 公开 API 与 ABI 5 对应
+## 3. 公开 API 与 C ABI 对应
 
-ABI 5 是基于 JSON 信封的不透明句柄接口：`ns5_client_open(config_json, &error_json)`、`ns5_client_call(op_json, ...)` 等。`NativeMethods.cs` 声明 P/Invoke，`NodestoneClient` 负责构造/解析 JSON（见 `Json.cs`）。
+C ABI 是基于 JSON 信封的不透明句柄接口：`nodestone_client_open(config_json, &error_json)`、`nodestone_client_call(op_json, ...)` 等。`NativeMethods.cs` 声明 P/Invoke，`NodestoneClient` 负责构造/解析 JSON（见 `Json.cs`）。
 
-| 托管 API | ABI 5 操作 |
+| 托管 API | C ABI 操作 |
 | --- | --- |
-| `Create(...)`, `Dispose()`, `Shutdown()` | `ns5_client_open` / `ns5_client_close` / `shutdown` |
+| `Create(...)`, `Dispose()`, `Shutdown()` | `nodestone_client_open` / `nodestone_client_close` / `shutdown` |
 | `RefreshManifest()`, `LocalRevision`, `ListTorrents()` | `refresh_manifest`, `local_revision`, `list_torrents` |
 | `GetTorrentForUrl`, `GetTorrent`, `GetFile`, `GetFiles` | `get_torrent_for_url`, `get_torrent`, `get_file`, `get_files` |
 | `DownloadFiles`, `FetchFiles` | `download_files`, `fetch_files`（进度回调与 `CancellationFlag`） |
@@ -33,21 +33,21 @@ ABI 5 是基于 JSON 信封的不透明句柄接口：`ns5_client_open(config_js
 | `SetUploadLimits`, `UploadLimits`, `UploadedToday`, `RemainingDailyUpload`, `CacheSize` | `set_upload_limits`, `upload_limits`, `uploaded_today`, `remaining_daily_upload`, `cache_size` |
 | `GetUploadPolicy`, `SetUploadPolicy`, `GetNetworkCost`, `SetNetworkCost` | `upload_policy`, `set_upload_policy`, `network_cost`, `set_network_cost` |
 | `Prune`, `Diagnostics` | `prune`, `diagnostics` |
-| `SetLogCallback` | `ns5_client_call` 的 `log_cb`（同步、调用线程） |
-| `NodestoneSdk.AbiVersion` / `SdkVersion` / `LibtorrentVersion` / `NcpVersion` / `DefaultCompassUrl` / `DefaultMetadataBaseUrl` / `NsfidForUrl` | `ns5_abi_version` / `ns5_version` / `ns5_libtorrent_version` / `ns5_ncp_version` / 默认地址 / `ns5_nsfid_for_url` |
+| `SetLogCallback` | `nodestone_client_call` 的 `log_cb`（同步、调用线程） |
+| `NodestoneSdk.AbiVersion` / `SdkVersion` / `LibtorrentVersion` / `NcpVersion` / `DefaultCompassUrl` / `DefaultMetadataBaseUrl` / `NsfidForUrl` | `nodestone_abi_version` / `nodestone_version` / `nodestone_libtorrent_version` / `nodestone_ncp_version` / 默认地址 / `nodestone_nsfid_for_url` |
 
 补充约定：
 
 * `GetTorrent(..., targetPath)` 把 `targetPath` 映射到 `get_torrent` 的可选 `target_path`（仅用于 direct-file 投递）；`GetTorrentForUrl` 没有目标路径参数。
 * `GetFile(url, targetPath)` 在 `targetPath == null` 时只解析；传入 `targetPath` 时由 `get_file` 直接下载到该路径。
 * `SetOptions` 只修改本次 `NodestoneOptions` 中设置的字段；`OptionsJson()` 返回当前生效的选项 JSON。启动后不可变的字段在运行期修改会被核心拒绝。
-* `NodestoneOptions` 覆盖 ABI 5 的全部选项字段，所有属性可空，`null` 保持核心默认值：`ManifestTtlSeconds`、`ConnectTimeoutSeconds`、`RequestTimeoutSeconds`、`MaxManifestBytes`、`MaxTorrentBytes`、`MaxSourcesToTry`、`StallTimeoutSeconds`、`MaxParallelTorrents`、`SessionStatePath`、`ListenPortStart`、`ListenPortEnd`、`ExtraTrackers`、`EnableDht`、`EnableLsd`、`MaxWebSeedConnections`、`SourceFilter`、`UploadRateLimit`、`UploadLimits`、`FailFast`、`UserAgent`、`ClientId`、`MetadataVerification`（`VerifyDisabled` … `VerifyAuto`）、`MetadataBaseUrl`、`MetadataTimeoutSeconds`、`VersionMetadataIds`、`WebSeedStallTimeoutSeconds`、`WebSeedStallRateBytes`、`WebSeedDwellSeconds`、`WebSeedStallLimit`、`UploadPolicy`、`ProxyMode`、`ProxyUrl`、`ProxyNoProxy`、`TlsExtraRootCertificates`。
+* `NodestoneOptions` 覆盖全部选项字段，所有属性可空，`null` 保持核心默认值：`ManifestTtlSeconds`、`ConnectTimeoutSeconds`、`RequestTimeoutSeconds`、`MaxManifestBytes`、`MaxTorrentBytes`、`MaxSourcesToTry`、`StallTimeoutSeconds`、`MaxParallelTorrents`、`SessionStatePath`、`ListenPortStart`、`ListenPortEnd`、`ExtraTrackers`、`EnableDht`、`EnableLsd`、`MaxWebSeedConnections`、`SourceFilter`、`UploadRateLimit`、`UploadLimits`、`FailFast`、`UserAgent`、`ClientId`、`MetadataVerification`（`VerifyDisabled` … `VerifyAuto`）、`MetadataBaseUrl`、`MetadataTimeoutSeconds`、`VersionMetadataIds`、`WebSeedStallTimeoutSeconds`、`WebSeedStallRateBytes`、`WebSeedDwellSeconds`、`WebSeedStallLimit`、`UploadPolicy`、`ProxyMode`、`ProxyUrl`、`ProxyNoProxy`、`TlsExtraRootCertificates`。
 
 ## 4. 进度与取消
 
-* 进度回调在调用线程同步触发，`ns5_client_call` 返回后不再回调；终态帧 `terminal=true` 保证出现（含错误/取消）。
+* 进度回调在调用线程同步触发，`nodestone_client_call` 返回后不再回调；终态帧 `terminal=true` 保证出现（含错误/取消）。
 * 回调抛出异常会记录并在 native 调用返回后重新抛出。
-* `CancellationFlag` 现为纯托管标志；取消时调用 `ns5_cancel_cancel`；每个调用拥有独立的 `ns5_cancel` 句柄。
+* `CancellationFlag` 现为纯托管标志；取消时调用 `nodestone_cancel_cancel`；每个调用拥有独立的 `nodestone_cancel` 句柄。
 * 进度 JSON 映射：`files_done/files_total/bytes_done/bytes_total/rate/upload_rate/download_rate/num_peers/num_seeds/torrent_count/total_upload/total_download`，以及 `current_nsfid`；`scope`、`item_index`、`terminal` 仅供内部解析。
 
 ## 5. 做种
@@ -58,17 +58,19 @@ ABI 5 是基于 JSON 信封的不透明句柄接口：`ns5_client_open(config_js
 
 ## 6. 注意事项
 
-* ABI 5 错误对象不含 `local_revision`，因此托管 `NodestoneException.LocalRevision` 恒为 `-1`；新增 `Phase` 与 `Retryable` 属性。
+* C ABI 错误对象不含 `local_revision`，因此托管 `NodestoneException.LocalRevision` 恒为 `-1`；并提供 `Phase` 与 `Retryable` 属性。
 * `BatchResult.FilesVerified` 与 `FilesUnverifiable` 来自 ABI 批量结果顶层的 `files_verified` / `files_unverifiable`；未启用元数据校验时两者均为 `0`。
 * 批量调用在 `fail_fast` 开启时失败会抛出顶层异常；关闭时逐项失败保留在 `BatchResult.Failures` 中。
 
 ## 7. 本地验证状态
 
-2026-12-19 在 Windows 本地使用 .NET SDK 10.0.405 验证：托管绑定编译通过；`Nodestone.Sdk.Smoke` 与 `Nodestone.Sdk.SeedingSmoke` 均以退出码 0 通过（SeedingSmoke 使用仓库内的 `bindings/test-fixtures/seeding` 夹具）。`.github/workflows/ci.yml` 在 Linux 与 Windows 上构建并运行这两个 smoke；`native-release.yml` 在 Linux/Windows/macOS 上构建、测试并打包（CI 使用 .NET 8.0.x）。
+2026-12-19 在 Windows 本地使用 .NET SDK 10.0.405 验证：托管绑定编译通过（0 错误）；`Nodestone.Sdk.Smoke` 报告 ABI version 0 并输出 `All smoke checks passed.`，`Nodestone.Sdk.SeedingSmoke` 使用仓库内的 `bindings/test-fixtures/seeding` 夹具做种并输出 `== seeding smoke test passed ==`，两者均以退出码 0 通过。`.github/workflows/ci.yml` 在 Linux 与 Windows 上构建并运行这两个 smoke；`native-release.yml` 在 Linux/Windows/macOS 上构建、测试并打包（CI 使用 .NET 8.0.x）。
 
-示例命令（需先构建 `nodestone5.dll` 及其 libtorrent/OpenSSL 依赖；可用 `NODESTONE_NATIVE_DIR` 让 smoke 项目复制 `nodestone5.dll`，再把其依赖目录加入 `PATH`）：
+示例命令（需先构建 `nodestone.dll` 及其 libtorrent/OpenSSL 依赖；`NODESTONE_NATIVE_DIR` 让 smoke 项目复制 `nodestone.dll`，`PATH` 让运行时找到它的依赖）：
 
 ```bash
+export NODESTONE_NATIVE_DIR="$PWD/target/debug"
+export PATH="$PWD/target/debug:$PATH"
 dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -p:NodestoneSdkVersion=0.5.0-pre.1
 dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj --no-build
 dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -p:NodestoneSdkVersion=0.5.0-pre.1

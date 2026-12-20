@@ -195,9 +195,9 @@ impl MetadataVerification {
     }
 }
 
-/// Tunables passed to the SDK. The defaults match the 0.4 C++ `ClientOptions`;
-/// where a value disables a check (0 for the stall windows, 0 for the parallel
-/// limit), that is the meaning and not "use the default".
+/// Tunables passed to the SDK. Where a value disables a check (0 for the
+/// stall windows, 0 for the parallel limit), that is the meaning and not
+/// "use the default".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     /// Enable the DHT for trackerless peer discovery.
@@ -219,7 +219,7 @@ pub struct Options {
     /// Optional client id string forwarded to the SDK.
     pub client_id: Option<String>,
     /// Max concurrent HTTP web-seed connections per torrent. Values <= 0 select
-    /// the documented default of 32, as in the 0.4 C++ API.
+    /// the documented default of 32.
     pub max_web_seed_connections: i32,
     /// Which delivery paths torrents may use.
     pub source_filter: SourceFilter,
@@ -357,7 +357,7 @@ impl Options {
     }
 }
 
-/// The 0.4 C++ default user agent (`NodestoneSDK/<SDK version>`).
+/// The default user agent (`NodestoneSDK/<SDK version>`).
 pub fn default_user_agent() -> String {
     format!("NodestoneSDK/{}", crate::SDK_VERSION)
 }

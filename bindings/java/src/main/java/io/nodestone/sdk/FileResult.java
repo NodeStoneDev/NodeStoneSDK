@@ -6,8 +6,8 @@
 package io.nodestone.sdk;
 
 /**
- * One successful entry of a {@link BatchResult}, mirroring
- * {@code NodestoneFileResult}.
+ * One successful entry of a {@link BatchResult}, decoded from a successful
+ * {@code results} item in the batch JSON.
  *
  * <p>{@link #torrenthash()} is empty for entries delivered as a raw file
  * rather than from a torrent, which is how a caller tells the two apart.

@@ -6,7 +6,8 @@
 package io.nodestone.sdk;
 
 /**
- * One mapped file inside a torrent, mirroring {@code NodestoneTorrentFile}.
+ * One mapped file inside a torrent, decoded from a per-file item of the
+ * torrent metadata JSON.
  *
  * <p>{@link #relPath()} is the {@code <host>/<sub/path>} key the SDK stores in
  * {@code nsci_cache.rel_path} and the one the torrent indexes by; it is what

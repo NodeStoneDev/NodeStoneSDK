@@ -1,68 +1,111 @@
-# Nodestone 客户端 SDK（Rust 核心预发布）
+# NodeStone SDK
 
-**状态：`0.5.0-pre.1` 预发布，尚不稳定。** 0.5 系列把核心改写为 Rust：`nodestone-core` 负责协议、清单、HTTP、存储、解析、做种状态与客户端门面；`nodestone-engine` 通过一层极薄的 C++ shim（`native/engine`，基于 libtorrent）提供 BitTorrent 会话；对外保留一个窄的 JSON C ABI（`nodestone5`，generation 5）。清单签名、NSFID 归一化、NCP 协议与文件解析语义保持不变，0.4 的 C++ 实现与旧 ABI 冻结在仓库中，仅作历史参考。
+NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下载工具链，提供稳定的 C ABI、Java 绑定与 .NET 绑定，供启动器与桌面客户端集成。
 
-0.4 的 C++ 核心、C ABI（`nodestone`）与旧文档仍在仓库中，但 0.5 的构建、测试与发布不再使用它们。Java 与 .NET 绑定均已迁移到 `nodestone5`；Linux x64 与 Windows x64 CI 会构建并运行 C、Java、.NET 冒烟，macOS arm64 CI 运行 Rust 与 C 冒烟，三平台发布流水线另会构建并打包 Java 与 .NET 绑定。Windows 本地也已在 .NET SDK 10.0.405 下验证 `Nodestone.Sdk.Smoke` 与 `Nodestone.Sdk.SeedingSmoke`。
+## 能力概览
 
-## 已实现能力
+- **清单分发**：解析签名的 NCP 清单，按命名空间聚合多个清单源，校验 Ed25519 签名并在源不可用时按顺序回退。
+- **直链与种子下载**：通过 libtorrent 2.x 下载磁力链接、`.torrent` 种子与 web seed，支持断点续传、本地缓存和完整性校验。
+- **上传与做种**：按网络计费状态、上传速率与每日配额限制上传，支持种子计划、版本目录就地做种与恢复。
+- **多语言接入**：C ABI 0 动态库 `nodestone`，Java JNI 绑定 `nodestone_jni`，.NET 绑定 `Nodestone.Sdk`。
 
-- 清单与防回滚：多 Provider 命名空间合并，minisign/Ed25519 验签后才解析，带修订号下限与本地缓存；`refresh_manifest`。
-- 文件解析与下载：按已签名清单把 Mojang 原始 URL 解析为文件落点；支持整文件（直链、内嵌、URL 形式）与 BitTorrent v2 种子；批量请求按输入顺序返回逐项结果，支持 `fail_fast`、`max_parallel_torrents` 与磁力元数据投递，单项失败不终止整批（除非开启 `fail_fast`）。
-- BitTorrent 引擎：窄 shim 只负责 libtorrent 会话的机械操作，Rust 侧轮询状态，跨 C ABI 无回调、不保留传入指针。
-- 做种：`seed_torrent`、`seed_version`、`service_seed`；快速恢复（fastresume）带指纹校验；按日上传额度、全局限速、计费网络准入策略与 `detect_network_cost` 自动探测；`pause_seed`/`resume_seed`/`stop_seed` 与状态查询。
-- HTTP：reqwest + rustls 系统根证书；系统代理或显式 HTTP/SOCKS5 代理；额外 PEM 根证书；连接与静默读取超时；取消可中断连接与读取；可重试状态/传输错误按 `Retry-After` 或退避重试，下载带低速与磁盘空间检查。
-- 取消与进度：所有阻塞调用在调用线程同步执行，回调也在调用线程同步触发、返回后不再回调；取消通过 `CancelHandle` 协作式生效，进度最终以 `terminal:true` 帧收尾。
-- 存储：SQLite 缓存（`<cache_dir>/.nodestone/cache/nsci.db`）与种子缓存目录沿用 0.4 布局；记录修订号、每日上传量与展开结果。
-- C ABI：`include/nodestone5/ns5.h` 暴露 JSON 操作与 JSON 结果，供 C、Java（JNI）、.NET 等绑定使用。
-
-## 预发布已知限制
-
-- 当前版本仍为 `0.5.0-pre.1`，预发布期间 API/ABI 仍可能调整；0.4 的旧 C++ 核心与旧 ABI 仅作历史参考，不与 0.5 混用。
-- BitTorrent 引擎与运行时已在 Linux x64、Windows x64、macOS arm64 的 0.5 CI/发布流水线中构建并通过测试；其他目标架构未发布。
-- Java/.NET 绑定已完成本地与 Linux/Windows CI 冒烟，macOS 仅在 release 流水线构建并 smoke；绑定层压力与跨语言一致性测试仍有限。
-- 真实公网对等节点、Linux/macOS 真实网络下载、性能回归与部分离线端到端矩阵仍是手动或未覆盖项；测试细节见[测试说明](docs/testing.md)。
-
-## 工作区布局
+## 仓库结构
 
 | 路径 | 说明 |
 | --- | --- |
-| `crates/nodestone-core` | Rust 核心库：协议清单/签名/版本/URL/种子、HTTP、SQLite 存储、注册表、客户端 |
-| `crates/nodestone-engine` | libtorrent 的私有 `ns5e` C ABI 安全封装（唯一链接 libtorrent 的 crate） |
-| `crates/nodestone-capi` | `nodestone5` C ABI 动态库与静态库（JSON 操作分发） |
-| `native/engine` | C++ libtorrent 会话 shim 与私有头文件 `ns5e.h` |
-| `include/nodestone5/ns5.h` | 对外 C ABI 头文件（generation 5） |
-| `bindings/` | Java、.NET 绑定（均已迁移到 `nodestone5` 并在 Windows 本地验证）；`bindings/rust` 是 0.4 包装，已排除在 0.5 workspace 之外 |
-| `src/`、`CMakeLists.txt`、`include/nodestone/` | 冻结的 0.4 C++ 核心、旧 ABI、旧 CMake 构建 |
-| `docs/` | 文档索引；0.5 新文档与 0.4 遗留文档并列 |
+| `crates/nodestone-core/` | 协议、HTTP、存储、下载编排、做种策略与客户端状态（Rust） |
+| `crates/nodestone-engine/` | 封装 libtorrent 的本机引擎垫片绑定（Rust `cc` 构建） |
+| `crates/nodestone-capi/` | 公开 C ABI 0，导出 `nodestone_*` 符号与 JSON 接口 |
+| `native/engine/` | 引擎垫片源码，提供私有、无回调的本机边界 |
+| `c/` | C 语言冒烟测试 `c/tests/smoke.c` |
+| `bindings/java/` | Java JNI 绑定与 `SmokeTest`、`SeedingSmokeTest` |
+| `bindings/dotnet/` | .NET 绑定 `Nodestone.Sdk` 与冒烟测试工程 |
+| `bindings/test-fixtures/` | 绑定测试使用的离线夹具 |
+| `include/nodestone/nodestone.h` | 公开 C ABI 头文件 |
+| `cmake/` | libtorrent 锁定信息与补丁目录 `fork-pending/` |
+| `scripts/` | 拉取 libtorrent、打包发布产物与文档检查脚本 |
 
-## 构建与测试
+## C ABI 0
 
-环境要求：Rust 1.74 及以上、CMake/Ninja、C++17 工具链，以及 libtorrent（`torrent-rasterbar`）、Boost、OpenSSL、SQLite、zlib。Linux、macOS、Windows 的准确依赖安装与构建命令见 `.github/workflows/ci.yml` 与 `.github/workflows/native-release.yml`。Windows 本地开发使用 MSYS2 UCRT64 + MinGW，工具链根目录默认 `_toolchain`（可用 `NODESTONE_TOOLCHAIN_ROOT` 覆盖，C++ 编译器可用 `CXX` 指定）；也可用 `NODESTONE_LIBTORRENT_PREFIX`、`NODESTONE_BOOST_PREFIX`、`NODESTONE_OPENSSL_PREFIX` 分别指定库路径。
+公开 ABI 的头文件是 `include/nodestone/nodestone.h`，库名为 `nodestone`。SDK 尚未发布稳定版本，因此当前 ABI 版本固定为 0：
+
+| 平台 | 共享库 | 说明 |
+| --- | --- | --- |
+| Windows | `nodestone.dll` | 导入库 `libnodestone.dll.a` |
+| Linux | `libnodestone.so.0` | SONAME 为 `libnodestone.so.0`，附带 `libnodestone.so` 符号链接 |
+| macOS | `libnodestone.0.dylib` | install name 为 `@rpath/libnodestone.0.dylib`，附带 `libnodestone.dylib` 符号链接 |
+
+`nodestone_abi_version()` 返回 `NODESTONE_ABI_VERSION`（值为 `0`）。在首个稳定版本发布前，ABI 0 内的符号与 JSON 模式保持稳定；任何不兼容变更都必须提升 ABI 版本。调用约定见 [docs/c-api-v0.md](docs/c-api-v0.md)。
+
+## 构建
+
+环境要求：Rust 1.74 及以上、CMake 3.20 及以上、C 编译器（Windows 使用 MSYS2 UCRT64 的 GCC，Linux 使用 GCC/Clang），Java 绑定需要 JDK 17，.NET 绑定需要 .NET SDK 8 及以上。libtorrent 2.x、Boost 与 OpenSSL 需预先准备，或使用仓库脚本拉取锁定版本的 libtorrent。
+
+拉取固定提交的 libtorrent 源码并按 `cmake/fork-pending/` 应用补丁：
 
 ```bash
-export NODESTONE_TOOLCHAIN_ROOT="C:/path/to/toolchain"
-cargo build --workspace
-cargo test --workspace
+scripts/fetch-libtorrent.sh /path/to/libtorrent-src
 ```
 
-当前工作区的 Rust 测试全部通过。`cargo test --workspace` 覆盖 `nodestone-core` 的单元、与 0.4 对照的 parity 集成测试、`nodestone-engine` 集成测试与 `nodestone-capi` 测试；测试细节与真实网络矩阵见[测试说明](docs/testing.md)。
+### Rust 工作区
 
-## CI 与发布
+`crates/nodestone-engine` 的构建脚本通过环境变量定位本机依赖：Windows 默认读取开发工具链目录 `_toolchain`，也可显式设置 `NODESTONE_TOOLCHAIN_ROOT`；Linux 与 macOS 设置 `NODESTONE_LIBTORRENT_PREFIX`，必要时再设置 `NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`。
 
-- `.github/workflows/ci.yml`：Linux x64 与 Windows x64 构建固定版本的 libtorrent、运行 fmt/clippy/全部 Rust 测试、C ABI 冒烟、Java 与 .NET 绑定冒烟；macOS arm64 运行构建、fmt/clippy、全部 Rust 测试与 C ABI 冒烟。
-- `.github/workflows/native-release.yml`：推送 `native-v*` 标签时在三平台构建 Release 测试与打包产物，并由 `publish-github-release` 发布 GitHub Release；`workflow_dispatch` 无 `release_tag` 时仅做 dry-run，不上传发布物。
-- 2026-12-19 的三平台 CI 与 release dry-run 均通过。0.5 流水线不依赖 0.4 的 `NODESTONE_BUILD_BINDINGS` 开关。
+```bash
+cargo build --workspace
+cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+### C 冒烟测试
+
+构建工作区后，用普通 C 编译器编译 `c/tests/smoke.c` 并链接 `nodestone`：
+
+```bash
+cc -std=c11 -Wall -Wextra -Werror c/tests/smoke.c -Iinclude -Ltarget/debug -lnodestone -o c-smoke
+./c-smoke /tmp/nodestone-smoke-root
+```
+
+### Java 与 .NET 绑定
+
+Java 绑定通过 CMake 构建 JNI 库并运行 `ctest`。CMake 会自动在 `target/debug`、`target/release` 中查找 `nodestone` 动态库，非标准路径可用 `-DNODESTONE_LIBRARY=<路径>` 指定；运行时还需让 `nodestone` 及其依赖库位于加载器搜索路径中：
+
+```bash
+cargo build --workspace
+cmake -S bindings/java -B build/java -G Ninja
+cmake --build build/java --target nodestone_jni nodestone_java_classes nodestone_java_test_classes
+ctest --test-dir build/java --output-on-failure
+```
+
+.NET 绑定构建 `Nodestone.Sdk` 及冒烟测试工程，版本号通过 `-p:NodestoneSdkVersion` 传入：
+
+```bash
+dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.1
+dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.1
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.1
+dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke --no-build
+dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bindings/test-fixtures/seeding
+```
+
+在 Windows 上运行冒烟测试时设置 `NODESTONE_NATIVE_DIR=target/debug`，构建过程会把 `nodestone.dll` 复制到输出目录。
+
+## 打包与发布
+
+`scripts/package-050.sh` 负责把已经构建好的产物整理为发布包，不执行编译。用法为 `scripts/package-050.sh <native|java|dotnet> <版本> [输出目录]`。native 包包含共享库、导入库（Windows）与头文件 `include/nodestone/nodestone.h`；java 包包含 JNI 库与 JAR；dotnet 包包含托管程序集与原生库。
+
+持续集成由 `.github/workflows/ci.yml` 执行，覆盖 Linux x64、Windows x64 与 macOS arm64：运行 Rust 格式检查、Clippy、工作区测试、C 冒烟测试，并在 Linux 与 Windows 上运行 Java 与 .NET 测试。推送 `native-v*` 标签会触发 `.github/workflows/native-release.yml`，构建并测试三平台产物，调用打包脚本后发布 GitHub Release。
 
 ## 文档
 
-- [架构说明](docs/architecture.md)
-- [测试说明](docs/testing.md)
-- [C ABI v5 参考](docs/c-api-v5.md)
-- [0.5 重写路线与状态](docs/rewrite-0.5.md)
-- [文档索引（含 0.4 遗留文档）](docs/README.md)
+完整索引与编写约定见 [docs/README.md](docs/README.md)。常用入口按主题分组：
+
+- 接入与使用：[客户端指南](docs/client-guide.md)、[启动器集成](docs/launcher-integration.md)、[做种与上传控制](docs/seeding.md)
+- 构建与维护：[构建指南](docs/building.md)、[测试说明](docs/testing.md)、[发布流程](docs/release-playbook.md)、[可复现构建](docs/reproducible-build.md)、[维护路线](docs/roadmap.md)
+- 架构与协议：[架构说明](docs/architecture.md)、[C ABI 0 参考](docs/c-api-v0.md)、[协议映射](docs/design/protocol-mapping.md)、[libtorrent 补丁](docs/libtorrent-patch.md)
 
 ## 许可证
 
-Apache-2.0。
+本项目基于 Apache License 2.0 发布，详见 [LICENSE](LICENSE)。
 
-适用 SDK 0.5.0-pre.1 · 最后核对 2026-12-19
+适用 SDK 0.5.0-pre.1 · 最后核对 2026-12-20

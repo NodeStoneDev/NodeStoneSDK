@@ -74,9 +74,9 @@ pub struct DownloadSpec {
     pub sha256: Option<String>,
 }
 
-/// Full HTTP client configuration. Defaults follow the 0.4 behaviour: a 10 s
-/// connect timeout, a 60 s total request budget, a 32 MiB in-memory body
-/// limit, a 64 GiB file limit, and at most 8 redirects.
+/// Full HTTP client configuration: a 10 s connect timeout, a 60 s total
+/// request budget, a 32 MiB in-memory body limit, a 64 GiB file limit, and
+/// at most 8 redirects.
 #[derive(Debug, Clone)]
 pub struct HttpSettings {
     /// User-Agent header value. `None` or blank uses `NodeStoneSDK/0.5`.
@@ -1349,8 +1349,7 @@ fn describe_send_error(error: &reqwest::Error) -> String {
             "reading the response header timed out".to_string()
         }
     } else if is_tls_error(error) {
-        // TLS handshake failures are deterministic: retrying cannot help and
-        // the old C++ client deliberately did not classify them as retryable.
+        // TLS handshake failures are deterministic and not retryable.
         format!("TLS handshake failed: {error}")
     } else if error.is_connect() {
         format!("connecting to the host: {error}")
@@ -1842,7 +1841,7 @@ fn decide_proxy(settings: &CompiledSettings, url: &Url) -> std::result::Result<H
 }
 
 fn decide_auto_proxy(url: &Url) -> std::result::Result<HopProxy, String> {
-    // Legacy escape hatch kept from the 0.5 facade.
+    // Legacy escape hatch.
     if std::env::var("NODESTONE_DISABLE_SYSTEM_PROXY").as_deref() == Ok("1") {
         return Ok(HopProxy::Direct);
     }

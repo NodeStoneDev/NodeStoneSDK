@@ -1,7 +1,7 @@
-//! Safe, thin wrapper around the private `ns5e` libtorrent C ABI.
+//! Safe, thin wrapper around the private `nse` libtorrent C ABI.
 //!
 //! This crate is the only part of NodeStone that links libtorrent. The C ABI
-//! (see `native/engine/ns5e.h`) is callback-free: every operation is a
+//! (see `native/engine/nse.h`) is callback-free: every operation is a
 //! synchronous call and all state (`TorrentStatus`, seeding/downloading
 //! classification, stall detection, rate limits) is observed by polling from
 //! Rust. The engine reports only what libtorrent knows.
@@ -19,8 +19,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ffi::{
-    Ns5eAddTorrentParams, Ns5eFileRename, Ns5eRuntimeSettings, Ns5eSessionConfig,
-    Ns5eSessionTotals, Ns5eTorrentStatus, Ns5eTorrentUpload,
+    NseAddTorrentParams, NseFileRename, NseRuntimeSettings, NseSessionConfig, NseSessionTotals,
+    NseTorrentStatus, NseTorrentUpload,
 };
 
 /// Errors reported by the engine.
@@ -83,13 +83,13 @@ impl std::error::Error for EngineError {}
 pub type Result<T> = std::result::Result<T, EngineError>;
 
 fn last_error_message() -> String {
-    let needed = unsafe { ffi::ns5e_last_error_message(ptr::null_mut(), 0) };
+    let needed = unsafe { ffi::nse_last_error_message(ptr::null_mut(), 0) };
     if needed <= 1 {
         return String::new();
     }
     let mut buffer = vec![0u8; needed as usize + 1];
     let written = unsafe {
-        ffi::ns5e_last_error_message(buffer.as_mut_ptr() as *mut c_char, buffer.len() as i32)
+        ffi::nse_last_error_message(buffer.as_mut_ptr() as *mut c_char, buffer.len() as i32)
     };
     if written <= 0 {
         return String::new();
@@ -106,24 +106,24 @@ fn error_from_code(code: i32) -> EngineError {
         message
     };
     match code {
-        ffi::NS5E_ERR_INVALID_ARGUMENT => EngineError::InvalidArgument(message),
-        ffi::NS5E_ERR_NOT_FOUND => EngineError::NotFound(message),
-        ffi::NS5E_ERR_DUPLICATE => EngineError::Duplicate(message),
-        ffi::NS5E_ERR_INVALID_TORRENT => EngineError::InvalidTorrent(message),
-        ffi::NS5E_ERR_LIBTORRENT => EngineError::Libtorrent(message),
-        ffi::NS5E_ERR_NOT_RUNNING => EngineError::NotRunning(message),
-        ffi::NS5E_ERR_NO_METADATA => EngineError::NoMetadata(message),
-        ffi::NS5E_ERR_OUT_OF_RANGE => EngineError::OutOfRange(message),
-        ffi::NS5E_ERR_UNSUPPORTED => EngineError::Unsupported(message),
-        ffi::NS5E_ERR_RESUME_INVALID => EngineError::ResumeInvalid(message),
-        ffi::NS5E_ERR_IO => EngineError::Io(message),
-        ffi::NS5E_ERR_BUFFER_TOO_SMALL => EngineError::BufferTooSmall(message),
+        ffi::NSE_ERR_INVALID_ARGUMENT => EngineError::InvalidArgument(message),
+        ffi::NSE_ERR_NOT_FOUND => EngineError::NotFound(message),
+        ffi::NSE_ERR_DUPLICATE => EngineError::Duplicate(message),
+        ffi::NSE_ERR_INVALID_TORRENT => EngineError::InvalidTorrent(message),
+        ffi::NSE_ERR_LIBTORRENT => EngineError::Libtorrent(message),
+        ffi::NSE_ERR_NOT_RUNNING => EngineError::NotRunning(message),
+        ffi::NSE_ERR_NO_METADATA => EngineError::NoMetadata(message),
+        ffi::NSE_ERR_OUT_OF_RANGE => EngineError::OutOfRange(message),
+        ffi::NSE_ERR_UNSUPPORTED => EngineError::Unsupported(message),
+        ffi::NSE_ERR_RESUME_INVALID => EngineError::ResumeInvalid(message),
+        ffi::NSE_ERR_IO => EngineError::Io(message),
+        ffi::NSE_ERR_BUFFER_TOO_SMALL => EngineError::BufferTooSmall(message),
         _ => EngineError::Internal(format!("unknown engine error code {code}: {message}")),
     }
 }
 
 fn check(code: i32) -> Result<()> {
-    if code == ffi::NS5E_OK {
+    if code == ffi::NSE_OK {
         Ok(())
     } else {
         Err(error_from_code(code))
@@ -140,10 +140,10 @@ fn check_i64(value: i64) -> Result<i64> {
 
 fn ensure_abi() -> Result<()> {
     let version = engine_abi_version();
-    if version != ffi::NS5E_ABI_VERSION {
+    if version != ffi::NSE_ABI_VERSION {
         return Err(EngineError::Unsupported(format!(
             "engine shim ABI version {version} does not match expected version {}",
-            ffi::NS5E_ABI_VERSION
+            ffi::NSE_ABI_VERSION
         )));
     }
     Ok(())
@@ -151,12 +151,12 @@ fn ensure_abi() -> Result<()> {
 
 /// ABI version implemented by the linked shim.
 pub fn engine_abi_version() -> u32 {
-    unsafe { ffi::ns5e_abi_version() }
+    unsafe { ffi::nse_abi_version() }
 }
 
 /// libtorrent version string the shim was built against (for diagnostics).
 pub fn libtorrent_version() -> &'static str {
-    let pointer = unsafe { ffi::ns5e_libtorrent_version() };
+    let pointer = unsafe { ffi::nse_libtorrent_version() };
     if pointer.is_null() {
         return "";
     }
@@ -182,11 +182,11 @@ pub enum NetworkCost {
 /// `Unknown`, leaving the launcher to supply the cost explicitly. Callers
 /// should cache the result rather than probe on every policy update.
 pub fn probe_network_cost() -> Result<NetworkCost> {
-    let mut raw = ffi::NS5E_NETWORK_COST_UNKNOWN;
-    check(unsafe { ffi::ns5e_probe_network_cost(&mut raw) })?;
+    let mut raw = ffi::NSE_NETWORK_COST_UNKNOWN;
+    check(unsafe { ffi::nse_probe_network_cost(&mut raw) })?;
     Ok(match raw {
-        ffi::NS5E_NETWORK_COST_UNMETERED => NetworkCost::Unmetered,
-        ffi::NS5E_NETWORK_COST_METERED => NetworkCost::Metered,
+        ffi::NSE_NETWORK_COST_UNMETERED => NetworkCost::Unmetered,
+        ffi::NSE_NETWORK_COST_METERED => NetworkCost::Metered,
         _ => NetworkCost::Unknown,
     })
 }
@@ -279,7 +279,7 @@ pub struct SessionConfig {
     /// Last port to try (0 or less than `listen_port_start` means only
     /// `listen_port_start`).
     pub listen_port_end: u16,
-    /// Enables DHT (defaults to `true`, matching 0.4.x).
+    /// Enables DHT (defaults to `true`).
     pub enable_dht: bool,
     pub enable_lsd: bool,
     /// Upload rate limit in bytes per second; 0 means unlimited.
@@ -352,7 +352,7 @@ impl Default for SessionConfig {
 /// A libtorrent session. Shut it down with [`Session::shutdown`] to persist
 /// resume data; dropping also shuts down but discards persistence errors.
 pub struct Session {
-    handle: *mut ffi::Ns5eSession,
+    handle: *mut ffi::NseSession,
     closed: AtomicBool,
 }
 
@@ -430,9 +430,9 @@ impl Session {
             }
         }
         let proxy_mode = match config.proxy_mode {
-            ProxyMode::Auto => ffi::NS5E_PROXY_AUTO,
-            ProxyMode::Disabled => ffi::NS5E_PROXY_DISABLED,
-            ProxyMode::Explicit => ffi::NS5E_PROXY_EXPLICIT,
+            ProxyMode::Auto => ffi::NSE_PROXY_AUTO,
+            ProxyMode::Disabled => ffi::NSE_PROXY_DISABLED,
+            ProxyMode::Explicit => ffi::NSE_PROXY_EXPLICIT,
         };
         let (proxy_url, no_proxy) = if config.proxy_mode == ProxyMode::Explicit {
             let url = match &config.proxy_url {
@@ -468,7 +468,7 @@ impl Session {
             (None, None)
         };
 
-        let raw = Ns5eSessionConfig {
+        let raw = NseSessionConfig {
             download_dir: download_dir.as_ptr(),
             state_dir: state_dir.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
             user_agent: user_agent.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
@@ -495,12 +495,12 @@ impl Session {
             no_proxy: no_proxy.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
         };
 
-        let mut handle: *mut ffi::Ns5eSession = ptr::null_mut();
-        let code = unsafe { ffi::ns5e_session_create(&raw, &mut handle) };
+        let mut handle: *mut ffi::NseSession = ptr::null_mut();
+        let code = unsafe { ffi::nse_session_create(&raw, &mut handle) };
         check(code)?;
         if handle.is_null() {
             return Err(EngineError::Internal(
-                "ns5e_session_create returned success without a session".to_owned(),
+                "nse_session_create returned success without a session".to_owned(),
             ));
         }
         Ok(Session {
@@ -516,12 +516,12 @@ impl Session {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        check(unsafe { ffi::ns5e_session_shutdown(self.handle) })
+        check(unsafe { ffi::nse_session_shutdown(self.handle) })
     }
 
     /// The port the session is actually listening on.
     pub fn listen_port(&self) -> Result<u16> {
-        let value = unsafe { ffi::ns5e_session_listen_port(self.handle) };
+        let value = unsafe { ffi::nse_session_listen_port(self.handle) };
         if value < 0 {
             return Err(error_from_code(value));
         }
@@ -534,13 +534,13 @@ impl Session {
         let value = i64::try_from(bytes_per_second).map_err(|_| {
             EngineError::InvalidArgument("upload_rate_limit is too large".to_owned())
         })?;
-        check(unsafe { ffi::ns5e_session_set_upload_rate_limit(self.handle, value) })
+        check(unsafe { ffi::nse_session_set_upload_rate_limit(self.handle, value) })
     }
 
     /// Aggregate snapshot over every torrent in the session.
     pub fn session_totals(&self) -> Result<SessionTotals> {
-        let mut raw = Ns5eSessionTotals::default();
-        check(unsafe { ffi::ns5e_session_totals(self.handle, &mut raw) })?;
+        let mut raw = NseSessionTotals::default();
+        check(unsafe { ffi::nse_session_totals(self.handle, &mut raw) })?;
         Ok(SessionTotals {
             torrent_count: raw.torrent_count.max(0) as u32,
             num_peers: raw.num_peers.max(0) as u32,
@@ -560,9 +560,9 @@ impl Session {
         loop {
             let mut count = 0_i32;
             let code = unsafe {
-                ffi::ns5e_session_upload_snapshot(self.handle, ptr::null_mut(), 0, &mut count)
+                ffi::nse_session_upload_snapshot(self.handle, ptr::null_mut(), 0, &mut count)
             };
-            if code != ffi::NS5E_ERR_BUFFER_TOO_SMALL {
+            if code != ffi::NSE_ERR_BUFFER_TOO_SMALL {
                 check(code)?;
                 return Ok(Vec::new());
             }
@@ -570,12 +570,12 @@ impl Session {
                 return Ok(Vec::new());
             }
             let capacity = count as usize;
-            let mut raw = vec![Ns5eTorrentUpload::default(); capacity];
+            let mut raw = vec![NseTorrentUpload::default(); capacity];
             let mut filled = 0_i32;
             let code = unsafe {
-                ffi::ns5e_session_upload_snapshot(self.handle, raw.as_mut_ptr(), count, &mut filled)
+                ffi::nse_session_upload_snapshot(self.handle, raw.as_mut_ptr(), count, &mut filled)
             };
-            if code == ffi::NS5E_ERR_BUFFER_TOO_SMALL {
+            if code == ffi::NSE_ERR_BUFFER_TOO_SMALL {
                 if filled <= count {
                     return Err(EngineError::Internal(
                         "upload snapshot grew without reporting a new count".to_owned(),
@@ -628,12 +628,12 @@ impl Session {
             .iter()
             .zip(rename_targets.iter())
             .map(|((index, _), target)| {
-                Ok(Ns5eFileRename {
+                Ok(NseFileRename {
                     file_index: u32_to_i32("renames", *index)?,
                     target_path: target.as_ptr(),
                 })
             })
-            .collect::<Result<Vec<Ns5eFileRename>>>()?;
+            .collect::<Result<Vec<NseFileRename>>>()?;
         let peers = options
             .initial_peers
             .iter()
@@ -642,16 +642,16 @@ impl Session {
         let peer_ptrs = peers.iter().map(|s| s.as_ptr()).collect::<Vec<_>>();
         let mut flags = 0;
         if options.paused {
-            flags |= ffi::NS5E_ADD_PAUSED;
+            flags |= ffi::NSE_ADD_PAUSED;
         }
         if options.seed_mode {
-            flags |= ffi::NS5E_ADD_SEED_MODE;
+            flags |= ffi::NSE_ADD_SEED_MODE;
         }
         if options.force_recheck {
-            flags |= ffi::NS5E_ADD_FORCE_RECHECK;
+            flags |= ffi::NSE_ADD_FORCE_RECHECK;
         }
 
-        let raw = Ns5eAddTorrentParams {
+        let raw = NseAddTorrentParams {
             torrent_bytes: bytes.as_ptr(),
             torrent_bytes_len: length,
             magnet_uri: ptr::null(),
@@ -688,13 +688,13 @@ impl Session {
             .map(|peer| string_cstring("initial_peers", peer))
             .collect::<Result<Vec<CString>>>()?;
         let peer_ptrs = peers.iter().map(|s| s.as_ptr()).collect::<Vec<_>>();
-        let raw = Ns5eAddTorrentParams {
+        let raw = NseAddTorrentParams {
             torrent_bytes: ptr::null(),
             torrent_bytes_len: 0,
             magnet_uri: magnet.as_ptr(),
             save_path: save_path.as_ptr(),
             flags: if options.paused {
-                ffi::NS5E_ADD_PAUSED
+                ffi::NSE_ADD_PAUSED
             } else {
                 0
             },
@@ -715,15 +715,10 @@ impl Session {
         self.add_raw(&raw)
     }
 
-    fn add_raw(&self, raw: &Ns5eAddTorrentParams) -> Result<TorrentId> {
-        let mut buffer = [0 as c_char; ffi::NS5E_MAX_ID_LEN];
+    fn add_raw(&self, raw: &NseAddTorrentParams) -> Result<TorrentId> {
+        let mut buffer = [0 as c_char; ffi::NSE_MAX_ID_LEN];
         let code = unsafe {
-            ffi::ns5e_session_add_torrent(
-                self.handle,
-                raw,
-                buffer.as_mut_ptr(),
-                buffer.len() as i32,
-            )
+            ffi::nse_session_add_torrent(self.handle, raw, buffer.as_mut_ptr(), buffer.len() as i32)
         };
         check(code)?;
         let id = unsafe { CStr::from_ptr(buffer.as_ptr()) }
@@ -738,12 +733,12 @@ impl Session {
     /// that already has metadata.
     pub fn torrent_info(&self, id: &TorrentId) -> Result<TorrentInfo> {
         let id = id_cstring(id)?;
-        let mut raw: *mut ffi::Ns5eTorrentInfo = ptr::null_mut();
-        let code = unsafe { ffi::ns5e_session_torrent_info(self.handle, id.as_ptr(), &mut raw) };
+        let mut raw: *mut ffi::NseTorrentInfo = ptr::null_mut();
+        let code = unsafe { ffi::nse_session_torrent_info(self.handle, id.as_ptr(), &mut raw) };
         check(code)?;
         if raw.is_null() {
             return Err(EngineError::Internal(
-                "ns5e_session_torrent_info returned success without metadata".to_owned(),
+                "nse_session_torrent_info returned success without metadata".to_owned(),
             ));
         }
         Ok(TorrentInfo { raw })
@@ -753,10 +748,10 @@ impl Session {
     /// needed for accurate progress (including partial blocks in totals).
     pub fn torrent_status(&self, id: &TorrentId) -> Result<TorrentStatus> {
         let id = id_cstring(id)?;
-        let mut out = Ns5eTorrentStatus::default();
+        let mut out = NseTorrentStatus::default();
         let mut error_buffer = [0 as c_char; 1024];
         let code = unsafe {
-            ffi::ns5e_session_torrent_status(
+            ffi::nse_session_torrent_status(
                 self.handle,
                 id.as_ptr(),
                 &mut out,
@@ -764,7 +759,7 @@ impl Session {
                 error_buffer.len() as i32,
             )
         };
-        if code != ffi::NS5E_OK {
+        if code != ffi::NSE_OK {
             let detail = unsafe { CStr::from_ptr(error_buffer.as_ptr()) }
                 .to_string_lossy()
                 .into_owned();
@@ -800,13 +795,13 @@ impl Session {
     pub fn torrent_metadata(&self, id: &TorrentId) -> Result<Vec<u8>> {
         let id = id_cstring(id)?;
         let needed = check_i64(unsafe {
-            ffi::ns5e_session_torrent_export(self.handle, id.as_ptr(), ptr::null_mut(), 0)
+            ffi::nse_session_torrent_export(self.handle, id.as_ptr(), ptr::null_mut(), 0)
         })?;
         let mut capacity = needed;
         loop {
             let mut buffer = vec![0u8; capacity as usize];
             let written = unsafe {
-                ffi::ns5e_session_torrent_export(
+                ffi::nse_session_torrent_export(
                     self.handle,
                     id.as_ptr(),
                     buffer.as_mut_ptr(),
@@ -827,32 +822,32 @@ impl Session {
     /// Pauses the torrent (stops all peer and web activity).
     pub fn pause_torrent(&self, id: &TorrentId) -> Result<()> {
         let id = id_cstring(id)?;
-        check(unsafe { ffi::ns5e_session_torrent_pause(self.handle, id.as_ptr()) })
+        check(unsafe { ffi::nse_session_torrent_pause(self.handle, id.as_ptr()) })
     }
 
     /// Resumes a paused torrent. The torrent is unmanaged afterwards (Rust
     /// drives pause/resume), so libtorrent's queue will not pause it again.
     pub fn resume_torrent(&self, id: &TorrentId) -> Result<()> {
         let id = id_cstring(id)?;
-        check(unsafe { ffi::ns5e_session_torrent_resume(self.handle, id.as_ptr()) })
+        check(unsafe { ffi::nse_session_torrent_resume(self.handle, id.as_ptr()) })
     }
 
     /// Schedules a full re-check of the on-disk data.
     pub fn force_recheck(&self, id: &TorrentId) -> Result<()> {
         let id = id_cstring(id)?;
-        check(unsafe { ffi::ns5e_session_torrent_force_recheck(self.handle, id.as_ptr()) })
+        check(unsafe { ffi::nse_session_torrent_force_recheck(self.handle, id.as_ptr()) })
     }
 
     /// Requests a tracker reannounce for the torrent.
     pub fn force_reannounce(&self, id: &TorrentId) -> Result<()> {
         let id = id_cstring(id)?;
-        check(unsafe { ffi::ns5e_session_torrent_force_reannounce(self.handle, id.as_ptr()) })
+        check(unsafe { ffi::nse_session_torrent_force_reannounce(self.handle, id.as_ptr()) })
     }
 
     /// Applies a new session-wide connection limit. 0 restores libtorrent's default.
     pub fn set_connections_limit(&self, limit: u32) -> Result<()> {
         let limit = u32_to_i32("connections_limit", limit)?;
-        check(unsafe { ffi::ns5e_session_set_connections_limit(self.handle, limit) })
+        check(unsafe { ffi::nse_session_set_connections_limit(self.handle, limit) })
     }
 
     /// Applies new proxy settings to the live session.
@@ -867,11 +862,11 @@ impl Session {
         no_proxy: Option<&str>,
     ) -> Result<()> {
         let mode = match mode {
-            ProxyMode::Auto => ffi::NS5E_PROXY_AUTO,
-            ProxyMode::Disabled => ffi::NS5E_PROXY_DISABLED,
-            ProxyMode::Explicit => ffi::NS5E_PROXY_EXPLICIT,
+            ProxyMode::Auto => ffi::NSE_PROXY_AUTO,
+            ProxyMode::Disabled => ffi::NSE_PROXY_DISABLED,
+            ProxyMode::Explicit => ffi::NSE_PROXY_EXPLICIT,
         };
-        let (proxy_url, no_proxy) = if mode == ffi::NS5E_PROXY_EXPLICIT {
+        let (proxy_url, no_proxy) = if mode == ffi::NSE_PROXY_EXPLICIT {
             let url = match proxy_url {
                 Some(url) if !url.is_empty() => string_cstring("proxy_url", url)?,
                 _ => {
@@ -893,7 +888,7 @@ impl Session {
             (None, None)
         };
         check(unsafe {
-            ffi::ns5e_session_set_proxy(
+            ffi::nse_session_set_proxy(
                 self.handle,
                 mode,
                 proxy_url.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
@@ -941,7 +936,7 @@ impl Session {
             Some(text) if !text.is_empty() => Some(string_cstring("user_agent", text)?),
             _ => None,
         };
-        let raw = Ns5eRuntimeSettings {
+        let raw = NseRuntimeSettings {
             user_agent: user_agent.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
             enable_dht: i32::from(settings.enable_dht),
             enable_lsd: i32::from(settings.enable_lsd),
@@ -953,7 +948,7 @@ impl Session {
             web_seed_stall_limit: settings.web_seed_stall_limit,
             connections_limit: settings.connections_limit as i32,
         };
-        check(unsafe { ffi::ns5e_session_apply_settings(self.handle, &raw) })
+        check(unsafe { ffi::nse_session_apply_settings(self.handle, &raw) })
     }
 
     /// Sets the wanted files. `None` wants every file; `Some(&[])` wants no
@@ -979,7 +974,7 @@ impl Session {
             None => (ptr::null(), 0),
         };
         check(unsafe {
-            ffi::ns5e_session_torrent_set_file_priorities(self.handle, id.as_ptr(), pointer, len)
+            ffi::nse_session_torrent_set_file_priorities(self.handle, id.as_ptr(), pointer, len)
         })
     }
 
@@ -990,7 +985,7 @@ impl Session {
         let index = u32_to_i32("file_index", file_index)?;
         let target = path_cstring("target_path", target_path)?;
         check(unsafe {
-            ffi::ns5e_session_torrent_rename_file(self.handle, id.as_ptr(), index, target.as_ptr())
+            ffi::nse_session_torrent_rename_file(self.handle, id.as_ptr(), index, target.as_ptr())
         })
     }
 
@@ -999,14 +994,14 @@ impl Session {
     pub fn remove_torrent(&self, id: &TorrentId, delete_files: bool) -> Result<()> {
         let id = id_cstring(id)?;
         check(unsafe {
-            ffi::ns5e_session_torrent_remove(self.handle, id.as_ptr(), i32::from(delete_files))
+            ffi::nse_session_torrent_remove(self.handle, id.as_ptr(), i32::from(delete_files))
         })
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        unsafe { ffi::ns5e_session_destroy(self.handle) };
+        unsafe { ffi::nse_session_destroy(self.handle) };
     }
 }
 
@@ -1068,7 +1063,7 @@ impl MagnetOptions {
 
 /// Parsed torrent metadata.
 pub struct TorrentInfo {
-    raw: *mut ffi::Ns5eTorrentInfo,
+    raw: *mut ffi::NseTorrentInfo,
 }
 
 unsafe impl Send for TorrentInfo {}
@@ -1076,7 +1071,7 @@ unsafe impl Sync for TorrentInfo {}
 
 impl Drop for TorrentInfo {
     fn drop(&mut self) {
-        unsafe { ffi::ns5e_torrent_info_free(self.raw) };
+        unsafe { ffi::nse_torrent_info_free(self.raw) };
     }
 }
 
@@ -1091,12 +1086,12 @@ impl TorrentInfo {
         }
         let length = i64::try_from(bytes.len())
             .map_err(|_| EngineError::InvalidArgument("torrent is too large".to_owned()))?;
-        let mut raw: *mut ffi::Ns5eTorrentInfo = ptr::null_mut();
-        let code = unsafe { ffi::ns5e_torrent_parse(bytes.as_ptr(), length, &mut raw) };
+        let mut raw: *mut ffi::NseTorrentInfo = ptr::null_mut();
+        let code = unsafe { ffi::nse_torrent_parse(bytes.as_ptr(), length, &mut raw) };
         check(code)?;
         if raw.is_null() {
             return Err(EngineError::Internal(
-                "ns5e_torrent_parse returned success without metadata".to_owned(),
+                "nse_torrent_parse returned success without metadata".to_owned(),
             ));
         }
         Ok(TorrentInfo { raw })
@@ -1104,7 +1099,7 @@ impl TorrentInfo {
 
     /// The torrent name (last path component for multi-file torrents).
     pub fn name(&self) -> &str {
-        unsafe { CStr::from_ptr(ffi::ns5e_torrent_info_name(self.raw)) }
+        unsafe { CStr::from_ptr(ffi::nse_torrent_info_name(self.raw)) }
             .to_str()
             .unwrap_or("")
     }
@@ -1112,7 +1107,7 @@ impl TorrentInfo {
     /// The v1 (SHA-1) info hash as hex, when the torrent has one.
     pub fn hash_v1(&self) -> Option<&str> {
         unsafe {
-            let pointer = ffi::ns5e_torrent_info_hash_v1(self.raw);
+            let pointer = ffi::nse_torrent_info_hash_v1(self.raw);
             if pointer.is_null() {
                 return None;
             }
@@ -1128,7 +1123,7 @@ impl TorrentInfo {
     /// The v2 (SHA-256) info hash as hex, when the torrent has one.
     pub fn hash_v2(&self) -> Option<&str> {
         unsafe {
-            let pointer = ffi::ns5e_torrent_info_hash_v2(self.raw);
+            let pointer = ffi::nse_torrent_info_hash_v2(self.raw);
             if pointer.is_null() {
                 return None;
             }
@@ -1150,15 +1145,15 @@ impl TorrentInfo {
     }
 
     pub fn total_size(&self) -> u64 {
-        unsafe { ffi::ns5e_torrent_info_total_size(self.raw) }.max(0) as u64
+        unsafe { ffi::nse_torrent_info_total_size(self.raw) }.max(0) as u64
     }
 
     pub fn piece_length(&self) -> u32 {
-        unsafe { ffi::ns5e_torrent_info_piece_length(self.raw) }.max(0) as u32
+        unsafe { ffi::nse_torrent_info_piece_length(self.raw) }.max(0) as u32
     }
 
     pub fn num_files(&self) -> usize {
-        unsafe { ffi::ns5e_torrent_info_num_files(self.raw) }.max(0) as usize
+        unsafe { ffi::nse_torrent_info_num_files(self.raw) }.max(0) as usize
     }
 
     /// The file list in order. Paths are relative to the torrent's save path
@@ -1168,9 +1163,9 @@ impl TorrentInfo {
         let count = self.num_files();
         let mut files = Vec::with_capacity(count);
         for index in 0..count {
-            let mut entry = ffi::Ns5eFileEntry::default();
+            let mut entry = ffi::NseFileEntry::default();
             let code = unsafe {
-                ffi::ns5e_torrent_info_file(
+                ffi::nse_torrent_info_file(
                     self.raw,
                     u32_to_i32("file index", index as u32)?,
                     &mut entry,
@@ -1178,14 +1173,14 @@ impl TorrentInfo {
             };
             check(code)?;
             let needed = unsafe {
-                ffi::ns5e_torrent_info_file_path(self.raw, entry.index, ptr::null_mut(), 0)
+                ffi::nse_torrent_info_file_path(self.raw, entry.index, ptr::null_mut(), 0)
             };
             if needed < 0 {
                 return Err(error_from_code(needed));
             }
             let mut buffer = vec![0u8; needed as usize + 1];
             let written = unsafe {
-                ffi::ns5e_torrent_info_file_path(
+                ffi::nse_torrent_info_file_path(
                     self.raw,
                     entry.index,
                     buffer.as_mut_ptr() as *mut c_char,
@@ -1235,12 +1230,12 @@ pub enum TorrentState {
 impl TorrentState {
     fn from_code(code: i32) -> Self {
         match code {
-            ffi::NS5E_TORRENT_STATE_CHECKING_FILES => TorrentState::CheckingFiles,
-            ffi::NS5E_TORRENT_STATE_CHECKING_RESUME_DATA => TorrentState::CheckingResumeData,
-            ffi::NS5E_TORRENT_STATE_DOWNLOADING_METADATA => TorrentState::DownloadingMetadata,
-            ffi::NS5E_TORRENT_STATE_DOWNLOADING => TorrentState::Downloading,
-            ffi::NS5E_TORRENT_STATE_FINISHED => TorrentState::Finished,
-            ffi::NS5E_TORRENT_STATE_SEEDING => TorrentState::Seeding,
+            ffi::NSE_TORRENT_STATE_CHECKING_FILES => TorrentState::CheckingFiles,
+            ffi::NSE_TORRENT_STATE_CHECKING_RESUME_DATA => TorrentState::CheckingResumeData,
+            ffi::NSE_TORRENT_STATE_DOWNLOADING_METADATA => TorrentState::DownloadingMetadata,
+            ffi::NSE_TORRENT_STATE_DOWNLOADING => TorrentState::Downloading,
+            ffi::NSE_TORRENT_STATE_FINISHED => TorrentState::Finished,
+            ffi::NSE_TORRENT_STATE_SEEDING => TorrentState::Seeding,
             _ => TorrentState::Unknown,
         }
     }

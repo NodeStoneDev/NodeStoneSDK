@@ -7,7 +7,7 @@
 namespace Nodestone
 {
     /// <summary>One mapped file inside a torrent.</summary>
-    /// <remarks>Mirrors the C ABI's <c>NodestoneTorrentFile</c>.</remarks>
+    /// <remarks>Decoded from a per-file entry in the torrent metadata JSON.</remarks>
     public sealed class TorrentFile
     {
         /// <summary>Creates a file entry.</summary>

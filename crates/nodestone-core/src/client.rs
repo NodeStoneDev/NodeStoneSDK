@@ -603,8 +603,7 @@ pub struct Client {
     /// Highest upload counter already billed against the daily allowance for
     /// each active torrent. Counters are tracked per torrent so removing one
     /// torrent cannot lower the watermark for the others; covered torrents
-    /// include downloads as well as seeds, matching the 0.4 accounting
-    /// behavior.
+    /// include downloads as well as seeds.
     upload_watermarks: Mutex<HashMap<String, u64>>,
     network_cost: Mutex<NetworkCostState>,
     network_probe: Mutex<Option<NetworkCostProbe>>,
@@ -1095,8 +1094,8 @@ impl Client {
 
     /// Re-probes the platform network cost while no cost was declared.
     ///
-    /// 0.4 semantics: probing happens at most once every 30 seconds, only
-    /// when `upload_policy.detect_network_cost` is on and the launcher has
+    /// Probing happens at most once every 30 seconds, only when
+    /// `upload_policy.detect_network_cost` is on and the launcher has
     /// not declared a non-Unknown cost. `set_network_cost(Unknown)` hands
     /// detection back to the probe.
     fn refresh_network_cost(&self) -> NetworkCost {
@@ -1730,10 +1729,9 @@ impl Client {
             self.run_download_files(requests, Some(&mut emit), cancel, version_metadata_ids)
         };
         if result.is_err() {
-            // The C++-era API promised a final progress frame even when a
-            // batch failed or was cancelled during preparation. Keep that
-            // contract in the core so Rust callers get the same guarantee as
-            // the C ABI, which otherwise has to synthesize the frame.
+            // Guarantee a final progress frame even when a batch failed or was
+            // cancelled during preparation, so core callers share the C ABI's
+            // contract without the ABI layer synthesizing the frame.
             capture.ensure_terminal(ProgressScope::Batch);
         }
         let mut logs: Vec<(u8, String)> = Vec::new();
@@ -3595,8 +3593,8 @@ impl Client {
         Ok(output)
     }
 
-    /// Snapshot one seeded torrent. Compatibility helper for callers that
-    /// track a specific hash (the 0.4 wrapper returned one `SeedStatus`).
+    /// Snapshot one seeded torrent. Convenience helper for callers that
+    /// track a specific hash and want one `SeedStatus`.
     pub fn seed_status_for(&self, torrenthash: &str) -> Result<SeedStatus> {
         let hash = torrenthash.trim().to_ascii_lowercase();
         self.seed_status()?
@@ -3696,8 +3694,8 @@ impl Client {
     /// Samples all torrent uploads (downloads and seeds) against the daily
     /// allowance, then re-probes network cost and re-applies the budget.
     ///
-    /// 0.4 called this from every download progress tick, `seedStatus` and
-    /// `serviceSeed`; without the download-side calls the quota could not
+    /// Called from every download progress tick as well as seed status and
+    /// service ticks; without the download-side calls the quota could not
     /// react while a download was uploading. Each active torrent has its own
     /// watermark: a session-wide total decreases when a torrent is removed,
     /// which would lose already-billed quota. The watermark lock covers the
@@ -5292,7 +5290,7 @@ fn urlencoding_decode(text: &str) -> Result<String> {
 /// Adds the per-torrent upload delta since the previous snapshot and prunes
 /// torrents that are no longer active. The first sight of a torrent records
 /// its counter as a baseline, and a decreased counter resets the baseline
-/// without billing (matching the 0.4 per-torrent watermark behavior).
+/// without billing.
 fn accumulate_torrent_uploads(
     watermarks: &mut HashMap<String, u64>,
     uploads: &[(TorrentId, u64)],

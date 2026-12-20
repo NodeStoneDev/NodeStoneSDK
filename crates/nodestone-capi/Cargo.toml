@@ -1,6 +1,6 @@
 [package]
 name = "nodestone-capi"
-description = "Opaque C ABI v5 for nodestone-core"
+description = "Opaque C ABI 0 for nodestone-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [lib]
-name = "nodestone5"
+name = "nodestone"
 path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 

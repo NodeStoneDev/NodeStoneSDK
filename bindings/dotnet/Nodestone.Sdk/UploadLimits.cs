@@ -13,9 +13,9 @@ namespace Nodestone
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Mirrors the C++ <c>nodestone::UploadLimits</c> and the C
-    /// <c>NodestoneUploadLimits</c>: two <c>long long</c> fields, in this order,
-    /// with no padding between them.
+    /// Upload budgets travel as the <c>upload_limits</c> JSON object with
+    /// <c>rate_limit</c> and <c>daily_limit</c> fields, both signed 64-bit byte
+    /// counts where 0 means unlimited.
     /// </para>
     /// <para>
     /// Seeding is on by default — a client that downloads a torrent keeps

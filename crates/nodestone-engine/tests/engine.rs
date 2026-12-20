@@ -1,6 +1,6 @@
 //! Integration tests for the private libtorrent engine wrapper.
 //!
-//! The fixture `tests/fixtures/ns5e-fixture.torrent` is a v1-only, trackerless
+//! The fixture `tests/fixtures/nse-fixture.torrent` is a v1-only, trackerless
 //! torrent with two files (docs/hello.txt, data/blob.bin). It was generated
 //! offline from content that this test reconstructs byte for byte, so a
 //! complete loopback download only needs the loopback interface.
@@ -20,9 +20,9 @@ use nodestone_engine::{
     TorrentInfo, TorrentState, TorrentStatus,
 };
 
-const TORRENT: &[u8] = include_bytes!("fixtures/ns5e-fixture.torrent");
-const FIXTURE_NAME: &str = "ns5e-fixture";
-const FIXTURE_HASH_V1: &str = "12e0b574774c1b2032b66b630ba051a63af9923c";
+const TORRENT: &[u8] = include_bytes!("fixtures/nse-fixture.torrent");
+const FIXTURE_NAME: &str = "nse-fixture";
+const FIXTURE_HASH_V1: &str = "6c2a7d4b4887980451d5d7a34e65d191a31dc356";
 const HELLO: &[u8] = b"Hello from the nodestone-engine fixture.\n";
 const BLOB_LEN: usize = 20_000;
 const PIECE_LENGTH: usize = 16_384;
@@ -41,7 +41,7 @@ struct TempDir {
 impl TempDir {
     fn new(tag: &str) -> TempDir {
         let path = std::env::temp_dir().join(format!(
-            "ns5e-{}-{}-{}",
+            "nse-{}-{}-{}",
             tag,
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::SeqCst)
@@ -175,7 +175,7 @@ fn report_versions_and_static_assertions() {
     assert_send_sync::<TorrentInfo>();
     assert_send_sync::<TorrentId>();
 
-    assert_eq!(engine_abi_version(), 3);
+    assert_eq!(engine_abi_version(), 0);
     let version = libtorrent_version();
     assert!(
         version.starts_with("2.1"),
@@ -216,12 +216,12 @@ fn parses_fixture_and_rejects_garbage() {
     assert_eq!(files[0].index, 0);
     // libtorrent reports paths relative to the save path, so a multi-file
     // torrent's paths include the torrent's root directory name.
-    assert_eq!(files[0].path, "ns5e-fixture/docs/hello.txt");
+    assert_eq!(files[0].path, "nse-fixture/docs/hello.txt");
     assert_eq!(files[0].size, HELLO.len() as u64);
     assert_eq!(files[0].offset, 0);
     assert!(!files[0].pad_file);
     assert_eq!(files[1].index, 1);
-    assert_eq!(files[1].path, "ns5e-fixture/data/blob.bin");
+    assert_eq!(files[1].path, "nse-fixture/data/blob.bin");
     assert_eq!(files[1].size, BLOB_LEN as u64);
     assert_eq!(files[1].offset, HELLO.len() as u64);
     assert!(!files[1].pad_file);
@@ -257,7 +257,7 @@ fn session_lifecycle_and_error_mapping() {
     let mut config = base_config(root);
     config.download_dir = download_dir.clone();
     config.state_dir = Some(state_dir.clone());
-    config.user_agent = Some("ns5e-test/1.0".to_owned());
+    config.user_agent = Some("nse-test/1.0".to_owned());
     config.extra_trackers = vec!["http://127.0.0.1:1/announce".to_owned()];
 
     let session = Session::new(&config).expect("create session");

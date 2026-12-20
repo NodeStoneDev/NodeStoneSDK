@@ -32,7 +32,7 @@ fn zero_values_disable_or_remove_the_limit() {
         ..Options::default()
     };
     // 0 disables the stall check; 0 web seeds selects the 32 default; 0
-    // parallel torrents means no limit (0.4 ClientOptions semantics).
+    // parallel torrents means no limit.
     assert_eq!(options.effective_stall_timeout_seconds(), 0);
     assert_eq!(options.effective_max_web_seed_connections(), 32);
     assert_eq!(options.effective_max_parallel_torrents(), None);

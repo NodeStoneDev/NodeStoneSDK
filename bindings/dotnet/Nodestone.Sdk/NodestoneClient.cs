@@ -1,5 +1,5 @@
 /*
- * Nodestone Client SDK — .NET binding: session client over C ABI 5.
+ * Nodestone Client SDK — .NET binding: session client over the C ABI.
  * Copyright (c) Nodestone contributors
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -14,18 +14,18 @@ using System.Threading;
 namespace Nodestone
 {
     /// <summary>
-    /// Managed client over the Nodestone C ABI generation 5 (<c>nodestone5</c>).
+    /// Managed client over the Nodestone C ABI (<c>nodestone</c>).
     /// Operations are JSON envelopes exchanged over an opaque native handle.
     /// </summary>
     public sealed class NodestoneClient : IDisposable
     {
-        /// <summary>Level 0 diagnostics, mirroring the C ABI's <c>NS_LOG_INFO</c>.</summary>
+        /// <summary>Log level 0 (<c>"level_name": "info"</c>) in log JSON.</summary>
         public const int LogInfo = 0;
 
-        /// <summary>Level 1 diagnostics, mirroring the C ABI's <c>NS_LOG_WARNING</c>.</summary>
+        /// <summary>Log level 1 (<c>"level_name": "warn"</c>) in log JSON.</summary>
         public const int LogWarning = 1;
 
-        /// <summary>Level 2 diagnostics, mirroring the C ABI's <c>NS_LOG_ERROR</c>.</summary>
+        /// <summary>Log level 2 (<c>"level_name": "error"</c>) in log JSON.</summary>
         public const int LogError = 2;
 
         private static readonly NativeMethods.ProgressCallbackNative s_progressThunk = ProgressThunk;
@@ -83,7 +83,7 @@ namespace Nodestone
             IntPtr handle;
             try
             {
-                handle = NativeMethods.ns5_client_open(configPtr, out errorPtr);
+                handle = NativeMethods.nodestone_client_open(configPtr, out errorPtr);
             }
             finally
             {
@@ -97,7 +97,7 @@ namespace Nodestone
                     throw new NodestoneException(ErrorCode.Internal, "Failed to open the native Nodestone session.");
                 throw NodestoneException.FromErrorJson(errorJson);
             }
-            if (errorPtr != IntPtr.Zero) NativeMethods.ns5_string_free(errorPtr);
+            if (errorPtr != IntPtr.Zero) NativeMethods.nodestone_string_free(errorPtr);
             return new NodestoneClient(handle);
         }
 
@@ -112,7 +112,7 @@ namespace Nodestone
                 handle = m_handle;
                 m_handle = IntPtr.Zero;
             }
-            if (handle != IntPtr.Zero) NativeMethods.ns5_client_close(handle);
+            if (handle != IntPtr.Zero) NativeMethods.nodestone_client_close(handle);
             GC.SuppressFinalize(this);
         }
 
@@ -120,7 +120,7 @@ namespace Nodestone
         {
             IntPtr handle = m_handle;
             m_handle = IntPtr.Zero;
-            if (handle != IntPtr.Zero) NativeMethods.ns5_client_close(handle);
+            if (handle != IntPtr.Zero) NativeMethods.nodestone_client_close(handle);
         }
 
         /// <summary>Shuts down the running session.</summary>
@@ -541,7 +541,7 @@ namespace Nodestone
                 {
                     if (cancelUsed)
                     {
-                        cancelHandle = NativeMethods.ns5_cancel_new();
+                        cancelHandle = NativeMethods.nodestone_cancel_new();
                         if (cancelHandle == IntPtr.Zero)
                             throw new NodestoneException(ErrorCode.Internal, "Failed to allocate a cancel handle.");
                         if (state != null) state.CancelHandle = cancelHandle;
@@ -564,7 +564,7 @@ namespace Nodestone
                     if (args != null) envelope["args"] = args;
                     opPtr = Utf8Helper.AllocString(Json.Serialize(envelope));
 
-                    rc = NativeMethods.ns5_client_call(
+                    rc = NativeMethods.nodestone_client_call(
                         handle,
                         opPtr,
                         useProgress ? s_progressThunk : null,
@@ -579,7 +579,7 @@ namespace Nodestone
                     if (opPtr != IntPtr.Zero) Marshal.FreeHGlobal(opPtr);
                     if (userHandleAllocated) userHandle.Free();
                     registration?.Dispose();
-                    if (cancelHandle != IntPtr.Zero) NativeMethods.ns5_cancel_free(cancelHandle);
+                    if (cancelHandle != IntPtr.Zero) NativeMethods.nodestone_cancel_free(cancelHandle);
                 }
 
                 string outJson = outPtr != IntPtr.Zero ? Utf8Helper.TakeOutputString(outPtr) : string.Empty;
@@ -622,14 +622,14 @@ namespace Nodestone
                 if (!keepGoing || args.Cancel)
                 {
                     state.Stopped = true;
-                    if (state.CancelHandle != IntPtr.Zero) NativeMethods.ns5_cancel_cancel(state.CancelHandle);
+                    if (state.CancelHandle != IntPtr.Zero) NativeMethods.nodestone_cancel_cancel(state.CancelHandle);
                 }
             }
             catch (Exception ex)
             {
                 if (state.Exception == null) state.Exception = ex;
                 state.Stopped = true;
-                if (state.CancelHandle != IntPtr.Zero) NativeMethods.ns5_cancel_cancel(state.CancelHandle);
+                if (state.CancelHandle != IntPtr.Zero) NativeMethods.nodestone_cancel_cancel(state.CancelHandle);
             }
         }
 

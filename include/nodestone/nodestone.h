@@ -1,5 +1,5 @@
 /*
- * NodeStone 0.5 C ABI (ABI generation 5, library "nodestone5").
+ * NodeStone C ABI (ABI version 0, library "nodestone").
  *
  * This header is the binding contract for the C ABI exposed by the
  * nodestone-capi crate. All structured data crosses the boundary as UTF-8
@@ -8,57 +8,57 @@
  *
  * Threading and callback contract
  * -------------------------------
- * - Handles (ns5_client, ns5_cancel) may be used concurrently from multiple
+ * - Handles (nodestone_client, nodestone_cancel) may be used concurrently from multiple
  *   threads as long as one thread does not free a handle while another still
  *   uses it. Ref-counted internal state keeps a call in flight alive even if
- *   ns5_client_close or ns5_cancel_free is called from another thread, but
+ *   nodestone_client_close or nodestone_cancel_free is called from another thread, but
  *   callers must not dereference a freed handle.
  * - Progress callbacks run synchronously on the thread that called
- *   ns5_client_call, before that call returns. The library retains no
+ *   nodestone_client_call, before that call returns. The library retains no
  *   callback pointer or user pointer after the call returns, and never
- *   invokes a callback after ns5_client_call has returned.
+ *   invokes a callback after nodestone_client_call has returned.
  * - For operations with progress (see the operation table), a provided
  *   progress callback receives exactly one frame with "terminal": true as
  *   its last frame, including error, cancellation and early-validation
  *   paths. Events after a terminal frame are suppressed. Operations without
  *   progress never invoke the progress callback even when one is supplied.
  * - Callback strings are valid only for the duration of the callback. Copy
- *   any data you need to keep. Callbacks may call ns5_cancel_cancel or
- *   ns5_client_close; long-running callbacks block the operation because
+ *   any data you need to keep. Callbacks may call nodestone_cancel_cancel or
+ *   nodestone_client_close; long-running callbacks block the operation because
  *   callbacks are synchronous.
  * - log_cb receives core log events emitted synchronously during the call.
  *   It uses the same thread and user pointer as progress_cb; events are never
- *   delivered after ns5_client_call returns and are not retained. Each event
+ *   delivered after nodestone_client_call returns and are not retained. Each event
  *   is a JSON object {"level": u8, "level_name": "info"|"warn"|"error"|
  *   "debug", "message": string}. Level 0 is info, 1 warn, 2 error.
  * - A NULL cancel argument means an uncancelled per-call handle. A
- *   pre-cancelled handle makes ns5_client_call fail with Cancelled (33) before
+ *   pre-cancelled handle makes nodestone_client_call fail with Cancelled (33) before
  *   the core operation runs.
  *
  * Ownership
  * ---------
  * - Strings returned through `char **` outputs (error_json, out_json, and
- *   ns5_nsfid_for_url's out_nsfid/error_json) and strings owned by
- *   ns5_cancel_new / ns5_client_open handles are library allocations.
- *   Free returned strings with ns5_string_free (NULL is a no-op). Each
+ *   nodestone_nsfid_for_url's out_nsfid/error_json) and strings owned by
+ *   nodestone_cancel_new / nodestone_client_open handles are library allocations.
+ *   Free returned strings with nodestone_string_free (NULL is a no-op). Each
  *   returned string must be freed exactly once. Never free with free().
- * - ns5_version, ns5_ncp_version, ns5_libtorrent_version,
- *   ns5_error_code_name, ns5_default_compass_url and
- *   ns5_default_metadata_base_url return static strings that must not be freed.
- * - ns5_client_call always populates *out_json on return when out_json is
+ * - nodestone_version, nodestone_ncp_version, nodestone_libtorrent_version,
+ *   nodestone_error_code_name, nodestone_default_compass_url and
+ *   nodestone_default_metadata_base_url return static strings that must not be freed.
+ * - nodestone_client_call always populates *out_json on return when out_json is
  *   non-NULL, for both success (return 0) and failure (return nonzero).
  * - Input config_json and op_json are borrowed for the duration of the call
  *   only. Input strings must be NUL-terminated valid UTF-8; config_json and
  *   op_json must be nonempty and at most 16 MiB (16777216 bytes, excluding the
  *   NUL terminator). Invalid UTF-8, NULL, empty or oversized inputs are
  *   rejected with InvalidArgument (1). Error messages never contain NUL.
- * - ns5_client_open returns an opaque handle on success and NULL on failure.
+ * - nodestone_client_open returns an opaque handle on success and NULL on failure.
  *   On success *error_json is set to NULL; on failure, when error_json is
  *   non-NULL, it receives a caller-owned error object.
  *
  * Limits and validation
  * ---------------------
- * - Maximum JSON input size: 16 MiB (NS5_MAX_JSON_BYTES).
+ * - Maximum JSON input size: 16 MiB (NODESTONE_MAX_JSON_BYTES).
  * - Operation names are 1..128 bytes.
  * - Unknown fields are rejected by serde's deny_unknown_fields in config,
  *   provider, options, upload limits, operation envelope and operation args.
@@ -147,9 +147,9 @@
  * }
  * The zero-default normalization applies both at create and set_options,
  * including when one of these fields is explicitly set to 0 in a patch.
- * For compatibility, source_filter accepts the old C constants 1/2/3
- * (both/mirror/origin) and metadata_verification accepts 1/2/3/4
- * (disabled/mojang/bmclapi/auto).
+ * source_filter also accepts the numeric enum values 1/2/3 (both/mirror/
+ * origin) and metadata_verification accepts 1/2/3/4 (disabled/mojang/
+ * bmclapi/auto).
  * config "options" applies the supplied fields over core defaults.
  * set_options applies supplied fields as a patch over the client's current
  * options, preserving omitted fields; it does not reset omitted fields.
@@ -394,8 +394,8 @@
  * never after it returns. A log callback that is NULL suppresses log events.
  */
 
-#ifndef NODESTONE5_NS5_H
-#define NODESTONE5_NS5_H
+#ifndef NODESTONE_NODESTONE_H
+#define NODESTONE_NODESTONE_H
 
 #include <stdint.h>
 
@@ -403,112 +403,112 @@
 extern "C" {
 #endif
 
-#define NS5_ABI_VERSION 5u
-#define NS5_MAX_JSON_BYTES 16777216u
+#define NODESTONE_ABI_VERSION 0u
+#define NODESTONE_MAX_JSON_BYTES 16777216u
 
-typedef struct ns5_client ns5_client;
-typedef struct ns5_cancel ns5_cancel;
+typedef struct nodestone_client nodestone_client;
+typedef struct nodestone_cancel nodestone_cancel;
 
-typedef void (*ns5_progress_callback)(void *user, const char *progress_json);
-typedef void (*ns5_log_callback)(void *user, const char *log_json);
+typedef void (*nodestone_progress_callback)(void *user, const char *progress_json);
+typedef void (*nodestone_log_callback)(void *user, const char *log_json);
 
-/* Returns NS5_ABI_VERSION (5). */
-uint32_t ns5_abi_version(void);
+/* Returns NODESTONE_ABI_VERSION (0). */
+uint32_t nodestone_abi_version(void);
 
 /* Returns the SDK crate version as a static string; do not free. */
-const char *ns5_version(void);
+const char *nodestone_version(void);
 
 /* Returns the linked libtorrent version, or "unknown" when not linked.
  * The returned string is static and must not be freed. */
-const char *ns5_libtorrent_version(void);
+const char *nodestone_libtorrent_version(void);
 
 /* Returns the stable symbolic name for a numeric core error code, or
  * "Unknown" for values not known to this build. Static string; do not free. */
-const char *ns5_error_code_name(int32_t code);
+const char *nodestone_error_code_name(int32_t code);
 
 /* Returns the implemented NCP revision (for example "0.12.0") as a static
  * NUL-terminated string; do not free. */
-const char *ns5_ncp_version(void);
+const char *nodestone_ncp_version(void);
 
 /* Returns the built-in Compass source URL as a static NUL-terminated string;
  * do not free. */
-const char *ns5_default_compass_url(void);
+const char *nodestone_default_compass_url(void);
 
 /* Returns the built-in Mojang metadata base URL as a static NUL-terminated
  * string; do not free. */
-const char *ns5_default_metadata_base_url(void);
+const char *nodestone_default_metadata_base_url(void);
 
 /* Computes the NSFID ("url:" + Base64 of the normalized HTTP(S) URL) for
- * orig_url. Leading/trailing whitespace is ignored, matching the 0.4 ABI.
+ * orig_url. Leading/trailing whitespace is ignored.
  * On success writes a caller-owned string to *out_nsfid (free with
- * ns5_string_free), sets *error_json to NULL when non-NULL, and returns 0.
+ * nodestone_string_free), sets *error_json to NULL when non-NULL, and returns 0.
  * On failure sets *out_nsfid to NULL, writes a caller-owned JSON error object
  * to *error_json when non-NULL, and returns the error code (InvalidArgument
  * for NULL/invalid/empty/unsupported URL input, InternalError on panic).
  * out_nsfid must be a valid non-NULL pointer; error_json may be NULL. */
-int32_t ns5_nsfid_for_url(const char *orig_url,
+int32_t nodestone_nsfid_for_url(const char *orig_url,
                           char **out_nsfid,
                           char **error_json);
 
 /* Frees a string previously returned through an output pointer.
- * Passing NULL is a no-op. Do not free static strings returned by ns5_version,
- * ns5_ncp_version, ns5_libtorrent_version, ns5_default_compass_url or
- * ns5_default_metadata_base_url with this function. */
-void ns5_string_free(char *string);
+ * Passing NULL is a no-op. Do not free static strings returned by nodestone_version,
+ * nodestone_ncp_version, nodestone_libtorrent_version, nodestone_default_compass_url or
+ * nodestone_default_metadata_base_url with this function. */
+void nodestone_string_free(char *string);
 
 /* Opens a client from config_json (see Config JSON schema above).
  * Returns an opaque handle on success and sets *error_json to NULL.
  * Returns NULL on failure and, when error_json is non-NULL, stores a
  * caller-owned JSON error object in *error_json.
  * The returned handle is owned by the caller and must be released with
- * ns5_client_close when no longer used. */
-ns5_client *ns5_client_open(const char *config_json, char **error_json);
+ * nodestone_client_close when no longer used. */
+nodestone_client *nodestone_client_open(const char *config_json, char **error_json);
 
 /* Closes and releases a client handle. NULL is a no-op. The pointer must not
  * be used again after this call returns. Calls already in flight on other
  * threads remain safe because they retain internal references. */
-void ns5_client_close(ns5_client *client);
+void nodestone_client_close(nodestone_client *client);
 
 /* Executes one operation JSON envelope.
  * client: opaque handle; NULL returns NotInitialised (2).
- * op_json: NUL-terminated UTF-8 JSON envelope (required, <= NS5_MAX_JSON_BYTES).
+ * op_json: NUL-terminated UTF-8 JSON envelope (required, <= NODESTONE_MAX_JSON_BYTES).
  * progress_cb: optional callback for progress-bearing operations.
  * log_cb: optional callback for synchronous core log events (see Log JSON).
  * user: opaque context passed to callbacks; never retained after return.
  * cancel: optional cancellation handle; NULL means uncancelled.
  * out_json: required output pointer; on return receives a caller-owned JSON
  *   string (success object or error object). Must be freed with
- *   ns5_string_free. If out_json is NULL, returns InvalidArgument (1).
+ *   nodestone_string_free. If out_json is NULL, returns InvalidArgument (1).
  * Returns 0 on success, or a nonzero core/ABI error code on failure.
  * Every call catches Rust panics at the ABI boundary and reports
  * InternalError (99) rather than unwinding into C. */
-int32_t ns5_client_call(ns5_client *client,
+int32_t nodestone_client_call(nodestone_client *client,
                         const char *op_json,
-                        ns5_progress_callback progress_cb,
-                        ns5_log_callback log_cb,
+                        nodestone_progress_callback progress_cb,
+                        nodestone_log_callback log_cb,
                         void *user,
-                        ns5_cancel *cancel,
+                        nodestone_cancel *cancel,
                         char **out_json);
 
 /* Creates an independent cancellation handle (not cancelled). Returns NULL
- * on allocation failure. Free with ns5_cancel_free. Handles may be shared
- * across threads for ns5_client_call / ns5_cancel_cancel / is_cancelled. */
-ns5_cancel *ns5_cancel_new(void);
+ * on allocation failure. Free with nodestone_cancel_free. Handles may be shared
+ * across threads for nodestone_client_call / nodestone_cancel_cancel / is_cancelled. */
+nodestone_cancel *nodestone_cancel_new(void);
 
 /* Requests cancellation through the handle. Safe to call from any thread or
  * from inside a progress callback. NULL is a no-op. */
-void ns5_cancel_cancel(ns5_cancel *cancel);
+void nodestone_cancel_cancel(nodestone_cancel *cancel);
 
 /* Returns 1 if cancellation has been requested or cancel is NULL, otherwise
  * 0. */
-int32_t ns5_cancel_is_cancelled(ns5_cancel *cancel);
+int32_t nodestone_cancel_is_cancelled(nodestone_cancel *cancel);
 
 /* Releases a cancellation handle. NULL is a no-op. The pointer must not be
  * used again after this returns. */
-void ns5_cancel_free(ns5_cancel *cancel);
+void nodestone_cancel_free(nodestone_cancel *cancel);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* NODESTONE5_NS5_H */
+#endif /* NODESTONE_NODESTONE_H */

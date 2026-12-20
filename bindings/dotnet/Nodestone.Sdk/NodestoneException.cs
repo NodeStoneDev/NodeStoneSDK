@@ -40,8 +40,8 @@ namespace Nodestone
 
         /// <summary>
         /// The manifest revision at the time of failure, or -1 when the failure
-        /// does not carry one. C ABI 5 error objects do not include a revision,
-        /// so exceptions raised from ABI 5 calls leave this at -1.
+        /// does not carry one. C ABI error objects do not include a revision,
+        /// so exceptions raised from native calls leave this at -1.
         /// </summary>
         public long LocalRevision { get; }
 

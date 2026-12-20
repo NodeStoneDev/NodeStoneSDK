@@ -8,9 +8,8 @@ package io.nodestone.sdk;
 /**
  * Receives download progress and decides whether the download continues.
  *
- * <p>Unlike the C++ {@code ProgressCallback}, which only observes, this one
- * returns a {@code boolean} because the C ABI's callback can abort: returning
- * {@code false} cancels the batch, and the SDK surfaces that as
+ * <p>This callback returns a {@code boolean} because the C ABI's callback can
+ * abort: returning {@code false} cancels the batch, and the SDK surfaces that as
  * {@link ErrorCode#CANCELLED}. That is the only way to stop a
  * {@code downloadFiles()} call that is already running, since the call blocks
  * the calling thread.

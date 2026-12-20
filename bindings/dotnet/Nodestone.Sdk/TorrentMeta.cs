@@ -13,8 +13,8 @@ namespace Nodestone
     /// </summary>
     /// <remarks>
     /// The torrent itself already lives in the SDK's store; the launcher never
-    /// has to parse a .torrent file or build magnet links. Mirrors the C++
-    /// <c>nodestone::TorrentMeta</c> plus the per-file listing the C ABI adds.
+    /// has to parse a .torrent file or build magnet links. Decoded from the
+    /// <c>meta</c> object of a delivery result, including the per-file listing.
     /// </remarks>
     public sealed class TorrentMeta
     {

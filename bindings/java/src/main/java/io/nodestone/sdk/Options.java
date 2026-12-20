@@ -12,7 +12,7 @@ import java.util.Objects;
 
 /**
  * Tuning knobs for a client, serialized into the {@code options} object of
- * the JSON C ABI ({@code include/nodestone5/ns5.h}).
+ * the JSON C ABI ({@code include/nodestone/nodestone.h}).
  *
  * <p><b>Zero means "unset" everywhere.</b> The JSON ABI omits an unset
  * numeric knob and lets the SDK apply its default. The three booleans
@@ -22,8 +22,8 @@ import java.util.Objects;
  * {@link TriState#ENABLED} sends {@code true}, {@link TriState#DISABLED}
  * sends {@code false}.
  *
- * <p>Every option is carried by the Nodestone 5 options object, including the
- * legacy timeouts, metadata and web-seed stall knobs. Zero, null and
+ * <p>Every option is carried by the options object, including the
+ * timeout, metadata and web-seed stall knobs. Zero, null and
  * {@link TriState#DEFAULT} omit a field so the SDK applies its documented
  * default.
  */
@@ -31,14 +31,14 @@ public final class Options {
 
     /**
      * Explicit tri-state, because {@code false} and "not specified" are not the
-     * same thing to the C ABI.
+     * same thing in the options JSON: unset booleans are omitted.
      */
     public enum TriState {
-        /** Let the SDK choose; {@code 0} on the wire. */
+        /** Let the SDK choose; the field is omitted from the options JSON. */
         DEFAULT(0),
-        /** Explicitly enabled; {@code NODESTONE_ON} {@code (1)} on the wire. */
+        /** Explicitly enabled; serialized as JSON {@code true}. */
         ENABLED(1),
-        /** Explicitly disabled; {@code NODESTONE_OFF} {@code (2)} on the wire. */
+        /** Explicitly disabled; serialized as JSON {@code false}. */
         DISABLED(2);
 
         private final int wireValue;
@@ -47,7 +47,7 @@ public final class Options {
             this.wireValue = wireValue;
         }
 
-        /** The value the C struct expects. */
+        /** Binding-internal marker: 0 = default, 1 = enabled, 2 = disabled. */
         public int wireValue() {
             return wireValue;
         }
@@ -309,35 +309,38 @@ public final class Options {
     }
 
     /**
-     * {@link #metadataVerification()} value: metadata verification is off;
-     * {@code NODESTONE_VERIFY_DISABLED} {@code (1)} on the wire.
+     * {@link #metadataVerification()} value: metadata verification is off.
+     * Serialized as the numeric enum value {@code 1} (the header also accepts
+     * the string {@code "disabled"}).
      */
     public static final int VERIFY_DISABLED = 0;
 
     /**
      * {@link #metadataVerification()} value: verify against Mojang's own
-     * metadata; {@code NODESTONE_VERIFY_MOJANG} {@code (2)} on the wire.
+     * metadata. Serialized as the numeric enum value {@code 2} ({@code "mojang"}
+     * is also accepted).
      */
     public static final int VERIFY_MOJANG = 1;
 
     /**
-     * {@link #metadataVerification()} value: verify against the BMCLAPI mirror;
-     * {@code NODESTONE_VERIFY_BMCLAPI} {@code (3)} on the wire.
+     * {@link #metadataVerification()} value: verify against the BMCLAPI mirror.
+     * Serialized as the numeric enum value {@code 3} ({@code "bmclapi"} is also
+     * accepted).
      */
     public static final int VERIFY_BMCLAPI = 2;
 
     /**
-     * {@link #metadataVerification()} value: let the SDK pick the endpoint;
-     * {@code NODESTONE_VERIFY_AUTO} {@code (4)} on the wire.
+     * {@link #metadataVerification()} value: let the SDK pick the endpoint.
+     * Serialized as the numeric enum value {@code 4} ({@code "auto"} is also
+     * accepted).
      */
     public static final int VERIFY_AUTO = 3;
 
     /**
      * How downloaded Minecraft metadata is verified, or null to leave it unset
      * (the SDK default, {@code Auto}). Accepted values are the {@code VERIFY_*}
-     * constants — verification disabled is a real mode, so "unset" travels as
-     * {@code 0} and the modes start at {@code 1} on the wire; the SDK rejects
-     * anything else.
+     * constants, sent as the numeric enum values {@code 1} through {@code 4}
+     * (disabled, mojang, bmclapi, auto); the SDK rejects anything else.
      */
     public Integer metadataVerification() {
         return metadataVerification;
@@ -429,24 +432,25 @@ public final class Options {
     }
 
     /**
-     * A nullable knob on the wire, where 0 means "SDK default" at creation and
-     * "keep the current value" in {@link NodestoneClient#setOptions(Options)}.
+     * A nullable knob in binding form; 0 means unset (SDK default at creation,
+     * keep the current value in {@link NodestoneClient#setOptions(Options)}).
      */
     static int wireValue(Integer value) {
         return value == null ? 0 : value;
     }
 
     /**
-     * {@code metadata_verification} on the wire, where {@code 0} is "unset" and
-     * the modes are shifted up by one ({@code VERIFY_DISABLED} travels as
-     * {@code NODESTONE_VERIFY_DISABLED} {@code (1)}).
+     * {@code metadata_verification} wire value: {@code 0} means unset and the
+     * modes are shifted up by one, so {@code VERIFY_DISABLED} travels as
+     * {@code 1}, {@code VERIFY_MOJANG} as {@code 2}, {@code VERIFY_BMCLAPI} as
+     * {@code 3} and {@code VERIFY_AUTO} as {@code 4}.
      */
     static int verificationWireValue(Integer value) {
         return value == null ? 0 : value + 1;
     }
 
     /**
-     * The JSON {@code options} object for {@code ns5_client_open} and
+     * The JSON {@code options} object for {@code nodestone_client_open} and
      * {@code set_options}. Only fields that differ from the SDK default are
      * emitted.
      */
@@ -868,8 +872,8 @@ public final class Options {
 
         private static int requireNonNegative(int value, String field) {
             if (value < 0) {
-                // 0 already means "default"; a negative value has no meaning to
-                // the C struct and would be silently dropped.
+                // 0 already means "default"; negative values are invalid here
+                // and would otherwise be dropped or coerced by the JSON layer.
                 throw new IllegalArgumentException(field + " must be >= 0 (0 means default)");
             }
             return value;

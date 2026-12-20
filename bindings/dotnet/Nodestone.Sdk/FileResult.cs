@@ -8,9 +8,9 @@ namespace Nodestone
 {
     /// <summary>One successfully delivered file.</summary>
     /// <remarks>
-    /// Mirrors the C ABI's <c>NodestoneFileResult</c>. The C struct's strings are
-    /// owned by the enclosing batch and freed by <c>nodestone_batch_result_free()</c>;
-    /// here they have been copied into managed strings before that free ran.
+    /// Decoded from a successful <c>results</c> entry in the batch JSON result.
+    /// Every string has been copied into managed memory while parsing, so the
+    /// object owns everything it exposes.
     /// </remarks>
     public sealed class FileResult
     {

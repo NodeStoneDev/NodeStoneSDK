@@ -73,7 +73,7 @@ jobs:
           LT_PREFIX="$RUNNER_TEMP/lt-install"
           scripts/fetch-libtorrent.sh "$LT_SRC"
           cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
             -DCMAKE_INSTALL_PREFIX="$LT_PREFIX" \
             -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=ON \
@@ -97,7 +97,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/smoke-root"
           gcc -std=c11 -Wall -Wextra -Werror c/tests/smoke.c -Iinclude \
-            -Ltarget/release -lnodestone5 -Wl,-rpath,"$PWD/target/release" \
+            -Ltarget/release -lnodestone -Wl,-rpath,"$PWD/target/release" \
             -o "$RUNNER_TEMP/c-smoke"
           LD_LIBRARY_PATH="$PWD/target/release:${NODESTONE_LIBTORRENT_PREFIX}/lib" \
             "$RUNNER_TEMP/c-smoke" "$RUNNER_TEMP/smoke-root"
@@ -107,7 +107,7 @@ jobs:
           set -euo pipefail
           JAVA_BUILD="$PWD/build-java-release"
           cmake -S bindings/java -B "$JAVA_BUILD" -G Ninja \
-            -DNODESTONE5_LIBRARY="$PWD/target/release/libnodestone5.so"
+            -DNODESTONE_LIBRARY="$PWD/target/release/libnodestone.so"
           cmake --build "$JAVA_BUILD" --target \
             nodestone_jni nodestone_java_classes nodestone_java_test_classes jar
           LD_LIBRARY_PATH="$PWD/target/release:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
@@ -207,7 +207,7 @@ jobs:
           LT_PREFIX_WIN="$(cygpath -m "$RUNNER_TEMP")/lt-install"
           scripts/fetch-libtorrent.sh "$LT_SRC"
           cmake -S "$(cygpath -m "$LT_SRC")" -B "$(cygpath -m "$LT_BUILD")" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
             -DCMAKE_INSTALL_PREFIX="$LT_PREFIX_WIN" \
             -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=ON \
@@ -235,7 +235,7 @@ jobs:
           export PATH="$(cygpath -u "$CARGO_HOME")/bin:/ucrt64/bin:$PATH"
           mkdir -p "$RUNNER_TEMP/smoke-root-release"
           gcc -std=c11 -Wall -Wextra -Werror c/tests/smoke.c -Iinclude \
-            -Ltarget/release -lnodestone5 -o "$RUNNER_TEMP/c-smoke-release.exe"
+            -Ltarget/release -lnodestone -o "$RUNNER_TEMP/c-smoke-release.exe"
           PATH="$PWD/target/release:$LT_PREFIX_WIN/bin:/ucrt64/bin:$PATH" \
             "$RUNNER_TEMP/c-smoke-release.exe" "$(cygpath -w "$RUNNER_TEMP/smoke-root-release")"
 
@@ -246,7 +246,7 @@ jobs:
           export PATH="$(cygpath -u "$JAVA_HOME")/bin:$PWD/target/release:$LT_PREFIX_WIN/bin:/ucrt64/bin:$PATH"
           JAVA_BUILD="$PWD/build-java-release"
           cmake -S bindings/java -B "$(cygpath -m "$JAVA_BUILD")" -G Ninja \
-            -DNODESTONE5_LIBRARY="$(cygpath -m "$PWD/target/release/libnodestone5.dll.a")"
+            -DNODESTONE_LIBRARY="$(cygpath -m "$PWD/target/release/libnodestone.dll.a")"
           cmake --build "$(cygpath -m "$JAVA_BUILD")" --target \
             nodestone_jni nodestone_java_classes nodestone_java_test_classes jar
           ctest --test-dir "$(cygpath -m "$JAVA_BUILD")" --output-on-failure
@@ -335,7 +335,7 @@ jobs:
           OPENSSL_PREFIX="$(brew --prefix openssl@3)"
           scripts/fetch-libtorrent.sh "$LT_SRC"
           cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
             -DCMAKE_INSTALL_PREFIX="$LT_PREFIX" \
             -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=ON \
@@ -362,7 +362,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/smoke-root"
           clang -std=c11 -Wall -Wextra -Werror c/tests/smoke.c -Iinclude \
-            -Ltarget/release -lnodestone5 -Wl,-rpath,"$PWD/target/release" \
+            -Ltarget/release -lnodestone -Wl,-rpath,"$PWD/target/release" \
             -o "$RUNNER_TEMP/c-smoke"
           DYLD_LIBRARY_PATH="$PWD/target/release:${NODESTONE_LIBTORRENT_PREFIX}/lib:${DYLD_LIBRARY_PATH:-}" \
             "$RUNNER_TEMP/c-smoke" "$RUNNER_TEMP/smoke-root"
@@ -372,7 +372,7 @@ jobs:
           set -euo pipefail
           JAVA_BUILD="$PWD/build-java-release"
           cmake -S bindings/java -B "$JAVA_BUILD" -G Ninja \
-            -DNODESTONE5_LIBRARY="$PWD/target/release/libnodestone5.dylib"
+            -DNODESTONE_LIBRARY="$PWD/target/release/libnodestone.dylib"
           cmake --build "$JAVA_BUILD" --target \
             nodestone_jni nodestone_java_classes nodestone_java_test_classes jar
           DYLD_LIBRARY_PATH="$PWD/target/release:${NODESTONE_LIBTORRENT_PREFIX}/lib:${DYLD_LIBRARY_PATH:-}" \
@@ -436,28 +436,27 @@ jobs:
           VERSION="${TAG#native-v}"
           NOTES="$(mktemp)"
           cat > "$NOTES" <<EOF
-          # NodeStone SDK ${VERSION}
+          此为 NodeStoneClient 预构建的原生层
 
-          Pre-release of the Rust-core SDK (C ABI 5, library \`nodestone5\`).
+          - Windows x64：nodestone.dll、导入库 libnodestone.dll.a 与头文件 include/nodestone/nodestone.h
+          - Linux x64：libnodestone.so.0（SONAME libnodestone.so.0）及符号链接 libnodestone.so，与头文件 include/nodestone/nodestone.h
+          - macOS arm64：libnodestone.0.dylib（install name @rpath/libnodestone.0.dylib）及符号链接 libnodestone.dylib，与头文件 include/nodestone/nodestone.h
+          - Java 绑定：nodestone-sdk-${VERSION}.jar、libnodestone_jni 与 nodestone 原生库及其运行时依赖
+          - .NET 绑定：Nodestone.Sdk.dll 与 nodestone 原生库及其运行时依赖
 
-          ## Artifacts
-
-          - native C library: Linux x64, Windows x64, macOS arm64
-          - Java binding archive (jar + JNI/native libraries)
-          - .NET Standard 2.0 binding archive + native libraries
-
-          ## Known limitations
-
-          - This is a pre-release; C ABI 5 is not yet guaranteed stable.
-          - Linux arm64 and Intel macOS packages are not built yet.
-          - CI and release packaging passed on Linux x64, Windows x64 and macOS arm64.
-          - Real-network validation on Windows passed: Minecraft 1.0 full download (487 files, 53,782,490 bytes) and a 30-minute local seeding soak with verified peer transfer; cross-Internet peers and non-Windows real-network runs remain untested.
+          每个包都包含：
+          - README.md
+          - LICENSE
+          - 对应平台的原生库、JNI 库或 .NET 程序集
+          - 原生库所需的运行时依赖
           EOF
           args=()
           case "$VERSION" in *-*) args+=(--prerelease);; esac
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "Nodestone native bundle ${TAG}" --notes-file "$NOTES" "${args[@]}"
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
-              --title "NodeStone SDK ${VERSION}" --notes-file "$NOTES" "${args[@]}"
+              --title "Nodestone native bundle ${TAG}" --notes-file "$NOTES" "${args[@]}"
           fi

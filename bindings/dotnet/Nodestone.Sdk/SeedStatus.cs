@@ -9,17 +9,15 @@ using System;
 namespace Nodestone
 {
     /// <summary>
-    /// The live state of one seeded torrent, mirroring the C ABI's
-    /// <c>NodestoneSeedStatus</c> and the C++ <c>nodestone::SeedStatus</c>.
+    /// The live state of one seeded torrent, decoded from a <c>seeds</c> item in
+    /// the <c>seed_status</c> JSON result.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The native struct points its string fields at memory owned by the client
-    /// and only guaranteed until that client's next seed-status or service call,
-    /// so this type is a detached copy: every field, including the three
-    /// strings, has already been copied into managed memory by the time an
-    /// application sees it. A status can therefore be logged later or handed to
-    /// another thread.
+    /// This type is a detached copy: every field, including the three strings,
+    /// has already been copied into managed memory by the time an application
+    /// sees it. A status can therefore be logged later or handed to another
+    /// thread.
     /// </para>
     /// <para>
     /// <see cref="State"/> is a coarse classification, not a progress measure: a
