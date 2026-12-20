@@ -153,6 +153,7 @@ jobs:
           scripts/fetch-libtorrent.sh "$LT_SRC"
           cmake -S "$(cygpath -m "$LT_SRC")" -B "$(cygpath -m "$LT_BUILD")" -G Ninja \
             -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_CXX_FLAGS="-fno-declone-ctor-dtor" \
             -DCMAKE_INSTALL_PREFIX="$LT_PREFIX_WIN" \
             -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=ON \
