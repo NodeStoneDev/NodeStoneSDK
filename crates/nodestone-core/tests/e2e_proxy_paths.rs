@@ -65,12 +65,14 @@ impl TempRoot {
     }
 }
 
+#[cfg(not(windows))]
 fn remove_tree(path: &Path) {
-    if fs::remove_dir_all(path).is_ok() {
-        return;
-    }
-    #[cfg(windows)]
-    {
+    let _ = fs::remove_dir_all(path);
+}
+
+#[cfg(windows)]
+fn remove_tree(path: &Path) {
+    if fs::remove_dir_all(path).is_err() {
         let _ = fs::remove_dir_all(verbatim_path(path));
     }
 }

@@ -70,7 +70,7 @@ impl Store {
             .map_err(|error| io_error("cannot create the torrent cache directory", error))?;
 
         let db_path = cache_dir.join("nsci.db");
-        let conn = Connection::open(&db_path).map_err(|error| {
+        let conn = Connection::open(sqlite_path(&db_path)).map_err(|error| {
             storage_error(
                 &format!("cannot open the cache database at {}", db_path.display()),
                 error,
@@ -596,6 +596,30 @@ impl Store {
             Ok(dropped)
         })
     }
+}
+
+#[cfg(windows)]
+fn sqlite_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|directory| directory.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let text = absolute.to_string_lossy().replace('/', "\\");
+    if text.starts_with(r"\\?\") {
+        PathBuf::from(text)
+    } else if let Some(unc) = text.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{unc}"))
+    } else {
+        PathBuf::from(format!(r"\\?\{}", text))
+    }
+}
+
+#[cfg(not(windows))]
+fn sqlite_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
 }
 
 fn set_meta_tx(tx: &Transaction<'_>, key: &str, value: &str) -> Result<()> {
