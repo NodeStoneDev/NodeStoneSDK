@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to stamp into artifacts (e.g. 0.5.0-pre.2)"
+        description: "Version to stamp into artifacts (e.g. 0.5.0-pre.3)"
         required: true
-        default: "0.5.0-pre.2"
+        default: "0.5.0-pre.3"
 
 permissions:
   contents: read
@@ -90,6 +90,7 @@ jobs:
           cmake --build "$LT_BUILD"
           cmake --install "$LT_BUILD"
           echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX" >> "$GITHUB_ENV"
+          echo "NODESTONE_LIBTORRENT_PIN=$LT_SRC/.pin.json" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-L native=$LT_PREFIX/lib -C link-arg=-Wl,-rpath,$LT_PREFIX/lib" >> "$GITHUB_ENV"
 
       - name: Rust release build and tests
@@ -141,11 +142,17 @@ jobs:
           LD_LIBRARY_PATH="$PWD/target/release:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
             dotnet run --project "$OFFLINE" -c Release --no-build
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Package artifacts
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
           bash scripts/package-050.sh native "$VERSION" "$PWD/dist"
           JAVA_JNI_LIB="$PWD/build-java-release/libnodestone_jni.so" \
             JAVA_JAR="$PWD/build-java-release/nodestone-sdk.jar" \
@@ -229,6 +236,7 @@ jobs:
           cmake --build "$(cygpath -m "$LT_BUILD")"
           cmake --install "$(cygpath -m "$LT_BUILD")"
           echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
+          echo "NODESTONE_LIBTORRENT_PIN=$(cygpath -m "$LT_SRC")/.pin.json" >> "$GITHUB_ENV"
           echo "NODESTONE_BOOST_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
           echo "NODESTONE_OPENSSL_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
           echo "LT_PREFIX_WIN=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
@@ -288,8 +296,10 @@ jobs:
       - name: Package artifacts
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
           bash scripts/package-050.sh native "$VERSION" "$PWD/dist"
           JAVA_JNI_LIB="$PWD/build-java-release/nodestone_jni.dll" \
             JAVA_JAR="$PWD/build-java-release/nodestone-sdk.jar" \
@@ -369,6 +379,7 @@ jobs:
           cmake --build "$LT_BUILD"
           cmake --install "$LT_BUILD"
           echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX" >> "$GITHUB_ENV"
+          echo "NODESTONE_LIBTORRENT_PIN=$LT_SRC/.pin.json" >> "$GITHUB_ENV"
           echo "NODESTONE_BOOST_PREFIX=$BOOST_PREFIX" >> "$GITHUB_ENV"
           echo "NODESTONE_OPENSSL_PREFIX=$OPENSSL_PREFIX" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-L native=$LT_PREFIX/lib -C link-arg=-Wl,-rpath,$LT_PREFIX/lib" >> "$GITHUB_ENV"
@@ -423,11 +434,17 @@ jobs:
           DYLD_LIBRARY_PATH="$NODE_LIBS:${DYLD_LIBRARY_PATH:-}" \
             dotnet run --project "$OFFLINE" -c Release --no-build
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Package artifacts
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
           export NODESTONE_PACKAGE_LIB_DIRS="$(brew --prefix openssl@3)/lib:$(brew --prefix boost)/lib"
           bash scripts/package-050.sh native "$VERSION" "$PWD/dist"
           JAVA_JNI_LIB="$PWD/build-java-release/libnodestone_jni.dylib" \
@@ -468,6 +485,10 @@ jobs:
           name: ${{ matrix.artifact }}
           path: dist
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Verify package
         run: bash scripts/verify-package.sh dist
 
@@ -506,6 +527,10 @@ jobs:
           - LICENSE
           - 对应平台的原生库、JNI 库或 .NET 程序集
           - 原生库所需的运行时依赖
+          - sbom.cdx.json（CycloneDX 1.5 软件物料清单）
+          - THIRD-PARTY-NOTICES.txt 与 licenses/（第三方组件声明与许可证文本）
+          - native.json（SDK 版本/提交、libtorrent 固定信息、工具链与文件 SHA-256 清单）
+          - sha256sums.txt（包内全部文件校验和）
           EOF
           args=()
           case "$VERSION" in *-*) args+=(--prerelease);; esac

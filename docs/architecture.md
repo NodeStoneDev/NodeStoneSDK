@@ -105,7 +105,7 @@ nodestone_jni   Nodestone.Sdk         |
 
 1. 解析输入并定位交付条目：直链文件、`integrated` 种子、`url` 种子或 `magnetic` 种子。
 2. 直链文件按清单记录的大小与摘要下载并校验，落盘到 `download_dir` 或调用方指定的 `target_path`。
-3. 种子优先使用 `<cache_dir>/torrents/` 中的缓存 `.torrent`，缺失时通过 HTTP 或磁力元数据获取；随后交给引擎垫片添加并轮询状态。
+3. 种子优先使用 `<cache_dir>/.nodestone/torrents/` 中的缓存 `.torrent`，缺失时通过 HTTP 或磁力元数据获取；随后交给引擎垫片添加并轮询状态。
 4. 下载过程按文件与批次发出进度帧；启用元数据校验时，`download_files` 与 `fetch_files` 的结果附带已校验与无法校验的文件数量。
 5. `get_file`、`get_files`、`get_torrent` 与 `get_torrent_for_url` 只解析路径或交付元数据，不主动下载文件负载。
 
@@ -121,9 +121,10 @@ nodestone_jni   Nodestone.Sdk         |
 
 | 路径 | 内容 |
 | --- | --- |
-| `<cache_dir>/cache/nsci.db` | SQLite 状态库 |
-| `<cache_dir>/torrents/<hash>.torrent` | 缓存的种子元数据 |
-| `<session_state_path>/fastresume/` | 引擎会话恢复数据与指纹 |
+| `<cache_dir>/.nodestone/cache/nsci.db` | SQLite 状态库 |
+| `<cache_dir>/.nodestone/torrents/<hash>.torrent` | 缓存的种子元数据 |
+| `<cache_dir>/.nodestone/metadata/` | 版本元数据校验缓存 |
+| `<cache_dir>/.nodestone/session/fastresume/` | 默认引擎会话恢复数据与指纹（可由 `session_state_path` 覆盖） |
 | `download_dir` | 默认下载目录，可在每个请求中覆盖目标路径 |
 
 状态库包含以下主要表：`meta_state` 保存清单修订与生成时间等元数据；`torrents_state` 记录种子展开状态；`nsci_cache` 缓存清单条目；`entry_index_documents` 建立入口索引；`direct_files_state` 记录直链文件的本地路径、大小与最近使用时间。`prune` 清理过期的未使用缓存条目。
@@ -137,8 +138,8 @@ nodestone_jni   Nodestone.Sdk         |
 
 ## 代理、TLS 与元数据源
 
-代理模式支持 `auto`、`disabled` 与 `explicit`：自动模式读取代理环境变量与操作系统代理设置，禁用模式直连，显式模式只使用配置的 URL 与 `no_proxy`。TLS 默认使用系统根证书，可通过额外 PEM 根证书扩展。
+代理模式支持 `auto`、`disabled` 与 `explicit`：自动模式读取代理环境变量与操作系统代理设置，禁用模式直连，显式模式只使用配置的 URL 与 `no_proxy`。TLS 默认使用系统根证书，可通过额外 PEM 根证书扩展，并兼容旧版的 `NODESTONE_CA_BUNDLE`、模块旁 `nodestone-ca.pem` 与 `SSL_CERT_FILE` 增量来源。
 
 版本元数据校验支持 `disabled`、`mojang`、`bmclapi` 与 `auto` 四种模式；`auto` 按可用性选择镜像，`metadata_base_url` 为空时使用内置镜像地址。
 
-适用 SDK 0.5.0-pre.2 · 最后核对 2026-12-20
+适用 SDK 0.5.0-pre.3 · 最后核对 2026-12-21

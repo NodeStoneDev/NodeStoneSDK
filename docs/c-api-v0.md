@@ -20,7 +20,7 @@
 
 SDK 尚未发布稳定版本，当前 ABI 版本固定为 0：宏 `NODESTONE_ABI_VERSION` 的值为 `0u`，`nodestone_abi_version()` 返回同一数值。ABI 0 是预发布阶段的稳定契约，同一 ABI 版本内的导出符号与 JSON 结构保持兼容；任何不兼容的调整都必须提升 ABI 版本，并同步更新各平台的库名、SONAME、install name 与 Windows DLL 命名规则。
 
-`nodestone_version()` 返回产品版本字符串（如 `0.5.0-pre.2`），它是软件版本而非 ABI 版本；集成方判断二进制兼容性时应检查 `nodestone_abi_version()` 是否等于编译期宏 `NODESTONE_ABI_VERSION`。
+`nodestone_version()` 返回产品版本字符串（如 `0.5.0-pre.3`），它是软件版本而非 ABI 版本；集成方判断二进制兼容性时应检查 `nodestone_abi_version()` 是否等于编译期宏 `NODESTONE_ABI_VERSION`。
 
 ## 类型与回调
 
@@ -50,6 +50,9 @@ void nodestone_string_free(char *string);
 nodestone_client *nodestone_client_open(const char *config_json,
                                         char **error_json);
 void nodestone_client_close(nodestone_client *client);
+void nodestone_client_set_log_callback(nodestone_client *client,
+                                       nodestone_log_callback callback,
+                                       void *user);
 int32_t nodestone_client_call(nodestone_client *client,
                               const char *op_json,
                               nodestone_progress_callback progress_cb,
@@ -75,7 +78,8 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 - `nodestone_nsfid_for_url()`：计算输入 URL 的 NSFID（`url:` 加规范化 HTTP(S) URL 的 Base64），忽略首尾空白。成功时向 `out_nsfid` 写入由 `nodestone_string_free` 释放的字符串，将非空的 `error_json` 置为 `NULL` 并返回 0；失败时将 `out_nsfid` 置为 `NULL`，在非空的 `error_json` 中写入错误对象并返回错误码。`out_nsfid` 必须是有效非空指针，`error_json` 可为 `NULL`。
 - `nodestone_string_free()`：释放通过 `char **` 输出或由 `nodestone_nsfid_for_url` 返回的字符串；传入 `NULL` 无操作。不得用于释放静态字符串，也不得重复释放。
 - `nodestone_client_open()`：按配置 JSON 打开客户端。成功返回句柄并将非空 `error_json` 置为 `NULL`；失败返回 `NULL`，并在非空 `error_json` 中写入调用方持有的错误对象。
-- `nodestone_client_close()`：关闭并释放客户端句柄，传入 `NULL` 无操作；返回后不得再解引用该指针。其他线程正在执行中的调用由内部引用保持有效。
+- `nodestone_client_close()`：关闭并释放客户端句柄，传入 `NULL` 无操作；外层 close 返回后不得再解引用该指针。其他线程正在执行中的调用由内部引用保持有效；持久日志回调会被清除，其他线程上正在执行的回调在返回前等待结束，返回后不再触发。在持久回调内调用 close 是安全的：外层 close 会先标记句柄正在关闭，`shutdown` 产生的最后一条 `"client shut down"` 日志可能再次进入该回调，此时同一线程上对同一句柄的嵌套 close 直接返回，不会二次释放。多线程并发调用 close 需由调用方串行化，仅支持回调线程上的重入 close。
+- `nodestone_client_set_log_callback()`：注册、替换或清除客户端的持久日志回调，`callback` 为 `NULL` 时清除，`client` 为 `NULL` 无操作。回调与 `user` 保留到被替换、清除或 `nodestone_client_close()` 返回；它接收该客户端的全部核心日志，包括调用返回后由引擎或后台线程产生的事件，可在任意触发日志的线程上运行。回调不持内部锁执行，可重入调用本函数、`nodestone_cancel_cancel()` 或 `nodestone_client_close()`；阻塞回调会阻塞触发线程并可能阻塞并发的注册变更。注册、替换或清除会等待旧注册在其他线程上已开始执行的回调返回，当前线程上正在执行的回调帧除外，但本函数返回后旧回调不再收到新事件。
 - `nodestone_client_call()`：执行一个操作信封。`client` 为 `NULL` 时返回 `NotInitialised`（2）；`op_json` 必须是以 NUL 结尾的合法 UTF-8 JSON，非空且不超过 `NODESTONE_MAX_JSON_BYTES`；`out_json` 必须为非空指针，否则返回 `InvalidArgument`（1）。每次调用都会在返回前填充非空的 `*out_json`，成功与失败均返回调用方持有的 JSON 字符串。Rust 侧的 panic 在边界处被捕获并映射为 `InternalError`（99）。
 - `nodestone_cancel_new()`：创建未取消的取消句柄，分配失败返回 `NULL`。
 - `nodestone_cancel_cancel()`：请求取消，可从任意线程或进度回调中调用；传入 `NULL` 无操作。
@@ -92,10 +96,11 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 ## 线程与回调规则
 
 - `nodestone_client` 与 `nodestone_cancel` 可在多个线程并发使用，但调用方不得在一线程仍使用句柄时释放它；内部引用计数保证另一线程关闭句柄时进行中的调用仍然安全。
-- 进度回调与日志回调都在调用 `nodestone_client_call` 的线程上同步执行，调用返回后不再触发，库也不保留回调指针或 `user` 指针。
+- 进度回调与单次调用的 `log_cb` 都在调用 `nodestone_client_call` 的线程上同步执行，调用返回后不再触发，库也不保留这两个回调指针或它们的 `user` 指针。
+- 持久日志回调由 `nodestone_client_set_log_callback()` 注册，保留到被替换、清除或客户端关闭；它可在任意线程触发，不保证与调用线程相同，且可能在调用返回后继续收到引擎或后台线程的日志。`user` 指针必须保持有效直到注册被替换、清除或客户端关闭。
 - 带进度的操作保证最后一个进度帧满足 `"terminal": true`，包括出错、取消与提前校验失败路径；终态帧之后的事件会被抑制。不带进度的操作即使传入回调也不会触发进度回调。
-- 回调中可以调用 `nodestone_cancel_cancel` 或 `nodestone_client_close`；由于回调同步执行，耗时较长的回调会阻塞当前操作。
-- 日志回调与进度回调共用同一线程和 `user` 指针，事件不会在调用返回后投递；`log_cb` 为 `NULL` 时抑制日志事件。
+- 进度回调与单次 `log_cb` 中可以调用 `nodestone_cancel_cancel` 或 `nodestone_client_close`；由于回调同步执行，耗时较长的回调会阻塞当前操作。持久回调在无内部锁状态下执行，可重入注册、取消或关闭同一客户端，但重入操作可能递归；回调内 close 触发的关闭日志重入回调时，再次 close 为无操作。
+- 单次 `log_cb` 与持久回调各收到一次同一事件，不会重复投递；`log_cb` 为 `NULL` 时事件仍投递给持久回调，两者都未注册时日志事件被丢弃。持久回调返回后，旧注册不会再收到新事件；`nodestone_client_close()` 返回后不再触发该客户端的任何日志回调。
 
 ## 错误处理
 
@@ -203,7 +208,9 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 | `metadata_timeout_seconds` | `15` | 元数据请求超时秒数 |
 | `version_metadata_ids` | 空 | 版本元数据标识列表 |
 
-`upload_policy` 三个字段的默认值为 `seed_on_metered: false`、`upload_while_downloading: true`、`detect_network_cost: true`。显式代理模式必须提供 `url`（支持 `http`、`https`、`socks5`、`socks5h`），其他模式拒绝 `url` 与 `no_proxy`；代理配置非法或额外根证书不可读、非 PEM 时，打开客户端返回 `InvalidArgument`。`options_json` 返回生效后的选项值，其中包括归一化后的数值枚举常量、生效上限与 `proxy`、`tls` 对象。
+`upload_policy` 三个字段的默认值为 `seed_on_metered: false`、`upload_while_downloading: true`、`detect_network_cost: true`。显式代理模式必须提供 `url`（支持 `http`、`https`、`socks5`、`socks5h`），其他模式拒绝 `url` 与 `no_proxy`；代理配置非法或额外根证书不可读、非 PEM 时，打开客户端返回 `InvalidArgument`。系统根证书之外还可增量加载 `NODESTONE_CA_BUNDLE`、Windows 模块旁 `nodestone-ca.pem` 与 `SSL_CERT_FILE` 中的 PEM 证书，这类兼容来源缺失或无效时忽略。`options_json` 返回生效后的选项值，其中包括归一化后的数值枚举常量、生效上限与 `proxy`、`tls` 对象。
+
+四个 `web_seed_*` 数值遵循旧 C ABI 约定：`0` 保留当前值（打开客户端时为默认值），正数按上限 `3600` 秒、`1048576` 字节、`3600` 秒、`256` 次钳制；`web_seed_stall_timeout_seconds` 为负数时关闭停滞切换，其余三个字段的负数忽略。
 
 ## 操作信封与操作表
 
@@ -306,7 +313,7 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 
 `scope` 取值为 `"file"`、`"batch"` 或 `"seed"`。最后一个帧始终带有 `"terminal": true`；如果核心在发送终态帧前失败或提前返回，ABI 会用最后一次观察到的计数合成终态帧，`item_index` 与 `current_nsfid` 为 `null`，未观察到进度时计数为零。非终态帧在能够从输入派生时填充 `current_nsfid`。
 
-日志回调收到 `{"level": u8, "level_name": "info"|"warn"|"error"|"debug", "message": string}`，其中 `0` 表示 `info`、`1` 表示 `warn`、`2` 表示 `error`。
+日志回调（单次 `log_cb` 与持久回调）收到 `{"level": u8, "level_name": "info"|"warn"|"error"|"debug", "message": string}`，其中 `0` 表示 `info`、`1` 表示 `warn`、`2` 表示 `error`。回调中的字符串只在本次回调执行期间有效。
 
 ## 取消语义
 
@@ -319,6 +326,11 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 ```c
 #include <nodestone/nodestone.h>
 #include <stdio.h>
+
+static void on_log(void *user, const char *log_json) {
+    (void)user;
+    fprintf(stderr, "log: %s\n", log_json ? log_json : "");
+}
 
 int main(void) {
     char *error = NULL;
@@ -335,6 +347,8 @@ int main(void) {
         return 1;
     }
 
+    nodestone_client_set_log_callback(client, on_log, NULL);
+
     char *out = NULL;
     int32_t rc = nodestone_client_call(
         client, "{\"op\":\"local_revision\",\"args\":{}}",
@@ -347,4 +361,4 @@ int main(void) {
 }
 ```
 
-适用 SDK 0.5.0-pre.2 · 最后核对 2026-12-20
+适用 SDK 0.5.0-pre.3 · 最后核对 2026-12-21

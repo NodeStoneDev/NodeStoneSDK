@@ -11,7 +11,9 @@ authors.workspace = true
 [dependencies]
 base64 = { workspace = true }
 blake2 = { workspace = true }
+crc32fast = { workspace = true }
 ed25519-dalek = { workspace = true }
+flate2 = { workspace = true }
 nodestone-engine = { path = "../nodestone-engine" }
 reqwest = { workspace = true }
 rusqlite = { workspace = true }

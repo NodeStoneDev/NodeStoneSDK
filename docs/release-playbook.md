@@ -1,11 +1,11 @@
 # 发布手册
 
-本文面向拥有仓库写权限的维护者，说明如何通过 [native-release.yml](../.github/workflows/native-release.yml) 构建、打包并发布 NodeStone SDK 的原生库、Java 绑定与 .NET 绑定。发布工作流当前覆盖 Linux x64、Linux arm64、Windows x64、macOS arm64 与 macOS x64 五个目标；其他平台或架构（例如 Windows arm64）不在发布范围内，也未经验证。发布内容由工作流生成，只描述本次标签对应的产物。
+本文面向拥有仓库写权限的维护者，说明如何通过 [native-release.yml](../.github/workflows/native-release.yml) 构建、打包并发布 NodeStone SDK 的原生库、Java 绑定与 .NET 绑定。发布工作流当前覆盖 Linux x64、Linux arm64、Windows x64、macOS arm64 与 macOS x64 五个目标；其他平台或架构（例如 Windows arm64）不在发布范围内，也未经验证。发布内容由工作流生成，只描述本次标签对应的产物；每个归档还会生成并携带 SBOM、第三方声明、`native.json` 与 `sha256sums.txt`。
 
 ## 版本与标签
 
 - 版本的唯一来源是根目录 `Cargo.toml` 中 `[workspace.package]` 的 `version`，工作区各 crate、Java JAR 名和 .NET 程序集版本都应与之相同。发布工作流不会读取 `Cargo.toml` 校验版本，它只使用标签或手动输入中的版本字符串；维护者必须自行确保两者一致。
-- 触发自动发布的标签格式为 `native-v<SDK 版本>`，例如当前版本的标签是 `native-v0.5.0-pre.2`。推送该格式的标签会运行五个平台的构建任务与逐平台归档校验任务，全部成功后才执行发布任务。
+- 触发自动发布的标签格式为 `native-v<SDK 版本>`，例如当前版本的标签是 `native-v0.5.0-pre.3`。推送该格式的标签会运行五个平台的构建任务与逐平台归档校验任务，全部成功后才执行发布任务。
 - 预发布判断基于去掉 `native-v` 前缀后的版本字符串：包含连字符 `-` 时，发布任务自动传入 `--prerelease`；不含连字符时按正式版本发布。标签名前缀不参与该判断。
 - 手动试运行（`workflow_dispatch`）用于验证五平台构建、打包与归档校验。在 Actions 页面选择 `native-release`，填入 `version` 后运行即可；此时发布任务的条件不满足，不会创建或修改 GitHub Release，只会上传五个平台的构建产物。合并发布前应先完成一次手动试运行，或确认分支上的提交已有通过的发布工作流记录。
 - 不要用 `ci.yml` 的普通分支构建代替发布验证：`ci.yml` 会在五个平台检查 Rust 与 C 冒烟测试，以及 Java 与 .NET 绑定构建和冒烟，但不生成发布压缩包，也不执行归档校验。
@@ -18,8 +18,9 @@
    - 拉取锁定的 libtorrent 提交，按 [building.md](building.md) 的开关构建并安装共享库，设置 `NODESTONE_LIBTORRENT_PREFIX` 等依赖前缀；
    - 安装稳定版 Rust，执行 Clippy 检查、Release 工作区构建和测试，并编译、运行 Release 版 C 冒烟测试；
    - 构建 Java JNI 库、Java 类、测试类与 `nodestone-sdk-<version>.jar`，运行 `ctest`；构建 .NET Release 程序集与两个冒烟项目并运行；
-   - 调用 [package-050.sh](../scripts/package-050.sh) 分别生成 `native`、`java`、`dotnet` 三种包，把归档与校验文件放入 `dist`，上传为 `release-linux-x64`、`release-linux-arm64`、`release-windows-x64`、`release-macos-arm64`、`release-macos-x64`。上传步骤设置 `if-no-files-found: error`，缺少产物即失败。
-4. **归档校验。** `verify` 任务（显示名 `verify-<平台>`）依赖五个平台任务，在 Ubuntu 24.04 上逐平台下载 artifact，并对其运行 [verify-package.sh](../scripts/verify-package.sh)。脚本检查归档命名与 `.sha256`、归档成员和符号链接安全、`README.md` / `LICENSE` 与头文件中的 ABI 标识、native/java/dotnet 三种包的目录布局、ELF 的 SONAME/`$ORIGIN`/依赖闭包与 Mach-O 的 install name/`@loader_path`/依赖闭包，并确认每个平台三类包齐全且没有旧库名或旧版措辞。
+   - 调用 [package-050.sh](../scripts/package-050.sh) 分别生成 `native`、`java`、`dotnet` 三种包，把归档与校验文件放入 `dist`，上传为 `release-linux-x64`、`release-linux-arm64`、`release-windows-x64`、`release-macos-arm64`、`release-macos-x64`。上传步骤设置 `if-no-files-found: error`，缺少产物即失败。打包任务设置 `GITHUB_SHA`，在打包前导出 `SOURCE_DATE_EPOCH`（默认取当前提交时间），并通过 `NODESTONE_LIBTORRENT_PIN` 指向拉取脚本写出的 `.pin.json`；Linux、Windows 与 macOS 任务均由 `actions/setup-python` 提供 Python 3。
+   - 打包脚本在暂存完成后按“载荷文件 → `sbom.cdx.json` → `THIRD-PARTY-NOTICES.txt` 与 `licenses/` → `native.json` → `sha256sums.txt`”的顺序生成元数据，再调用 [pack.py](../scripts/pack.py) 生成确定性归档；`README.md` 会列出这些文件及其用途。
+4. **归档校验。** `verify` 任务（显示名 `verify-<平台>`）依赖五个平台任务，在 Ubuntu 24.04 上逐平台下载 artifact，并对其运行 [verify-package.sh](../scripts/verify-package.sh)。脚本检查归档命名与 `.sha256`、归档成员和符号链接安全、`README.md` / `LICENSE` 与头文件中的 ABI 标识、native/java/dotnet 三种包的目录布局、ELF 的 SONAME/`$ORIGIN`/依赖闭包与 Mach-O 的 install name/`@loader_path`/依赖闭包，并确认每个平台三类包齐全且没有旧库名或旧版措辞。脚本还会解包核对每个包必需的 `sbom.cdx.json`、`THIRD-PARTY-NOTICES.txt`、`licenses/`、`native.json` 与 `sha256sums.txt`：校验和清单中的文件必须存在且哈希一致，`native.json` 的随包文件哈希必须与实际文件一致，SBOM 必须是含基本字段的合法 JSON，NOTICES 引用的许可证文件必须存在，`README.md` 必须列出实际包含的元数据文件。
 5. **发布。** `publish` 任务（显示名 `publish-github-release`）只对 `refs/tags/native-v` 运行，依赖 `verify` 全部成功。它下载并合并五个平台的 artifact 到 `dist`，生成发布说明后调用 `gh release`：
    - 标签还没有 Release 时，用 `gh release create` 创建 Release，标题为 `Nodestone native bundle <标签>`，并上传 `dist/*`；
    - 标签已有 Release 时，用 `gh release edit` 更新标题和说明，再用 `gh release upload --clobber` 覆盖上传 `dist/*`；
@@ -27,7 +28,9 @@
 
 ## 产物与包内布局
 
-包名统一为 `nodestone-sdk-<kind>-<version>-<os>-<arch>.<ext>`，其中 `kind` 为 `native`、`java` 或 `dotnet`，`os` 为 `linux`、`windows` 或 `macos`，`arch` 为 `x64` 或 `arm64`。Windows 归档为 `.zip`，Linux 与 macOS 归档为 `.tar.gz`；每个归档旁都有同名 `.sha256` 文件。当前工作流产生 `linux-x64`、`linux-arm64`、`windows-x64`、`macos-arm64` 与 `macos-x64` 五组目标。Linux 归档在 Ubuntu 24.04 上构建，运行时需要 glibc 2.39 或更新版本。
+包名统一为 `nodestone-sdk-<kind>-<version>-<os>-<arch>.<ext>`，其中 `kind` 为 `native`、`java` 或 `dotnet`，`os` 为 `linux`、`windows` 或 `macos`，`arch` 为 `x64` 或 `arm64`。Windows 归档为 `.zip`，Linux 与 macOS 归档为 `.tar.gz`；每个归档旁都有同名 `.sha256` 文件。归档由 `pack.py` 生成：条目按路径排序，mtime 取自 `SOURCE_DATE_EPOCH`，tar 的属主为 `0`、gzip 头不写文件名且 mtime 为 `0`，zip 使用固定时间戳，权限统一归一化并保留可执行位与符号链接。当前工作流产生 `linux-x64`、`linux-arm64`、`windows-x64`、`macos-arm64` 与 `macos-x64` 五组目标。Linux 归档在 Ubuntu 24.04 上构建，运行时需要 glibc 2.39 或更新版本。
+
+三种包的根目录还会包含同一组发布元数据与校验文件：`sbom.cdx.json`（CycloneDX 1.5，列出 SDK、`Cargo.lock` 中的 Rust 依赖、锁定的 libtorrent 提交、随包共享库及各自许可证与 SHA-256）、`THIRD-PARTY-NOTICES.txt`（逐组件声明，并引用 `licenses/` 中的许可证文本）、`licenses/`（实际随包第三方组件的许可证文本）、`native.json`（SDK 与 ABI/NCP 版本、提交与标签、构建工具链、libtorrent `.pin.json` 字段、随包文件清单及 SBOM/NOTICES 摘要）与 `sha256sums.txt`（包内全部文件除自身外的 SHA-256 清单）。`native.json` 的 `files` 不包含自身与 `sha256sums.txt` 以避免循环；`sha256sums.txt` 覆盖载荷、SBOM、NOTICES、`licenses/`、`native.json` 与 `README.md`。解包后可用 `sha256sum -c sha256sums.txt`（macOS 用 `shasum -a 256 -c sha256sums.txt`）核对包内文件。
 
 `native` 包布局如下（只包含当前平台对应的库文件；`README.md`、`LICENSE` 与头文件在三个平台都提供）：
 
@@ -73,12 +76,12 @@ bin/libnodestone.0.dylib + libnodestone.dylib 符号链接 # macOS
 bin/<对应平台的运行时依赖库>
 ```
 
-Linux 共享库的 SONAME 为 `libnodestone.so.0`，打包时用 `patchelf` 清理构建期搜索路径并把运行时依赖目录设为 `$ORIGIN`；macOS 的 install name 为 `@rpath/libnodestone.0.dylib`，依赖使用 `@loader_path` 并执行 ad-hoc 签名；Windows 使用导入库 `libnodestone.dll.a`，并把所需 DLL 收集到对应目录。打包脚本会剥离符号与调试信息（`strip` 失败不致命，可用环境变量 `STRIP` 覆盖工具）。脚本每次用临时目录暂存文件，并在写入前删除同名归档及其 `.sha256`；每次发布仍建议从干净的 `dist` 开始。
+Linux 共享库的 SONAME 为 `libnodestone.so.0`，打包时用 `patchelf` 清理构建期搜索路径并把运行时依赖目录设为 `$ORIGIN`；macOS 的 install name 为 `@rpath/libnodestone.0.dylib`，依赖使用 `@loader_path` 并执行 ad-hoc 签名；Windows 使用导入库 `libnodestone.dll.a`，并把所需 DLL 收集到对应目录。打包脚本会剥离符号与调试信息（`strip` 失败不致命，可用环境变量 `STRIP` 覆盖工具）。脚本每次用临时目录暂存文件，并在写入前删除同名归档及其 `.sha256`；每次发布仍建议从干净的 `dist` 开始。生成元数据需要 Python 3、`NODESTONE_LIBTORRENT_PIN`（或前缀下的 `.pin.json`）、`SOURCE_DATE_EPOCH` 与 `GITHUB_SHA` 等输入；缺少随包库的 SBOM 映射或无法取得许可证文本时脚本会失败，而不是生成不完整元数据。
 
 ## GitHub Release 约定
 
-- 标题固定为 `Nodestone native bundle <标签>`，其中 `<标签>` 包含 `native-v` 前缀，例如 `Nodestone native bundle native-v0.5.0-pre.2`。
-- 正文由工作流内嵌的中文模板生成，不读取仓库中的其它文件。模板说明这是预构建原生层，并列出 Windows x64、Linux x64/arm64、macOS arm64/x64 的原生库与头文件，Java 绑定的 JAR、JNI 库与原生库，.NET 绑定的 `Nodestone.Sdk.dll` 与原生库，以及每个包都包含 `README.md`、`LICENSE`、对应平台库和运行时依赖。
+- 标题固定为 `Nodestone native bundle <标签>`，其中 `<标签>` 包含 `native-v` 前缀，例如 `Nodestone native bundle native-v0.5.0-pre.3`。
+- 正文由工作流内嵌的中文模板生成，不读取仓库中的其它文件。模板说明这是预构建原生层，并列出 Windows x64、Linux x64/arm64、macOS arm64/x64 的原生库与头文件，Java 绑定的 JAR、JNI 库与原生库，.NET 绑定的 `Nodestone.Sdk.dll` 与原生库，以及每个包都包含 `README.md`、`LICENSE`、对应平台库和运行时依赖，以及 `sbom.cdx.json`、`THIRD-PARTY-NOTICES.txt`、`licenses/`、`native.json` 与 `sha256sums.txt`。
 - 同一标签重跑时，工作流会覆盖 Release 标题与正文，并重新上传 `dist/*`；手工修改过的 Release 说明不会保留。
 - 预发布版本自动带 `--prerelease`，无需在标签或输入中额外声明；正式版本不应带预发布后缀。
 - 上传的资产为 `dist/*`，包括三种归档及其 `.sha256` 校验文件。下载后可在同一目录校验：
@@ -95,6 +98,8 @@ sha256sum -c *.sha256
 - [ ] `cmake/libtorrent-ns.lock` 的提交、分支与子模块是本次预期的输入；`cmake/fork-pending/` 中的补丁集合已确认，`scripts/fetch-libtorrent.sh` 运行后生成的 `.pin.json` 与预期一致。
 - [ ] 工作区干净，标签指向已通过检查的同一提交；没有未提交的打包脚本、工作流或绑定改动。
 - [ ] 抽查五个平台的包：`native` 包含头文件、导入库/共享库与符号链接；`java` 包含 JAR、JNI 库与原生库；`dotnet` 包含托管程序集与 `bin/` 下的原生库；三类包均有 `LICENSE` 与 `README.md`。
+- [ ] 抽查每个包都含 `sbom.cdx.json`、`THIRD-PARTY-NOTICES.txt`、`licenses/`、`native.json` 与 `sha256sums.txt`，解包后校验和清单与 `native.json` 中的文件哈希均通过，`README.md` 与实际文件一致；`verify-package.sh` 已在 `dist` 上通过。
+- [ ] 确认打包使用的 `SOURCE_DATE_EPOCH`、`GITHUB_SHA`、`GITHUB_REF_NAME` 与 `.pin.json` 符合预期；重复打包同一暂存内容时归档字节一致。
 - [ ] 归档文件名包含正确的 `<kind>`、`<version>`、`<os>`、`<arch>`，同名 `.sha256` 校验通过。
 - [ ] 预发布版本的后缀包含 `-`，正式版本不含；Release 标题、正文与预发布状态符合约定。
 - [ ] 确认没有在构建后手工替换归档内容；若需要修改包内容，应修改脚本或工作流并重新运行。
@@ -113,4 +118,4 @@ git tag -d <标签>
 
 - **只验证不发布。** 任何不确定的改动都应先用手动 `workflow_dispatch` 在分支上试运行；确认产物无误后再创建并推送 `native-v*` 标签。删除标签前不要推送同名新标签，以免触发两次并发生成 Release 的发布任务。
 
-适用 SDK 0.5.0-pre.2 · 最后核对 2026-12-20
+适用 SDK 0.5.0-pre.3 · 最后核对 2026-12-21

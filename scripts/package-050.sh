@@ -5,11 +5,20 @@
 #   scripts/package-050.sh native <version> [dist-dir]
 #   scripts/package-050.sh java   <version> [dist-dir]
 #   scripts/package-050.sh dotnet <version> [dist-dir]
+#   scripts/package-050.sh <kind> [dist-dir]   (version from $VERSION or Cargo.toml)
 #
 # Inputs (environment):
 #   NODESTONE_TARGET_DIR   cargo profile directory (default: <repo>/target/release)
 #   NODESTONE_LIBTORRENT_PREFIX  installed libtorrent prefix for dependency lookup
+#   NODESTONE_LIBTORRENT_PIN     libtorrent .pin.json (default: prefix/.pin.json,
+#                                fallback: cmake/libtorrent-ns.lock)
 #   NODESTONE_PACKAGE_LIB_DIRS   additional colon-separated library directories
+#   VERSION                      release version when the positional arg is omitted
+#   GITHUB_SHA / GITHUB_REF_NAME / GITHUB_WORKFLOW_REF / ImageOS
+#                                recorded in release metadata when present
+#   SOURCE_DATE_EPOCH            fixed timestamp for metadata and archive entries
+#                                (default: HEAD commit time, else 0)
+#   PYTHON                       Python 3.8+ interpreter (default: python3, python)
 #   JAVA_JNI_LIB / JAVA_JAR      required for `java`
 #   DOTNET_DLL                   required for `dotnet`
 #
@@ -20,13 +29,16 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$script_dir/.." && pwd)"
 kind="${1:-}"
-version="${2:-}"
+version="${2:-${VERSION:-}}"
 out_dir="${3:-$root/dist}"
 profile_dir="${NODESTONE_TARGET_DIR:-$root/target/release}"
 lt_prefix="${NODESTONE_LIBTORRENT_PREFIX:-}"
 
+if [ -z "$version" ] && [ -f "$root/Cargo.toml" ]; then
+    version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$root/Cargo.toml" | head -n 1)"
+fi
 if [ -z "$kind" ] || [ -z "$version" ]; then
-    echo "usage: $0 {native|java|dotnet} <version> [dist-dir]" >&2
+    echo "usage: $0 {native|java|dotnet} <version> [dist-dir] (or set VERSION)" >&2
     exit 2
 fi
 
@@ -91,6 +103,106 @@ case "$os" in
         exit 1
         ;;
 esac
+
+# ---------------------------------------------------------------------------
+# Metadata inputs and Python interpreter
+# ---------------------------------------------------------------------------
+
+python_cmd="${PYTHON:-}"
+if [ -z "$python_cmd" ]; then
+    for cand in python3 python; do
+        if command -v "$cand" >/dev/null 2>&1 &&
+            "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
+            python_cmd="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$python_cmd" ] || ! "$python_cmd" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
+    echo "Python 3.8+ is required for release metadata (set PYTHON=/path/to/python3)" >&2
+    exit 1
+fi
+
+# Git Bash/MSYS ships native Windows Python for `python`, which needs Windows
+# paths for every path argument (including KEY=VALUE arguments that MSYS does
+# not auto-convert). MSYS Python accepts these paths as well.
+py_path() {
+    if [ "$os" = windows ] && command -v cygpath >/dev/null 2>&1; then
+        cygpath -m "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+tool_version() {
+    local out
+    out="$("$@" 2>&1 | head -n 1 | tr -d '\r' || true)"
+    printf '%s\n' "${out:-unavailable}"
+}
+
+sdk_commit="${GITHUB_SHA:-}"
+if [ -z "$sdk_commit" ] && command -v git >/dev/null 2>&1; then
+    sdk_commit="$(git -C "$root" rev-parse HEAD 2>/dev/null || true)"
+fi
+sdk_commit="${sdk_commit:-unknown}"
+
+sdk_tag="${NODESTONE_SDK_TAG:-}"
+if [ -z "$sdk_tag" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+    sdk_tag="${GITHUB_REF_NAME:-}"
+fi
+if [ -z "$sdk_tag" ] && command -v git >/dev/null 2>&1; then
+    sdk_tag="$(git -C "$root" describe --tags --exact-match HEAD 2>/dev/null || true)"
+fi
+
+sdk_tree_dirty="${NODESTONE_SDK_TREE_DIRTY:-}"
+if [ -z "$sdk_tree_dirty" ]; then
+    if command -v git >/dev/null 2>&1 &&
+        git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        if [ -n "$(git -C "$root" status --porcelain --untracked-files=no 2>/dev/null || true)" ]; then
+            sdk_tree_dirty=true
+        else
+            sdk_tree_dirty=false
+        fi
+    else
+        sdk_tree_dirty=unknown
+    fi
+fi
+
+source_date_epoch="${SOURCE_DATE_EPOCH:-}"
+if [ -z "$source_date_epoch" ]; then
+    if command -v git >/dev/null 2>&1; then
+        source_date_epoch="$(git -C "$root" log -1 --format=%ct 2>/dev/null || true)"
+    fi
+    source_date_epoch="${source_date_epoch:-0}"
+fi
+case "$source_date_epoch" in
+    ''|*[!0-9]*)
+        echo "SOURCE_DATE_EPOCH must be an integer: $source_date_epoch" >&2
+        exit 1
+        ;;
+esac
+export SOURCE_DATE_EPOCH="$source_date_epoch"
+
+abi_version="${NODESTONE_ABI_VERSION:-}"
+if [ -z "$abi_version" ] && [ -f "$root/include/nodestone/nodestone.h" ]; then
+    abi_version="$(sed -n 's/^#define[[:space:]][[:space:]]*NODESTONE_ABI_VERSION[[:space:]][[:space:]]*\([0-9][0-9]*\)u\{0,1\}.*/\1/p' "$root/include/nodestone/nodestone.h" | head -n 1)"
+fi
+abi_version="${abi_version:-0}"
+
+ncp_version="${NODESTONE_NCP_VERSION:-}"
+if [ -z "$ncp_version" ] && [ -f "$root/crates/nodestone-core/src/lib.rs" ]; then
+    ncp_version="$(sed -n 's/.*NCP_VERSION[^"]*"\([^"]*\)".*/\1/p' "$root/crates/nodestone-core/src/lib.rs" | head -n 1)"
+fi
+
+pin_json="${NODESTONE_LIBTORRENT_PIN:-}"
+if [ -z "$pin_json" ] && [ -n "$lt_prefix" ]; then
+    for cand in "$lt_prefix/.pin.json" "$lt_prefix/../.pin.json" "$root/build/libtorrent/.pin.json"; do
+        if [ -f "$cand" ]; then
+            pin_json="$cand"
+            break
+        fi
+    done
+fi
 
 stage="$(mktemp -d "${TMPDIR:-/tmp}/nodestone-pkg.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
@@ -411,6 +523,249 @@ copy_license() {
     fi
 }
 
+append_metadata_readme() {
+    cat >> "$1/README.md" <<'EOF'
+
+## 发布元数据与合规文件
+
+本包还包含以下发布元数据与合规文件：
+
+- `sbom.cdx.json`：CycloneDX 1.5 JSON 软件物料清单，列出 SDK、Cargo.lock 中的 Rust 依赖、锁定的 libtorrent 以及随包原生库及其 SHA-256。
+- `THIRD-PARTY-NOTICES.txt`：随包第三方组件声明与许可证表达式。
+- `licenses/`：声明中引用的许可证文本。
+- `native.json`：确定性包清单，记录 SDK 版本/提交/标签、ABI/NCP 版本、工具链、libtorrent 固定信息、SBOM 与声明摘要，以及包内全部文件的 SHA-256。
+- `sha256sums.txt`：包内全部文件（不含自身）的 SHA-256 校验和；Linux/Windows 可用 `sha256sum -c sha256sums.txt`，macOS 可用 `shasum -a 256 -c sha256sums.txt` 校验。
+EOF
+}
+
+generate_metadata() {
+    local stage_win root_win pin_win cargo_home cargo_cand registry_root
+    local spec name file brew_prefix client_os
+    local lt_version_override="" lt_version_num_override=""
+    local lt_version_revision_override="" lt_header lt_major lt_minor lt_tiny
+    local lt_revision_raw
+    local -a pin_args registry_args workflow_args license_args tag_args
+    local -a toolchain_args builder_args
+    stage_win="$(py_path "$stage")"
+    root_win="$(py_path "$root")"
+
+    if [ -n "$pin_json" ] && [ -f "$pin_json" ]; then
+        pin_win="$(py_path "$pin_json")"
+        pin_args=(--pin-json "$pin_win")
+    else
+        pin_args=(--pin-lock "$root_win/cmake/libtorrent-ns.lock")
+        # The lock file records the commit only; derive version fields from
+        # the installed development headers when a local prefix is present.
+        if [ -n "$lt_prefix" ] && [ -f "$lt_prefix/include/libtorrent/version.hpp" ]; then
+            lt_header="$lt_prefix/include/libtorrent/version.hpp"
+            lt_version_override="$(sed -n 's/^[[:space:]]*#[[:space:]]*define[[:space:]][[:space:]]*LIBTORRENT_VERSION[[:space:]][[:space:]]*"\([^"]*\)".*/\1/p' "$lt_header" | head -n 1)"
+            lt_version_num_override="$(sed -n 's/^[[:space:]]*#[[:space:]]*define[[:space:]][[:space:]]*LIBTORRENT_VERSION_NUM[[:space:]][[:space:]]*\([0-9][0-9]*\).*/\1/p' "$lt_header" | head -n 1)"
+            lt_revision_raw="$(sed -n 's/^[[:space:]]*#[[:space:]]*define[[:space:]][[:space:]]*LIBTORRENT_REVISION[[:space:]][[:space:]]*"\([^"]*\)".*/\1/p' "$lt_header" | head -n 1)"
+            lt_version_revision_override="${lt_revision_raw#0x}"
+            if [ -z "$lt_version_override" ] || [ -z "$lt_version_num_override" ]; then
+                lt_major="$(sed -n 's/^[[:space:]]*#[[:space:]]*define[[:space:]][[:space:]]*LIBTORRENT_VERSION_MAJOR[[:space:]][[:space:]]*\([0-9][0-9]*\).*/\1/p' "$lt_header" | head -n 1)"
+                lt_minor="$(sed -n 's/^[[:space:]]*#[[:space:]]*define[[:space:]][[:space:]]*LIBTORRENT_VERSION_MINOR[[:space:]][[:space:]]*\([0-9][0-9]*\).*/\1/p' "$lt_header" | head -n 1)"
+                lt_tiny="$(sed -n 's/^[[:space:]]*#[[:space:]]*define[[:space:]][[:space:]]*LIBTORRENT_VERSION_TINY[[:space:]][[:space:]]*\([0-9][0-9]*\).*/\1/p' "$lt_header" | head -n 1)"
+                if [ -n "$lt_major" ] && [ -n "$lt_minor" ] && [ -n "$lt_tiny" ]; then
+                    if [ -z "$lt_version_override" ]; then
+                        lt_version_override="${lt_major}.${lt_minor}.${lt_tiny}"
+                    fi
+                    if [ -z "$lt_version_num_override" ]; then
+                        lt_version_num_override="$((lt_major * 10000 + lt_minor * 100 + lt_tiny))"
+                    fi
+                fi
+            fi
+            if [ -n "$lt_version_override" ]; then
+                pin_args+=(--libtorrent-version "$lt_version_override")
+            fi
+            if [ -n "$lt_version_num_override" ]; then
+                pin_args+=(--libtorrent-version-num "$lt_version_num_override")
+            fi
+            if [ -n "$lt_version_revision_override" ]; then
+                pin_args+=(--libtorrent-version-revision "$lt_version_revision_override")
+            fi
+        fi
+    fi
+
+    workflow_args=()
+    if [ -n "${GITHUB_WORKFLOW_REF:-}" ]; then
+        workflow_args+=(--workflow-ref "$GITHUB_WORKFLOW_REF")
+    fi
+    if [ -n "${ImageOS:-}" ]; then
+        workflow_args+=(--runner-image "$ImageOS")
+    fi
+
+    registry_args=()
+    local -a cargo_candidates
+    cargo_candidates=()
+    [ -n "${CARGO_HOME:-}" ] && cargo_candidates+=("$CARGO_HOME")
+    [ -n "${HOME:-}" ] && cargo_candidates+=("$HOME/.cargo")
+    [ -n "${USERPROFILE:-}" ] && cargo_candidates+=("$USERPROFILE/.cargo")
+    for cargo_cand in "${cargo_candidates[@]}"; do
+        if [ "$os" = windows ] && [[ "$cargo_cand" == [A-Za-z]:* ]]; then
+            cargo_cand="$(cygpath -u "$cargo_cand")"
+        fi
+        if [ -d "$cargo_cand/registry/src" ]; then
+            registry_root="$(py_path "$cargo_cand/registry/src")"
+            registry_args=(--cargo-registry "$registry_root")
+            break
+        fi
+    done
+
+    tag_args=()
+    if [ -n "$sdk_tag" ]; then
+        tag_args=(--sdk-tag "$sdk_tag")
+    fi
+
+    "$python_cmd" "$script_dir/gen-sbom.py" \
+        --bundle-dir "$stage_win" \
+        --out "$(py_path "$stage/sbom.cdx.json")" \
+        --name nodestone-sdk \
+        --sdk-version "$version" \
+        --sdk-commit "$sdk_commit" \
+        --target "${os}-${arch}" \
+        --abi "$abi_version" \
+        --ncp-version "$ncp_version" \
+        --cargo-lock "$(py_path "$root/Cargo.lock")" \
+        --cargo-toml "$(py_path "$root/Cargo.toml")" \
+        --repo-root "$root_win" \
+        "${pin_args[@]}" \
+        "${registry_args[@]}" \
+        "${workflow_args[@]}" \
+        --source-date-epoch "$source_date_epoch"
+
+    license_args=()
+    for spec in "libtorrent:libtorrent-LICENSE.txt" "boost:boost-LICENSE.txt" \
+        "zlib:zlib-LICENSE.txt" "sqlite:sqlite-LICENSE.txt" \
+        "nlohmann-json:nlohmann-json-LICENSE.txt"; do
+        name="${spec%%:*}"
+        file="$root/third_party/licenses/${spec#*:}"
+        if [ -f "$file" ]; then
+            license_args+=(--license-file "$name=$(py_path "$file")")
+        fi
+    done
+    license_args+=(--license-root "$(py_path "$root/third_party/licenses")")
+    local license_seen=" $root/third_party/licenses " extra_dir toolchain_dir
+    local -a toolchain_dirs=()
+    if [ -n "${NODESTONE_TOOLCHAIN_ROOT:-}" ]; then
+        toolchain_dirs+=("$NODESTONE_TOOLCHAIN_ROOT")
+    fi
+    for toolchain_dir in "$root/_toolchain" "$root/../_toolchain" "$PWD/_toolchain"; do
+        if [ -d "$toolchain_dir" ]; then
+            toolchain_dirs+=("$toolchain_dir")
+        fi
+    done
+    for toolchain_dir in "${toolchain_dirs[@]}"; do
+        if [ "$os" = windows ] && [[ "$toolchain_dir" == [A-Za-z]:* ]]; then
+            toolchain_dir="$(cygpath -u "$toolchain_dir")"
+        fi
+        for extra_dir in "$toolchain_dir" "$toolchain_dir"/* "$toolchain_dir"/*/*; do
+            [ -d "$extra_dir/share/licenses" ] || continue
+            extra_dir="$extra_dir/share/licenses"
+            case "$license_seen" in
+                *" $extra_dir "*) continue ;;
+            esac
+            license_seen="$license_seen$extra_dir "
+            license_args+=(--license-root "$(py_path "$extra_dir")")
+        done
+    done
+    for extra_dir in "${lt_prefix:-}" "${NODESTONE_BOOST_PREFIX:-}" "${NODESTONE_OPENSSL_PREFIX:-}"; do
+        [ -n "$extra_dir" ] || continue
+        if [ "$os" = windows ] && [[ "$extra_dir" == [A-Za-z]:* ]]; then
+            extra_dir="$(cygpath -u "$extra_dir")"
+        fi
+        if [ -d "$extra_dir/share/licenses" ]; then
+            case "$license_seen" in
+                *" $extra_dir/share/licenses "*) ;;
+                *)
+                    license_seen="$license_seen$extra_dir/share/licenses "
+                    license_args+=(--license-root "$(py_path "$extra_dir/share/licenses")")
+                    ;;
+            esac
+        fi
+    done
+    case "$os" in
+        windows)
+            for file in "${MINGW_PREFIX:-/ucrt64}/share/licenses" \
+                "/ucrt64/share/licenses" "/usr/share/licenses"; do
+                if [ -d "$file" ]; then
+                    license_args+=(--license-root "$(py_path "$file")")
+                fi
+            done
+            ;;
+        linux)
+            for file in /usr/share/doc /usr/share/licenses; do
+                if [ -d "$file" ]; then
+                    license_args+=(--license-root "$(py_path "$file")")
+                fi
+            done
+            ;;
+        macos)
+            brew_prefix=""
+            if command -v brew >/dev/null 2>&1; then
+                brew_prefix="$(brew --prefix 2>/dev/null || true)"
+            fi
+            if [ -n "$brew_prefix" ]; then
+                for file in "$brew_prefix/share/licenses" "$brew_prefix/Cellar"; do
+                    if [ -d "$file" ]; then
+                        license_args+=(--license-root "$(py_path "$file")")
+                    fi
+                done
+            fi
+            if [ -d /usr/share/doc ]; then
+                license_args+=(--license-root "/usr/share/doc")
+            fi
+            ;;
+    esac
+
+    "$python_cmd" "$script_dir/gen-third-party-notices.py" \
+        --sbom "$stage_win/sbom.cdx.json" \
+        --out "$stage_win/THIRD-PARTY-NOTICES.txt" \
+        --licenses-dir "$stage_win/licenses" \
+        --product "NodeStone SDK" \
+        --version "$version" \
+        --commit "$sdk_commit" \
+        --source-date-epoch "$source_date_epoch" \
+        "${registry_args[@]}" \
+        "${license_args[@]}"
+
+    toolchain_args=(
+        --toolchain "rustc=$(tool_version rustc --version)"
+        --toolchain "cargo=$(tool_version cargo --version)"
+        --toolchain "python=$(tool_version "$python_cmd" --version)"
+    )
+    builder_args=(
+        --builder "ci=${CI:-false}"
+        --builder "os=$os"
+        --builder "arch=$arch"
+    )
+    if [ -n "${GITHUB_WORKFLOW_REF:-}" ]; then
+        builder_args+=(--builder "workflow_ref=$GITHUB_WORKFLOW_REF")
+    fi
+    if [ -n "${ImageOS:-}" ]; then
+        builder_args+=(--builder "runner_image=$ImageOS")
+    fi
+
+    "$python_cmd" "$script_dir/gen-native-json.py" \
+        --bundle-dir "$stage_win" \
+        --out "$stage_win/native.json" \
+        --checksums-out "$stage_win/sha256sums.txt" \
+        --name nodestone-sdk \
+        --sdk-version "$version" \
+        --sdk-commit "$sdk_commit" \
+        --sdk-tree-dirty "$sdk_tree_dirty" \
+        --target "${os}-${arch}" \
+        --abi "$abi_version" \
+        --ncp-version "$ncp_version" \
+        --repo-root "$root_win" \
+        --source-date-epoch "$source_date_epoch" \
+        "${pin_args[@]}" \
+        "${tag_args[@]}" \
+        "${toolchain_args[@]}" \
+        "${builder_args[@]}" \
+        "${workflow_args[@]}"
+}
+
 write_native_readme() {
     cat > "$1/README.md" <<EOF
 # NodeStone SDK ${version} native (${os}-${arch})
@@ -439,23 +794,18 @@ archive_stage() {
     local name="$1" dest
     dest="$out_dir/$name.$archive_ext"
     rm -f "$dest" "$dest.sha256"
-    case "$os" in
-        windows)
-            if command -v zip >/dev/null 2>&1; then
-                (cd "$stage" && zip -9 -qr "$dest" .)
-            else
-                /c/Windows/System32/tar.exe -a -cf "$(cygpath -w "$dest")" \
-                    -C "$(cygpath -w "$stage")" .
-            fi
-            ;;
-        *)
-            (cd "$stage" && COPYFILE_DISABLE=1 tar -cf - .) | gzip -9 -n > "$dest"
-            ;;
-    esac
+    "$python_cmd" "$script_dir/pack.py" \
+        --root "$(py_path "$stage")" \
+        --out "$(py_path "$dest")" \
+        --format "$archive_ext" \
+        --epoch "$source_date_epoch"
     if command -v sha256sum >/dev/null 2>&1; then
         (cd "$out_dir" && sha256sum "$name.$archive_ext" > "$name.$archive_ext.sha256")
-    else
+    elif command -v shasum >/dev/null 2>&1; then
         (cd "$out_dir" && shasum -a 256 "$name.$archive_ext" > "$name.$archive_ext.sha256")
+    else
+        "$python_cmd" -c 'import hashlib, os, sys; p, out = sys.argv[1], sys.argv[2]; h = hashlib.sha256(); f = open(p, "rb"); [h.update(c) for c in iter(lambda: f.read(1 << 20), b"")]; f.close(); open(out, "w", encoding="utf-8", newline="\n").write("%s  %s\n" % (h.hexdigest(), os.path.basename(p)))' \
+            "$(py_path "$dest")" "$(py_path "$dest.sha256")"
     fi
     echo "packaged: $dest"
 }
@@ -485,6 +835,8 @@ case "$kind" in
         cp -R "$include_root/nodestone" "$stage/include/nodestone"
         copy_license "$stage"
         write_native_readme "$stage"
+        append_metadata_readme "$stage"
+        generate_metadata
         archive_stage "nodestone-sdk-native-${version}-${os}-${arch}"
         ;;
 
@@ -528,6 +880,8 @@ Windows 需要让同目录的运行时 DLL 可被加载（把该目录加入 \`P
 OpenJDK 17 或更新版本；需要 JDK/JRE 自带 JVM 动态库。
 接口声明与 ABI 版本见仓库 \`include/nodestone/nodestone.h\`（ABI 0）和 \`bindings/java/README.md\`。
 EOF
+        append_metadata_readme "$stage"
+        generate_metadata
         archive_stage "nodestone-sdk-java-${version}-${os}-${arch}"
         ;;
 
@@ -555,6 +909,8 @@ EOF
 需要 .NET Framework 4.7.2+ 或 .NET 6+。
 接口声明与 ABI 版本见仓库 \`include/nodestone/nodestone.h\`（ABI 0）和 \`bindings/dotnet/README.md\`。
 EOF
+        append_metadata_readme "$stage"
+        generate_metadata
         archive_stage "nodestone-sdk-dotnet-${version}-${os}-${arch}"
         ;;
 

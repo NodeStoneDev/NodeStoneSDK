@@ -22,8 +22,8 @@ cargo test --workspace
 ```
 
 - **核心单元测试**：位于 `crates/nodestone-core/src` 各模块内，覆盖 URL 规范化与 NSFID、清单解析与签名、种子元数据、存储事务、配置合并、HTTP 重试与取消、上传策略等。
-- **核心集成测试**：位于 `crates/nodestone-core/tests/`，包括 `client_direct`、`client_parity`、`client_seed`、`client_torrent`、`config_parity`、`http_config`、`http_parity`、`metadata_parity`、`torrent_protocol`；使用本地夹具与回环 HTTP 服务模拟清单源、直链与种子下载。
-- **离线端到端测试**：`e2e_offline_matrix` 与 `e2e_recovery` 组合多个提供方、清单缓存、代理策略、限速、计费网络、上传额度、批量并发与做种策略，并验证损坏的 `.resume`、指纹不匹配重检、跨进程重启、反复创建销毁与磁盘空间不足预检；`e2e_recovery` 通过子进程 helper 模拟重启。
+- **核心集成测试**：位于 `crates/nodestone-core/tests/`，包括 `client_direct`、`client_parity`、`client_seed`、`client_torrent`、`config_parity`、`cache_layout`、`http_config`、`http_parity`、`metadata_parity`、`torrent_protocol`；使用本地夹具与回环 HTTP 服务模拟清单源、直链与种子下载。
+- **离线端到端测试**：`e2e_offline_matrix`、`e2e_recovery`、`e2e_http_codec`、`e2e_manifest_lifecycle`、`e2e_proxy_paths`、`e2e_tracker_seed` 与 `e2e_transfer_failure` 组合多个提供方、gzip/deflate 解码、HTTP 重定向与代理路径、清单刷新清理与未展开种子恢复、损坏的 `.resume`、指纹不匹配重检、跨进程重启、反复创建销毁、传输中断与磁盘空间不足预检；`e2e_recovery` 通过子进程 helper 模拟重启。
 - **引擎测试**：`crates/nodestone-engine/tests/engine.rs` 使用真实 libtorrent 会话与本地构造的种子文件，覆盖会话生命周期、文件选择、代理配置、统计与状态轮询。
 - **C ABI 测试**：`crates/nodestone-capi/src/tests.rs` 直接调用导出函数，覆盖 ABI 与版本字符串、错误对象结构、批量结果顺序、进度终态帧、取消、回调内关闭句柄、并发句柄、同步日志回调以及代理与 TLS 选项校验；`crates/nodestone-capi/tests/` 下的集成测试编译真实的 C 调用入口并覆盖离线一致性、字符串释放与重复调用。
 
@@ -52,22 +52,23 @@ ctest --test-dir build/java --output-on-failure
 - `SeedingSmokeTest`：基于 `bindings/test-fixtures/seeding` 验证做种相关接口。
 - `OfflineConsistencyTest`：通过本地回环服务与夹具校验 Java 与 C ABI 的 ABI 版本、静态信息、错误码、NSFID 规范化、离线失败矩阵与设置项回显。
 - `StressTest`：覆盖同一与多个客户端的并发调用、跨线程取消、关闭竞态、回调隔离、大 JSON 与字符串释放路径。
+- `PersistentLogAndSeedTest`：覆盖跨调用持久日志监听、监听器重入与关闭，以及 `seedState` 和带 `assets_dir`/`libraries_dir` 的 `seedVersion` 重载。
 
 运行 ctest 时需把 `target/debug` 与 libtorrent 依赖库目录加入加载器搜索路径；Windows 使用 `PATH`，Linux 使用 `LD_LIBRARY_PATH`。若 `nodestone` 不在 `target/debug` 或 `target/release`，配置时传入 `-DNODESTONE_LIBRARY=<路径>`。
 
 ### .NET 绑定测试
 
 ```bash
-dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.2
-dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.2
-dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.2
-dotnet build bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.2
+dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.3
+dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.3
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.3
+dotnet build bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.3
 dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke --no-build
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bindings/test-fixtures/seeding
 dotnet run --project bindings/dotnet/Nodestone.Sdk.OfflineTests --no-build
 ```
 
-`Nodestone.Sdk.Smoke` 验证 ABI 版本为 0、基本调用与错误映射；`Nodestone.Sdk.SeedingSmoke` 使用做种夹具验证做种控制面；`Nodestone.Sdk.OfflineTests` 是不依赖测试框架的离线一致性与压力测试程序，退出码为 0 表示全部用例通过，覆盖 ABI/静态信息、离线错误矩阵、设置项、Unicode 大批量、回调隔离、并发、取消与关闭竞态。运行前需让 `nodestone` 动态库位于加载器搜索路径；Windows 上可设置 `NODESTONE_NATIVE_DIR=target/debug`，构建时会把 `nodestone.dll` 复制到输出目录。
+`Nodestone.Sdk.Smoke` 验证 ABI 版本为 0、基本调用与错误映射；`Nodestone.Sdk.SeedingSmoke` 使用做种夹具验证做种控制面；`Nodestone.Sdk.OfflineTests` 是不依赖测试框架的离线一致性与压力测试程序，退出码为 0 表示全部用例通过，覆盖 ABI/静态信息、离线错误矩阵、设置项、Unicode 大批量、回调隔离、持久日志回调与关闭重入、并发、取消与关闭竞态，以及 `SeedVersion` 重载。运行前需让 `nodestone` 动态库位于加载器搜索路径；Windows 上可设置 `NODESTONE_NATIVE_DIR=target/debug`，构建时会把 `nodestone.dll` 复制到输出目录。
 
 ### 性能基线
 
@@ -111,4 +112,4 @@ python3 scripts/docs-lint.py --list
 
 脚本检查行数预算、代码围栏语言、中文占比、纯英文段落、本地链接与锚点、禁止出现的术语、版本字面量以及文档末尾的版本/日期页脚。
 
-适用 SDK 0.5.0-pre.2 · 最后核对 2026-12-20
+适用 SDK 0.5.0-pre.3 · 最后核对 2026-12-21

@@ -59,6 +59,65 @@ fn now_secs() -> i64 {
 
 type LogSink = Arc<dyn Fn(LogEvent) + Send + Sync>;
 type ProviderFetchResult = Result<(Manifest, Vec<u8>)>;
+type AppliedStoreState = (Option<Manifest>, Vec<(u8, String)>);
+
+/// Re-applies the union of the loaded provider manifests to the durable cache:
+/// unreferenced torrents and rows are swept, the published NSFID mapping
+/// replaces the cached one once it is known, and stale direct-file
+/// bookkeeping is dropped. An empty union is never applied.
+fn apply_store_state(store: &Store, providers: &[ProviderState]) -> Result<AppliedStoreState> {
+    let Some(manifest) = union_manifest(providers) else {
+        return Ok((None, Vec::new()));
+    };
+    let mut logs = Vec::new();
+    let dropped = store.apply_manifest(&manifest)?;
+    for hash in dropped {
+        let path = store.torrent_path(&hash);
+        if !path.exists() {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            logs.push((0, format!("removed stale torrent {hash}")));
+        }
+    }
+    let mapping_known = providers
+        .iter()
+        .filter_map(|state| state.manifest.as_ref())
+        .any(|manifest| !manifest.raw_kv.is_empty());
+    if mapping_known {
+        store.replace_nsci(&manifest.raw_kv)?;
+    } else {
+        logs.push((
+            1,
+            "no published NSFID mapping is available yet; keeping the cached one".to_string(),
+        ));
+    }
+    let mut keep = HashSet::new();
+    for state in providers {
+        let Some(manifest) = &state.manifest else {
+            continue;
+        };
+        keep.extend(manifest.direct_files.keys().cloned());
+        for (hash, entry) in &manifest.torrents {
+            if entry.delivery.kind == ManifestDeliveryKind::Integrated
+                && entry.delivery.integrated_type == "raw_file"
+            {
+                keep.insert(hash.clone());
+            }
+        }
+    }
+    let dropped_direct = store.prune_direct_files(&keep)?;
+    if !dropped_direct.is_empty() {
+        logs.push((
+            0,
+            format!(
+                "dropped bookkeeping for {} unpublished direct file(s)",
+                dropped_direct.len()
+            ),
+        ));
+    }
+    Ok((Some(manifest), logs))
+}
 
 thread_local! {
     static SCOPED_LOG_SINK: RefCell<Option<LogSink>> = RefCell::new(None);
@@ -678,7 +737,7 @@ impl Client {
     pub fn open(config: Config) -> Result<Client> {
         validate_config(&config)?;
         validate_options(&config.options)?;
-        let store = Store::open(&config.cache_dir)?;
+        let store = Store::open(config.cache_dir.join(crate::store::STATE_DIR_NAME))?;
         let http = HttpClient::with_settings(http_settings_for(&config.options, false))?;
         let metadata_http = HttpClient::with_settings(http_settings_for(&config.options, true))?;
         let options = config.options.clone();
@@ -693,10 +752,10 @@ impl Client {
         for state in &mut providers {
             load_cached(&store, &http, state);
         }
-        let manifest = union_manifest(&providers);
-        if let Some(manifest) = &manifest {
-            let _ = store.apply_manifest(manifest);
-        }
+        let manifest = match apply_store_state(&store, &providers) {
+            Ok((manifest, _logs)) => manifest,
+            Err(_) => union_manifest(&providers),
+        };
         Ok(Client {
             config,
             options: RwLock::new(options),
@@ -1036,11 +1095,14 @@ impl Client {
             ));
         }
         registry.providers.push(state);
-        let manifest = union_manifest(&registry.providers);
-        if let Some(manifest) = &manifest {
-            self.store.apply_manifest(manifest)?;
+        let (manifest, logs) = apply_store_state(&self.store, &registry.providers)?;
+        if manifest.is_some() {
+            registry.manifest = manifest;
         }
-        registry.manifest = manifest;
+        drop(registry);
+        for (level, message) in logs {
+            self.emit_log(level, message);
+        }
         Ok(())
     }
 
@@ -1062,10 +1124,9 @@ impl Client {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         registry
-            .manifest
-            .as_ref()
-            .map(|manifest| manifest.revision)
-            .or_else(|| registry.providers.iter().map(|state| state.revision).max())
+            .providers
+            .first()
+            .map(|state| state.revision)
             .unwrap_or(-1)
     }
 
@@ -1408,9 +1469,9 @@ impl Client {
             }
             return Err(error);
         }
-        let merged = union_manifest(&registry.providers);
+        let (merged, store_logs) = apply_store_state(&self.store, &registry.providers)?;
+        logs.extend(store_logs);
         if let Some(manifest) = merged {
-            self.store.apply_manifest(&manifest)?;
             registry.manifest = Some(manifest);
         }
         let revision = registry
@@ -1532,16 +1593,71 @@ impl Client {
     /// manifest when the identifier is not yet known.
     fn resolve(&self, nsfid: &str, cancel: &CancelHandle) -> Result<NsciRow> {
         if let Some(row) = self.store.lookup(nsfid)? {
-            let _ = self.ensure_manifest_fresh(cancel);
+            if let Err(error) = self.ensure_manifest_fresh(cancel) {
+                if error.code == ErrorCode::Cancelled {
+                    return Err(error);
+                }
+            }
             if let Some(fresh) = self.store.lookup(nsfid)? {
                 return Ok(fresh);
             }
             return Ok(row);
         }
 
+        // A previous run may have written a .torrent but died before its file
+        // tree was expanded. Recovery is idempotent and happens before any
+        // manifest decision, so an indexed entry is answered from the cache.
+        self.expand_pending_torrents()?;
+        if let Some(row) = self.store.lookup(nsfid)? {
+            return Ok(row);
+        }
+
         let direct_hash = direct_hash_of(nsfid);
         self.ensure_manifest_fresh(cancel)?;
         self.finish_resolve(nsfid, direct_hash.as_deref(), None)
+    }
+
+    /// Recovers torrents that were saved but whose expansion transaction never
+    /// committed. Failures for one torrent are logged and skipped.
+    fn expand_pending_torrents(&self) -> Result<()> {
+        for hash in self.store.unexpanded_torrents()? {
+            let path = self.store.torrent_path(&hash);
+            if !path.exists() {
+                continue;
+            }
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    self.emit_log(1, format!("cannot expand cached torrent {hash}: {error}"));
+                    continue;
+                }
+            };
+            let parsed = match parse_torrent_v2(&bytes) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    self.emit_log(
+                        1,
+                        format!("cannot expand cached torrent {hash}: {}", error.message),
+                    );
+                    continue;
+                }
+            };
+            let rows = self.expand_torrent_rows(&parsed);
+            match self.store.record_expansion(&hash, &rows) {
+                Ok(()) => self.emit_log(
+                    0,
+                    format!(
+                        "recovered unexpanded torrent {hash} ({} entries)",
+                        rows.len()
+                    ),
+                ),
+                Err(error) => self.emit_log(
+                    1,
+                    format!("cannot expand cached torrent {hash}: {}", error.message),
+                ),
+            }
+        }
+        Ok(())
     }
 
     /// Resolves an entry for a batch whose single freshness decision has
@@ -1578,11 +1694,15 @@ impl Client {
         if let Some(error) = refresh_error {
             return Err(error.clone());
         }
-        Err(Error::new(
+        let mut error = Error::new(
             ErrorCode::NotFound,
             "no cached or published file matches the identifier",
         )
-        .with_nsfid(nsfid))
+        .with_nsfid(nsfid);
+        if let Some(url) = orig_url_from_url_nsfid(nsfid) {
+            error = error.with_url(&url);
+        }
+        Err(error)
     }
 
     /// One freshness decision for a whole batch. Cancellation still ends the
@@ -1791,6 +1911,7 @@ impl Client {
                     torrenthash
                 ),
             )
+            .with_phase(ErrorPhase::Io)
             .with_nsfid(nsfid)),
         }
     }
@@ -1887,6 +2008,7 @@ impl Client {
         let ensure_error = if requests.is_empty() {
             None
         } else {
+            self.expand_pending_torrents()?;
             self.ensure_manifest_for_batch(&cancel)?
         };
 
@@ -2262,6 +2384,7 @@ impl Client {
                                 destination.display()
                             ),
                         )
+                        .with_phase(ErrorPhase::Io)
                         .with_nsfid(&resolved.row.nsfid));
                     }
                 }
@@ -3200,6 +3323,7 @@ impl Client {
         let ensure_error = if inputs.is_empty() {
             None
         } else {
+            self.expand_pending_torrents()?;
             self.ensure_manifest_for_batch(cancel)?
         };
         let mut results = Vec::with_capacity(inputs.len());
@@ -3291,7 +3415,12 @@ impl Client {
         self.current_options()
             .session_state_path
             .clone()
-            .unwrap_or_else(|| self.config.cache_dir.join("session"))
+            .unwrap_or_else(|| {
+                self.config
+                    .cache_dir
+                    .join(crate::store::STATE_DIR_NAME)
+                    .join("session")
+            })
     }
 
     fn torrent_entry(&self, torrenthash: &str) -> Option<ManifestDelivery> {
@@ -4110,15 +4239,16 @@ impl Client {
     /// Removes cached torrent files that are no longer published.
     pub fn prune(&self) -> Result<()> {
         self.require_running()?;
-        {
+        let logs = {
             let registry = self
                 .registry
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let merged = union_manifest(&registry.providers);
-            if let Some(manifest) = &merged {
-                self.store.apply_manifest(manifest)?;
-            }
+            let (_manifest, logs) = apply_store_state(&self.store, &registry.providers)?;
+            logs
+        };
+        for (level, message) in logs {
+            self.emit_log(level, message);
         }
         let known: HashSet<String> = self
             .store
@@ -4929,7 +5059,9 @@ impl Client {
                 .map(|entry| size_of(&entry.path()))
                 .sum()
         }
-        Ok(size_of(&self.config.cache_dir))
+        Ok(size_of(
+            &self.config.cache_dir.join(crate::store::STATE_DIR_NAME),
+        ))
     }
 }
 

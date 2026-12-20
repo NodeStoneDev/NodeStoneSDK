@@ -165,7 +165,10 @@ pub struct TlsConfig {
     /// Extra PEM-encoded root certificate files trusted in addition to the
     /// native root store. Each path must exist and contain at least one
     /// valid PEM certificate; client construction fails with
-    /// `InvalidArgument` otherwise.
+    /// `InvalidArgument` otherwise. Compatibility CA sources —
+    /// `NODESTONE_CA_BUNDLE`, `nodestone-ca.pem` beside the Windows SDK
+    /// module, and `SSL_CERT_FILE` — are also loaded additively and
+    /// best-effort, without affecting this strict validation.
     pub extra_root_certificates: Vec<PathBuf>,
 }
 
@@ -367,7 +370,9 @@ pub fn default_user_agent() -> String {
 pub struct Config {
     /// Manifest providers, consulted in order.
     pub providers: Vec<Provider>,
-    /// Directory for cached manifests, torrent metadata and state.
+    /// Directory the client owns; its state lives under
+    /// `<cache_dir>/.nodestone/` (SQLite database, manifests, metadata cache,
+    /// torrent cache and default session state).
     pub cache_dir: PathBuf,
     /// Directory files are written into.
     pub download_dir: PathBuf,

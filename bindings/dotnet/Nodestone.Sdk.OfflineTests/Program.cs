@@ -56,6 +56,7 @@ namespace Nodestone.Sdk.OfflineTests
                     ("settings_and_options_matrix", SettingsAndOptionsMatrix),
                     ("unicode_nsfid_and_large_json", UnicodeNsfidAndLargeJson),
                     ("callback_isolation_and_ordering", CallbackIsolationAndOrdering),
+                    ("persistent_log_and_seed_overloads", PersistentLogAndSeedOverloads),
                     ("shared_client_concurrency", SharedClientConcurrency),
                     ("multi_client_parallel", MultiClientParallel),
                     ("cross_thread_cancellation", CrossThreadCancellation),
@@ -568,6 +569,135 @@ namespace Nodestone.Sdk.OfflineTests
         // ------------------------------------------------------------------
         // 4. Concurrency and cancellation
         // ------------------------------------------------------------------
+
+        private static void PersistentLogAndSeedOverloads(string dir)
+        {
+            using NodestoneClient client = CreateOffline(dir);
+            client.SetNetworkCost(new NetworkCost(NetworkCost.Unmetered));
+
+            List<string> logs = new List<string>();
+            List<string> threads = new List<string>();
+            client.SetLogCallback((level, message) =>
+            {
+                Require(level >= 0 && level <= 2, "unexpected log level " + level);
+                Require(!string.IsNullOrEmpty(message), "empty log message");
+                lock (logs)
+                {
+                    logs.Add(level + ":" + message);
+                    threads.Add(Thread.CurrentThread.Name ?? string.Empty);
+                }
+            });
+
+            client.SetOptions(new NodestoneOptions { MaxWebSeedConnections = 3 });
+            lock (logs)
+            {
+                Require(logs.Exists(line => line.Contains("options applied")),
+                    "persistent callback missed the first call's log event");
+                Require(threads.Contains(Thread.CurrentThread.Name ?? string.Empty),
+                    "persistent callback did not run on the emitting thread");
+            }
+
+            int beforeSecond;
+            lock (logs) beforeSecond = logs.Count;
+            client.SetOptions(new NodestoneOptions { MaxWebSeedConnections = 4 });
+            int optionsApplied = 0;
+            lock (logs)
+            {
+                Require(logs.Count > beforeSecond, "persistent callback stopped after the first call");
+                foreach (string line in logs)
+                {
+                    if (line.Contains("options applied")) optionsApplied++;
+                }
+                Require(optionsApplied == 2, "expected two non-duplicated options applied events, got " + optionsApplied);
+            }
+
+            int beforeWorker;
+            lock (logs) beforeWorker = logs.Count;
+            lock (threads) threads.Clear();
+            Thread worker = new Thread(() => client.SetOptions(new NodestoneOptions { MaxWebSeedConnections = 5 }))
+            {
+                Name = "nodestone-log-worker",
+            };
+            worker.Start();
+            Require(worker.Join(10000), "worker operation did not finish");
+            lock (logs) Require(logs.Count > beforeWorker, "persistent callback missed the worker thread's event");
+            lock (threads) Require(threads.Contains("nodestone-log-worker"),
+                "worker log event was not delivered on the emitting thread");
+
+            // Replacing the callback stops delivery to the old one and starts
+            // delivery to the new one; clearing with null stops delivery.
+            List<string> replacement = new List<string>();
+            client.SetLogCallback((level, message) =>
+            {
+                lock (replacement) replacement.Add(message);
+            });
+            int oldSize;
+            lock (logs) oldSize = logs.Count;
+            client.SetOptions(new NodestoneOptions { MaxWebSeedConnections = 6 });
+            lock (replacement) Require(replacement.Count > 0, "replacement callback received no events");
+            lock (logs) Require(logs.Count == oldSize, "old callback still received events after replacement");
+
+            int replacementSize;
+            lock (replacement) replacementSize = replacement.Count;
+            client.SetLogCallback(null);
+            client.SetOptions(new NodestoneOptions { MaxWebSeedConnections = 7 });
+            lock (replacement) Require(replacement.Count == replacementSize, "cleared callback still received events");
+
+            // A throwing callback surfaces on the call thread after native work
+            // completes, and the client stays usable.
+            client.SetLogCallback((level, message) =>
+            {
+                throw new InvalidOperationException("log-boom");
+            });
+            InvalidOperationException thrown = Expect<InvalidOperationException>(
+                () => client.SetOptions(new NodestoneOptions { MaxWebSeedConnections = 8 }),
+                "throwing persistent log callback");
+            Require(thrown.Message == "log-boom", "persistent log exception message");
+            Require(client.OptionsJson().Contains("\"max_web_seed_connections\":8"),
+                "throwing log callback prevented setOptions from applying");
+            client.SetLogCallback(null);
+
+            ExpectNodestone(ErrorCode.TorrentUnavailable, () => client.SeedState(ZeroHash),
+                "seedState unknown hash");
+
+            string versionDir = Path.Combine(dir, "versions", "1.0");
+            Directory.CreateDirectory(versionDir);
+            string versionJson = Path.Combine(versionDir, "1.0.json");
+            File.WriteAllText(versionJson,
+                "{\"id\":\"1.0\",\"downloads\":{\"assetIndex\":{\"id\":\"1.0\","
+                + "\"url\":\"https://piston-meta.mojang.com/v1/packages/idx.json\","
+                + "\"sha1\":\"1111111111111111111111111111111111111111\",\"size\":5}},"
+                + "\"libraries\":[{\"name\":\"fixture:lib:1.0\",\"downloads\":{\"artifact\":{"
+                + "\"path\":\"fixture/lib/1.0/lib-1.0.jar\","
+                + "\"url\":\"https://libraries.minecraft.net/fixture/lib/1.0/lib-1.0.jar\","
+                + "\"sha1\":\"2222222222222222222222222222222222222222\",\"size\":10}}}]}");
+            string seedDir = Path.Combine(dir, "seed");
+            string assetsDir = Path.Combine(dir, "custom-assets");
+            string librariesDir = Path.Combine(dir, "custom-libraries");
+            Directory.CreateDirectory(seedDir);
+            string indexDir = Path.Combine(assetsDir, "indexes");
+            Directory.CreateDirectory(indexDir);
+            File.WriteAllText(Path.Combine(indexDir, "1.0.json"),
+                "{\"objects\":{\"sound.ogg\":{\"hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size\":1}}}");
+            Directory.CreateDirectory(librariesDir);
+
+            // With an empty offline manifest nothing can be seeded, but the
+            // error reports how many version files were identified: the
+            // explicit assets_dir contributes the asset index's one object,
+            // while the old overload does not look at custom-assets.
+            NodestoneException full = ExpectNodestone(ErrorCode.MetadataUnavailable,
+                () => client.SeedVersion(versionJson, seedDir, assetsDir, librariesDir, false),
+                "seedVersion with assets/libraries directories");
+            Require(full.Message.Contains("2 unknown"), "explicit assets_dir was not used: " + full.Message);
+            NodestoneException fourArg = ExpectNodestone(ErrorCode.MetadataUnavailable,
+                () => client.SeedVersion(versionJson, seedDir, assetsDir, librariesDir),
+                "four-argument seedVersion");
+            Require(fourArg.Message.Contains("2 unknown"), "four-argument assets_dir was not used: " + fourArg.Message);
+            NodestoneException old = ExpectNodestone(ErrorCode.MetadataUnavailable,
+                () => client.SeedVersion(versionJson, seedDir),
+                "old seedVersion overload");
+            Require(old.Message.Contains("1 unknown"), "old overload unexpectedly used custom-assets: " + old.Message);
+        }
 
         private static void SharedClientConcurrency(string dir)
         {

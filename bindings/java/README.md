@@ -76,13 +76,14 @@ try (NodestoneClient client = NodestoneClient.create(provider, cacheDir, downloa
 | `seedTorrent(torrentFile[, savePath][, contentPath])` | 加入做种；新 hash 的 `savePath` 与 `contentPath` 至少提供一个，已在会话中的 hash 直接返回，见第 6 节。 |
 | `planSeed(hash)` / `seedDownloaded(hash)` | 规划本地做种 / 对已下载缓存直接做种。 |
 | `seedStatus` / `serviceSeed(hash[, runForMs])` / `pauseSeed` / `resumeSeed` / `stopSeed` | 做种控制，见第 6 节。`serviceSeed` 最多推进 `runForMs` 毫秒（默认 1000）并返回状态快照。 |
-| `seedVersion(versionJson, seedDir[, fetchMetadata])` | 按版本批量做种，返回 `SeedVersionResult`，见第 6.1 节。 |
+| `seedVersion(versionJson, seedDir[, fetchMetadata])` / `seedVersion(versionJson, seedDir, assetsDir, librariesDir[, fetchMetadata])` | 按版本批量做种，返回 `SeedVersionResult`，见第 6.1 节。 |
+| `seedState(hash)` | 查询单个种子的状态名（`checking`、`downloading`、`seeding`、`finished`、`stalled`、`error` 或 `unknown`）。 |
 | `listTorrents()` | 按清单顺序列出可解析的种子（不展开文件树），见第 7 节。 |
 | `setUploadLimits(limits)` / `uploadLimits()` / `uploadedToday()` / `remainingDailyUpload()` | 上传限速、每日额度与当日用量；额度值由客户端侧记录。 |
 | `uploadPolicy()` / `setUploadPolicy(policy)` / `networkCost()` / `setNetworkCost(cost)` | 上传策略与网络计费状态。 |
 | `setOptions(options)` / `optionsJson()` | 运行中修改选项（未设置字段保持原值）与读取生效选项 JSON。 |
 | `prune()` / `diagnostics()` / `shutdown()` / `cacheSize()` | 清理过期缓存、诊断 JSON、提前关闭会话、缓存字节数。 |
-| `setLogListener(listener)` | 同步日志监听器。 |
+| `setLogListener(listener)` | 持久日志监听器，接收调用期间及后台线程产生的日志，传 `null` 清除。 |
 | `close()` / `isClosed()` | 关闭会话（幂等），取消在飞操作并释放句柄。 |
 | `Nodestone.sdkVersion()` / `ncpVersion()` / `libtorrentVersion()` / `nsfidForUrl(url)` / `defaultCompassUrl()` / `defaultMetadataBaseUrl()` | 进程级版本、NSFID 与默认地址。 |
 | `NodestoneException` | 非受检异常，带 `errorCode()` / `rawCode()` / `origUrl()` / `nsfid()` / `localRevision()`。 |
@@ -91,7 +92,7 @@ try (NodestoneClient client = NodestoneClient.create(provider, cacheDir, downloa
 
 ## 4. 错误码映射
 
-失败以 `NodestoneException`（`RuntimeException`）抛出；`errorCode()` 给枚举，`rawCode()` 给数字。批量调用的逐项失败不抛，在 `batch.failures()` 里，`batch.rawFailureCodes()` 保留原始数字。单次操作错误对象中的 `orig_url` / `nsfid` 分别映射到 `origUrl()` / `nsfid()`；错误对象不带修订号，`localRevision()` 为 `-1`。
+失败以 `NodestoneException`（`RuntimeException`）抛出；`errorCode()` 给枚举，`rawCode()` 给数字。批量调用的逐项失败不抛，在 `batch.failures()` 里，`batch.rawFailureCodes()` 保留原始数字。单次操作错误对象中的 `orig_url` / `nsfid` 分别映射到 `origUrl()` / `nsfid()`；`localRevision()` 返回错误对象携带的 `local_revision`，未知时为 `-1`。
 
 | `ErrorCode` | 值 | 在本绑定中的表现 |
 | --- | --- | --- |
@@ -119,10 +120,10 @@ try (NodestoneClient client = NodestoneClient.create(provider, cacheDir, downloa
 
 ## 5. 线程与生命周期
 
-* native 层（`nodestone_client_call`）的进度与日志回调在**发起调用的线程上同步触发**，native 调用返回后不会再回调；不会从 libtorrent 自己的线程调用 Java。
+* 进度回调在**发起调用的线程上同步触发**，native 调用返回后不会再回调。日志监听器是持久的：注册后接收该客户端的所有日志，包括调用返回后由引擎或后台线程产生的日志，直到被替换、传 `null` 清除或 `close()`。它可在任意触发日志的 native 线程上执行，JNI 会按需把线程 attach 到 JVM（守护线程）并在返回后 detach，因此监听器必须线程安全、不要阻塞，也不要回调同一客户端（包括 `close()`）。
 * `onProgress` 返回 `false` 时，JNI 通过该次调用的 cancel 句柄取消操作，最终表现为 `CANCELLED`。
 * 监听器抛异常不会被静默吞掉：JNI 层先清零 JVM 异常，把它当作中止继续清理，再在调用线程重抛同一个异常。
-* 日志监听器抛出的异常会被 JNI 层描述并吞掉，不影响 SDK 调用。
+* 日志监听器抛出的异常会被 JNI 层描述并吞掉，不影响 SDK 调用。`setLogListener` 替换或清除监听器时会等待旧监听器在其他线程上已开始执行的回调返回；`close()` 先清除持久回调并等待在飞回调，再释放句柄和全局引用，返回后不会再回调 Java。
 * `close()` 幂等：先对在飞调用发出取消，等 native 调用返回后再释放句柄；之后的新调用抛 `IllegalStateException`。在飞调用返回 `CANCELLED`。
 * `nodestone_client_close` 不等待在飞调用结束，而是由正在执行的调用持有内部引用保持状态存活；Java 绑定仍在关闭前主动取消，避免长时间阻塞。
 
@@ -150,7 +151,7 @@ result.missing();        // 磁盘上没有、因此做不了种的文件
 result.unknown();        // 元数据里查不到哈希、无法判断的文件
 ```
 
-`seed_version` 还接受 `assets_dir` / `libraries_dir`，当前 Java 绑定没有暴露这两个参数。`fetchMissingMetadata = true` 对应 `fetch_missing_metadata`；`seedDir` 省略时核心把 `version_json` 所在目录当作做种根目录。该操作与普通做种共用上传准入，网络/策略不允许上传时抛 `UPLOAD_DISABLED`（43）。
+`seed_version` 还接受 `assets_dir` 与 `libraries_dir`：使用 `seedVersion(versionJson, seedDir, assetsDir, librariesDir, fetchMissingMetadata)` 显式传入，或使用四参数重载 `seedVersion(versionJson, seedDir, assetsDir, librariesDir)`（`fetchMissingMetadata` 为 `false`）；任一目录传 `null` 时由核心按 `seedDir` 下的默认目录查找。旧的三参数与两参数重载保留，`fetchMissingMetadata` 仍默认为 `false`（C ABI 省略该字段时为 `true`），需要抓取缺失元数据时必须显式传 `true`。`seedDir` 省略时核心把 `version_json` 所在目录当作做种根目录。该操作与普通做种共用上传准入，网络/策略不允许上传时抛 `UPLOAD_DISABLED`（43）。
 
 ## 7. 枚举清单与默认地址
 
@@ -233,8 +234,8 @@ Options options = Options.builder()
 
 ## 11. 本地验证状态
 
-2026-12-19 在 Windows 本地使用 JDK 17.0.7 + MinGW g++ 16.2.0、`-DNODESTONE_LIBRARY=target/debug/libnodestone.dll.a` 配置并构建 `nodestone_jni`、`nodestone_java_classes`、`nodestone_java_test_classes`；`ctest` 的 `nodestone.java.smoke` 与 `nodestone.java.seeding` 均通过（2/2；做种测试使用仓库内夹具）。`.github/workflows/ci.yml` 在 Linux/Windows 构建 JNI 并运行这两个 ctest，`native-release.yml` 在 Linux/Windows/macOS 构建、测试并打包。构建与 native 依赖要求见第 1 节。
+2026-12-21 在 Windows 本地使用 JDK 17.0.7 + MinGW g++ 16.2.0、`-DNODESTONE_LIBRARY=target/debug/libnodestone.dll.a` 配置并构建 `nodestone_jni`、`nodestone_java_classes`、`nodestone_java_test_classes`；`ctest` 的 `nodestone.java.smoke`、`nodestone.java.seeding`、`nodestone.java.consistency`、`nodestone.java.stress` 与新增 `nodestone.java.persistent` 全部通过（5/5；做种与持久日志测试使用仓库内夹具和离线路径）。`.github/workflows/ci.yml` 在 Linux/Windows 构建 JNI 并运行 `ctest` 全部测试，`native-release.yml` 在 Linux/Windows/macOS 构建、测试并打包。构建与 native 依赖要求见第 1 节。
 
 ---
 
-适用 SDK 0.5.0-pre.2（C ABI 0） · 最后核对 2026-12-19
+适用 SDK 0.5.0-pre.3（C ABI 0） · 最后核对 2026-12-21

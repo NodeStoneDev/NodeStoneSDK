@@ -1,18 +1,22 @@
 //! Opaque C ABI 0 for `nodestone-core`.
 //!
 //! The ABI exposes only opaque handles, scalar return codes and NUL-terminated
-//! UTF-8 JSON strings. No callback pointer or caller-provided context is
-//! retained after a call returns. Progress callbacks run synchronously on the
-//! calling thread and receive a terminal progress frame before the call
-//! returns.
+//! UTF-8 JSON strings. Progress callbacks and per-call log callbacks are
+//! borrowed for the duration of one call and never retained. A client may
+//! additionally install one persistent log callback with
+//! [`nodestone_client_set_log_callback`]; it is retained until replaced,
+//! cleared or the client is closed.
 
 mod dispatch;
 mod wire;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use nodestone_core::{
     CancelHandle, Client, Error, ErrorCode, ErrorPhase, LogEvent, Progress, ProgressScope, Result,
@@ -32,6 +36,8 @@ pub type LogCallback = Option<extern "C" fn(user: *mut c_void, log_json: *const 
 #[allow(non_camel_case_types)]
 pub struct nodestone_client {
     inner: Arc<Client>,
+    logs: Arc<LogDispatcher>,
+    closing: AtomicBool,
 }
 
 /// Opaque cancellation handle. Clones share one cancellation flag.
@@ -78,6 +84,143 @@ impl LogTarget {
         .to_string();
         if let Ok(text) = CString::new(payload) {
             (self.callback)(self.user as *mut c_void, text.as_ptr());
+        }
+    }
+}
+
+// Thread-local stack of `(dispatcher, generation)` pairs for callbacks that
+// are currently executing on this thread. A setter or close called from
+// inside a callback excludes these frames from the "in-flight" count it waits
+// for, so a callback can replace or clear its own registration without
+// deadlocking on itself.
+thread_local! {
+    static ACTIVE_LOG_CALLBACKS: RefCell<Vec<(usize, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+struct LogState {
+    target: Option<LogTarget>,
+    generation: u64,
+    active: HashMap<u64, usize>,
+    closed: bool,
+}
+
+/// Persistent log callback registry owned by one `nodestone_client`.
+///
+/// The user callback is always invoked without holding `state`, so callbacks
+/// may register, replace, clear or close the same client (reentrantly) and
+/// other threads may do so concurrently. Replacements and closes wait for
+/// callbacks of the retired generation that are already in flight on other
+/// threads, which gives callers a hard lifetime boundary for `user` and for
+/// binding-side objects referenced by the callback. Callback frames already
+/// executing on the calling thread are excluded from that wait.
+struct LogDispatcher {
+    state: Mutex<LogState>,
+    cv: Condvar,
+}
+
+impl LogDispatcher {
+    fn new() -> Self {
+        LogDispatcher {
+            state: Mutex::new(LogState {
+                target: None,
+                generation: 0,
+                active: HashMap::new(),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LogState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn self_frames(&self, generation: Option<u64>) -> usize {
+        let self_ptr = self as *const LogDispatcher as usize;
+        ACTIVE_LOG_CALLBACKS.with(|stack| {
+            stack
+                .borrow()
+                .iter()
+                .filter(|(dispatcher, current)| {
+                    *dispatcher == self_ptr && generation.map_or(true, |g| *current == g)
+                })
+                .count()
+        })
+    }
+
+    /// Delivers one event to the current persistent callback, if any.
+    fn emit(&self, event: LogEvent) {
+        let (target, generation) = {
+            let mut state = self.lock();
+            if state.closed {
+                return;
+            }
+            let Some(target) = state.target else {
+                return;
+            };
+            let generation = state.generation;
+            *state.active.entry(generation).or_insert(0) += 1;
+            (target, generation)
+        };
+        let self_ptr = self as *const LogDispatcher as usize;
+        ACTIVE_LOG_CALLBACKS.with(|stack| stack.borrow_mut().push((self_ptr, generation)));
+        let _ = catch_unwind(AssertUnwindSafe(|| target.emit(event)));
+        ACTIVE_LOG_CALLBACKS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+        let mut state = self.lock();
+        if let Some(count) = state.active.get_mut(&generation) {
+            *count -= 1;
+            if *count == 0 {
+                state.active.remove(&generation);
+            }
+        }
+        // A waiter may target a generation that is not the one that just
+        // finished (another generation can still be active), so wake every
+        // waiter instead of only on an empty map.
+        self.cv.notify_all();
+    }
+
+    /// Installs `target` (or clears it) and waits until callbacks of the
+    /// previous generation already in flight on other threads have returned.
+    /// Frames on the calling thread are allowed to finish after this returns.
+    fn set_target(&self, target: Option<LogTarget>) {
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        let old_generation = state.generation;
+        state.target = target;
+        state.generation = old_generation.wrapping_add(1);
+        let self_frames = self.self_frames(Some(old_generation));
+        while state.active.get(&old_generation).copied().unwrap_or(0) > self_frames {
+            state = self
+                .cv
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// Permanently stops delivery. Waits for in-flight callbacks on other
+    /// threads; callback frames on the calling thread (a reentrant close from
+    /// inside a callback) finish on their own without any new invocation.
+    fn close(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        state.target = None;
+        state.generation = state.generation.wrapping_add(1);
+        loop {
+            let self_frames = self.self_frames(None);
+            let total: usize = state.active.values().sum();
+            if total <= self_frames {
+                return;
+            }
+            state = self
+                .cv
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }
 }
@@ -340,8 +483,15 @@ pub unsafe extern "C" fn nodestone_client_open(
         let text = read_c_string(config_json, "config_json")?;
         let config = wire::parse_config(&text)?;
         let client = Client::open(config)?;
+        let logs = Arc::new(LogDispatcher::new());
+        let sink_logs = Arc::clone(&logs);
+        client.set_log_sink(Some(Arc::new(move |event: LogEvent| {
+            sink_logs.emit(event);
+        })));
         Ok(Box::into_raw(Box::new(nodestone_client {
             inner: Arc::new(client),
+            logs,
+            closing: AtomicBool::new(false),
         })))
     }));
     match result {
@@ -363,13 +513,24 @@ pub unsafe extern "C" fn nodestone_client_open(
 }
 
 /// Closes and frees a client handle. Passing NULL is a no-op. Calls already in
-/// flight keep their own internal reference and finish safely. The pointer must
-/// not be used again after this function returns.
+/// flight keep their own internal reference and finish safely. A persistent
+/// log callback is cleared; callbacks already running on other threads are
+/// awaited before this returns, and no callback is invoked after it returns.
+/// A close issued from inside a persistent callback is allowed: it marks the
+/// handle as closing first, and the final "client shut down" log emitted by
+/// the outer close may re-enter that callback; a nested close of the same
+/// handle issued from the callback returns without freeing it a second time.
+/// The pointer must not be used again after the outer close returns, and
+/// callers must serialize close from multiple threads (only a reentrant close
+/// from the callback thread is supported).
 ///
 /// # Safety
 ///
-/// `client` must be NULL or a live handle returned by `nodestone_client_open` that
-/// has not already been closed, and callers must synchronize concurrent closes.
+/// `client` must be NULL or a live handle returned by `nodestone_client_open`
+/// that has not already been closed. A reentrant close from the callback
+/// thread is a no-op while the outer close is in progress, but the pointer
+/// must not be used after the outer close returns. Do not call close
+/// concurrently from multiple threads on the same handle.
 #[no_mangle]
 pub unsafe extern "C" fn nodestone_client_close(client: *mut nodestone_client) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -377,8 +538,76 @@ pub unsafe extern "C" fn nodestone_client_close(client: *mut nodestone_client) {
             return;
         }
         unsafe {
-            (*client).inner.shutdown();
-            drop(Box::from_raw(client));
+            // Check before taking ownership: a persistent callback can call
+            // close reentrantly (including while shutdown emits its final
+            // log); a nested close from the callback thread must not free the
+            // same Box twice. The outer close keeps the handle alive until it
+            // finishes, so this atomic access is valid on that thread.
+            if (*client).closing.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let handle = Box::from_raw(client);
+            // `shutdown` may emit a final "client shut down" log event; keep
+            // the persistent callback registered until it completes, then
+            // close the dispatcher and wait for in-flight callbacks.
+            handle.inner.shutdown();
+            handle.logs.close();
+            drop(handle);
+        }
+    }));
+}
+
+/// Installs, replaces or clears the persistent log callback of a client.
+///
+/// `callback` is retained together with `user` until this function is called
+/// again with a different callback, with a NULL callback (which clears the
+/// registration), or until `nodestone_client_close` completes. Every core log
+/// event emitted by the client — including events emitted outside any
+/// `nodestone_client_call`, for example from an engine or background thread —
+/// is delivered as one JSON object with the same shape as the per-call
+/// `log_cb` event. The callback may run on any thread that emits a log event;
+/// it is not necessarily the thread that registered it or the thread that
+/// called an operation. The JSON string is valid only for the duration of the
+/// callback invocation.
+///
+/// While a `nodestone_client_call` is running with a non-NULL `log_cb`, each
+/// log event is delivered once to that per-call callback and once to the
+/// persistent callback (if registered); a NULL `log_cb` still delivers to the
+/// persistent callback. Registering, replacing or clearing waits for
+/// callbacks of the previous registration that are already in flight on other
+/// threads; callbacks running on the calling thread (a reentrant registration
+/// from inside a callback) are not waited for, but no new event is delivered
+/// to the old callback once this function returns. The callback is invoked
+/// without holding internal locks, so it may call this function, request
+/// cancellation, or close the same client; blocking inside a callback blocks
+/// log delivery on the emitting thread and may block concurrent registration
+/// changes.
+///
+/// Passing a NULL `client` is a no-op.
+///
+/// # Safety
+///
+/// `client` must be NULL or a live handle returned by `nodestone_client_open`
+/// that has not been closed. `callback` must be NULL or a valid C-ABI
+/// function pointer that does not unwind across the boundary. `user` must
+/// remain valid for every callback invocation until the registration is
+/// replaced, cleared or the client is closed.
+#[no_mangle]
+pub unsafe extern "C" fn nodestone_client_set_log_callback(
+    client: *mut nodestone_client,
+    callback: LogCallback,
+    user: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if client.is_null() {
+            return;
+        }
+        let target = callback.map(|callback| LogTarget {
+            callback,
+            user: user as usize,
+        });
+        unsafe {
+            (*client).logs.set_target(target);
         }
     }));
 }
@@ -515,6 +744,7 @@ pub unsafe extern "C" fn nodestone_client_call(
                 }
             };
             let client_arc = unsafe { (*client).inner.clone() };
+            let logs = unsafe { Arc::clone(&(*client).logs) };
             known_revision = client_arc.local_revision();
             let scope = dispatch::progress_scope_for_op(&envelope.op);
             early_progress_scope = Some(scope);
@@ -548,7 +778,14 @@ pub unsafe extern "C" fn nodestone_client_call(
             };
             let result = match log_target {
                 Some(target) => {
-                    client_arc.with_log_sink(Arc::new(move |event| target.emit(event)), invoke)
+                    let sink_logs = Arc::clone(&logs);
+                    client_arc.with_log_sink(
+                        Arc::new(move |event: LogEvent| {
+                            target.emit(event.clone());
+                            sink_logs.emit(event);
+                        }),
+                        invoke,
+                    )
                 }
                 None => invoke(),
             };

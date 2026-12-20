@@ -7,6 +7,7 @@
 pub mod cancel;
 pub mod client;
 pub mod config;
+mod content_encoding;
 pub mod error;
 pub mod http;
 pub mod metadata;

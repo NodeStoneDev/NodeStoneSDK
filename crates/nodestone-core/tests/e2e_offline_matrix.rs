@@ -515,10 +515,11 @@ fn multi_provider_manifest_merges_and_falls_back_when_one_provider_fails() {
     assert_eq!(client.provider_revision("alpha").unwrap(), -1);
     assert_eq!(client.provider_revision("beta").unwrap(), -1);
 
-    // A full refresh merges both providers in order; the merged revision is
-    // the highest one and the local revision reflects it.
+    // A full refresh merges both providers in order and returns the highest
+    // merged revision. `local_revision` reports the first provider's revision
+    // (the headline number for launchers), while each provider keeps its own.
     assert_eq!(client.refresh_manifest().unwrap(), 5);
-    assert_eq!(client.local_revision(), 5);
+    assert_eq!(client.local_revision(), 3);
     assert_eq!(client.provider_revision("alpha").unwrap(), 3);
     assert_eq!(client.provider_revision("beta").unwrap(), 5);
     assert_eq!(client.provider_revision("missing").unwrap(), -1);
@@ -568,7 +569,7 @@ fn multi_provider_manifest_merges_and_falls_back_when_one_provider_fails() {
     assert_eq!(client.refresh_manifest().unwrap(), 5);
     assert_eq!(client.provider_revision("alpha").unwrap(), 4);
     assert_eq!(client.provider_revision("beta").unwrap(), 5);
-    assert_eq!(client.local_revision(), 5);
+    assert_eq!(client.local_revision(), 4);
 
     let outcome = client
         .download_files(
@@ -602,7 +603,7 @@ fn multi_provider_manifest_merges_and_falls_back_when_one_provider_fails() {
     server.normal("/v011/alpha/latest.json.minisig", 404, b"gone".to_vec());
     let error = client.refresh_manifest().unwrap_err();
     assert_eq!(error.code, ErrorCode::SourceUnreachable, "{error:?}");
-    assert_eq!(client.local_revision(), 5);
+    assert_eq!(client.local_revision(), 4);
     assert_eq!(client.provider_revision("alpha").unwrap(), 4);
     assert_eq!(client.provider_revision("beta").unwrap(), 5);
 
@@ -632,7 +633,7 @@ fn multi_provider_manifest_merges_and_falls_back_when_one_provider_fails() {
     );
     assert_eq!(second.provider_count(), 2);
     assert_eq!(second.providers()[1].namespace, "beta");
-    assert_eq!(second.local_revision(), 5);
+    assert_eq!(second.local_revision(), 4);
     assert_eq!(second.provider_revision("alpha").unwrap(), 4);
     assert_eq!(second.provider_revision("beta").unwrap(), 5);
 
@@ -1773,7 +1774,7 @@ fn daily_upload_quota_is_bucketed_by_utc_day_and_saturates_at_zero() {
 
     // Yesterday's uploads never count against today's quota.
     {
-        let store = Store::open(temp.cache()).unwrap();
+        let store = Store::open(temp.cache().join(".nodestone")).unwrap();
         store.add_uploaded_bytes(yesterday, 10_000).unwrap();
     }
     assert_eq!(client.uploaded_today(), 0);
@@ -1782,19 +1783,19 @@ fn daily_upload_quota_is_bucketed_by_utc_day_and_saturates_at_zero() {
     // The quota is a boundary: under it the remainder shrinks, at it the
     // remainder is zero, and above it the remainder saturates at zero.
     {
-        let store = Store::open(temp.cache()).unwrap();
+        let store = Store::open(temp.cache().join(".nodestone")).unwrap();
         store.add_uploaded_bytes(today, 60).unwrap();
     }
     assert_eq!(client.uploaded_today(), 60);
     assert_eq!(client.remaining_daily_upload(), 40);
     {
-        let store = Store::open(temp.cache()).unwrap();
+        let store = Store::open(temp.cache().join(".nodestone")).unwrap();
         store.add_uploaded_bytes(today, 40).unwrap();
     }
     assert_eq!(client.uploaded_today(), limit);
     assert_eq!(client.remaining_daily_upload(), 0);
     {
-        let store = Store::open(temp.cache()).unwrap();
+        let store = Store::open(temp.cache().join(".nodestone")).unwrap();
         store.add_uploaded_bytes(today, 25).unwrap();
     }
     assert_eq!(client.uploaded_today(), limit + 25);
@@ -1806,7 +1807,7 @@ fn daily_upload_quota_is_bucketed_by_utc_day_and_saturates_at_zero() {
     // which is exactly what Client::uploaded_today()/service_upload_budget()
     // use via utc_day_now().
     {
-        let store = Store::open(temp.cache()).unwrap();
+        let store = Store::open(temp.cache().join(".nodestone")).unwrap();
         assert_eq!(store.uploaded_bytes(today).unwrap(), limit + 25);
         assert_eq!(store.uploaded_bytes(yesterday).unwrap(), 10_000);
         assert_eq!(store.uploaded_bytes(tomorrow).unwrap(), 0);

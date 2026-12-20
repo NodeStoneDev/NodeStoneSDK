@@ -199,7 +199,12 @@ fn fastresume_survives_restart_and_invalid_fingerprints_fall_back_to_recheck() {
     write_seed_content(&seed_root);
     let torrent_path = temp.path().join("fixture.torrent");
     std::fs::write(&torrent_path, TORRENT).unwrap();
-    let fastresume = temp.path().join("cache").join("session").join("fastresume");
+    let fastresume = temp
+        .path()
+        .join("cache")
+        .join(".nodestone")
+        .join("session")
+        .join("fastresume");
     let resume_path = fastresume.join(format!("{TORRENT_HASH}.resume"));
     let fingerprint_path = fastresume.join(format!("{TORRENT_HASH}.fingerprint.json"));
 
@@ -265,7 +270,12 @@ fn stop_seed_discards_fastresume_artifacts() {
     write_seed_content(&seed_root);
     let torrent_path = temp.path().join("fixture.torrent");
     std::fs::write(&torrent_path, TORRENT).unwrap();
-    let fastresume = temp.path().join("cache").join("session").join("fastresume");
+    let fastresume = temp
+        .path()
+        .join("cache")
+        .join(".nodestone")
+        .join("session")
+        .join("fastresume");
     let resume_path = fastresume.join(format!("{TORRENT_HASH}.resume"));
     let fingerprint_path = fastresume.join(format!("{TORRENT_HASH}.fingerprint.json"));
 

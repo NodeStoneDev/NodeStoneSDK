@@ -15,7 +15,7 @@
 | Boost / OpenSSL | 开发头文件与库；Linux CI 另装 `libsqlite3-dev`、`zlib1g-dev` | libtorrent 的构建与链接依赖 |
 | JDK | 17，包含 JNI 头文件与导入库 | 构建、测试 Java 绑定 |
 | .NET SDK | 8.0.x（CI 验证版本） | 构建与运行 .NET 绑定和冒烟项目 |
-| 其他工具 | Git、Python 3；Linux 打包时另需 `patchelf` | 拉取脚本写 `.pin.json`、生成本地产物 |
+| 其他工具 | Git、Python 3.8+；Linux 打包时另需 `patchelf` | 拉取脚本写 `.pin.json`；打包脚本生成 SBOM、NOTICES、`native.json` 与归档 |
 
 Linux CI 的完整依赖集合为 `build-essential cmake ninja-build git pkg-config libboost-dev libssl-dev libsqlite3-dev zlib1g-dev`；macOS CI 使用 Homebrew 的 `cmake`、`ninja`、`boost`、`openssl@3`；Windows CI 在 MSYS2 UCRT64 中安装 GCC、CMake、Ninja、OpenSSL、SQLite、zlib、Boost、Python 与 Git。Rust 使用 `stable` 工具链并安装 `rustfmt`、`clippy` 组件；Windows 使用 `stable-x86_64-pc-windows-gnu`。
 
@@ -107,6 +107,17 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke -c Release --no-
 
 运行冒烟项目前，需要让动态加载器找到 `nodestone` 及其依赖。Windows 可设置 `NODESTONE_NATIVE_DIR=target\debug`，冒烟项目的 csproj 会把 `nodestone.dll` 复制到输出目录；其余依赖库仍要出现在 `PATH` 中。Linux 与 macOS 使用 `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`，或使用运行时的 `NATIVE_DLL_SEARCH_DIRECTORIES`。找不到库会得到 `DllNotFoundException`，缺少导出符号会得到 `EntryPointNotFoundException`；细节与 API 对照见 [bindings/dotnet/README.md](../bindings/dotnet/README.md)。
 
+## 发布打包与元数据
+
+`scripts/package-050.sh` 基于已完成的构建产物生成 `native`、`java` 或 `dotnet` 归档；它不运行 Cargo，需要设置 `NODESTONE_TARGET_DIR`（默认 `target/release`）、`NODESTONE_LIBTORRENT_PREFIX`、可选 `NODESTONE_LIBTORRENT_PIN`（默认前缀下 `.pin.json` 或 `cmake/libtorrent-ns.lock`）、`SOURCE_DATE_EPOCH`（默认当前提交时间）、`GITHUB_SHA` 与 `PYTHON`（Python 3.8+，依次探测 `python3`、`python`）。未提供 `.pin.json` 时回退到锁文件中的提交，并在前缀存在 `include/libtorrent/version.hpp` 时从中补充版本字段。脚本在暂存后生成 `sbom.cdx.json`（CycloneDX 1.5）、`THIRD-PARTY-NOTICES.txt`、`licenses/`、`native.json` 与 `sha256sums.txt`，再由 `pack.py` 打成确定性归档，并在归档旁写 `.sha256`。随包库的 SBOM 映射、许可证文本缺失或 Python 不可用都会使打包失败；许可证文本优先取自本机 Cargo registry、`_toolchain` 与系统许可证目录，脚本内置常用 SPDX 文本回退。元数据与确定性归档的单元测试不联网、不需要 Cargo 构建，可直接运行 `python3 scripts/test_packaging.py`。
+
+```bash
+export NODESTONE_LIBTORRENT_PREFIX="$LT_PREFIX" NODESTONE_LIBTORRENT_PIN="$LT_SRC/.pin.json"
+export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+bash scripts/package-050.sh native "$SDK_VERSION" dist
+bash scripts/verify-package.sh dist
+```
+
 ## 常见问题
 
 - **Windows 目标选择。** 只支持 `*-windows-gnu`，请使用 MSYS2 UCRT64 与 Rust 的 `x86_64-pc-windows-gnu` 标准库；MSVC 目标会在构建脚本中被拒绝。CMake 也使用 Ninja，并在 UCRT64 环境中加入 `/ucrt64/bin`。
@@ -116,4 +127,4 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke -c Release --no-
 - **工具组件缺失。** `cargo fmt` 或 `cargo clippy` 报错时，用 `rustup component add rustfmt clippy` 安装组件；格式化、Clippy 与测试命令应与 CI 保持一致。
 - **拉取脚本失败。** 先检查网络能否访问锁文件中的仓库与提交，以及目标目录是否可写；脚本会删除并重建目标目录，并用 Python 3 生成 `.pin.json`。补丁无法干净应用时会立即中止，按 [fork-pending/README.md](../cmake/fork-pending/README.md) 处理补丁，不要跳过脚本自行改写源码。
 
-适用 SDK 0.5.0-pre.2 · 最后核对 2026-12-20
+适用 SDK 0.5.0-pre.3 · 最后核对 2026-12-21

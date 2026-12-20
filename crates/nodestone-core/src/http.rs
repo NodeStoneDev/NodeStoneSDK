@@ -23,6 +23,7 @@ use tokio::runtime::Runtime;
 
 use crate::cancel::CancelHandle;
 use crate::config::{ProxyConfig, ProxyMode, TlsConfig};
+use crate::content_encoding::ContentDecoder;
 use crate::error::{Error, ErrorCode, ErrorPhase, Result};
 
 static PART_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -155,8 +156,9 @@ impl HttpClient {
     /// Builds a client from a full [`HttpSettings`] value.
     pub fn with_settings(settings: HttpSettings) -> Result<Self> {
         let proxy = compile_proxy(&settings.proxy)?;
-        let root_certificates = load_extra_root_certificates(&settings.tls)?;
+        let mut root_certificates = load_extra_root_certificates(&settings.tls)?;
         let has_extra_roots = !settings.tls.extra_root_certificates.is_empty();
+        root_certificates.extend(load_legacy_root_certificates());
         let user_agent = settings
             .user_agent
             .as_deref()
@@ -380,11 +382,16 @@ impl HttpClient {
                             final_url,
                         });
                     }
+                    let mut decoder = match ContentDecoder::from_headers(response.headers()) {
+                        Ok(decoder) => decoder,
+                        Err(detail) => return Err(transport_failure(url, &detail)),
+                    };
                     let body_result = read_body_memory(
                         &mut response,
                         &mut deadlines,
                         &mut body,
                         body_limit,
+                        &mut decoder,
                         cancel,
                     )
                     .await;
@@ -578,7 +585,14 @@ impl HttpClient {
             };
 
             let announced = response.content_length();
-            if spec_limit > 0 {
+            let mut decoder = match ContentDecoder::from_headers(response.headers()) {
+                Ok(decoder) => decoder,
+                Err(detail) => {
+                    cleanup_part(&mut state, &part);
+                    return Err(transport_failure(url, &detail));
+                }
+            };
+            if !decoder.active() && spec_limit > 0 {
                 if let Some(length) = announced {
                     if length > spec_limit {
                         cleanup_part(&mut state, &part);
@@ -591,28 +605,46 @@ impl HttpClient {
                     }
                 }
             }
-            if let Some(length) = announced.or(spec.exact_size) {
+            let expected_length = if decoder.active() {
+                spec.exact_size
+            } else {
+                announced.or(spec.exact_size)
+            };
+            if let Some(length) = expected_length {
                 if let Some(error) = check_free_space(destination, length) {
                     cleanup_part(&mut state, &part);
                     return Err(error);
                 }
             }
-            state.announced = announced;
-            state.total_hint = announced.or(spec.exact_size);
+            if decoder.active() {
+                state.announced = None;
+                state.total_hint = spec.exact_size;
+            } else {
+                state.announced = announced;
+                state.total_hint = announced.or(spec.exact_size);
+            }
             (state.on_progress)(0, state.total_hint);
 
-            let body_result =
-                read_body_download(&mut response, &mut deadlines, &mut state, cancel).await;
+            let body_result = read_body_download(
+                &mut response,
+                &mut deadlines,
+                &mut state,
+                &mut decoder,
+                cancel,
+            )
+            .await;
             match body_result {
                 BodyResult::Complete => {
-                    if let Some(expected) = announced {
-                        if state.written < expected {
-                            let written = state.written;
-                            cleanup_part(&mut state, &part);
-                            return Err(source_unreachable(
-                                format!("GET {url} ended after {written} of {expected} bytes"),
-                                url,
-                            ));
+                    if !decoder.active() {
+                        if let Some(expected) = announced {
+                            if state.written < expected {
+                                let written = state.written;
+                                cleanup_part(&mut state, &part);
+                                return Err(source_unreachable(
+                                    format!("GET {url} ended after {written} of {expected} bytes"),
+                                    url,
+                                ));
+                            }
                         }
                     }
                     break 'attempts;
@@ -757,7 +789,7 @@ impl HttpClient {
         };
         let request = client
             .request(method, url.clone())
-            .header(ACCEPT_ENCODING, "identity")
+            .header(ACCEPT_ENCODING, "gzip, deflate")
             .send();
         tokio::pin!(request);
         let deadline = earliest_deadline(deadlines.connect, deadlines.total);
@@ -1062,9 +1094,11 @@ async fn read_body_memory(
     deadlines: &mut Deadlines,
     body: &mut Vec<u8>,
     limit: u64,
+    decoder: &mut ContentDecoder,
     cancel: &CancelHandle,
 ) -> BodyResult {
     let announced = response.content_length();
+    let decoding = decoder.active();
     if limit > 0 {
         if let Some(length) = announced {
             if length > limit {
@@ -1087,14 +1121,27 @@ async fn read_body_memory(
                     continue;
                 }
                 received = received.saturating_add(chunk.len() as u64);
-                if limit > 0 && received > limit {
-                    return BodyResult::TooLarge(format!(
-                        "the response is larger than the configured limit of {limit} bytes"
-                    ));
+                if decoding {
+                    let mut decoded = Vec::new();
+                    if let Err(detail) = decoder.push(&chunk, &mut decoded) {
+                        return BodyResult::Failed(detail);
+                    }
+                    if limit > 0 && body.len().saturating_add(decoded.len()) as u64 > limit {
+                        return BodyResult::TooLarge(format!(
+                            "the decoded body is larger than the configured limit of {limit} bytes"
+                        ));
+                    }
+                    body.extend_from_slice(&decoded);
+                } else {
+                    if limit > 0 && received > limit {
+                        return BodyResult::TooLarge(format!(
+                            "the response is larger than the configured limit of {limit} bytes"
+                        ));
+                    }
+                    body.extend_from_slice(&chunk);
                 }
-                body.extend_from_slice(&chunk);
                 if let Err(detail) = check_low_speed(
-                    announced,
+                    if decoding { None } else { announced },
                     received,
                     &mut window_start,
                     &mut window_bytes,
@@ -1108,7 +1155,18 @@ async fn read_body_memory(
             ChunkOutcome::Cancelled => return BodyResult::Cancelled,
         }
     }
-    if let Some(expected) = announced {
+    if decoding {
+        let mut decoded = Vec::new();
+        if let Err(detail) = decoder.finish(&mut decoded) {
+            return BodyResult::Failed(detail);
+        }
+        if limit > 0 && body.len().saturating_add(decoded.len()) as u64 > limit {
+            return BodyResult::TooLarge(format!(
+                "the decoded body is larger than the configured limit of {limit} bytes"
+            ));
+        }
+        body.extend_from_slice(&decoded);
+    } else if let Some(expected) = announced {
         if received < expected {
             return BodyResult::Failed(format!(
                 "receiving the response body: the body ended after {received} of {expected} bytes"
@@ -1122,11 +1180,18 @@ async fn read_body_download<F: FnMut(u64, Option<u64>)>(
     response: &mut Response,
     deadlines: &mut Deadlines,
     state: &mut DownloadState<'_, F>,
+    decoder: &mut ContentDecoder,
     cancel: &CancelHandle,
 ) -> BodyResult {
     let announced = response.content_length();
-    state.announced = announced;
-    state.total_hint = announced.or(state.exact_hint);
+    let decoding = decoder.active();
+    if decoding {
+        state.announced = None;
+        state.total_hint = state.exact_hint;
+    } else {
+        state.announced = announced;
+        state.total_hint = announced.or(state.exact_hint);
+    }
     if response.status() == 204 || response.status() == 304 || announced == Some(0) {
         return BodyResult::Complete;
     }
@@ -1140,7 +1205,17 @@ async fn read_body_download<F: FnMut(u64, Option<u64>)>(
                     continue;
                 }
                 received = received.saturating_add(chunk.len() as u64);
-                state.feed(&chunk);
+                if decoding {
+                    let mut decoded = Vec::new();
+                    if let Err(detail) = decoder.push(&chunk, &mut decoded) {
+                        return BodyResult::Failed(detail);
+                    }
+                    if !decoded.is_empty() {
+                        state.feed(&decoded);
+                    }
+                } else {
+                    state.feed(&chunk);
+                }
                 if state.write_failed
                     || state.spec_limit_exceeded
                     || state.oversized
@@ -1164,7 +1239,19 @@ async fn read_body_download<F: FnMut(u64, Option<u64>)>(
             ChunkOutcome::Cancelled => return BodyResult::Cancelled,
         }
     }
-    if let Some(expected) = announced {
+    if decoding {
+        let mut decoded = Vec::new();
+        if let Err(detail) = decoder.finish(&mut decoded) {
+            return BodyResult::Failed(detail);
+        }
+        if !decoded.is_empty() {
+            state.feed(&decoded);
+            if state.write_failed || state.spec_limit_exceeded || state.oversized || state.cancelled
+            {
+                return BodyResult::SinkStopped;
+            }
+        }
+    } else if let Some(expected) = announced {
         if received < expected {
             return BodyResult::Failed(format!(
                 "receiving the response body: the body ended after {received} of {expected} bytes"
@@ -1763,6 +1850,98 @@ fn load_extra_root_certificates(tls: &TlsConfig) -> Result<Vec<reqwest::Certific
         certificates.push(certificate);
     }
     Ok(certificates)
+}
+
+/// Additional trust anchors from the environment and, on Windows, the PEM
+/// bundle placed beside the SDK module. These sources are additive like the
+/// old OpenSSL stack: each file contributes every valid certificate it holds,
+/// and an unreadable or unparsable file contributes none. They never replace
+/// the native root store or the explicitly configured certificates above.
+fn load_legacy_root_certificates() -> Vec<reqwest::Certificate> {
+    #[cfg(windows)]
+    let module_directory = windows_module_directory();
+    #[cfg(not(windows))]
+    let module_directory: Option<PathBuf> = None;
+    load_legacy_root_certificates_from(
+        non_empty_env_path("NODESTONE_CA_BUNDLE"),
+        module_directory.as_deref(),
+        non_empty_env_path("SSL_CERT_FILE"),
+    )
+}
+
+fn load_legacy_root_certificates_from(
+    ca_bundle: Option<PathBuf>,
+    #[cfg_attr(not(windows), allow(unused_variables))] module_directory: Option<&Path>,
+    ssl_cert_file: Option<PathBuf>,
+) -> Vec<reqwest::Certificate> {
+    let mut certificates = Vec::new();
+    if let Some(path) = ca_bundle {
+        append_certificates_from_bundle(&mut certificates, &path);
+    }
+    #[cfg(windows)]
+    if let Some(directory) = module_directory {
+        let candidate = directory.join("nodestone-ca.pem");
+        if candidate.is_file() {
+            append_certificates_from_bundle(&mut certificates, &candidate);
+        }
+    }
+    if let Some(path) = ssl_cert_file {
+        append_certificates_from_bundle(&mut certificates, &path);
+    }
+    certificates
+}
+
+fn non_empty_env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn append_certificates_from_bundle(certificates: &mut Vec<reqwest::Certificate>, path: &Path) {
+    let Ok(bytes) = fs::read(path) else { return };
+    if let Ok(parsed) = reqwest::Certificate::from_pem_bundle(&bytes) {
+        certificates.extend(parsed);
+    }
+}
+
+#[cfg(windows)]
+fn windows_module_directory() -> Option<PathBuf> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleExW(flags: u32, address: *const c_void, module: *mut *mut c_void) -> i32;
+        fn GetModuleFileNameW(module: *mut c_void, filename: *mut u16, size: u32) -> u32;
+    }
+
+    // The old OpenSSL stack located the module by the address of a static
+    // marker in the translation unit. Keep that discovery independent of the
+    // loaded file's name and of the current process executable.
+    static MODULE_MARKER: u8 = 0;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+
+    let mut module: *mut c_void = ptr::null_mut();
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (&MODULE_MARKER as *const u8).cast(),
+            &mut module,
+        )
+    };
+    if found == 0 || module.is_null() {
+        return None;
+    }
+    let mut buffer = vec![0u16; 32 * 1024];
+    let length = unsafe { GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) };
+    if length == 0 || length as usize >= buffer.len() {
+        return None;
+    }
+    buffer.truncate(length as usize);
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer));
+    path.parent().map(Path::to_path_buf)
 }
 
 /// Checks that a file contains well-formed PEM certificate blocks. reqwest's
@@ -2455,6 +2634,37 @@ mod tests {
             &TlsConfig::default(),
         )
         .expect("test HTTP client")
+    }
+
+    #[test]
+    fn legacy_ca_bundles_are_additive_and_bad_files_are_ignored() {
+        let dir = temp_dir("legacy-ca");
+        let valid = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy-ca.pem");
+        let invalid = dir.join("invalid.pem");
+        fs::write(&invalid, b"not a certificate").unwrap();
+
+        let certificates = load_legacy_root_certificates_from(
+            Some(invalid.clone()),
+            Some(&dir),
+            Some(valid.clone()),
+        );
+        assert_eq!(certificates.len(), 1);
+
+        fs::copy(&valid, dir.join("nodestone-ca.pem")).unwrap();
+        let certificates = load_legacy_root_certificates_from(
+            Some(valid.clone()),
+            Some(&dir),
+            Some(valid.clone()),
+        );
+        #[cfg(windows)]
+        assert_eq!(certificates.len(), 3);
+        #[cfg(not(windows))]
+        assert_eq!(certificates.len(), 2);
+
+        let certificates =
+            load_legacy_root_certificates_from(Some(dir.join("missing.pem")), None, Some(invalid));
+        assert!(certificates.is_empty());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

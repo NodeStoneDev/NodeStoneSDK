@@ -301,7 +301,7 @@ fn abi_and_static_helpers_are_stable() {
         assert_eq!(nodestone_abi_version(), 0, "ABI version must be 0");
 
         let version = cstr_to_string(nodestone_version());
-        assert_eq!(version, "0.5.0-pre.2");
+        assert_eq!(version, "0.5.0-pre.3");
         assert!(!cstr_to_string(nodestone_libtorrent_version()).is_empty());
         assert!(!cstr_to_string(nodestone_ncp_version()).is_empty());
         assert!(cstr_to_string(nodestone_default_compass_url()).starts_with("http"));
@@ -1203,7 +1203,7 @@ fn many_string_results_free_path() {
         // Static helper strings freed repeatedly.
         for _ in 0..500 {
             let version = cstr_to_string(nodestone_version());
-            assert_eq!(version, "0.5.0-pre.2");
+            assert_eq!(version, "0.5.0-pre.3");
             let name = cstr_to_string(nodestone_error_code_name(20));
             assert_eq!(name, "NotFound");
         }

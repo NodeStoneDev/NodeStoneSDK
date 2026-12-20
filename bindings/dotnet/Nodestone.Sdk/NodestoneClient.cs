@@ -29,16 +29,22 @@ namespace Nodestone
         public const int LogError = 2;
 
         private static readonly NativeMethods.ProgressCallbackNative s_progressThunk = ProgressThunk;
-        private static readonly NativeMethods.LogCallbackNative s_logThunk = LogThunk;
+        private static readonly NativeMethods.LogCallbackNative s_logThunk = PersistentLogThunk;
+
+        [ThreadStatic]
+        private static CallbackState? t_activeCall;
 
         private readonly object m_gate = new object();
         private IntPtr m_handle;
         private bool m_disposed;
-        private LogCallback? m_logCallback;
+        private int m_logActive;
+        private readonly PersistentLogState m_logState = new PersistentLogState();
+        private GCHandle m_logStateHandle;
 
         private NodestoneClient(IntPtr handle)
         {
             m_handle = handle;
+            m_logStateHandle = GCHandle.Alloc(m_logState);
         }
 
         /// <summary>Creates a client with one provider.</summary>
@@ -105,14 +111,20 @@ namespace Nodestone
         public void Dispose()
         {
             IntPtr handle = IntPtr.Zero;
+            GCHandle logHandle = default(GCHandle);
             lock (m_gate)
             {
                 if (m_disposed) return;
                 m_disposed = true;
+                while (m_logActive > 0) Monitor.Wait(m_gate);
                 handle = m_handle;
                 m_handle = IntPtr.Zero;
             }
             if (handle != IntPtr.Zero) NativeMethods.nodestone_client_close(handle);
+            m_logState.Callback = null;
+            logHandle = m_logStateHandle;
+            m_logStateHandle = default(GCHandle);
+            if (logHandle.IsAllocated) logHandle.Free();
             GC.SuppressFinalize(this);
         }
 
@@ -121,6 +133,10 @@ namespace Nodestone
             IntPtr handle = m_handle;
             m_handle = IntPtr.Zero;
             if (handle != IntPtr.Zero) NativeMethods.nodestone_client_close(handle);
+            m_logState.Callback = null;
+            GCHandle logHandle = m_logStateHandle;
+            m_logStateHandle = default(GCHandle);
+            if (logHandle.IsAllocated) logHandle.Free();
         }
 
         /// <summary>Shuts down the running session.</summary>
@@ -374,8 +390,26 @@ namespace Nodestone
             CallRaw("stop_seed", new Dictionary<string, object?> { ["torrenthash"] = torrentHash }, null, false, null);
         }
 
-        /// <summary>Seeds every file of a Minecraft version.</summary>
+        /// <summary>
+        /// Seeds every file of a Minecraft version. This overload keeps the
+        /// historical defaults: <paramref name="fetchMissingMetadata"/> is
+        /// <c>false</c> and the core chooses the assets/libraries directories.
+        /// </summary>
         public SeedVersionResult SeedVersion(string versionJson, string? seedDir = null, bool fetchMissingMetadata = false)
+        {
+            return SeedVersion(versionJson, seedDir, null, null, fetchMissingMetadata);
+        }
+
+        /// <summary>
+        /// Seeds every file of a Minecraft version with explicit asset and
+        /// library directories. A null directory leaves that choice to the core.
+        /// </summary>
+        public SeedVersionResult SeedVersion(
+            string versionJson,
+            string? seedDir,
+            string? assetsDir,
+            string? librariesDir,
+            bool fetchMissingMetadata = false)
         {
             if (versionJson == null) throw new ArgumentNullException(nameof(versionJson));
             Dictionary<string, object?> args = new Dictionary<string, object?>
@@ -384,6 +418,8 @@ namespace Nodestone
                 ["fetch_missing_metadata"] = fetchMissingMetadata,
             };
             if (seedDir != null) args["seed_dir"] = seedDir;
+            if (assetsDir != null) args["assets_dir"] = assetsDir;
+            if (librariesDir != null) args["libraries_dir"] = librariesDir;
             Dictionary<string, object?> root = Json.ParseObject(CallRaw("seed_version", args, null, false, null));
             return new SeedVersionResult(
                 Json.GetString(root, "version_id"),
@@ -496,13 +532,47 @@ namespace Nodestone
         /// <summary>Callback invoked for native core log events.</summary>
         public delegate void LogCallback(int level, string message);
 
-        /// <summary>Installs or removes the log callback. Level 0=info, 1=warn, 2=error.</summary>
+        /// <summary>
+        /// Installs, replaces or removes the persistent log callback. Level
+        /// 0=info, 1=warn, 2=error. The callback receives every log event of
+        /// this client, including events from operations on other threads, and
+        /// may run on any thread that emits a log event. Passing null clears
+        /// the registration. Exceptions thrown by the callback on the thread
+        /// of an active operation are rethrown after the native call returns;
+        /// exceptions on other threads are swallowed.
+        /// </summary>
         public void SetLogCallback(LogCallback? callback)
         {
+            IntPtr handle;
             lock (m_gate)
             {
                 if (m_disposed) throw new ObjectDisposedException(nameof(NodestoneClient));
-                m_logCallback = callback;
+                handle = m_handle;
+                if (handle == IntPtr.Zero)
+                    throw new NodestoneException(ErrorCode.NotInitialised, "The native client handle is not initialized.");
+                m_logActive++;
+            }
+            LogCallback? previous = m_logState.Callback;
+            try
+            {
+                m_logState.Callback = callback;
+                NativeMethods.nodestone_client_set_log_callback(
+                    handle,
+                    callback != null ? s_logThunk : null,
+                    callback != null ? GCHandle.ToIntPtr(m_logStateHandle) : IntPtr.Zero);
+            }
+            catch
+            {
+                m_logState.Callback = previous;
+                throw;
+            }
+            finally
+            {
+                lock (m_gate)
+                {
+                    m_logActive--;
+                    Monitor.PulseAll(m_gate);
+                }
             }
         }
 
@@ -520,11 +590,10 @@ namespace Nodestone
                 if (handle == IntPtr.Zero)
                     throw new NodestoneException(ErrorCode.NotInitialised, "The native client handle is not initialized.");
 
-                LogCallback? logCallback = m_logCallback;
                 bool useProgress = passProgress && progress != null;
-                bool useLog = logCallback != null;
-                CallbackState? state = (useProgress || useLog)
-                    ? new CallbackState { Client = this, Progress = useProgress ? progress : null, Log = useLog ? logCallback : null }
+                bool usePersistentLog = m_logState.Callback != null;
+                CallbackState? state = (useProgress || usePersistentLog)
+                    ? new CallbackState { Client = this, Progress = useProgress ? progress : null }
                     : null;
                 GCHandle userHandle = default(GCHandle);
                 bool userHandleAllocated = false;
@@ -536,6 +605,7 @@ namespace Nodestone
                 int rc = 0;
                 IntPtr outPtr = IntPtr.Zero;
                 Exception? callbackError = null;
+                CallbackState? previousActive = t_activeCall;
 
                 try
                 {
@@ -564,15 +634,23 @@ namespace Nodestone
                     if (args != null) envelope["args"] = args;
                     opPtr = Utf8Helper.AllocString(Json.Serialize(envelope));
 
-                    rc = NativeMethods.nodestone_client_call(
-                        handle,
-                        opPtr,
-                        useProgress ? s_progressThunk : null,
-                        useLog ? s_logThunk : null,
-                        user,
-                        cancelHandle,
-                        out outPtr);
-                    callbackError = state?.Exception;
+                    t_activeCall = state ?? previousActive;
+                    try
+                    {
+                        rc = NativeMethods.nodestone_client_call(
+                            handle,
+                            opPtr,
+                            useProgress ? s_progressThunk : null,
+                            null,
+                            user,
+                            cancelHandle,
+                            out outPtr);
+                        callbackError = state?.Exception;
+                    }
+                    finally
+                    {
+                        t_activeCall = previousActive;
+                    }
                 }
                 finally
                 {
@@ -640,20 +718,23 @@ namespace Nodestone
             }
         }
 
-        private static void LogThunk(IntPtr user, IntPtr logJson)
+        private static void PersistentLogThunk(IntPtr user, IntPtr logJson)
         {
-            CallbackState? state = GCHandle.FromIntPtr(user).Target as CallbackState;
-            if (state == null) return;
             try
             {
+                if (user == IntPtr.Zero) return;
+                PersistentLogState? state = GCHandle.FromIntPtr(user).Target as PersistentLogState;
+                LogCallback? callback = state?.Callback;
+                if (callback == null) return;
                 Dictionary<string, object?> obj = Json.ParseObject(Utf8Helper.ReadUtf8(logJson));
                 int level = Json.GetInt32(obj, "level");
                 string message = Json.GetString(obj, "message");
-                state.Log?.Invoke(level, message);
+                callback(level, message);
             }
             catch (Exception ex)
             {
-                if (state.Exception == null) state.Exception = ex;
+                CallbackState? active = t_activeCall;
+                if (active != null && active.Exception == null) active.Exception = ex;
             }
         }
 
@@ -661,10 +742,14 @@ namespace Nodestone
         {
             internal NodestoneClient Client = null!;
             internal ProgressCallback? Progress;
-            internal LogCallback? Log;
             internal IntPtr CancelHandle;
             internal volatile bool Stopped;
             internal Exception? Exception;
+        }
+
+        private sealed class PersistentLogState
+        {
+            internal volatile LogCallback? Callback;
         }
 
         private static Dictionary<string, object?> ProviderToJson(Provider provider)

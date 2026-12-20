@@ -17,8 +17,12 @@ import java.util.Objects;
  * JSON C ABI ({@code include/nodestone/nodestone.h}).
  *
  * <p>Every operation is a JSON request/response through
- * {@code nodestone_client_call()}. Progress and log callbacks are synchronous on the
- * calling thread and never fire after the native call returns.
+ * {@code nodestone_client_call()}. Progress callbacks are synchronous on the
+ * calling thread and never fire after the native call returns. A log listener
+ * installed with {@link #setLogListener(LogListener)} is persistent: it
+ * receives every log event emitted by this client, including events emitted
+ * by engine or background threads after an operation has returned, until it is
+ * replaced, cleared or the client is closed.
  *
  * <p><b>Lifetime.</b> {@code create()} opens a native client. {@link #close()}
  * is idempotent, cancels all in-flight operations through
@@ -408,6 +412,26 @@ public final class NodestoneClient implements AutoCloseable {
         }
     }
 
+    /**
+     * Reads the coarse state name of one seeded torrent.
+     *
+     * @param torrenthash the 64-hex v2 info-hash
+     * @return one of {@code "checking"}, {@code "downloading"},
+     *         {@code "seeding"}, {@code "finished"}, {@code "stalled"},
+     *         {@code "error"} or {@code "unknown"}
+     * @throws NodestoneException with {@link ErrorCode#TORRENT_UNAVAILABLE} when
+     *         the hash is not in the seed session
+     */
+    public String seedState(String torrenthash) {
+        Objects.requireNonNull(torrenthash, "torrenthash");
+        long h = acquire();
+        try {
+            return nativeSeedState(h, torrenthash);
+        } finally {
+            release();
+        }
+    }
+
     /** Stops serving a seeded torrent without unloading it. */
     public void pauseSeed(String torrenthash) {
         Objects.requireNonNull(torrenthash, "torrenthash");
@@ -467,10 +491,25 @@ public final class NodestoneClient implements AutoCloseable {
     /** Seeds every file of one manifest version out of a local payload. */
     public SeedVersionResult seedVersion(String versionJson, String seedDir,
                                          boolean fetchMissingMetadata) {
+        return seedVersion(versionJson, seedDir, null, null, fetchMissingMetadata);
+    }
+
+    /**
+     * Seeds every file of one manifest version out of a local payload.
+     *
+     * <p>The assets and libraries directories are optional overrides for
+     * metadata files that are not stored below the version directory. A null
+     * value keeps the native lookup behaviour (the version's game directory,
+     * then its parent).
+     */
+    public SeedVersionResult seedVersion(String versionJson, String seedDir,
+                                         String assetsDir, String librariesDir,
+                                         boolean fetchMissingMetadata) {
         Objects.requireNonNull(versionJson, "versionJson");
         long h = acquire();
         try {
-            return nativeSeedVersion(h, versionJson, seedDir, fetchMissingMetadata);
+            return nativeSeedVersion(h, versionJson, seedDir, assetsDir, librariesDir,
+                    fetchMissingMetadata);
         } finally {
             release();
         }
@@ -479,6 +518,15 @@ public final class NodestoneClient implements AutoCloseable {
     /** {@link #seedVersion(String, String, boolean)} without metadata fetching. */
     public SeedVersionResult seedVersion(String versionJson, String seedDir) {
         return seedVersion(versionJson, seedDir, false);
+    }
+
+    /**
+     * {@link #seedVersion(String, String, String, String, boolean)} without
+     * metadata fetching.
+     */
+    public SeedVersionResult seedVersion(String versionJson, String seedDir,
+                                         String assetsDir, String librariesDir) {
+        return seedVersion(versionJson, seedDir, assetsDir, librariesDir, false);
     }
 
     // -- housekeeping -----------------------------------------------------
@@ -524,8 +572,15 @@ public final class NodestoneClient implements AutoCloseable {
     }
 
     /**
-     * Installs a diagnostic sink, or removes it with null. The listener is
-     * retained natively until replaced or until the client is closed.
+     * Installs a persistent diagnostic sink, or removes it with null.
+     *
+     * <p>The listener receives every log event emitted by this client from the
+     * moment it is registered, including events emitted by engine or
+     * background threads outside any Java call, until it is replaced, cleared
+     * with null, or the client is closed. It may be invoked on any thread that
+     * emits a log event; implementations must be thread-safe and must not call
+     * back into the client (including {@link #close()}) or block. Exceptions
+     * thrown by the listener are discarded.
      */
     public void setLogListener(LogListener listener) {
         long h = acquire();
@@ -771,6 +826,8 @@ public final class NodestoneClient implements AutoCloseable {
 
     private static native SeedStatus nativeSeedStatus(long handle, String torrenthash);
 
+    private static native String nativeSeedState(long handle, String torrenthash);
+
     private static native void nativePauseSeed(long handle, String torrenthash);
 
     private static native void nativeResumeSeed(long handle, String torrenthash);
@@ -782,6 +839,8 @@ public final class NodestoneClient implements AutoCloseable {
 
     private static native SeedVersionResult nativeSeedVersion(long handle, String versionJson,
                                                               String seedDir,
+                                                              String assetsDir,
+                                                              String librariesDir,
                                                               boolean fetchMissingMetadata);
 
     private static native long nativeCacheSize(long handle);

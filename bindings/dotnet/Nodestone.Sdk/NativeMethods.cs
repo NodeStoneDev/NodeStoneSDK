@@ -68,6 +68,12 @@ namespace Nodestone
             out IntPtr outJson);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern void nodestone_client_set_log_callback(
+            IntPtr client,
+            LogCallbackNative? callback,
+            IntPtr user);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern IntPtr nodestone_cancel_new();
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]

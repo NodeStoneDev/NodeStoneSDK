@@ -5,7 +5,8 @@
 #
 # The release workflow runs this once per platform artifact. It checks archive
 # integrity, package layout, the ABI-0 library/header identities, runtime
-# dependency closure and that no pre-0.5 names or migration wording leaked in.
+# dependency closure, release metadata (SBOM, notices, licenses, native.json,
+# checksums) and that no pre-0.5 names or migration wording leaked in.
 set -euo pipefail
 
 dist="${1:-}"
@@ -22,11 +23,54 @@ fail() {
     exit 1
 }
 
+if [ -n "${PYTHON:-}" ] && command -v "$PYTHON" >/dev/null 2>&1; then
+    python_cmd="$PYTHON"
+elif command -v python3 >/dev/null 2>&1; then
+    python_cmd=python3
+elif command -v python >/dev/null 2>&1; then
+    python_cmd=python
+else
+    fail "python 3 is required (set PYTHON to the interpreter)"
+fi
+"$python_cmd" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' ||
+    fail "python 3.8 or newer is required (set PYTHON to the interpreter)"
+
+py_path() {
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*) cygpath -m "$1" 2>/dev/null || printf '%s\n' "$1" ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
 sha256_check() {
     if command -v sha256sum >/dev/null 2>&1; then
         (cd "$dist" && sha256sum -c "$1")
-    else
+    elif command -v shasum >/dev/null 2>&1; then
         (cd "$dist" && shasum -a 256 -c "$1")
+    else
+        "$python_cmd" - "$(py_path "$dist")" "$1" <<'PY'
+import hashlib, os, sys
+root, name = sys.argv[1], sys.argv[2]
+try:
+    lines = open(os.path.join(root, name), encoding="utf-8").read().splitlines()
+except OSError as exc:
+    raise SystemExit(str(exc))
+if not lines:
+    raise SystemExit(f"empty checksum file {name}")
+for line in lines:
+    digest, sep, rel = line.partition("  ")
+    if not sep or len(digest) != 64 or not rel:
+        raise SystemExit(f"bad checksum line in {name}: {line!r}")
+    path = os.path.join(root, rel)
+    if not os.path.isfile(path):
+        raise SystemExit(f"missing file listed in {name}: {rel}")
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    if h.hexdigest() != digest:
+        raise SystemExit(f"checksum mismatch for {rel}")
+PY
     fi
 }
 
@@ -46,7 +90,7 @@ check_archive_names() {
             esac
         done < "$work/members.txt"
     else
-        python3 - "$1" <<'PY'
+        "$python_cmd" - "$(py_path "$1")" <<'PY'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as z:
     for name in z.namelist():
@@ -62,7 +106,7 @@ extract_archive() {
     case "$archive" in
         *.tar.gz) tar -xzf "$archive" -C "$dest" ;;
         *.zip)
-            python3 -m zipfile -e "$archive" "$dest"
+            "$python_cmd" -m zipfile -e "$(py_path "$archive")" "$(py_path "$dest")"
             ;;
         *) fail "unknown archive type: $archive" ;;
     esac
@@ -78,6 +122,291 @@ check_readme() {
     if grep -qE 'nodestone5|ns5_|ABI 5|C\+\+|0\.4|migration|迁移' "$dir/README.md"; then
         fail "old naming or migration wording in $dir/README.md"
     fi
+}
+
+check_metadata() {
+    local dir="$1" os="$2" kind="$3" version="$4" arch="$5"
+    "$python_cmd" - "$(py_path "$dir")" "$os" "$kind" "$version" "$arch" <<'PY'
+import hashlib
+import json
+import os
+import re
+import sys
+
+root, os_name, kind, version, arch = sys.argv[1:6]
+
+
+def die(message):
+    raise SystemExit("metadata: " + message)
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_rel(path, where):
+    if not isinstance(path, str) or not path:
+        die("%s has an empty path" % where)
+    if path.startswith("/") or "\\" in path or path.endswith("/"):
+        die("%s has an unsafe path %r" % (where, path))
+    if any(part in ("", ".", "..") for part in path.split("/")):
+        die("%s has an unsafe path %r" % (where, path))
+
+
+required = [
+    "README.md",
+    "LICENSE",
+    "sbom.cdx.json",
+    "THIRD-PARTY-NOTICES.txt",
+    "native.json",
+    "sha256sums.txt",
+]
+for name in required:
+    if not os.path.isfile(os.path.join(root, name)):
+        die("missing required file %s in %s/%s package" % (name, os_name, kind))
+
+readme = open(os.path.join(root, "README.md"), encoding="utf-8").read()
+for marker in ("sbom.cdx.json", "THIRD-PARTY-NOTICES.txt", "licenses/",
+               "native.json", "sha256sums.txt"):
+    if marker not in readme:
+        die("README.md does not document %s" % marker)
+if not os.path.isdir(os.path.join(root, "licenses")):
+    die("missing licenses/ directory")
+
+# Collect every real file (symlinks included) in the bundle.
+actual = {}
+for base, dirs, files in os.walk(root, followlinks=False):
+    dirs.sort()
+    for name in sorted(files):
+        full = os.path.join(base, name)
+        rel = os.path.relpath(full, root).replace(os.sep, "/")
+        if os.path.islink(full) and not os.path.exists(full):
+            die("broken symlink in bundle: %s" % rel)
+        actual[rel] = full
+
+# --- sha256sums.txt -------------------------------------------------------
+sums_text = open(os.path.join(root, "sha256sums.txt"), encoding="utf-8").read()
+sums = {}
+sums_order = []
+for number, line in enumerate(sums_text.splitlines(), 1):
+    match = re.match(r"^([0-9a-f]{64})  (.+)$", line)
+    if not match:
+        die("sha256sums.txt:%d has an invalid line" % number)
+    digest, rel = match.groups()
+    check_rel(rel, "sha256sums.txt")
+    if rel in sums:
+        die("sha256sums.txt lists %s twice" % rel)
+    if rel == "sha256sums.txt":
+        die("sha256sums.txt lists itself")
+    if rel not in actual:
+        die("sha256sums.txt lists missing file %s" % rel)
+    real = sha256(actual[rel])
+    if real != digest:
+        die("sha256sums.txt hash mismatch for %s" % rel)
+    sums[rel] = digest
+    sums_order.append(rel)
+expected_sums = set(actual) - {"sha256sums.txt"}
+if set(sums) != expected_sums:
+    missing = sorted(expected_sums - set(sums))[:5]
+    extra = sorted(set(sums) - expected_sums)[:5]
+    die("sha256sums.txt does not cover the bundle (missing=%s extra=%s)"
+        % (missing, extra))
+if sums_order != sorted(sums_order, key=lambda value: value.encode("utf-8")):
+    die("sha256sums.txt is not sorted deterministically")
+
+# --- native.json ----------------------------------------------------------
+native_path = os.path.join(root, "native.json")
+native = json.load(open(native_path, encoding="utf-8"))
+for key in ("schema", "schema_version", "name", "target", "os", "arch",
+            "sdk_version", "sdk_commit", "abi", "abi_version", "ncp_version",
+            "libtorrent", "toolchain", "sbom", "notices", "checksums",
+            "source_date_epoch", "built_utc", "files"):
+    if key not in native:
+        die("native.json missing field %s" % key)
+if native["schema"] != "nodestone-native/3" or native["schema_version"] != 3:
+    die("native.json has unexpected schema %r/%r"
+        % (native["schema"], native["schema_version"]))
+if native["target"] != "%s-%s" % (os_name, arch):
+    die("native.json target %r does not match archive %s-%s"
+        % (native["target"], os_name, arch))
+if native["os"] != os_name or native["arch"] != arch:
+    die("native.json os/arch do not match archive")
+if native["sdk_version"] != version:
+    die("native.json sdk_version %r does not match archive version %r"
+        % (native["sdk_version"], version))
+if not isinstance(native["sdk_commit"], str) or not re.fullmatch(
+        r"[0-9a-f]{40}", native["sdk_commit"]):
+    die("native.json sdk_commit is not a 40-hex commit")
+if not isinstance(native["source_date_epoch"], int) or native["source_date_epoch"] < 0:
+    die("native.json source_date_epoch is invalid")
+if not isinstance(native["toolchain"], dict) or not native["toolchain"].get("rustc") \
+        or not native["toolchain"].get("cargo"):
+    die("native.json toolchain must record rustc and cargo")
+libtorrent = native["libtorrent"]
+if not isinstance(libtorrent, dict):
+    die("native.json libtorrent must be an object")
+if not isinstance(libtorrent.get("commit"), str) or not re.fullmatch(
+        r"[0-9a-f]{40}", libtorrent["commit"]):
+    die("native.json libtorrent.commit is not a 40-hex commit")
+if not libtorrent.get("version") or not isinstance(
+        libtorrent.get("fork_pending_patches"), list):
+    die("native.json libtorrent pin fields are incomplete")
+
+file_rows = native["files"]
+if not isinstance(file_rows, list) or not file_rows:
+    die("native.json files must be a non-empty list")
+native_files = {}
+native_order = []
+for row in file_rows:
+    if not isinstance(row, dict):
+        die("native.json files entry is not an object")
+    rel = row.get("path")
+    check_rel(rel, "native.json files")
+    if rel in native_files:
+        die("native.json lists %s twice" % rel)
+    if rel in ("native.json", "sha256sums.txt"):
+        die("native.json files must exclude %s" % rel)
+    if rel not in actual:
+        die("native.json lists missing file %s" % rel)
+    if not isinstance(row.get("bytes"), int) or row["bytes"] != os.path.getsize(actual[rel]):
+        die("native.json size mismatch for %s" % rel)
+    if not isinstance(row.get("sha256"), str) or not re.fullmatch(
+            r"[0-9a-f]{64}", row["sha256"]):
+        die("native.json sha256 is invalid for %s" % rel)
+    if row["sha256"] != sha256(actual[rel]):
+        die("native.json hash mismatch for %s" % rel)
+    if row.get("type") == "symlink":
+        if not os.path.islink(actual[rel]):
+            die("native.json marks %s as a symlink but it is not" % rel)
+        if row.get("link_target") != os.readlink(actual[rel]):
+            die("native.json link_target mismatch for %s" % rel)
+    elif os.path.islink(actual[rel]):
+        die("native.json does not mark symlink %s" % rel)
+    native_files[rel] = row["sha256"]
+    native_order.append(rel)
+expected_native_files = set(actual) - {"native.json", "sha256sums.txt"}
+if set(native_files) != expected_native_files:
+    missing = sorted(expected_native_files - set(native_files))[:5]
+    extra = sorted(set(native_files) - expected_native_files)[:5]
+    die("native.json files do not match the bundle (missing=%s extra=%s)"
+        % (missing, extra))
+if native_order != sorted(native_order, key=lambda value: value.encode("utf-8")):
+    die("native.json files are not sorted deterministically")
+
+# --- SBOM -----------------------------------------------------------------
+sbom_path = os.path.join(root, "sbom.cdx.json")
+try:
+    sbom = json.load(open(sbom_path, encoding="utf-8"))
+except ValueError as exc:
+    die("sbom.cdx.json is not valid JSON: %s" % exc)
+if sbom.get("bomFormat") != "CycloneDX":
+    die("sbom.cdx.json bomFormat is not CycloneDX")
+if sbom.get("specVersion") not in ("1.4", "1.5"):
+    die("sbom.cdx.json has unsupported specVersion %r" % sbom.get("specVersion"))
+if sbom.get("version") != 1:
+    die("sbom.cdx.json version must be 1")
+if not str(sbom.get("serialNumber", "")).startswith("urn:uuid:"):
+    die("sbom.cdx.json serialNumber is not a URN UUID")
+metadata_component = (sbom.get("metadata") or {}).get("component")
+if not isinstance(metadata_component, dict) or metadata_component.get("name") != "nodestone-sdk" \
+        or metadata_component.get("version") != version:
+    die("sbom.cdx.json metadata.component does not describe nodestone-sdk %s" % version)
+components = sbom.get("components")
+if not isinstance(components, list) or not components:
+    die("sbom.cdx.json has no components")
+has_cargo = False
+has_libtorrent = False
+for component in components:
+    if not isinstance(component, dict) or not component.get("name") \
+            or not component.get("bom-ref") or not component.get("type"):
+        die("sbom.cdx.json component is missing required fields")
+    if str(component.get("purl", "")).startswith("pkg:cargo/"):
+        has_cargo = True
+    if "libtorrent" in str(component.get("name", "")).lower():
+        has_libtorrent = True
+if not has_cargo:
+    die("sbom.cdx.json does not list any Cargo dependency")
+if not has_libtorrent:
+    die("sbom.cdx.json does not list libtorrent")
+dependencies = sbom.get("dependencies")
+if not isinstance(dependencies, list) or not dependencies or not any(
+        isinstance(item, dict) and item.get("dependsOn") for item in dependencies):
+    die("sbom.cdx.json has no dependency graph")
+
+sbom_meta = native["sbom"]
+if not isinstance(sbom_meta, dict) or sbom_meta.get("path") != "sbom.cdx.json" \
+        or sbom_meta.get("format") != "CycloneDX":
+    die("native.json sbom metadata is incomplete")
+if sbom_meta.get("sha256") != sha256(sbom_path) \
+        or sbom_meta.get("bytes") != os.path.getsize(sbom_path):
+    die("native.json sbom hash/size does not match sbom.cdx.json")
+if sbom_meta.get("spec_version") != sbom.get("specVersion") \
+        or sbom_meta.get("serial_number") != sbom.get("serialNumber"):
+    die("native.json sbom metadata does not match sbom.cdx.json")
+if sbom_meta.get("component_count") != len(components):
+    die("native.json sbom component_count does not match sbom.cdx.json")
+
+# --- notices and licenses -------------------------------------------------
+notices_path = os.path.join(root, "THIRD-PARTY-NOTICES.txt")
+notices = open(notices_path, encoding="utf-8").read()
+if not notices.strip():
+    die("THIRD-PARTY-NOTICES.txt is empty")
+notices_meta = native["notices"]
+if not isinstance(notices_meta, dict) or notices_meta.get("path") != "THIRD-PARTY-NOTICES.txt":
+    die("native.json notices metadata is incomplete")
+if notices_meta.get("sha256") != sha256(notices_path) \
+        or notices_meta.get("bytes") != os.path.getsize(notices_path):
+    die("native.json notices hash/size does not match THIRD-PARTY-NOTICES.txt")
+if notices_meta.get("licenses_dir") != "licenses":
+    die("native.json notices.licenses_dir must be licenses")
+license_rows = notices_meta.get("license_files")
+if not isinstance(license_rows, list) or not license_rows:
+    die("native.json notices.license_files is empty")
+actual_licenses = {rel for rel in actual if rel.startswith("licenses/")}
+if not actual_licenses:
+    die("licenses/ contains no files")
+listed_licenses = {}
+for row in license_rows:
+    if not isinstance(row, dict):
+        die("native.json license_files entry is not an object")
+    rel = row.get("path")
+    check_rel(rel, "native.json license_files")
+    if not rel.startswith("licenses/"):
+        die("native.json license path %r is outside licenses/" % rel)
+    if rel in listed_licenses:
+        die("native.json lists %s twice" % rel)
+    if rel not in actual:
+        die("native.json lists missing license file %s" % rel)
+    if row.get("bytes") != os.path.getsize(actual[rel]) \
+            or row.get("sha256") != sha256(actual[rel]):
+        die("native.json license hash/size mismatch for %s" % rel)
+    listed_licenses[rel] = True
+if set(listed_licenses) != actual_licenses:
+    die("native.json license_files does not match licenses/ contents")
+
+referenced = set(re.findall(r"licenses/[A-Za-z0-9._+-]+", notices))
+if not referenced:
+    die("THIRD-PARTY-NOTICES.txt does not reference any licenses/ file")
+missing_refs = sorted(ref for ref in referenced if ref not in actual)
+if missing_refs:
+    die("THIRD-PARTY-NOTICES.txt references missing license files: %s"
+        % missing_refs[:5])
+unreferenced = sorted(actual_licenses - referenced)
+if unreferenced:
+    die("licenses/ files are not referenced by THIRD-PARTY-NOTICES.txt: %s"
+        % unreferenced[:5])
+
+checksums_meta = native["checksums"]
+if not isinstance(checksums_meta, dict) \
+        or checksums_meta.get("path") != "sha256sums.txt" \
+        or checksums_meta.get("format") != "sha256sum" \
+        or checksums_meta.get("entries") != len(sums):
+    die("native.json checksums metadata is incomplete")
+PY
 }
 
 check_header() {
@@ -125,7 +454,7 @@ check_elf_library() {
 
 check_macho_library() {
     local file="$1" dir="$2" expected_id="${3:-}"
-    python3 - "$file" "$dir" "$expected_id" <<'PY'
+    "$python_cmd" - "$(py_path "$file")" "$(py_path "$dir")" "$expected_id" <<'PY'
 import os, struct, sys
 path, directory, expected_id = sys.argv[1], sys.argv[2], sys.argv[3]
 data = open(path, "rb").read()
@@ -217,7 +546,7 @@ check_java() {
     local dir="$1" os="$2" version="$3"
     check_readme "$dir"
     [ -f "$dir/nodestone-sdk-${version}.jar" ] || fail "missing Java jar"
-    python3 -m zipfile -l "$dir/nodestone-sdk-${version}.jar" >/dev/null ||
+    "$python_cmd" -m zipfile -l "$(py_path "$dir/nodestone-sdk-${version}.jar")" >/dev/null ||
         fail "Java jar is not a valid zip"
     case "$os" in
         windows)
@@ -305,6 +634,7 @@ for archive in "$dist"/nodestone-sdk-*; do
             check_dotnet "$dir" "$os"
             ;;
     esac
+    check_metadata "$dir" "$os" "$kind" "$version" "$arch"
     if [ "$os" != windows ]; then
         while IFS= read -r -d '' file; do
             rel="${file#"$dir"/}"

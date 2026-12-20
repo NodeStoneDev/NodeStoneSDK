@@ -1,10 +1,13 @@
 //! Durable client state: the SQLite schema backing the persistent cache.
 //!
-//! The path is `<cache_dir>/cache/nsci.db` and cached torrents
-//! live in `<cache_dir>/torrents`. The layout and table names are
-//! stable across runs of the same generation.
+//! The client keeps its state under `<cache_dir>/.nodestone`: the SQLite
+//! database is `<cache_dir>/.nodestone/cache/nsci.db` and cached torrents
+//! live in `<cache_dir>/.nodestone/torrents`. When `Store::open` is called
+//! with a state root, the database is `<root>/cache/nsci.db` and cached
+//! torrents live in `<root>/torrents`. The layout and table names are stable
+//! across runs of the same generation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -52,6 +55,9 @@ pub struct Store {
     conn: Mutex<Connection>,
     root: PathBuf,
 }
+
+/// Name of the directory the client creates under `cache_dir` for its state.
+pub const STATE_DIR_NAME: &str = ".nodestone";
 
 impl Store {
     /// Opens (creating if needed) `<root>/cache/nsci.db`.
@@ -455,6 +461,42 @@ impl Store {
         })
     }
 
+    /// Drops bookkeeping for direct files that are no longer published.
+    ///
+    /// Only the remembered state is removed; the downloaded payload itself
+    /// belongs to the caller and is never touched here.
+    pub fn prune_direct_files(&self, keep: &HashSet<String>) -> Result<Vec<String>> {
+        self.transaction(|tx| {
+            let mut stale = Vec::new();
+            {
+                let mut statement = tx
+                    .prepare("SELECT sha256 FROM direct_files_state")
+                    .map_err(|error| storage_error("cannot query direct file state", error))?;
+                let rows = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|error| storage_error("cannot query direct file state", error))?;
+                for row in rows {
+                    let sha =
+                        row.map_err(|error| storage_error("cannot read direct file state", error))?;
+                    if !keep.contains(&sha) {
+                        stale.push(sha);
+                    }
+                }
+            }
+            if !stale.is_empty() {
+                let mut statement = tx
+                    .prepare("DELETE FROM direct_files_state WHERE sha256 = ?1")
+                    .map_err(|error| storage_error("cannot prepare direct file cleanup", error))?;
+                for sha in &stale {
+                    statement
+                        .execute(params![sha])
+                        .map_err(|error| storage_error("cannot delete direct file state", error))?;
+                }
+            }
+            Ok(stale)
+        })
+    }
+
     // ------------------------------------------------------------------
     // manifest application
     // ------------------------------------------------------------------
@@ -726,6 +768,17 @@ mod tests {
             store.direct_file_state(&"e".repeat(64)).unwrap(),
             Some(state)
         );
+        let kept = DirectFileState {
+            sha256: "f".repeat(64),
+            ..store.direct_file_state(&"e".repeat(64)).unwrap().unwrap()
+        };
+        store.set_direct_file_state(&kept).unwrap();
+        let pruned = store
+            .prune_direct_files(&HashSet::from(["f".repeat(64)]))
+            .unwrap();
+        assert_eq!(pruned, vec!["e".repeat(64)]);
+        assert!(store.direct_file_state(&"e".repeat(64)).unwrap().is_none());
+        assert!(store.direct_file_state(&"f".repeat(64)).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

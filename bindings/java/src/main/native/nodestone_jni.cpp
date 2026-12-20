@@ -320,11 +320,15 @@ struct JavaCache {
 
 JavaCache g_cache;
 std::mutex g_cache_mutex;
+JavaVM* g_vm = nullptr;
 
 bool init_cache(JNIEnv* env) {
     std::lock_guard<std::mutex> lock(g_cache_mutex);
     if (g_cache.ready) {
         return true;
+    }
+    if (g_vm == nullptr && env->GetJavaVM(&g_vm) != JNI_OK) {
+        g_vm = nullptr;
     }
     std::string failure;
 
@@ -543,14 +547,15 @@ ClientContext* lookup_client(jlong handle) {
 }
 
 // ---------------------------------------------------------------------------
-// Callback plumbing. The callbacks run synchronously inside nodestone_client_call
-// on the calling thread, so the saved JNIEnv is valid for their lifetime.
+// Callback plumbing. The progress callback runs synchronously inside
+// nodestone_client_call on the calling thread. The persistent log callback is
+// registered with nodestone_client_set_log_callback and may run on any thread
+// that emits a core log event, including threads created by the engine; it
+// attaches to the JVM for the duration of the callback when necessary.
 // ---------------------------------------------------------------------------
 
 struct CallState {
     JNIEnv* env = nullptr;
-    jobject log_listener = nullptr;
-    jmethodID log_method = nullptr;
     jobject progress_listener = nullptr;
     jmethodID progress_method = nullptr;
     nodestone_cancel* cancel = nullptr;
@@ -627,27 +632,68 @@ void JNICALL progress_callback(void* user, const char* progress_json) {
     }
 }
 
-void JNICALL log_callback(void* user, const char* log_json) {
-    auto* state = static_cast<CallState*>(user);
-    if (state == nullptr || state->log_listener == nullptr) {
+void deliver_log(JNIEnv* env, jobject listener, const char* log_json) {
+    if (env == nullptr || listener == nullptr || log_json == nullptr) {
         return;
     }
     try {
         const json log = json::parse(log_json);
         const int level = json_i32(log, "level", 0);
         const std::string message = json_str(log, "message");
-        jstring text = utf8_to_jstring(state->env, message);
-        state->env->CallVoidMethod(state->log_listener, state->log_method,
-                                   static_cast<jint>(level), text);
+        jstring text = utf8_to_jstring(env, message);
+        env->CallVoidMethod(listener, g_cache.log_on_log,
+                            static_cast<jint>(level), text);
         if (text != nullptr) {
-            state->env->DeleteLocalRef(text);
+            env->DeleteLocalRef(text);
         }
-        if (state->env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) {
             // A broken logger must not take down the SDK operation.
-            state->env->ExceptionClear();
+            env->ExceptionClear();
         }
     } catch (...) {
         // Malformed log frames are ignored.
+    }
+}
+
+// Persistent callback registered through nodestone_client_set_log_callback.
+// `user` is the ClientContext that owns the Java listener global reference.
+// The C ABI guarantees that after nodestone_client_set_log_callback(null) or
+// nodestone_client_close() returns, callbacks on other threads have finished
+// and no new invocation starts; a callback that itself triggers destroy is
+// still on the stack, so this function must not touch `ctx` after calling
+// into Java.
+void JNICALL java_log_callback(void* user, const char* log_json) {
+    auto* ctx = static_cast<ClientContext*>(user);
+    if (ctx == nullptr || log_json == nullptr || g_vm == nullptr) {
+        return;
+    }
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    const jint status =
+            g_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (status == JNI_EDETACHED) {
+        if (g_vm->AttachCurrentThreadAsDaemon(reinterpret_cast<void**>(&env),
+                                              nullptr) != JNI_OK
+            || env == nullptr) {
+            return;
+        }
+        attached = true;
+    } else if (status != JNI_OK || env == nullptr) {
+        return;
+    }
+    jobject listener = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        if (ctx->log_listener != nullptr) {
+            listener = env->NewLocalRef(ctx->log_listener);
+        }
+    }
+    if (listener != nullptr) {
+        deliver_log(env, listener, log_json);
+        env->DeleteLocalRef(listener);
+    }
+    if (attached) {
+        g_vm->DetachCurrentThread();
     }
 }
 
@@ -677,16 +723,6 @@ struct CancelGuard {
     }
 };
 
-struct LocalRefGuard {
-    JNIEnv* env = nullptr;
-    jobject ref = nullptr;
-    ~LocalRefGuard() {
-        if (env != nullptr && ref != nullptr) {
-            env->DeleteLocalRef(ref);
-        }
-    }
-};
-
 struct OutStringGuard {
     char* raw = nullptr;
     ~OutStringGuard() {
@@ -699,15 +735,6 @@ struct OutStringGuard {
 CallResult call_operation(JNIEnv* env, ClientContext* ctx, const std::string& op,
                           const json& args, jobject progress_listener) {
     CallResult result;
-
-    jobject log_listener = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(ctx->mutex);
-        if (ctx->log_listener != nullptr) {
-            log_listener = env->NewLocalRef(ctx->log_listener);
-        }
-    }
-    LocalRefGuard log_guard{env, log_listener};
 
     nodestone_cancel* cancel = nodestone_cancel_new();
     if (cancel == nullptr) {
@@ -724,8 +751,6 @@ CallResult call_operation(JNIEnv* env, ClientContext* ctx, const std::string& op
 
     CallState state;
     state.env = env;
-    state.log_listener = log_listener;
-    state.log_method = g_cache.log_on_log;
     state.progress_listener = progress_listener;
     state.progress_method = g_cache.progress_on_progress;
     state.cancel = cancel;
@@ -738,8 +763,10 @@ CallResult call_operation(JNIEnv* env, ClientContext* ctx, const std::string& op
     OutStringGuard output;
     const nodestone_progress_callback progress_cb =
             progress_listener != nullptr ? progress_callback : nullptr;
-    const nodestone_log_callback log_cb = log_listener != nullptr ? log_callback : nullptr;
-    result.rc = nodestone_client_call(ctx->client, request.c_str(), progress_cb, log_cb, &state,
+    // Logs are delivered through the persistent C ABI callback registered by
+    // nativeSetLogCallback, so the per-call callback is intentionally unused
+    // here (passing it too would deliver every event twice).
+    result.rc = nodestone_client_call(ctx->client, request.c_str(), progress_cb, nullptr, &state,
                                 cancel, &output.raw);
 
     result.aborted = state.aborted;
@@ -1265,6 +1292,12 @@ Java_io_nodestone_sdk_NodestoneClient_nativeDestroy(JNIEnv* env, jclass, jlong h
         for (nodestone_cancel* cancel : ctx->active) {
             nodestone_cancel_cancel(cancel);
         }
+    }
+    // Clear the persistent callback first: this waits for callbacks running
+    // on other threads, so the Java global reference and ClientContext can be
+    // released safely. `close` then emits no further log events to Java.
+    if (ctx->client != nullptr) {
+        nodestone_client_set_log_callback(ctx->client, nullptr, nullptr);
     }
     if (listener != nullptr) {
         env->DeleteGlobalRef(listener);
@@ -1855,6 +1888,8 @@ JNIEXPORT jobject JNICALL
 Java_io_nodestone_sdk_NodestoneClient_nativeSeedVersion(JNIEnv* env, jclass, jlong handle,
                                                          jstring version_json,
                                                          jstring seed_dir,
+                                                         jstring assets_dir,
+                                                         jstring libraries_dir,
                                                          jboolean fetch_missing_metadata) {
     if (!init_cache(env)) return nullptr;
     try {
@@ -1865,10 +1900,41 @@ Java_io_nodestone_sdk_NodestoneClient_nativeSeedVersion(JNIEnv* env, jclass, jlo
         if (!dir.empty()) {
             args["seed_dir"] = dir;
         }
+        const std::string assets = jstring_to_string(env, assets_dir);
+        if (!assets.empty()) {
+            args["assets_dir"] = assets;
+        }
+        const std::string libraries = jstring_to_string(env, libraries_dir);
+        if (!libraries.empty()) {
+            args["libraries_dir"] = libraries;
+        }
         args["fetch_missing_metadata"] = (fetch_missing_metadata == JNI_TRUE);
         CallResult result = call_operation(env, ctx, "seed_version", args, nullptr);
         if (!check_result(env, result)) return nullptr;
         return make_seed_version_result(env, result.out);
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+        return nullptr;
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+        return nullptr;
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+        return nullptr;
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeSeedState(JNIEnv* env, jclass, jlong handle,
+                                                       jstring torrenthash) {
+    if (!init_cache(env)) return nullptr;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["torrenthash"] = jstring_to_string(env, torrenthash);
+        CallResult result = call_operation(env, ctx, "seed_state", args, nullptr);
+        if (!check_result(env, result)) return nullptr;
+        return utf8_to_jstring(env, json_str(result.out, "state"));
     } catch (const JavaError& error) {
         throw_nodestone(env, error);
         return nullptr;
@@ -1969,8 +2035,22 @@ Java_io_nodestone_sdk_NodestoneClient_nativeSetLogCallback(JNIEnv* env, jclass, 
         jobject old_ref = nullptr;
         {
             std::lock_guard<std::mutex> lock(ctx->mutex);
+            if (ctx->closing) {
+                if (new_ref != nullptr) {
+                    env->DeleteGlobalRef(new_ref);
+                }
+                throw JavaError(2, "client handle is not valid");
+            }
             old_ref = ctx->log_listener;
             ctx->log_listener = new_ref;
+        }
+        if (ctx->client != nullptr) {
+            nodestone_client_set_log_callback(
+                    ctx->client,
+                    listener != nullptr
+                            ? static_cast<nodestone_log_callback>(java_log_callback)
+                            : nullptr,
+                    listener != nullptr ? static_cast<void*>(ctx) : nullptr);
         }
         if (old_ref != nullptr) {
             env->DeleteGlobalRef(old_ref);

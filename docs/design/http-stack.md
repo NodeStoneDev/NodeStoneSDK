@@ -54,6 +54,8 @@
 
 默认信任 Rustls 加载的系统本机根证书，并叠加 `tls.extra_root_certificates` 指定的 PEM 文件。每个额外文件必须可读、为 UTF-8 文本、至少包含一个格式正确的 `CERTIFICATE` PEM 块、Base64 有效且可解析为证书；否则 `Client::open` 返回 `InvalidArgument`。额外根证书只在打开客户端时加载，不能替代系统根证书，也未提供关闭证书校验、客户端证书、自定义密码套件或按主机名固定证书的选项。
 
+为兼容旧版 OpenSSL 栈，打开客户端时还会按顺序增量加载以下可选 CA 来源：`NODESTONE_CA_BUNDLE` 指定的 PEM 文件、Windows 上 SDK 模块同目录的 `nodestone-ca.pem`、`SSL_CERT_FILE` 指定的 PEM 文件。每个文件可包含多个证书块，能解析出的证书全部追加到系统根证书与显式 `tls.extra_root_certificates` 之后；文件缺失、不可读或无法解析时该来源贡献零个证书，不会导致打开失败。空环境变量视为未设置。
+
 握手或证书校验失败返回 `SourceUnreachable`，消息前缀为 `TLS handshake failed:`，`retryable` 为假。需要注意：错误码表中保留了 `CaBundleMissing`（42），但当前 Rust HTTP 栈不会产生该错误码；额外根证书文件问题落到 `InvalidArgument`，握手与校验失败落到 `SourceUnreachable`。
 
 ## 当前限制
@@ -63,4 +65,4 @@
 - 代理不支持 `https://` 代理协议与 PAC 求值；Windows 系统代理仅读取当前用户静态注册表项。
 - 本 HTTP 栈不管理 libtorrent 的 tracker、peer、DHT 或 web seed 连接；这些连接使用引擎自身网络栈和会话代理设置。相关参数约束见 [webseed.md](webseed.md)，完整选项表见 [c-api-v0.md](../c-api-v0.md)。
 
-适用 SDK 0.5.0-pre.2 · 最后核对 2026-12-20
+适用 SDK 0.5.0-pre.3 · 最后核对 2026-12-21

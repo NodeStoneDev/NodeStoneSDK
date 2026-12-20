@@ -242,14 +242,29 @@ pub fn install_nsci(
 /// Best-effort cached manifest restore for one provider.
 pub fn load_cached(store: &Store, http: &HttpClient, state: &mut ProviderState) {
     let namespace = &state.provider.namespace;
-    if let Some(revision) = store
+    match store
         .get_meta(&meta_key(namespace, "revision"))
         .ok()
         .flatten()
-        .and_then(|value| value.parse::<i64>().ok())
     {
-        state.revision = revision;
+        Some(value) => state.revision = value.parse::<i64>().unwrap_or(-1),
+        None => {
+            // Older stores kept only the revision and namespace under global
+            // keys. Carrying the floor over prevents a downgrade after an
+            // upgrade even when the cached body is gone.
+            if let Ok(Some(legacy)) = store.get_meta("namespace") {
+                if legacy == *namespace {
+                    state.revision = store.get_revision().unwrap_or(-1);
+                }
+            }
+        }
     }
+    state.fetched_at = store
+        .get_meta(&meta_key(namespace, "fetched_at"))
+        .ok()
+        .flatten()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
     let Some(text) = store.get_meta(&meta_key(namespace, "json")).ok().flatten() else {
         return;
     };

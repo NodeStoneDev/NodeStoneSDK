@@ -15,8 +15,8 @@
  *   callers must not dereference a freed handle.
  * - Progress callbacks run synchronously on the thread that called
  *   nodestone_client_call, before that call returns. The library retains no
- *   callback pointer or user pointer after the call returns, and never
- *   invokes a callback after nodestone_client_call has returned.
+ *   progress callback pointer or user pointer after the call returns, and
+ *   never invokes a progress callback after nodestone_client_call has returned.
  * - For operations with progress (see the operation table), a provided
  *   progress callback receives exactly one frame with "terminal": true as
  *   its last frame, including error, cancellation and early-validation
@@ -26,11 +26,39 @@
  *   any data you need to keep. Callbacks may call nodestone_cancel_cancel or
  *   nodestone_client_close; long-running callbacks block the operation because
  *   callbacks are synchronous.
+ * - A client may have one persistent log callback installed with
+ *   nodestone_client_set_log_callback. Unlike the per-call log_cb, it is
+ *   retained with its user pointer until replaced, cleared with a NULL
+ *   callback, or cleared by nodestone_client_close. It receives every core
+ *   log event emitted by that client, including events emitted outside any
+ *   nodestone_client_call (for example from engine or background threads);
+ *   the callback can run on any thread that emits a log event. The callback
+ *   is invoked without internal locks held, so it may register, replace or
+ *   clear the callback, request cancellation, or close the same client.
+ *   Closing from inside a callback is safe: the outer close marks the handle
+ *   as closing before shutdown, the final "client shut down" log may
+ *   re-enter the callback, and a nested close of the same handle issued from
+ *   the callback returns as a no-op instead of freeing it twice. Reentrant calls into the
+ *   same client from a callback are allowed but may recurse. Blocking in a
+ *   callback blocks log delivery on the emitting thread and may block a
+ *   concurrent registration change.
+ * - Registering, replacing or clearing the persistent callback waits for
+ *   callbacks of the previous registration already in flight on other
+ *   threads; callback frames already running on the calling thread (a
+ *   reentrant registration from inside a callback) finish on their own, but
+ *   no new event is delivered to the old callback once the call returns.
+ *   nodestone_client_close returns only after in-flight persistent callbacks
+ *   on other threads have returned, and never invokes the persistent callback
+ *   again after it returns. The user pointer must stay valid until the
+ *   registration is replaced, cleared or the client is closed.
  * - log_cb receives core log events emitted synchronously during the call.
  *   It uses the same thread and user pointer as progress_cb; events are never
- *   delivered after nodestone_client_call returns and are not retained. Each event
- *   is a JSON object {"level": u8, "level_name": "info"|"warn"|"error"|
- *   "debug", "message": string}. Level 0 is info, 1 warn, 2 error.
+ *   delivered to log_cb after nodestone_client_call returns and it is not
+ *   retained. When a persistent callback is also registered, each event is
+ *   delivered once to log_cb and once to the persistent callback; when log_cb
+ *   is NULL, events still go to the persistent callback. Each event is a JSON
+ *   object {"level": u8, "level_name": "info"|"warn"|"error"|"debug",
+ *   "message": string}. Level 0 is info, 1 warn, 2 error.
  * - A NULL cancel argument means an uncancelled per-call handle. A
  *   pre-cancelled handle makes nodestone_client_call fail with Cancelled (33) before
  *   the core operation runs.
@@ -465,16 +493,52 @@ void nodestone_string_free(char *string);
 nodestone_client *nodestone_client_open(const char *config_json, char **error_json);
 
 /* Closes and releases a client handle. NULL is a no-op. The pointer must not
- * be used again after this call returns. Calls already in flight on other
- * threads remain safe because they retain internal references. */
+ * be used again after the outer close returns. Calls already in flight on
+ * other threads remain safe because they retain internal references. A
+ * persistent log callback is cleared: callbacks already running on other
+ * threads are awaited before this returns, and no callback is invoked
+ * afterwards. Closing from inside a persistent callback is allowed; the
+ * final "client shut down" log emitted during shutdown may re-enter that
+ * callback, and a nested close of the same handle issued from the callback
+ * returns without freeing it a second time. Callers must serialize close from
+ * multiple threads; only a reentrant close from the callback thread is
+ * supported. */
 void nodestone_client_close(nodestone_client *client);
+
+/* Installs, replaces or clears the persistent log callback of client.
+ * callback: NULL clears the registration; otherwise the callback and user are
+ *   retained until replaced, cleared, or nodestone_client_close returns.
+ * user: opaque context passed to every invocation of callback while
+ *   registered; must remain valid until replaced, cleared or closed.
+ * The callback receives every core log event of this client, including
+ * events emitted outside nodestone_client_call (for example from engine or
+ * background threads). It may be invoked on any thread that emits a log
+ * event, not necessarily the registering thread or the operation's thread.
+ * Each event is one NUL-terminated UTF-8 JSON string with the same shape as
+ * the per-call log_cb event; the string is valid only during the callback.
+ * Registering, replacing or clearing waits for callbacks of the previous
+ * registration already in flight on other threads; frames already running on
+ * the calling thread (a reentrant change from inside a callback) are not
+ * waited for, but no new event goes to the old callback after this returns.
+ * The callback runs without internal locks held, so it may call this
+ * function, nodestone_cancel_cancel or nodestone_client_close on the same
+ * client; reentrant operations on the same client may recurse. A close
+ * issued from the callback marks the handle as closing before shutdown, and
+ * a nested close triggered by the shutdown log returns as a no-op. Passing
+ * a NULL client is a no-op. */
+void nodestone_client_set_log_callback(nodestone_client *client,
+                        nodestone_log_callback callback,
+                        void *user);
 
 /* Executes one operation JSON envelope.
  * client: opaque handle; NULL returns NotInitialised (2).
  * op_json: NUL-terminated UTF-8 JSON envelope (required, <= NODESTONE_MAX_JSON_BYTES).
  * progress_cb: optional callback for progress-bearing operations.
- * log_cb: optional callback for synchronous core log events (see Log JSON).
- * user: opaque context passed to callbacks; never retained after return.
+ * log_cb: optional per-call callback for synchronous core log events (see
+ *   Log JSON); events are also delivered to the persistent callback when one
+ *   is registered, once per callback, and log_cb is never retained.
+ * user: opaque context passed to callbacks; never retained after return for
+ *   progress_cb and log_cb (the persistent callback uses its own user pointer).
  * cancel: optional cancellation handle; NULL means uncancelled.
  * out_json: required output pointer; on return receives a caller-owned JSON
  *   string (success object or error object). Must be freed with

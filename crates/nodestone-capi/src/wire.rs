@@ -435,16 +435,29 @@ impl OptionsWire {
             options.max_sources_to_try = value;
         }
         if let Some(value) = self.web_seed_stall_timeout_seconds {
-            options.web_seed_stall_timeout_seconds = value;
+            // 0 keeps the current/default value, a negative value disables
+            // the stall switch, and positive values are bounded so a caller
+            // passing milliseconds cannot effectively disable the guard.
+            if value > 0 {
+                options.web_seed_stall_timeout_seconds = value.min(3600);
+            } else if value < 0 {
+                options.web_seed_stall_timeout_seconds = 0;
+            }
         }
         if let Some(value) = self.web_seed_stall_rate_bytes {
-            options.web_seed_stall_rate_bytes = value;
+            if value > 0 {
+                options.web_seed_stall_rate_bytes = value.min(1024 * 1024);
+            }
         }
         if let Some(value) = self.web_seed_dwell_seconds {
-            options.web_seed_dwell_seconds = value;
+            if value > 0 {
+                options.web_seed_dwell_seconds = value.min(3600);
+            }
         }
         if let Some(value) = self.web_seed_stall_limit {
-            options.web_seed_stall_limit = value;
+            if value > 0 {
+                options.web_seed_stall_limit = value.min(256);
+            }
         }
         if let Some(value) = self.metadata_verification {
             options.metadata_verification = MetadataVerification::from(value);

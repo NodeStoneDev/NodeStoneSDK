@@ -75,7 +75,9 @@ cc -std=c11 -Wall -Wextra app.c -Iinclude -Ltarget/debug -lnodestone -o app
 
 通过 `char **` 返回的字符串都必须用 `nodestone_string_free()` 释放且只释放一次，不得使用 `free()`；输入字符串只在调用期间借用，返回后库不再持有其指针；静态函数返回的字符串不得释放。回调收到的 JSON 只在回调执行期间有效，需要保留的数据要自行复制。
 
-进度回调与日志回调都在调用 `nodestone_client_call()` 的线程上同步执行，调用返回后不再触发。只有 `download_files`、`fetch_files` 与 `service_seed` 会产生进度事件，其余操作即使传入回调也不会触发。带进度的操作保证最后一帧带有 `"terminal": true`，包括出错、取消与提前校验失败；终态帧的 `item_index` 与 `current_nsfid` 为 `null`。日志回调可为 `NULL` 以抑制日志，日志对象包含 `level`、`level_name` 与 `message`。
+进度回调与单次调用的 `log_cb` 都在调用 `nodestone_client_call()` 的线程上同步执行，调用返回后不再触发。只有 `download_files`、`fetch_files` 与 `service_seed` 会产生进度事件，其余操作即使传入回调也不会触发。带进度的操作保证最后一帧带有 `"terminal": true`，包括出错、取消与提前校验失败；终态帧的 `item_index` 与 `current_nsfid` 为 `null`。日志对象包含 `level`、`level_name` 与 `message`；单次 `log_cb` 可为 `NULL`，此时日志仍会送到已注册的持久回调。
+
+需要跨调用或后台线程收日志时，用 `nodestone_client_set_log_callback()` 注册持久回调，它保留到被替换、以 `NULL` 清除或客户端关闭。持久回调可能在任意线程执行，`user` 必须保持有效到注册结束；它不持内部锁调用，可重入注册、取消或关闭，但阻塞回调会阻塞触发线程。注册、替换、清除与关闭都会等待旧回调在其他线程上的在飞调用返回；`nodestone_client_close()` 返回后不再触发该客户端的任何日志回调。同一事件会分别投递一次给单次 `log_cb` 与持久回调，不会重复。
 
 取消使用由 `nodestone_cancel_new()` 创建的独立句柄，传 `NULL` 表示不取消。标志可在其他线程或进度回调中调用 `nodestone_cancel_cancel()` 设置；传入已取消句柄时，核心会在执行前返回 `Cancelled`（33）。回调中可以调用取消或 `nodestone_client_close()`，耗时较长的回调会阻塞当前操作。
 
@@ -187,4 +189,4 @@ Java 的 `Provider.minecraft()` 与 .NET 的 `Provider.Minecraft()` 使用内置
 
 典型顺序是：取得动态库与头文件并核对 ABI；准备可写目录与 Provider 后打开客户端；先读本地修订号，再在后台线程刷新清单；用 `get_file` 只解析路径、用 `download_files` 或 `fetch_files` 下载字节并检查批量结果；退出前等待工作线程结束再关闭客户端。字段与错误码以 [c-api-v0.md](c-api-v0.md) 为唯一参考，本文只覆盖接入约定与最短路径；启动器的完整流程见 [launcher-integration.md](launcher-integration.md)，做种与上传控制见 [seeding.md](seeding.md)，构建与验证命令见 [testing.md](testing.md)。
 
-适用 SDK 0.5.0-pre.2 · 最后核对 2026-12-20
+适用 SDK 0.5.0-pre.3 · 最后核对 2026-12-21

@@ -4,8 +4,8 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -235,6 +235,89 @@ extern "C" fn collect_log(user: *mut c_void, log_json: *const c_char) {
     collector.events.push(parsed);
     collector.threads.push(std::thread::current().id());
 }
+
+#[derive(Default)]
+struct SharedLogs {
+    state: Mutex<(Vec<Value>, Vec<ThreadId>)>,
+    cv: Condvar,
+}
+
+impl SharedLogs {
+    fn new() -> Arc<Self> {
+        Arc::new(SharedLogs::default())
+    }
+
+    fn push(&self, value: Value) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.0.push(value);
+        guard.1.push(std::thread::current().id());
+        self.cv.notify_all();
+    }
+
+    fn snapshot(&self) -> (Vec<Value>, Vec<ThreadId>) {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (guard.0.clone(), guard.1.clone())
+    }
+
+    fn wait_for_message(&self, needle: &str, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if guard.0.iter().any(|event| {
+                event["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains(needle))
+            }) {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
+        }
+    }
+}
+
+extern "C" fn shared_log(user: *mut c_void, log_json: *const c_char) {
+    if user.is_null() || log_json.is_null() {
+        return;
+    }
+    let shared = unsafe { &*(user as *const SharedLogs) };
+    let parsed = unsafe { CStr::from_ptr(log_json) }
+        .to_str()
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .unwrap_or(Value::Null);
+    shared.push(parsed);
+}
+
+fn finished_count(events: &[Value]) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            event["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("download batch finished"))
+        })
+        .count()
+}
+
+const DOWNLOAD_BATCH_OP: &str =
+    r#"{"op":"download_files","args":{"requests":[{"nsfid_or_url":""}]}}"#;
 
 #[test]
 fn abi_and_version_strings() {
@@ -1486,6 +1569,664 @@ fn log_callback_receives_synchronous_events_and_nothing_after_return() {
     unsafe {
         nodestone_client_close(client);
     }
+}
+
+#[test]
+fn persistent_log_callback_receives_cross_call_and_combined_events() {
+    let temp = TempDir::new("persistent-logs");
+    let client = unsafe { open_client(&temp) };
+    let shared = SharedLogs::new();
+    unsafe {
+        nodestone_client_set_log_callback(
+            client,
+            Some(shared_log),
+            Arc::as_ptr(&shared) as *mut c_void,
+        );
+    }
+    let op = CString::new(DOWNLOAD_BATCH_OP).expect("op CString");
+
+    // First call has no per-call log callback; the persistent callback still
+    // receives the synchronous events.
+    let mut out: *mut c_char = ptr::null_mut();
+    let rc = unsafe {
+        nodestone_client_call(
+            client,
+            op.as_ptr(),
+            None,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut out,
+        )
+    };
+    assert_eq!(rc, 0);
+    let _ = unsafe { take_output(out) };
+    let (first_events, _) = shared.snapshot();
+    assert!(!first_events.is_empty());
+    assert_eq!(finished_count(&first_events), 1);
+    let first_finished = first_events
+        .iter()
+        .find(|event| {
+            event["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("download batch finished"))
+        })
+        .expect("download completion log");
+    assert_eq!(first_finished["level"], json!(0));
+    assert_eq!(first_finished["level_name"], json!("info"));
+
+    // Second call adds a per-call callback: each event goes once to the
+    // per-call callback and once to the persistent callback.
+    let mut per_call = LogCollector::default();
+    let mut out: *mut c_char = ptr::null_mut();
+    let rc = unsafe {
+        nodestone_client_call(
+            client,
+            op.as_ptr(),
+            None,
+            Some(collect_log),
+            (&mut per_call as *mut LogCollector).cast(),
+            ptr::null_mut(),
+            &mut out,
+        )
+    };
+    assert_eq!(rc, 0);
+    let _ = unsafe { take_output(out) };
+    let (second_events, _) = shared.snapshot();
+    let delta = second_events.len() - first_events.len();
+    assert!(delta > 0);
+    assert_eq!(per_call.events.len(), delta);
+    assert_eq!(finished_count(&per_call.events), 1);
+    assert_eq!(finished_count(&second_events), 2);
+
+    // No event is delivered after the call returns.
+    std::thread::sleep(Duration::from_millis(25));
+    assert_eq!(shared.snapshot().0.len(), second_events.len());
+
+    // Clearing the persistent callback stops delivery to it; the per-call
+    // callback still works and is not duplicated.
+    unsafe {
+        nodestone_client_set_log_callback(client, None, ptr::null_mut());
+    }
+    let mut per_call_only = LogCollector::default();
+    let mut out: *mut c_char = ptr::null_mut();
+    let rc = unsafe {
+        nodestone_client_call(
+            client,
+            op.as_ptr(),
+            None,
+            Some(collect_log),
+            (&mut per_call_only as *mut LogCollector).cast(),
+            ptr::null_mut(),
+            &mut out,
+        )
+    };
+    assert_eq!(rc, 0);
+    let _ = unsafe { take_output(out) };
+    assert_eq!(per_call_only.events.len(), delta);
+    assert_eq!(finished_count(&per_call_only.events), 1);
+    assert_eq!(shared.snapshot().0.len(), second_events.len());
+
+    unsafe {
+        nodestone_client_close(client);
+    }
+    std::thread::sleep(Duration::from_millis(25));
+    assert_eq!(shared.snapshot().0.len(), second_events.len());
+}
+
+#[test]
+fn persistent_log_callback_replace_clear_and_close_lifecycle() {
+    let temp = TempDir::new("persistent-logs-lifecycle");
+    let client = unsafe { open_client(&temp) };
+    let first = SharedLogs::new();
+    let second = SharedLogs::new();
+    let op = CString::new(DOWNLOAD_BATCH_OP).expect("op CString");
+    let call_download = |client: *mut nodestone_client| {
+        let mut out: *mut c_char = ptr::null_mut();
+        let rc = unsafe {
+            nodestone_client_call(
+                client,
+                op.as_ptr(),
+                None,
+                None,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut out,
+            )
+        };
+        assert_eq!(rc, 0);
+        let _ = unsafe { take_output(out) };
+    };
+
+    unsafe {
+        nodestone_client_set_log_callback(
+            client,
+            Some(shared_log),
+            Arc::as_ptr(&first) as *mut c_void,
+        );
+    }
+    call_download(client);
+    let (first_events, _) = first.snapshot();
+    assert_eq!(finished_count(&first_events), 1);
+    assert!(second.snapshot().0.is_empty());
+
+    // Replacing delivers only to the new callback; the old callback receives
+    // no new events after the replacement returns.
+    unsafe {
+        nodestone_client_set_log_callback(
+            client,
+            Some(shared_log),
+            Arc::as_ptr(&second) as *mut c_void,
+        );
+    }
+    call_download(client);
+    assert_eq!(first.snapshot().0.len(), first_events.len());
+    let (second_events, _) = second.snapshot();
+    assert_eq!(finished_count(&second_events), 1);
+
+    // Clearing suppresses delivery to any persistent callback.
+    unsafe {
+        nodestone_client_set_log_callback(client, None, ptr::null_mut());
+    }
+    let mut per_call = LogCollector::default();
+    let mut out: *mut c_char = ptr::null_mut();
+    let rc = unsafe {
+        nodestone_client_call(
+            client,
+            op.as_ptr(),
+            None,
+            Some(collect_log),
+            (&mut per_call as *mut LogCollector).cast(),
+            ptr::null_mut(),
+            &mut out,
+        )
+    };
+    assert_eq!(rc, 0);
+    let _ = unsafe { take_output(out) };
+    assert_eq!(finished_count(&per_call.events), 1);
+    assert_eq!(first.snapshot().0.len(), first_events.len());
+    assert_eq!(second.snapshot().0.len(), second_events.len());
+
+    // Closing clears the registration; no callback is delivered after close
+    // returns, even after waiting.
+    unsafe {
+        nodestone_client_set_log_callback(
+            client,
+            Some(shared_log),
+            Arc::as_ptr(&second) as *mut c_void,
+        );
+    }
+    unsafe {
+        nodestone_client_close(client);
+    }
+    let after_close = second.snapshot().0.len();
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(second.snapshot().0.len(), after_close);
+}
+
+#[test]
+fn persistent_log_callback_runs_on_emitting_operation_thread() {
+    let temp = TempDir::new("persistent-logs-thread");
+    let client = unsafe { open_client(&temp) };
+    let shared = SharedLogs::new();
+    unsafe {
+        nodestone_client_set_log_callback(
+            client,
+            Some(shared_log),
+            Arc::as_ptr(&shared) as *mut c_void,
+        );
+    }
+    let main_thread = std::thread::current().id();
+    let client_addr = client as usize;
+    let worker = std::thread::spawn(move || {
+        let client = client_addr as *mut nodestone_client;
+        let op = CString::new(DOWNLOAD_BATCH_OP).expect("op CString");
+        let mut out: *mut c_char = ptr::null_mut();
+        let rc = unsafe {
+            nodestone_client_call(
+                client,
+                op.as_ptr(),
+                None,
+                None,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut out,
+            )
+        };
+        assert_eq!(rc, 0);
+        let _ = unsafe { take_output(out) };
+    });
+    let worker_thread = worker.thread().id();
+    assert!(
+        shared.wait_for_message("download batch finished", Duration::from_secs(10)),
+        "persistent callback should receive the worker thread's log event"
+    );
+    worker.join().expect("worker thread");
+    let (events, threads) = shared.snapshot();
+    assert!(!events.is_empty());
+    assert!(threads.iter().all(|thread| *thread == worker_thread));
+    assert!(threads.iter().all(|thread| *thread != main_thread));
+    assert_eq!(finished_count(&events), 1);
+
+    unsafe {
+        nodestone_client_close(client);
+    }
+}
+
+struct ReentrantReplace {
+    client: *mut nodestone_client,
+    replacement: *mut SharedLogs,
+    first_events: Vec<Value>,
+    replaced: bool,
+}
+
+extern "C" fn reentrant_replace_log(user: *mut c_void, log_json: *const c_char) {
+    if user.is_null() || log_json.is_null() {
+        return;
+    }
+    let context = unsafe { &mut *(user as *mut ReentrantReplace) };
+    let parsed = unsafe { CStr::from_ptr(log_json) }
+        .to_str()
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .unwrap_or(Value::Null);
+    context.first_events.push(parsed);
+    if !context.replaced {
+        context.replaced = true;
+        unsafe {
+            nodestone_client_set_log_callback(
+                context.client,
+                Some(shared_log),
+                context.replacement as *mut c_void,
+            );
+        }
+    }
+}
+
+#[test]
+fn persistent_log_callback_can_replace_itself_reentrantly() {
+    let temp = TempDir::new("persistent-logs-reentrant");
+    let client = unsafe { open_client(&temp) };
+    let replacement = SharedLogs::new();
+    let mut context = ReentrantReplace {
+        client,
+        replacement: Arc::as_ptr(&replacement) as *mut SharedLogs,
+        first_events: Vec::new(),
+        replaced: false,
+    };
+    unsafe {
+        nodestone_client_set_log_callback(
+            client,
+            Some(reentrant_replace_log),
+            (&mut context as *mut ReentrantReplace).cast(),
+        );
+    }
+    let op = CString::new(DOWNLOAD_BATCH_OP).expect("op CString");
+    let mut out: *mut c_char = ptr::null_mut();
+    let rc = unsafe {
+        nodestone_client_call(
+            client,
+            op.as_ptr(),
+            None,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut out,
+        )
+    };
+    assert_eq!(rc, 0);
+    let _ = unsafe { take_output(out) };
+    assert!(context.replaced);
+    assert_eq!(context.first_events.len(), 1);
+    let (replacement_events, _) = replacement.snapshot();
+    assert!(!replacement_events.is_empty());
+    assert_eq!(finished_count(&replacement_events), 1);
+
+    // The replacement remains registered for later calls.
+    let before = replacement_events.len();
+    let mut out: *mut c_char = ptr::null_mut();
+    let rc = unsafe {
+        nodestone_client_call(
+            client,
+            op.as_ptr(),
+            None,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut out,
+        )
+    };
+    assert_eq!(rc, 0);
+    let _ = unsafe { take_output(out) };
+    assert!(replacement.snapshot().0.len() > before);
+    assert_eq!(context.first_events.len(), 1);
+
+    unsafe {
+        nodestone_client_close(client);
+    }
+}
+
+struct ReentrantClose {
+    client: *mut nodestone_client,
+    invocations: AtomicUsize,
+    close_calls: AtomicUsize,
+}
+
+extern "C" fn close_inside_log(user: *mut c_void, _log_json: *const c_char) {
+    let state = unsafe { &*(user as *const ReentrantClose) };
+    state.invocations.fetch_add(1, Ordering::SeqCst);
+    state.close_calls.fetch_add(1, Ordering::SeqCst);
+    unsafe {
+        nodestone_client_close(state.client);
+    }
+}
+
+#[test]
+fn persistent_log_callback_close_is_reentrant_safe() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let temp = TempDir::new("persistent-logs-close-reentrant");
+        let client = unsafe { open_client(&temp) };
+        let state = ReentrantClose {
+            client,
+            invocations: AtomicUsize::new(0),
+            close_calls: AtomicUsize::new(0),
+        };
+        unsafe {
+            nodestone_client_set_log_callback(
+                client,
+                Some(close_inside_log),
+                (&state as *const ReentrantClose).cast_mut().cast(),
+            );
+        }
+        let op = CString::new(DOWNLOAD_BATCH_OP).expect("op CString");
+        let mut out: *mut c_char = ptr::null_mut();
+        let rc = unsafe {
+            nodestone_client_call(
+                client,
+                op.as_ptr(),
+                None,
+                None,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut out,
+            )
+        };
+        if !out.is_null() {
+            let _ = unsafe { take_output(out) };
+        }
+        // The client was closed from the callback; do not close it again.
+        let _ = tx.send((
+            rc,
+            state.invocations.load(Ordering::SeqCst),
+            state.close_calls.load(Ordering::SeqCst),
+        ));
+    });
+    let (rc, invocations, close_calls) = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("close inside persistent log callback did not return");
+    worker.join().expect("worker panicked");
+    assert!(
+        invocations >= 2,
+        "expected the shutdown log to re-enter the persistent callback, got {invocations}"
+    );
+    assert_eq!(close_calls, invocations);
+    let _ = rc;
+}
+
+struct BlockingLogs {
+    entered: Mutex<bool>,
+    entered_cv: Condvar,
+    release: Mutex<bool>,
+    release_cv: Condvar,
+    events: Mutex<Vec<Value>>,
+}
+
+impl BlockingLogs {
+    fn new() -> Arc<Self> {
+        Arc::new(BlockingLogs {
+            entered: Mutex::new(false),
+            entered_cv: Condvar::new(),
+            release: Mutex::new(false),
+            release_cv: Condvar::new(),
+            events: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn wait_entered(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = self
+            .entered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*guard {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .entered_cv
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
+        }
+        true
+    }
+
+    fn release(&self) {
+        let mut guard = self
+            .release
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = true;
+        self.release_cv.notify_all();
+    }
+}
+
+extern "C" fn blocking_log(user: *mut c_void, log_json: *const c_char) {
+    if user.is_null() || log_json.is_null() {
+        return;
+    }
+    let shared = unsafe { &*(user as *const BlockingLogs) };
+    let parsed = unsafe { CStr::from_ptr(log_json) }
+        .to_str()
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .unwrap_or(Value::Null);
+    let should_block = parsed["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("download batch finished"));
+    shared
+        .events
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(parsed);
+    if should_block {
+        let first = {
+            let mut entered = shared
+                .entered
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !*entered {
+                *entered = true;
+                shared.entered_cv.notify_all();
+                true
+            } else {
+                false
+            }
+        };
+        if first {
+            let mut release = shared
+                .release
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !*release {
+                release = shared
+                    .release_cv
+                    .wait(release)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+    }
+}
+
+#[test]
+fn persistent_log_callback_replace_waits_for_inflight_and_close_waits_for_inflight() {
+    let temp = TempDir::new("persistent-logs-inflight");
+    let client = unsafe { open_client(&temp) };
+    let blocking = BlockingLogs::new();
+    unsafe {
+        nodestone_client_set_log_callback(
+            client,
+            Some(blocking_log),
+            Arc::as_ptr(&blocking) as *mut c_void,
+        );
+    }
+    let client_addr = client as usize;
+    let worker = std::thread::spawn(move || {
+        let client = client_addr as *mut nodestone_client;
+        let op = CString::new(DOWNLOAD_BATCH_OP).expect("op CString");
+        let mut out: *mut c_char = ptr::null_mut();
+        let rc = unsafe {
+            nodestone_client_call(
+                client,
+                op.as_ptr(),
+                None,
+                None,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut out,
+            )
+        };
+        assert_eq!(rc, 0);
+        let _ = unsafe { take_output(out) };
+    });
+    assert!(
+        blocking.wait_entered(Duration::from_secs(10)),
+        "blocking callback should be entered"
+    );
+
+    // A concurrent replacement must wait for the in-flight old callback.
+    let replacement = SharedLogs::new();
+    let replacement_ptr = Arc::as_ptr(&replacement) as usize;
+    let replace_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let replace_done_flag = Arc::clone(&replace_done);
+    let replacer = std::thread::spawn(move || {
+        let client = client_addr as *mut nodestone_client;
+        unsafe {
+            nodestone_client_set_log_callback(
+                client,
+                Some(shared_log),
+                replacement_ptr as *mut c_void,
+            );
+        }
+        replace_done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        !replace_done.load(std::sync::atomic::Ordering::SeqCst),
+        "replacement must wait for an in-flight old callback"
+    );
+    blocking.release();
+    replacer.join().expect("replacer thread");
+    worker.join().expect("worker thread");
+    assert!(replace_done.load(std::sync::atomic::Ordering::SeqCst));
+
+    // Old callback receives no further events; new callback receives events
+    // from subsequent calls.
+    let old_count = blocking
+        .events
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len();
+    let replacement_before = replacement.snapshot().0.len();
+    let op = CString::new(DOWNLOAD_BATCH_OP).expect("op CString");
+    let mut out: *mut c_char = ptr::null_mut();
+    let rc = unsafe {
+        nodestone_client_call(
+            client,
+            op.as_ptr(),
+            None,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut out,
+        )
+    };
+    assert_eq!(rc, 0);
+    let _ = unsafe { take_output(out) };
+    assert_eq!(
+        blocking
+            .events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len(),
+        old_count
+    );
+    assert!(replacement.snapshot().0.len() > replacement_before);
+    assert!(finished_count(&replacement.snapshot().0) >= 1);
+
+    // Closing while a callback is in flight waits for it, then delivers
+    // nothing afterwards.
+    let blocking2 = BlockingLogs::new();
+    unsafe {
+        nodestone_client_set_log_callback(
+            client,
+            Some(blocking_log),
+            Arc::as_ptr(&blocking2) as *mut c_void,
+        );
+    }
+    let worker2 = std::thread::spawn(move || {
+        let client = client_addr as *mut nodestone_client;
+        let op = CString::new(DOWNLOAD_BATCH_OP).expect("op CString");
+        let mut out: *mut c_char = ptr::null_mut();
+        let rc = unsafe {
+            nodestone_client_call(
+                client,
+                op.as_ptr(),
+                None,
+                None,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut out,
+            )
+        };
+        let _ = unsafe { take_output(out) };
+        rc
+    });
+    assert!(blocking2.wait_entered(Duration::from_secs(10)));
+    let close_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let close_done_flag = Arc::clone(&close_done);
+    let closer = std::thread::spawn(move || {
+        let client = client_addr as *mut nodestone_client;
+        unsafe {
+            nodestone_client_close(client);
+        }
+        close_done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        !close_done.load(std::sync::atomic::Ordering::SeqCst),
+        "close must wait for an in-flight callback"
+    );
+    blocking2.release();
+    closer.join().expect("closer thread");
+    let _ = worker2.join().expect("worker2 thread");
+    assert!(close_done.load(std::sync::atomic::Ordering::SeqCst));
+    let after_close = blocking2
+        .events
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len();
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        blocking2
+            .events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len(),
+        after_close
+    );
 }
 
 #[test]

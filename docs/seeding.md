@@ -51,7 +51,7 @@
 }
 ```
 
-结果包含 `version_id`、`torrents_added`、`files_seeded`、`files_missing`、`files_unknown`、`torrent_hashes`、`missing` 与 `unknown`。`missing` 是匹配到种子但本地缺失的文件，`unknown` 是无法从已发布信息映射到种子的文件。若版本没有任何文件能映射到缓存种子且没有选中任何文件，操作返回 `MetadataUnavailable`（44）或此前记录的错误。C ABI 中省略 `fetch_missing_metadata` 时默认为 `true`；Java 的两参数重载与 .NET 的默认参数传入 `false`，需要开启抓取时要显式传参。该操作受准入检查控制，返回 `UploadDisabled` 时不会扫描文件也不会添加种子。
+结果包含 `version_id`、`torrents_added`、`files_seeded`、`files_missing`、`files_unknown`、`torrent_hashes`、`missing` 与 `unknown`。`missing` 是匹配到种子但本地缺失的文件，`unknown` 是无法从已发布信息映射到种子的文件。若版本没有任何文件能映射到缓存种子且没有选中任何文件，操作返回 `MetadataUnavailable`（44）或此前记录的错误。C ABI 中省略 `fetch_missing_metadata` 时默认为 `true`；Java 与 .NET 的旧重载默认传入 `false`，需要开启抓取时要显式传参。该操作受准入检查控制，返回 `UploadDisabled` 时不会扫描文件也不会添加种子。
 
 ## 5. 服务做种、状态与生命周期
 
@@ -97,9 +97,9 @@
 
 ## 8. Java 与 .NET 对应方法
 
-Java 绑定通过 `seedTorrent(path, savePath, contentPath)` 添加种子，`planSeed`、`seedDownloaded`、`seedVersion(versionJson, seedDir, fetchMissingMetadata)`、`seedStatus`、`serviceSeed(hash, runForMs)`、`pauseSeed`、`resumeSeed` 与 `stopSeed` 对应同名操作；上传控制方法为 `uploadLimits`、`setUploadLimits(UploadLimits)`、`uploadedToday`、`remainingDailyUpload`、`uploadPolicy`、`setUploadPolicy(UploadPolicy)`、`networkCost` 与 `setNetworkCost(String)`。Java 的 `seedVersion` 不暴露 `assets_dir` 与 `libraries_dir` 参数，也没有单独的 `seed_state` 包装方法，`seedState` 仅由 .NET 绑定的 `SeedState` 提供。
+Java 绑定通过 `seedTorrent(path, savePath, contentPath)` 添加种子，`planSeed`、`seedDownloaded`、`seedVersion(versionJson, seedDir, fetchMissingMetadata)`、`seedStatus`、`seedState(hash)`、`serviceSeed(hash, runForMs)`、`pauseSeed`、`resumeSeed` 与 `stopSeed` 对应同名操作；上传控制方法为 `uploadLimits`、`setUploadLimits(UploadLimits)`、`uploadedToday`、`remainingDailyUpload`、`uploadPolicy`、`setUploadPolicy(UploadPolicy)`、`networkCost` 与 `setNetworkCost(String)`。Java 的 `seedVersion` 另有 `(versionJson, seedDir, assetsDir, librariesDir, fetchMissingMetadata)` 与四参数便捷重载，`assetsDir` 或 `librariesDir` 为 `null` 时由核心按默认目录查找；`seedState` 返回状态名，未知哈希抛 `TorrentUnavailable`。
 
-.NET 绑定中对应的是 `SeedTorrent`、`PlanSeed`、`SeedDownloaded`、`SeedVersion(versionJson, seedDir, fetchMissingMetadata)`、`SeedStatus`、`SeedState`、`ServiceSeed(hash, runForMs)`、`PauseSeed`、`ResumeSeed`、`StopSeed`，以及 `UploadLimits`、`SetUploadLimits`、`UploadedToday`、`RemainingDailyUpload`、`GetUploadPolicy`、`SetUploadPolicy`、`GetNetworkCost`、`SetNetworkCost`。两个绑定在未显式指定时都把 `fetchMissingMetadata` 设为 `false`，而 C ABI 省略 `fetch_missing_metadata` 时默认为 `true`，跨语言复现行为时需显式传参。
+.NET 绑定中对应的是 `SeedTorrent`、`PlanSeed`、`SeedDownloaded`、`SeedVersion(versionJson, seedDir, fetchMissingMetadata)`、`SeedVersion(versionJson, seedDir, assetsDir, librariesDir, fetchMissingMetadata)`、`SeedStatus`、`SeedState`、`ServiceSeed(hash, runForMs)`、`PauseSeed`、`ResumeSeed`、`StopSeed`，以及 `UploadLimits`、`SetUploadLimits`、`UploadedToday`、`RemainingDailyUpload`、`GetUploadPolicy`、`SetUploadPolicy`、`GetNetworkCost`、`SetNetworkCost`。两个绑定在未显式指定时都把 `fetchMissingMetadata` 设为 `false`，而 C ABI 省略 `fetch_missing_metadata` 时默认为 `true`，跨语言复现行为时需显式传参；新重载的 `assetsDir`/`librariesDir` 为 `null` 时由核心按默认目录查找。
 
 ## 9. 建议的本地版本做种流程
 
@@ -109,4 +109,4 @@ Java 绑定通过 `seedTorrent(path, savePath, contentPath)` 添加种子，`pla
 4. 周期性调用 `service_seed` 驱动会话并更新界面；需要暂停时调用 `pause_seed`，结束时调用 `stop_seed`。
 5. 退出前停止所有做种并关闭客户端；恢复数据会在下次添加同一内容时自动尝试复用。
 
-适用 SDK 0.5.0-pre.2 · 最后核对 2026-12-20
+适用 SDK 0.5.0-pre.3 · 最后核对 2026-12-21

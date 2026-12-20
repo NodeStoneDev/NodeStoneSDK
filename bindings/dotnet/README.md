@@ -11,10 +11,10 @@
 ## 2. 构建
 
 ```bash
-dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -p:NodestoneSdkVersion=0.5.0-pre.2
+dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -p:NodestoneSdkVersion=0.5.0-pre.3
 ```
 
-`NodestoneSdkVersion` 建议显式传成根 `Cargo.toml` 的 workspace 版本（上例为 `0.5.0-pre.2`）；不传时构建只发警告，程序集不带版本号。smoke 项目可通过 `-p:NODESTONE_NATIVE_DIR=<目录>`（或同名环境变量）把 `nodestone.dll` 复制到输出目录。
+`NodestoneSdkVersion` 建议显式传成根 `Cargo.toml` 的 workspace 版本（上例为 `0.5.0-pre.3`）；不传时构建只发警告，程序集不带版本号。smoke 项目可通过 `-p:NODESTONE_NATIVE_DIR=<目录>`（或同名环境变量）把 `nodestone.dll` 复制到输出目录。
 
 ## 3. 公开 API 与 C ABI 对应
 
@@ -27,13 +27,13 @@ C ABI 是基于 JSON 信封的不透明句柄接口：`nodestone_client_open(con
 | `GetTorrentForUrl`, `GetTorrent`, `GetFile`, `GetFiles` | `get_torrent_for_url`, `get_torrent`, `get_file`, `get_files` |
 | `DownloadFiles`, `FetchFiles` | `download_files`, `fetch_files`（进度回调与 `CancellationFlag`） |
 | `SeedTorrent`, `PlanSeed`, `SeedDownloaded`, `SeedStatus`, `SeedState`, `ServiceSeed`, `PauseSeed`, `ResumeSeed`, `StopSeed` | `seed_torrent`, `plan_seed`, `seed_downloaded`, `seed_status`, `seed_state`, `service_seed`, `pause_seed`, `resume_seed`, `stop_seed` |
-| `SeedVersion` | `seed_version` |
+| `SeedVersion`（含 `assetsDir`/`librariesDir` 重载） | `seed_version` |
 | `AddProvider`, `Providers`, `ProviderRevision` | `add_provider`, `provider_count`/`provider_at`, `provider_revision` |
 | `SetOptions`, `OptionsJson` | `set_options`, `options_json` |
 | `SetUploadLimits`, `UploadLimits`, `UploadedToday`, `RemainingDailyUpload`, `CacheSize` | `set_upload_limits`, `upload_limits`, `uploaded_today`, `remaining_daily_upload`, `cache_size` |
 | `GetUploadPolicy`, `SetUploadPolicy`, `GetNetworkCost`, `SetNetworkCost` | `upload_policy`, `set_upload_policy`, `network_cost`, `set_network_cost` |
 | `Prune`, `Diagnostics` | `prune`, `diagnostics` |
-| `SetLogCallback` | `nodestone_client_call` 的 `log_cb`（同步、调用线程） |
+| `SetLogCallback` | `nodestone_client_set_log_callback`（持久回调，可在任意日志线程触发） |
 | `NodestoneSdk.AbiVersion` / `SdkVersion` / `LibtorrentVersion` / `NcpVersion` / `DefaultCompassUrl` / `DefaultMetadataBaseUrl` / `NsfidForUrl` | `nodestone_abi_version` / `nodestone_version` / `nodestone_libtorrent_version` / `nodestone_ncp_version` / 默认地址 / `nodestone_nsfid_for_url` |
 
 补充约定：
@@ -47,6 +47,7 @@ C ABI 是基于 JSON 信封的不透明句柄接口：`nodestone_client_open(con
 
 * 进度回调在调用线程同步触发，`nodestone_client_call` 返回后不再回调；终态帧 `terminal=true` 保证出现（含错误/取消）。
 * 回调抛出异常会记录并在 native 调用返回后重新抛出。
+* `SetLogCallback(callback)` 安装持久日志回调，接收该客户端所有日志（含调用返回后引擎或后台线程产生的日志），可在任意触发日志的线程运行，直到被替换、传 `null` 清除或 `Dispose()`；`null` 清除注册。回调必须线程安全且不要阻塞；在活动调用线程上抛出的异常会在 native 调用返回后重新抛出，其他线程上的异常被吞掉。替换、清除与 `Dispose()` 会等待旧回调在其他线程上的在飞调用返回，`Dispose()` 返回后不再触发回调。
 * `CancellationFlag` 现为纯托管标志；取消时调用 `nodestone_cancel_cancel`；每个调用拥有独立的 `nodestone_cancel` 句柄。
 * 进度 JSON 映射：`files_done/files_total/bytes_done/bytes_total/rate/upload_rate/download_rate/num_peers/num_seeds/torrent_count/total_upload/total_download`，以及 `current_nsfid`；`scope`、`item_index`、`terminal` 仅供内部解析。
 
@@ -56,9 +57,11 @@ C ABI 是基于 JSON 信封的不透明句柄接口：`nodestone_client_open(con
 
 `ServiceSeed(hash, runForMs = 1000)` 调用 `service_seed` 并返回 `SeedStatus` 快照：最多推进 `runForMs` 毫秒（负值按 0），遇到 `seeding`/`finished` 可提前返回，`error`/`stalled` 也通过状态的 `State` 返回；未知 hash 抛 `TorrentUnavailable`。它直接传递 `run_for_ms`，不再通过定时器取消来模拟。`SeedStatus(hash)` 通过 `seed_status` 列表查找，未知 hash 抛 `TorrentUnavailable`。`SeedState(hash)` 直接调用 `seed_state`。
 
+`SeedVersion(versionJson, seedDir = null, fetchMissingMetadata = false)` 保留原有默认行为；`SeedVersion(versionJson, seedDir, assetsDir, librariesDir, fetchMissingMetadata = false)` 可显式传入资源与库目录，`null` 时由核心按默认目录查找。两个重载在未显式指定时都传 `fetch_missing_metadata = false`，而 C ABI 省略该字段时为 `true`，需要抓取缺失元数据时要显式传 `true`。
+
 ## 6. 注意事项
 
-* C ABI 错误对象不含 `local_revision`，因此托管 `NodestoneException.LocalRevision` 恒为 `-1`；并提供 `Phase` 与 `Retryable` 属性。
+* C ABI 错误对象包含 `local_revision`；托管 `NodestoneException.LocalRevision` 在错误携带修订号时返回该修订号，未知时为 `-1`。同时提供 `Phase` 与 `Retryable` 属性。
 * `BatchResult.FilesVerified` 与 `FilesUnverifiable` 来自 ABI 批量结果顶层的 `files_verified` / `files_unverifiable`；未启用元数据校验时两者均为 `0`。
 * 批量调用在 `fail_fast` 开启时失败会抛出顶层异常；关闭时逐项失败保留在 `BatchResult.Failures` 中。
 
@@ -71,10 +74,10 @@ C ABI 是基于 JSON 信封的不透明句柄接口：`nodestone_client_open(con
 ```bash
 export NODESTONE_NATIVE_DIR="$PWD/target/debug"
 export PATH="$PWD/target/debug:$PATH"
-dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -p:NodestoneSdkVersion=0.5.0-pre.2
+dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -p:NodestoneSdkVersion=0.5.0-pre.3
 dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj --no-build
-dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -p:NodestoneSdkVersion=0.5.0-pre.2
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -p:NodestoneSdkVersion=0.5.0-pre.3
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj --no-build -- bindings/test-fixtures/seeding
 ```
 
-适用 SDK 0.5.0-pre.2 · 最后核对 2026-12-19
+适用 SDK 0.5.0-pre.3 · 最后核对 2026-12-21

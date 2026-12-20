@@ -46,6 +46,10 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Install native dependencies
         run: |
           sudo apt-get update
@@ -116,6 +120,9 @@ jobs:
           dotnet build "$OFFLINE" -p:NodestoneSdkVersion="$VERSION"
           LD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
             dotnet run --project "$OFFLINE" --no-build
+
+      - name: Packaging and metadata script tests
+        run: python3 scripts/test_packaging.py
 
   windows:
     name: windows-x64
@@ -229,6 +236,9 @@ jobs:
           "$DOTNET" build "$OFFLINE" -p:NodestoneSdkVersion="$VERSION"
           "$DOTNET" run --project "$OFFLINE" --no-build
 
+      - name: Packaging and metadata script tests
+        run: python scripts/test_packaging.py
+
   macos:
     name: macos-${{ matrix.arch }}
     strategy:
@@ -251,6 +261,10 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -331,3 +345,6 @@ jobs:
           dotnet build "$OFFLINE" -p:NodestoneSdkVersion="$VERSION"
           DYLD_LIBRARY_PATH="$NODE_LIBS:${DYLD_LIBRARY_PATH:-}" \
             dotnet run --project "$OFFLINE" --no-build
+
+      - name: Packaging and metadata script tests
+        run: python3 scripts/test_packaging.py
