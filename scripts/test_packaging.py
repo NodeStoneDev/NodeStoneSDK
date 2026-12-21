@@ -16,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import traceback
 import warnings
 import zipfile
 from pathlib import Path
@@ -655,12 +656,29 @@ def test_symlinks_and_rejections(tmp):
          "--format", "tar.gz", "--epoch", "0"])
     with zipfile.ZipFile(zip_out, "r") as zf:
         info = zf.getinfo("link.txt")
-        assert (info.external_attr >> 16) & stat.S_IFMT(stat.S_IFLNK) == stat.S_IFLNK
-        assert zf.read("link.txt") == b"data.txt"
+        link_mode = (info.external_attr >> 16) & stat.S_IFMT(stat.S_IFLNK)
+        assert link_mode == stat.S_IFLNK, (
+            "zip symlink mode: got %s from external_attr=%s"
+            % (oct(link_mode), hex(info.external_attr))
+        )
+        link_payload = zf.read("link.txt")
+        assert link_payload == b"data.txt", (
+            "zip symlink payload: got %r, readlink=%r"
+            % (link_payload, os.readlink(base / "link.txt"))
+        )
     with tarfile.open(tar_out, "r:gz") as tf:
         member = tf.getmember("link.txt")
-        assert member.issym() and member.linkname == "data.txt"
-        assert member.mode == 0o777
+        assert member.issym(), (
+            "tar symlink type: got %r, expected %r"
+            % (member.type, tarfile.SYMTYPE)
+        )
+        assert member.linkname == "data.txt", (
+            "tar symlink target: got %r, readlink=%r"
+            % (member.linkname, os.readlink(base / "link.txt"))
+        )
+        assert member.mode == 0o777, (
+            "tar symlink mode: got %s, expected 777" % oct(member.mode)
+        )
 
     escaping = tmp / "escape"
     escaping.mkdir()
@@ -671,7 +689,10 @@ def test_symlinks_and_rejections(tmp):
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     assert proc.returncode != 0, "escaping symlink was accepted"
-    assert "symlink" in proc.stdout.lower()
+    assert "symlink" in proc.stdout.lower(), (
+        "expected symlink rejection, got rc=%r output=%r"
+        % (proc.returncode, proc.stdout)
+    )
 
 
 def main():
@@ -690,6 +711,7 @@ def main():
             print("   ok")
         except Exception as exc:  # noqa: BLE001 - report all failures
             failures += 1
+            traceback.print_exc()
             print("   FAILED: %s: %s" % (type(exc).__name__, exc))
     if failures:
         print("%d test group(s) failed" % failures)

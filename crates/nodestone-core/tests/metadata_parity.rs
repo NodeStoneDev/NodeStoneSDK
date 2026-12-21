@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -102,15 +102,18 @@ struct TempRoot {
     root: PathBuf,
 }
 
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
 impl TempRoot {
     fn new(name: &str) -> Self {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let sequence = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "nodestone-metadata-{name}-{}-{stamp}",
-            std::process::id()
+            "nodestone-metadata-{name}-{}-{stamp}-{sequence}",
+            std::process::id(),
         ));
         fs::create_dir_all(root.join("store")).unwrap();
         fs::create_dir_all(root.join("downloads")).unwrap();
