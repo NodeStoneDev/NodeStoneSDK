@@ -995,15 +995,21 @@ impl Client {
         };
         // A previous run may have saved a .torrent and exited before its file
         // tree was expanded; recover it now instead of waiting for the first
-        // resolve. Per-torrent failures are logged and skipped.
-        if let Err(error) = client.expand_pending_torrents() {
-            client.emit_log(
-                1,
-                format!(
-                    "cannot expand cached torrents while opening the client: {}",
-                    error.message
-                ),
-            );
+        // resolve. Per-torrent failures are logged and skipped. Without a
+        // cached manifest the lazy recovery in `resolve` must answer from the
+        // cached torrent without triggering a manifest fetch.
+        let has_manifest_timestamp =
+            matches!(client.store.get_revision_fetched_at(), Ok(value) if value > 0);
+        if has_manifest_timestamp {
+            if let Err(error) = client.expand_pending_torrents() {
+                client.emit_log(
+                    1,
+                    format!(
+                        "cannot expand cached torrents while opening the client: {}",
+                        error.message
+                    ),
+                );
+            }
         }
         Ok(client)
     }
