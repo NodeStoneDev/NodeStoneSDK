@@ -996,3 +996,215 @@ fn seeds_bytes_to_a_second_client_over_a_tracker() {
     drop(reloaded);
     downloader.shutdown();
 }
+
+#[test]
+fn stop_seed_cancels_an_in_progress_torrent_download() {
+    let temp = TempRoot::new("stop-transfer");
+    let tracker = TrackerServer::start();
+    let tracker_url = tracker.announce_url();
+    let server = TestServer::start();
+    let base = server.base();
+
+    let alpha_nsfid = nsfid_from_url(ALPHA_URL).unwrap();
+    let raw = raw_kv(&[(&alpha_nsfid, TORRENT_HASH)]);
+    let torrents = map_entries(vec![(
+        TORRENT_HASH.to_string(),
+        json!({ "delivery": { "url": [format!("{base}/fixtures/seeding-fixture.torrent")] } }),
+    )]);
+    let (_, public_key) = serve_manifest(&server, "stopns", 1, raw, torrents, json!({}));
+    server.normal("/fixtures/seeding-fixture.torrent", 200, TORRENT.to_vec());
+
+    let seeder_root = temp.path().join("seeder");
+    let seed_content = temp.path().join("seed-content");
+    write_seed_content(&seed_content);
+    let torrent_file = temp.path().join("seeding.torrent");
+    std::fs::write(&torrent_file, TORRENT).unwrap();
+
+    let (seeder_start, seeder_end) = next_ports();
+    let seeder = Client::open(Config {
+        providers: vec![provider(
+            "stopns",
+            vec!["http://127.0.0.1:1/unused".to_string()],
+            &public_key,
+        )],
+        cache_dir: seeder_root.join("cache"),
+        download_dir: seeder_root.join("download"),
+        options: Options {
+            enable_dht: Some(false),
+            enable_lsd: Some(false),
+            extra_trackers: vec![tracker_url.clone()],
+            listen_port_start: seeder_start,
+            listen_port_end: seeder_end,
+            // Keep the transfer in flight long enough to observe a live
+            // download, then cancel it through `stop_seed` on the other client.
+            upload_limits: UploadLimits {
+                rate_limit: 1024,
+                daily_limit: DAILY_LIMIT,
+            },
+            ..Options::default()
+        },
+    })
+    .unwrap();
+    seeder.set_network_cost(NetworkCost::Unmetered).unwrap();
+    assert_eq!(
+        seeder
+            .seed_torrent(
+                torrent_file.to_str().unwrap(),
+                Some(seed_content.to_str().unwrap())
+            )
+            .unwrap(),
+        TORRENT_HASH
+    );
+    let seeder_ready = wait_for(
+        || {
+            seeder
+                .service_seed_for(TORRENT_HASH, 100, None, None)
+                .map(|status| active_seed_state(status.state) && status.progress >= 1.0)
+                .unwrap_or(false)
+        },
+        Duration::from_secs(30),
+        || {},
+    );
+    assert!(
+        seeder_ready,
+        "seeder never reached an active seeding state: {:?}",
+        seeder.seed_status()
+    );
+
+    let downloader_root = temp.path().join("downloader");
+    let (downloader_start, downloader_end) = next_ports();
+    let downloader = Client::open(Config {
+        providers: vec![provider("stopns", vec![base.clone()], &public_key)],
+        cache_dir: downloader_root.join("cache"),
+        download_dir: downloader_root.join("download"),
+        options: Options {
+            enable_dht: Some(false),
+            enable_lsd: Some(false),
+            extra_trackers: vec![tracker_url.clone()],
+            listen_port_start: downloader_start,
+            listen_port_end: downloader_end,
+            stall_timeout_seconds: 10,
+            ..Options::default()
+        },
+    })
+    .unwrap();
+    downloader.set_network_cost(NetworkCost::Unmetered).unwrap();
+    assert_eq!(downloader.refresh_manifest().unwrap(), 1);
+
+    let cancel = CancelHandle::new();
+    let worker_cancel = cancel.clone();
+    let finished = Arc::new(AtomicBool::new(false));
+    let worker_finished = Arc::clone(&finished);
+    let downloader_ref = &downloader;
+    let (transfer_started, stop_result, timed_out) = thread::scope(|scope| {
+        let handle = scope.spawn(move || {
+            let result = downloader_ref.download_files(
+                &[FileRequest {
+                    nsfid_or_url: ALPHA_URL.to_string(),
+                    target_path: None,
+                }],
+                None,
+                Some(worker_cancel),
+            );
+            worker_finished.store(true, Ordering::SeqCst);
+            result
+        });
+
+        let transfer_started = wait_for(
+            || {
+                let _ = seeder.service_seed_for(TORRENT_HASH, 100, None, None);
+                seeder
+                    .seed_status()
+                    .map(|statuses| statuses.iter().any(|s| s.total_upload > 0))
+                    .unwrap_or(false)
+            },
+            Duration::from_secs(45),
+            || {},
+        );
+        let stop_result = if transfer_started && !finished.load(Ordering::SeqCst) {
+            Some(downloader.stop_seed(TORRENT_HASH))
+        } else {
+            None
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !finished.load(Ordering::SeqCst) && Instant::now() < deadline {
+            let _ = seeder.service_seed_for(TORRENT_HASH, 100, None, None);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let timed_out = !finished.load(Ordering::SeqCst);
+        if timed_out {
+            cancel.cancel();
+        }
+        let outcome = handle.join().expect("download worker panicked");
+        (transfer_started, stop_result, (timed_out, outcome))
+    });
+
+    assert!(
+        transfer_started,
+        "the download never started moving bytes: seeder={:?} tracker={:?}",
+        seeder.seed_status(),
+        tracker.announced()
+    );
+    let stop_result =
+        stop_result.expect("stop_seed must be called while the transfer is in flight");
+    assert!(stop_result.is_ok(), "stop_seed failed: {stop_result:?}");
+
+    let (timed_out, outcome) = timed_out;
+    assert!(
+        !timed_out,
+        "the download worker did not stop after stop_seed: seeder={:?}",
+        seeder.seed_status()
+    );
+    match outcome {
+        Ok(outcome) => {
+            assert_eq!(outcome.failure_count(), 1, "{outcome:?}");
+            let failure = outcome.failures().next().unwrap();
+            assert_eq!(
+                failure.code,
+                ErrorCode::Cancelled.as_i32(),
+                "unexpected failure: {failure:?}"
+            );
+            assert_eq!(failure.code_name, "Cancelled");
+            assert!(
+                failure.message.contains("stopped"),
+                "unexpected failure message: {}",
+                failure.message
+            );
+        }
+        Err(error) => {
+            assert_eq!(
+                error.code,
+                ErrorCode::Cancelled,
+                "unexpected error: {error:?}"
+            );
+            assert!(
+                error.message.contains("stopped"),
+                "unexpected error message: {}",
+                error.message
+            );
+        }
+    }
+    assert!(
+        downloader
+            .seed_status()
+            .map(|s| s.is_empty())
+            .unwrap_or(false),
+        "the stopped download must not stay registered as a seed: {:?}",
+        downloader.seed_status()
+    );
+    let stop_again = downloader
+        .stop_seed(TORRENT_HASH)
+        .expect_err("a stopped download must not remain registered");
+    assert_eq!(
+        stop_again.code,
+        ErrorCode::TorrentUnavailable,
+        "unexpected error: {stop_again}"
+    );
+    assert!(
+        active_seed_state(seeder.seed_state(TORRENT_HASH).unwrap()),
+        "the seeder must remain active after the downloader stops: {:?}",
+        seeder.seed_state(TORRENT_HASH)
+    );
+    seeder.stop_seed(TORRENT_HASH).unwrap();
+}

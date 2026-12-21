@@ -3898,7 +3898,7 @@ impl Client {
         let options = MagnetOptions::new(&state_dir);
         let id = session
             .add_magnet(magnet, &options)
-            .map_err(|error| engine_failure("cannot add magnet to the engine", error, ""))?;
+            .map_err(|error| magnet_failure("cannot add magnet to the engine", error))?;
         let timeout_seconds = {
             let value = self.current_options().request_timeout_seconds;
             if value > 0 {
@@ -3911,12 +3911,12 @@ impl Client {
         let result = (|| -> Result<Vec<u8>> {
             loop {
                 check_cancel(cancel)?;
-                let status = session.torrent_status(&id).map_err(|error| {
-                    engine_failure("cannot read magnet metadata status", error, "")
-                })?;
+                let status = session
+                    .torrent_status(&id)
+                    .map_err(|error| magnet_failure("cannot read magnet metadata status", error))?;
                 if status.errc != 0 {
                     return Err(Error::new(
-                        ErrorCode::DownloadFailed,
+                        ErrorCode::TorrentUnavailable,
                         format!(
                             "libtorrent reported torrent error {} while fetching magnet metadata",
                             status.errc
@@ -3925,14 +3925,16 @@ impl Client {
                     .with_phase(ErrorPhase::Engine));
                 }
                 if status.has_metadata {
-                    return session.torrent_metadata(&id).map_err(|error| {
-                        engine_failure("cannot export torrent metadata", error, "")
-                    });
+                    return session
+                        .torrent_metadata(&id)
+                        .map_err(|error| magnet_failure("cannot export torrent metadata", error));
                 }
                 if Instant::now() >= deadline {
                     return Err(Error::new(
-                        ErrorCode::DownloadFailed,
-                        format!("magnet metadata did not arrive within {timeout_seconds}s"),
+                        ErrorCode::TorrentUnavailable,
+                        format!(
+                            "timed out waiting for torrent metadata from the swarm after {timeout_seconds}s"
+                        ),
                     )
                     .with_phase(ErrorPhase::Engine));
                 }
@@ -5988,6 +5990,17 @@ fn engine_failure(context: &str, error: EngineError, nsfid: &str) -> Error {
         .with_nsfid(nsfid)
 }
 
+/// Maps errors from the magnet metadata path. The 0.4 contract reported any
+/// swarm/metadata failure as `TorrentUnavailable`; storage and session errors
+/// keep their more specific mapping.
+fn magnet_failure(context: &str, error: EngineError) -> Error {
+    match error {
+        EngineError::Io(_) | EngineError::NotRunning(_) => engine_failure(context, error, ""),
+        other => Error::new(ErrorCode::TorrentUnavailable, format!("{context}: {other}"))
+            .with_phase(ErrorPhase::Engine),
+    }
+}
+
 /// Maps a libtorrent torrent error code (`TorrentStatus::errc`) to an SDK
 /// error: `ENOSPC` (28) means the disk is full; anything else is a generic
 /// download failure.
@@ -6498,7 +6511,7 @@ mod runtime_settings_tests {
         let invalid = client
             .fetch_magnet_metadata("not a magnet", &cancel)
             .unwrap_err();
-        assert_eq!(invalid.code, ErrorCode::TorrentInvalid);
+        assert_eq!(invalid.code, ErrorCode::TorrentUnavailable);
 
         let timed_out = client
             .fetch_magnet_metadata(
@@ -6506,8 +6519,10 @@ mod runtime_settings_tests {
                 &cancel,
             )
             .unwrap_err();
-        assert_eq!(timed_out.code, ErrorCode::DownloadFailed);
-        assert!(timed_out.message.contains("did not arrive"));
+        assert_eq!(timed_out.code, ErrorCode::TorrentUnavailable);
+        assert!(timed_out
+            .message
+            .contains("timed out waiting for torrent metadata"));
         let _ = fs::remove_dir_all(&root);
     }
 }

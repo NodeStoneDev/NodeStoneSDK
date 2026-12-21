@@ -1963,13 +1963,58 @@ int64_t nse_session_torrent_export(nse_session* session, char const* id, uint8_t
         if (capacity < 0) throw_error(NSE_ERR_INVALID_ARGUMENT, "capacity must be non-negative");
         if (capacity > 0 && !buffer) throw_error(NSE_ERR_INVALID_ARGUMENT, "buffer is null");
         std::lock_guard<std::mutex> lock(session->mutex);
-        lt::torrent_handle& handle = find_handle_locked(*session, id);
+        if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
+        lt::torrent_handle handle = find_handle_locked(*session, id);
         std::shared_ptr<lt::torrent_info const> const ti = handle.torrent_file();
-        if (!ti) throw_error(NSE_ERR_NO_METADATA, std::string("torrent has no metadata yet: ") + id);
+        if (!ti)
+            throw_error(NSE_ERR_NO_METADATA, std::string("torrent has no metadata yet: ") + id);
+        lt::info_hash_t const target = handle.info_hashes();
+        // Ask libtorrent to assemble resume data. For v2 torrents the resume
+        // data carries the merkle trees reconstructed from the verified
+        // metadata; exporting only the torrent_info would silently drop the
+        // piece layers (or require allow_missing_piece_layer, as 0.4 did not).
+        handle.save_resume_data(lt::torrent_handle::save_info_dict);
 
-        lt::add_torrent_params tmp;
-        tmp.ti = std::const_pointer_cast<lt::torrent_info>(ti);
-        std::vector<char> const bytes = lt::write_torrent_file_buf(tmp, lt::write_flags::allow_missing_piece_layer);
+        std::vector<char> bytes;
+        std::string failure;
+        bool saved = false;
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (!saved && failure.empty())
+        {
+            std::vector<lt::alert*> alerts;
+            session->session->pop_alerts(&alerts);
+            for (lt::alert* raw : alerts)
+            {
+                if (auto const* resume = lt::alert_cast<lt::save_resume_data_alert>(raw))
+                {
+                    if (!(resume->handle.info_hashes() == target)) continue;
+                    if (!resume->params.ti) continue;
+                    bytes = lt::write_torrent_file_buf(resume->params, lt::write_torrent_flags_t{});
+                    saved = true;
+                    break;
+                }
+                if (auto const* failed = lt::alert_cast<lt::save_resume_data_failed_alert>(raw))
+                {
+                    if (failed->handle.info_hashes() == target)
+                    {
+                        failure = "cannot assemble torrent metadata: "
+                            + error_code_message(failed->error);
+                        break;
+                    }
+                }
+            }
+            if (saved || !failure.empty()) break;
+            if (std::chrono::steady_clock::now() >= deadline)
+            {
+                failure = "timed out assembling a .torrent from torrent metadata";
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (!saved)
+            throw_error(NSE_ERR_LIBTORRENT,
+                        failure.empty() ? "cannot assemble torrent metadata" : failure);
+
         std::int64_t const needed = static_cast<std::int64_t>(bytes.size());
         if (buffer && capacity > 0 && !bytes.empty())
         {
