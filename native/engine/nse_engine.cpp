@@ -1344,6 +1344,8 @@ int32_t nse_session_create(nse_session_config const* config, nse_session** out_s
         // No NAT traversal in the SDK. UPnP/NAT-PMP can make session teardown
         // wait about 20 seconds for a router that is not answering.
         pack.set_bool(lt::settings_pack::enable_natpmp, false);
+        pack.set_bool(lt::settings_pack::enable_upnp, false);
+        pack.set_int(lt::settings_pack::active_limit, 40);
         pack.set_bool(lt::settings_pack::allow_multiple_connections_per_ip, true);
         pack.set_int(lt::settings_pack::ns_source_filter, config->source_filter);
         pack.set_int(lt::settings_pack::max_web_seed_connections,

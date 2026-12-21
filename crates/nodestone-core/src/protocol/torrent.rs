@@ -15,6 +15,8 @@ use crate::protocol::url::{encode_path_segment, is_portable_segment, nsfid_from_
 use crate::util::to_hex;
 
 const MAX_DECODE_DEPTH: usize = 100;
+const MAX_BENCODE_ITEMS: usize = 1_000_000;
+const MAX_TORRENT_FILES: usize = 100_000;
 const MAX_DIRECTORY_DEPTH: usize = 100;
 const MIN_PIECE_LENGTH: i64 = 16 * 1024;
 const MAX_PIECE_LENGTH: i64 = ((1 << 15) - 1) * 0x4000;
@@ -166,7 +168,12 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     return Ok(Bencode::List(items));
                 }
-                Some(_) => items.push(self.parse_value(depth + 1)?),
+                Some(_) => {
+                    if items.len() >= MAX_BENCODE_ITEMS {
+                        return Err(invalid("bencoded list has too many items"));
+                    }
+                    items.push(self.parse_value(depth + 1)?)
+                }
             }
         }
     }
@@ -195,6 +202,9 @@ impl<'a> Parser<'a> {
                     }
                     Ordering::Less => {}
                 }
+            }
+            if entries.len() >= MAX_BENCODE_ITEMS {
+                return Err(invalid("bencoded dictionary has too many entries"));
             }
             let raw_start = self.pos;
             let value = self.parse_value(depth + 1)?;
@@ -419,6 +429,9 @@ fn collect_file_tree(
                 .as_dict()
                 .ok_or_else(|| invalid("file tree leaf metadata is not a dictionary"))?;
             let size = parse_leaf_size(attributes, piece_length)?;
+            if out.len() >= MAX_TORRENT_FILES {
+                return Err(invalid("torrent file count exceeds the limit"));
+            }
             out.push((path.clone(), size));
         } else {
             collect_file_tree(child, path, piece_length, out)?;
