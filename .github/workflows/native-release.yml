@@ -97,9 +97,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo build --workspace --release
-          cargo test --workspace --release
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo build --workspace --release --locked
+          cargo test --workspace --release --locked
 
       - name: C ABI smoke (release)
         run: |
@@ -110,6 +110,9 @@ jobs:
             -o "$RUNNER_TEMP/c-smoke"
           LD_LIBRARY_PATH="$PWD/target/release:${NODESTONE_LIBTORRENT_PREFIX}/lib" \
             "$RUNNER_TEMP/c-smoke" "$RUNNER_TEMP/smoke-root"
+
+      - name: C ABI export check (release)
+        run: bash scripts/check-exports.sh target/release/libnodestone.so
 
       - name: Java binding build, test and jar
         run: |
@@ -246,9 +249,9 @@ jobs:
           set -euo pipefail
           export PATH="$(cygpath -u "$CARGO_HOME")/bin:$PATH"
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo build --workspace --release
-          cargo test --workspace --release
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo build --workspace --release --locked
+          cargo test --workspace --release --locked
 
       - name: C ABI smoke (release)
         run: |
@@ -259,6 +262,13 @@ jobs:
             -Ltarget/release -lnodestone -o "$RUNNER_TEMP/c-smoke-release.exe"
           PATH="$PWD/target/release:$LT_PREFIX_WIN/bin:/ucrt64/bin:$PATH" \
             "$RUNNER_TEMP/c-smoke-release.exe" "$(cygpath -w "$RUNNER_TEMP/smoke-root-release")"
+
+      - name: C ABI export check (release, best effort)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$CARGO_HOME")/bin:/ucrt64/bin:$PATH"
+          bash scripts/check-exports.sh target/release/nodestone.dll
 
       - name: Java binding build, test and jar
         run: |
@@ -388,9 +398,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo build --workspace --release
-          cargo test --workspace --release
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo build --workspace --release --locked
+          cargo test --workspace --release --locked
 
       - name: C ABI smoke (release)
         run: |
@@ -401,6 +411,9 @@ jobs:
             -o "$RUNNER_TEMP/c-smoke"
           DYLD_LIBRARY_PATH="$PWD/target/release:${NODESTONE_LIBTORRENT_PREFIX}/lib:${DYLD_LIBRARY_PATH:-}" \
             "$RUNNER_TEMP/c-smoke" "$RUNNER_TEMP/smoke-root"
+
+      - name: C ABI export check (release)
+        run: bash scripts/check-exports.sh target/release/libnodestone.dylib
 
       - name: Java binding build, test and jar
         run: |

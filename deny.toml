@@ -1,0 +1,65 @@
+# cargo-deny configuration for the NodeStone SDK Rust workspace.
+#
+# Run locally with:
+#   cargo deny check
+#
+# The allow list is the set of license expressions actually present in
+# Cargo.lock (checked against `cargo metadata` when this file was added). It is
+# intentionally permissive enough for the current dependency graph while still
+# rejecting unknown licenses: new dependencies with a new license need an
+# explicit decision here.
+#
+# Note: the libtorrent fork, Boost and OpenSSL are C/C++ dependencies built
+# outside Cargo (see scripts/fetch-libtorrent.sh and the workflows); cargo-deny
+# only sees the Rust crate graph. Their notices are covered by
+# scripts/gen-third-party-notices.py.
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+
+[advisories]
+# Vulnerabilities are denied by default; yanked and unmaintained warnings keep
+# the default severity so a new advisory is visible without blocking a release
+# on an unmaintained transitive crate.
+ignore = []
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "0BSD",
+    "LGPL-2.1-or-later",
+    "Unlicense",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[licenses.private]
+# Workspace crates are Apache-2.0 via Cargo.toml; do not require registry
+# checks for local path dependencies.
+ignore = true
+
+[bans]
+# Duplicate transitive versions are reported but do not fail CI: the graph
+# contains several ecosystem crates that intentionally carry multiple majors.
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
