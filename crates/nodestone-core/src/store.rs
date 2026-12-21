@@ -589,12 +589,18 @@ impl Store {
             }
 
             set_meta_tx(tx, "revision", &manifest.revision.to_string())?;
-            set_meta_tx(tx, "revision_fetched_at", &now_seconds().to_string())?;
             set_meta_tx(tx, "namespace", &manifest.namespace_id)?;
             set_meta_tx(tx, "source_url", &manifest.source_url)?;
             set_meta_tx(tx, "generate_date", &manifest.generate_date)?;
             Ok(dropped)
         })
+    }
+
+    /// Records the time of the last successful manifest refresh. Applying a
+    /// cached manifest (`open`, `add_provider`, `prune`) must not touch this
+    /// clock: the per-provider freshness is what drives the TTL.
+    pub fn set_revision_fetched_at(&self, fetched_at: i64) -> Result<()> {
+        self.set_meta("revision_fetched_at", &fetched_at.to_string())
     }
 }
 

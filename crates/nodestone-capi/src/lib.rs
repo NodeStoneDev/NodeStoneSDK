@@ -35,9 +35,36 @@ pub type LogCallback = Option<extern "C" fn(user: *mut c_void, log_json: *const 
 /// Opaque client handle. The C header exposes this only as an incomplete type.
 #[allow(non_camel_case_types)]
 pub struct nodestone_client {
+    // A non-zero-sized token: every live handle must have a distinct address
+    // because the registry is keyed by it. A zero-sized box would return the
+    // same dangling pointer for every handle.
+    _private: u8,
+}
+
+/// State shared by the registry and every in-flight call of one handle. A call
+/// looks the state up by handle address and never dereferences the handle
+/// memory, so closing a handle from another thread can never race with a call
+/// reading the handle object.
+struct ClientState {
     inner: Arc<Client>,
     logs: Arc<LogDispatcher>,
     closing: AtomicBool,
+}
+
+static CLIENT_HANDLES: OnceLock<Mutex<HashMap<usize, Arc<ClientState>>>> = OnceLock::new();
+
+fn client_handles() -> &'static Mutex<HashMap<usize, Arc<ClientState>>> {
+    CLIENT_HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_client(client: *mut nodestone_client) -> Option<Arc<ClientState>> {
+    if client.is_null() {
+        return None;
+    }
+    let handles = client_handles()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    handles.get(&(client as usize)).cloned()
 }
 
 /// Opaque cancellation handle. Clones share one cancellation flag.
@@ -479,23 +506,35 @@ pub unsafe extern "C" fn nodestone_client_open(
             *error_json = ptr::null_mut();
         }
     }
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<*mut nodestone_client> {
-        let text = read_c_string(config_json, "config_json")?;
-        let config = wire::parse_config(&text)?;
-        let client = Client::open(config)?;
-        let logs = Arc::new(LogDispatcher::new());
-        let sink_logs = Arc::clone(&logs);
-        client.set_log_sink(Some(Arc::new(move |event: LogEvent| {
-            sink_logs.emit(event);
-        })));
-        Ok(Box::into_raw(Box::new(nodestone_client {
-            inner: Arc::new(client),
-            logs,
-            closing: AtomicBool::new(false),
-        })))
-    }));
+    let result = catch_unwind(AssertUnwindSafe(
+        || -> Result<(*mut nodestone_client, Arc<ClientState>)> {
+            let text = read_c_string(config_json, "config_json")?;
+            let config = wire::parse_config(&text)?;
+            let client = Client::open(config)?;
+            let logs = Arc::new(LogDispatcher::new());
+            let sink_logs = Arc::clone(&logs);
+            client.set_log_sink(Some(Arc::new(move |event: LogEvent| {
+                sink_logs.emit(event);
+            })));
+            let state = Arc::new(ClientState {
+                inner: Arc::new(client),
+                logs,
+                closing: AtomicBool::new(false),
+            });
+            let handle = Box::into_raw(Box::new(nodestone_client { _private: 0 }));
+            Ok((handle, state))
+        },
+    ));
     match result {
-        Ok(Ok(handle)) => handle,
+        Ok(Ok((handle, state))) => {
+            // Register under the address of the token box. The handle memory
+            // itself carries no state, so calls never dereference it.
+            client_handles()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(handle as usize, state);
+            handle
+        }
         Ok(Err(error)) => {
             unsafe {
                 write_error_output(error_json, &error);
@@ -537,23 +576,32 @@ pub unsafe extern "C" fn nodestone_client_close(client: *mut nodestone_client) {
         if client.is_null() {
             return;
         }
+        // Remove the state first. A reentrant close from a persistent
+        // callback (including one emitted by `shutdown`) finds no entry and
+        // returns without touching the token box a second time; concurrent
+        // closes likewise become a no-op. Calls already in flight hold their
+        // own Arc<ClientState> and finish safely.
+        let state = {
+            let mut handles = client_handles()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            handles.remove(&(client as usize))
+        };
+        let Some(state) = state else {
+            return;
+        };
+        // The token box is never dereferenced after open; free it now.
         unsafe {
-            // Check before taking ownership: a persistent callback can call
-            // close reentrantly (including while shutdown emits its final
-            // log); a nested close from the callback thread must not free the
-            // same Box twice. The outer close keeps the handle alive until it
-            // finishes, so this atomic access is valid on that thread.
-            if (*client).closing.swap(true, Ordering::SeqCst) {
-                return;
-            }
-            let handle = Box::from_raw(client);
-            // `shutdown` may emit a final "client shut down" log event; keep
-            // the persistent callback registered until it completes, then
-            // close the dispatcher and wait for in-flight callbacks.
-            handle.inner.shutdown();
-            handle.logs.close();
-            drop(handle);
+            drop(Box::from_raw(client));
         }
+        if state.closing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // `shutdown` may emit a final "client shut down" log event; keep the
+        // persistent callback registered until it completes, then close the
+        // dispatcher and wait for in-flight callbacks.
+        state.inner.shutdown();
+        state.logs.close();
     }));
 }
 
@@ -606,8 +654,8 @@ pub unsafe extern "C" fn nodestone_client_set_log_callback(
             callback,
             user: user as usize,
         });
-        unsafe {
-            (*client).logs.set_target(target);
+        if let Some(state) = lookup_client(client) {
+            state.logs.set_target(target);
         }
     }));
 }
@@ -726,7 +774,10 @@ pub unsafe extern "C" fn nodestone_client_call(
         let operation = (|| -> Result<serde_json::Value> {
             let envelope_result = read_c_string(op_json, "op_json")
                 .and_then(|op_text| wire::parse_op_envelope(&op_text));
-            if client.is_null() {
+            // Look the handle up in the registry instead of dereferencing it:
+            // a concurrent close can free the token box at any time.
+            let state = lookup_client(client);
+            if state.is_none() {
                 early_progress_scope = Some(match &envelope_result {
                     Ok(envelope) => dispatch::progress_scope_for_op(&envelope.op),
                     Err(_) => Some(ProgressScope::Batch),
@@ -743,8 +794,9 @@ pub unsafe extern "C" fn nodestone_client_call(
                     return Err(error);
                 }
             };
-            let client_arc = unsafe { (*client).inner.clone() };
-            let logs = unsafe { Arc::clone(&(*client).logs) };
+            let state = state.expect("client state was checked above");
+            let client_arc = Arc::clone(&state.inner);
+            let logs = Arc::clone(&state.logs);
             known_revision = client_arc.local_revision();
             let scope = dispatch::progress_scope_for_op(&envelope.op);
             early_progress_scope = Some(scope);

@@ -209,9 +209,9 @@ pub struct Options {
     pub enable_lsd: Option<bool>,
     /// Stop at the first usable source instead of racing all of them.
     pub fail_fast: Option<bool>,
-    /// First port to try for the libtorrent listen socket (0 = default).
+    /// First port to try for the libtorrent listen socket (0 = OS assigned).
     pub listen_port_start: i32,
-    /// Last port to try for the libtorrent listen socket (0 = default).
+    /// Last port to try for the libtorrent listen socket (0 = no range).
     pub listen_port_end: i32,
     /// Extra trackers appended to every torrent.
     pub extra_trackers: Vec<String>,
@@ -322,9 +322,11 @@ impl Options {
         self.enable_lsd.unwrap_or(false)
     }
 
-    /// Whether download batches stop at the first failure (default `true`).
+    /// Whether download batches stop at the first failure (default `false`,
+    /// matching the documented batch contract: per-item failures stay in the
+    /// results and only whole-operation failures are returned as errors).
     pub fn fail_fast_enabled(&self) -> bool {
-        self.fail_fast.unwrap_or(true)
+        self.fail_fast.unwrap_or(false)
     }
 
     /// The configured stall timeout (the default is 30 seconds). Values <= 0

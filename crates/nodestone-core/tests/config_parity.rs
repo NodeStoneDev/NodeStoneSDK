@@ -37,7 +37,7 @@ fn zero_values_disable_or_remove_the_limit() {
     assert_eq!(options.effective_max_web_seed_connections(), 32);
     assert_eq!(options.effective_max_parallel_torrents(), None);
     assert_eq!(options.fail_fast, None);
-    assert!(options.fail_fast_enabled());
+    assert!(!options.fail_fast_enabled());
     assert!(options.dht_enabled());
     assert!(!options.lsd_enabled());
 }

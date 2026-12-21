@@ -597,12 +597,12 @@ fn multi_provider_manifest_merges_and_falls_back_when_one_provider_fails() {
         beta_body
     );
 
-    // When every provider fails the refresh reports the last source error and
-    // leaves the cached manifest and revision intact.
+    // When every provider fails but a usable cached manifest exists, the
+    // refresh keeps serving the cache and returns the highest provider
+    // revision (0.4 contract); provider revisions stay untouched.
     server.normal("/v011/alpha/latest.json", 404, b"gone".to_vec());
     server.normal("/v011/alpha/latest.json.minisig", 404, b"gone".to_vec());
-    let error = client.refresh_manifest().unwrap_err();
-    assert_eq!(error.code, ErrorCode::SourceUnreachable, "{error:?}");
+    assert_eq!(client.refresh_manifest().unwrap(), 5);
     assert_eq!(client.local_revision(), 4);
     assert_eq!(client.provider_revision("alpha").unwrap(), 4);
     assert_eq!(client.provider_revision("beta").unwrap(), 5);
@@ -1099,6 +1099,8 @@ fn request_timeout_and_low_speed_sources_fall_back_without_public_network() {
     let mut slow_options = test_options();
     slow_options.request_timeout_seconds = 1;
     slow_options.connect_timeout_seconds = 2;
+    // This test asserts single-item failures as top-level errors.
+    slow_options.fail_fast = Some(true);
     let client_slow = Client::open(Config {
         providers: vec![provider("lowspeed", vec![mirror.base()], &key2)],
         cache_dir: temp_slow.cache(),
