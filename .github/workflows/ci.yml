@@ -7,7 +7,7 @@ name: ci
 
 on:
   push:
-    branches: [main, "feat/050-rust-core"]
+    branches: [main, "feat/050-rust-core", "feat/050-windows-arm64"]
   pull_request:
   workflow_dispatch:
 
@@ -41,7 +41,7 @@ jobs:
 
       - uses: actions/setup-java@v4
         with:
-          distribution: temurin
+          distribution: microsoft
           java-version: "17"
 
       - uses: actions/setup-dotnet@v4
