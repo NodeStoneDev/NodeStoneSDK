@@ -601,7 +601,7 @@ generate_metadata() {
     [ -n "${CARGO_HOME:-}" ] && cargo_candidates+=("$CARGO_HOME")
     [ -n "${HOME:-}" ] && cargo_candidates+=("$HOME/.cargo")
     [ -n "${USERPROFILE:-}" ] && cargo_candidates+=("$USERPROFILE/.cargo")
-    for cargo_cand in "${cargo_candidates[@]}"; do
+    for cargo_cand in ${cargo_candidates[@]+"${cargo_candidates[@]}"}; do
         if [ "$os" = windows ] && [[ "$cargo_cand" == [A-Za-z]:* ]]; then
             cargo_cand="$(cygpath -u "$cargo_cand")"
         fi
@@ -629,9 +629,9 @@ generate_metadata() {
         --cargo-lock "$(py_path "$root/Cargo.lock")" \
         --cargo-toml "$(py_path "$root/Cargo.toml")" \
         --repo-root "$root_win" \
-        "${pin_args[@]}" \
-        "${registry_args[@]}" \
-        "${workflow_args[@]}" \
+        ${pin_args[@]+"${pin_args[@]}"} \
+        ${registry_args[@]+"${registry_args[@]}"} \
+        ${workflow_args[@]+"${workflow_args[@]}"} \
         --source-date-epoch "$source_date_epoch"
 
     license_args=()
@@ -655,7 +655,7 @@ generate_metadata() {
             toolchain_dirs+=("$toolchain_dir")
         fi
     done
-    for toolchain_dir in "${toolchain_dirs[@]}"; do
+    for toolchain_dir in ${toolchain_dirs[@]+"${toolchain_dirs[@]}"}; do
         if [ "$os" = windows ] && [[ "$toolchain_dir" == [A-Za-z]:* ]]; then
             toolchain_dir="$(cygpath -u "$toolchain_dir")"
         fi
@@ -726,8 +726,8 @@ generate_metadata() {
         --version "$version" \
         --commit "$sdk_commit" \
         --source-date-epoch "$source_date_epoch" \
-        "${registry_args[@]}" \
-        "${license_args[@]}"
+        ${registry_args[@]+"${registry_args[@]}"} \
+        ${license_args[@]+"${license_args[@]}"}
 
     toolchain_args=(
         --toolchain "rustc=$(tool_version rustc --version)"
@@ -759,11 +759,11 @@ generate_metadata() {
         --ncp-version "$ncp_version" \
         --repo-root "$root_win" \
         --source-date-epoch "$source_date_epoch" \
-        "${pin_args[@]}" \
-        "${tag_args[@]}" \
-        "${toolchain_args[@]}" \
-        "${builder_args[@]}" \
-        "${workflow_args[@]}"
+        ${pin_args[@]+"${pin_args[@]}"} \
+        ${tag_args[@]+"${tag_args[@]}"} \
+        ${toolchain_args[@]+"${toolchain_args[@]}"} \
+        ${builder_args[@]+"${builder_args[@]}"} \
+        ${workflow_args[@]+"${workflow_args[@]}"}
 }
 
 write_native_readme() {
