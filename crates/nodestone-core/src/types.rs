@@ -345,7 +345,26 @@ pub struct Diagnostics {
     pub ncp_version: String,
     pub libtorrent_version: String,
     pub proxy_mode: String,
+    /// Where the effective HTTP proxy selection comes from: `disabled`,
+    /// `explicit`, `auto-environment` or `auto-system`.
+    pub proxy_source: String,
+    /// Explicit proxy URL with any credentials removed (empty unless
+    /// `proxy_mode` is `explicit`).
+    pub proxy_url: String,
+    /// `no_proxy` exemptions in effect: the explicit list, or the names of
+    /// proxy environment variables that may carry `NO_PROXY` in auto mode.
+    pub proxy_no_proxy: String,
     pub tls_extra_root_certificates: usize,
+    /// Whether the platform's native root certificate store is trusted.
+    pub tls_system_roots: bool,
+    /// Trust sources in effect in addition to the native store: `extra-root:<path>`,
+    /// `NODESTONE_CA_BUNDLE`, `SSL_CERT_FILE`.
+    pub tls_trust_sources: Vec<String>,
+    /// Seconds until an automatic manifest refresh may retry after the last
+    /// recorded failure; 0 when no retry backoff is active.
+    pub refresh_retry_in_seconds: i64,
+    /// Last manifest refresh error recorded for the implicit retry backoff.
+    pub refresh_last_error: String,
     pub source_filter: String,
     pub max_web_seed_connections: i32,
     pub stall_timeout_seconds: i32,
@@ -377,11 +396,24 @@ impl std::fmt::Display for Diagnostics {
         writeln!(f, "sdk {} (NCP {})", self.sdk_version, self.ncp_version)?;
         writeln!(f, "libtorrent {}", self.libtorrent_version)?;
         writeln!(f, "proxy mode {}", self.proxy_mode)?;
+        if !self.proxy_source.is_empty() {
+            writeln!(f, "proxy source {}", self.proxy_source)?;
+        }
+        if !self.proxy_url.is_empty() {
+            writeln!(f, "proxy url {}", self.proxy_url)?;
+        }
+        if !self.proxy_no_proxy.is_empty() {
+            writeln!(f, "proxy no_proxy {}", self.proxy_no_proxy)?;
+        }
         writeln!(
             f,
             "tls extra root certificates {}",
             self.tls_extra_root_certificates
         )?;
+        writeln!(f, "tls system roots {}", self.tls_system_roots)?;
+        if !self.tls_trust_sources.is_empty() {
+            writeln!(f, "tls trust sources {}", self.tls_trust_sources.join(", "))?;
+        }
         writeln!(
             f,
             "web seeds {} connection(s) per torrent",
@@ -399,6 +431,16 @@ impl std::fmt::Display for Diagnostics {
         writeln!(f, "download {}", self.download_dir)?;
         writeln!(f, "revision {}", self.revision)?;
         writeln!(f, "manifest ttl {} s", self.manifest_ttl_seconds)?;
+        if self.refresh_retry_in_seconds > 0 {
+            writeln!(
+                f,
+                "refresh retry in {} s",
+                self.refresh_retry_in_seconds
+            )?;
+        }
+        if !self.refresh_last_error.is_empty() {
+            writeln!(f, "refresh last error {}", self.refresh_last_error)?;
+        }
         if !self.manifest_generated_by.is_empty()
             || !self.manifest_generate_date.is_empty()
             || !self.manifest_nsci.is_empty()

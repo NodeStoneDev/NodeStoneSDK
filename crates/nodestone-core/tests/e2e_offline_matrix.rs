@@ -1651,7 +1651,10 @@ fn metered_network_admission_policy_gates_seeding_and_reports_upload_budget() {
             Ok(*probe_cost_for_closure.lock().unwrap())
         });
     client.set_network_cost_probe(Some(probe));
-    assert_eq!(client.network_cost(), NetworkCost::Metered);
+    // Reading the cost is a pure read: it never probes the platform.
+    assert_eq!(client.network_cost(), NetworkCost::Unknown);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(client.refresh_network_cost(), NetworkCost::Metered);
     assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
     assert_eq!(client.network_cost(), NetworkCost::Metered);
     assert_eq!(
@@ -1700,10 +1703,13 @@ fn metered_network_admission_policy_gates_seeding_and_reports_upload_budget() {
     assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
 
     // Back to Unknown: the declaration is cleared, and the policy re-evaluation
-    // already re-arms the platform probe (the injected probe reports Unmetered
-    // now). The next query reuses that fresh probe result without probing again.
+    // re-arms the platform probe (the injected probe reports Unmetered now).
+    // The next explicit refresh probes and caches the result; reading the cost
+    // afterwards does not probe again.
     *probe_cost.lock().unwrap() = NetworkCost::Unmetered;
     client.set_network_cost(NetworkCost::Unknown).unwrap();
+    assert_eq!(client.network_cost(), NetworkCost::Unknown);
+    assert_eq!(client.refresh_network_cost(), NetworkCost::Unmetered);
     assert_eq!(client.network_cost(), NetworkCost::Unmetered);
     assert_eq!(probe_calls.load(Ordering::SeqCst), 2);
 

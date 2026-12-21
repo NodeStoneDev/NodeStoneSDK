@@ -137,9 +137,67 @@ impl Drop for ScopedLogSinkGuard {
 
 #[cfg(test)]
 mod target_tests {
-    use super::remove_wrong_sized_target;
+    use super::{remove_wrong_sized_target, safe_join, url_file_name};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "nodestone-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn zero_expected_size_never_deletes_the_target() {
+        let root = temp_root("zero-size");
+        let destination = root.join("zero.bin");
+        fs::write(&destination, b"x").unwrap();
+        assert!(!remove_wrong_sized_target(&destination, 0).unwrap());
+        assert_eq!(fs::read(&destination).unwrap(), b"x");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trailing_slash_urls_fall_back_to_download_bin() {
+        assert_eq!(url_file_name("https://host/path/"), "download.bin");
+        assert_eq!(url_file_name("https://host/"), "download.bin");
+        assert_eq!(url_file_name("https://host/name.jar?x=/"), "name.jar");
+        assert_eq!(url_file_name("https://host/path"), "path");
+    }
+
+    #[test]
+    fn safe_join_rejects_parent_and_absolute_paths() {
+        let base = std::path::Path::new("base");
+        assert!(safe_join(base, "../escape").is_none());
+        assert!(safe_join(base, "/abs").is_none());
+        assert!(safe_join(base, "").is_none());
+        assert_eq!(safe_join(base, "a/b"), Some(base.join("a").join("b")));
+    }
+
+    #[test]
+    fn safe_join_rejects_existing_links_below_the_base() {
+        let root = temp_root("link");
+        let outside = temp_root("outside");
+        fs::create_dir_all(root.join("dir")).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, root.join("dir").join("link")).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&outside, root.join("dir").join("link"))
+            .is_ok();
+        if linked {
+            assert!(safe_join(&root, "dir/link/file.bin").is_none());
+        }
+        assert!(safe_join(&root, "dir/file.bin").is_some());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
 
     #[test]
     fn removes_only_wrong_sized_target_files() {
@@ -398,7 +456,7 @@ fn load_seed_resume(state_dir: &Path, hash: &str, expected: &ResumeFingerprint) 
     let metadata = fs::metadata(&blob_path).ok();
     let usable = metadata
         .as_ref()
-        .map(|meta| meta.is_file() && meta.len() > 0 && meta.len() <= 32 * 1024 * 1024)
+        .map(|meta| meta.is_file() && meta.len() > 0 && meta.len() <= 64 * 1024 * 1024)
         .unwrap_or(false);
     if !usable {
         discard_seed_resume(state_dir, hash);
@@ -473,20 +531,55 @@ fn safe_join(base: &Path, relative: &str) -> Option<PathBuf> {
     let mut result = base.to_path_buf();
     for component in path.components() {
         match component {
-            Component::Normal(part) => result.push(part),
+            Component::Normal(part) => {
+                result.push(part);
+                // Reject an existing symlink or Windows reparse point below
+                // the base directory: a pre-created link must not redirect a
+                // write or read outside the directory.
+                if let Ok(metadata) = fs::symlink_metadata(&result) {
+                    if is_link_or_reparse_point(&metadata) {
+                        return None;
+                    }
+                }
+            }
             _ => return None,
         }
     }
     Some(result)
 }
 
+/// `true` when `metadata` describes a symbolic link or a Windows reparse
+/// point (which includes directory junctions and mount points).
+fn is_link_or_reparse_point(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn url_file_name(url: &str) -> String {
     let before_query = url.split(['?', '#']).next().unwrap_or(url);
+    // Match the 0.4 behaviour: a URL that ends in a path separator has no
+    // file name segment, so the caller gets the generic fallback instead of
+    // the last directory name.
+    if before_query.ends_with('/') {
+        return "download.bin".to_string();
+    }
     let segment = before_query
-        .trim_end_matches('/')
         .rsplit('/')
         .next()
         .unwrap_or("");
+    if segment.is_empty() {
+        return "download.bin".to_string();
+    }
     let safe = make_portable_segment(segment.as_bytes());
     String::from_utf8_lossy(&safe).into_owned()
 }
@@ -495,6 +588,67 @@ fn orig_url_from_url_nsfid(nsfid: &str) -> Option<String> {
     let encoded = nsfid.strip_prefix("url:")?;
     let bytes = base64_decode(encoded)?;
     String::from_utf8(bytes).ok()
+}
+
+/// Describes the effective proxy selection for diagnostics: where the
+/// selection comes from, the explicit URL with credentials removed, and the
+/// `no_proxy` exemptions in effect.
+fn proxy_diagnostics(options: &Options) -> (String, String, String) {
+    match options.proxy.mode {
+        crate::config::ProxyMode::Disabled => ("disabled".to_string(), String::new(), String::new()),
+        crate::config::ProxyMode::Explicit => {
+            let url = options
+                .proxy
+                .url
+                .as_deref()
+                .map(redact_proxy_url)
+                .unwrap_or_default();
+            (
+                "explicit".to_string(),
+                url,
+                options.proxy.no_proxy.clone().unwrap_or_default(),
+            )
+        }
+        crate::config::ProxyMode::Auto => {
+            let mut env_names = Vec::new();
+            for name in [
+                "ALL_PROXY",
+                "all_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "HTTP_PROXY",
+                "http_proxy",
+            ] {
+                let set = std::env::var_os(name)
+                    .map(|value| !value.is_empty())
+                    .unwrap_or(false);
+                if set {
+                    env_names.push(name);
+                }
+            }
+            if env_names.is_empty() {
+                ("auto-system".to_string(), String::new(), String::new())
+            } else {
+                (
+                    "auto-environment".to_string(),
+                    String::new(),
+                    format!("environment:{}", env_names.join(",")),
+                )
+            }
+        }
+    }
+}
+
+/// Strips credentials from a proxy URL so diagnostics never print secrets.
+fn redact_proxy_url(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.to_string()
+        }
+        Err(_) => String::new(),
+    }
 }
 
 fn nsfid_from_input(input: &str) -> Result<String> {
@@ -714,6 +868,10 @@ pub struct Client {
     upload_limits: Mutex<UploadLimits>,
     engine: Mutex<Option<Arc<Session>>>,
     seeds: Mutex<BTreeMap<String, SeedEntry>>,
+    /// In-flight torrent downloads keyed by lowercase info-hash. `stop_seed`
+    /// sets these flags so a running download of the same torrent ends with
+    /// `Cancelled`, matching the 0.4 ability to stop a downloading torrent.
+    active_downloads: Mutex<HashMap<String, Vec<Arc<AtomicBool>>>>,
     /// Highest upload counter already billed against the daily allowance for
     /// each active torrent. Counters are tracked per torrent so removing one
     /// torrent cannot lower the watermark for the others; covered torrents
@@ -731,6 +889,31 @@ pub struct Client {
 
 struct OperationGuard<'a> {
     client: &'a Client,
+}
+
+/// Unregisters one in-flight download when it finishes or unwinds.
+struct DownloadStopGuard<'a> {
+    client: &'a Client,
+    hash: String,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for DownloadStopGuard<'_> {
+    fn drop(&mut self) {
+        let mut downloads = self
+            .client
+            .active_downloads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut empty = false;
+        if let Some(flags) = downloads.get_mut(&self.hash) {
+            flags.retain(|flag| !Arc::ptr_eq(flag, &self.flag));
+            empty = flags.is_empty();
+        }
+        if empty {
+            downloads.remove(&self.hash);
+        }
+    }
 }
 
 impl Drop for OperationGuard<'_> {
@@ -758,6 +941,10 @@ impl Client {
         validate_config(&config)?;
         validate_options(&config.options)?;
         let store = Store::open(config.cache_dir.join(crate::store::STATE_DIR_NAME))?;
+        // 0.4 created the download directory while opening the client; keep
+        // that guarantee so callers never observe a missing directory.
+        fs::create_dir_all(&config.download_dir)
+            .map_err(|error| storage_error("cannot create the download directory", error))?;
         let http = HttpClient::with_settings(http_settings_for(&config.options, false))?;
         let metadata_http = HttpClient::with_settings(http_settings_for(&config.options, true))?;
         let options = config.options.clone();
@@ -776,7 +963,7 @@ impl Client {
             Ok((manifest, _logs)) => manifest,
             Err(_) => union_manifest(&providers),
         };
-        Ok(Client {
+        let client = Client {
             config,
             options: RwLock::new(options),
             store,
@@ -792,6 +979,7 @@ impl Client {
             upload_limits: Mutex::new(upload_limits),
             engine: Mutex::new(None),
             seeds: Mutex::new(BTreeMap::new()),
+            active_downloads: Mutex::new(HashMap::new()),
             upload_watermarks: Mutex::new(HashMap::new()),
             network_cost: Mutex::new(NetworkCostState {
                 cost: NetworkCost::Unknown,
@@ -805,7 +993,20 @@ impl Client {
             shutdown_cancel: CancelHandle::new(),
             active_ops: Mutex::new(HashMap::new()),
             active_ops_cv: Condvar::new(),
-        })
+        };
+        // A previous run may have saved a .torrent and exited before its file
+        // tree was expanded; recover it now instead of waiting for the first
+        // resolve. Per-torrent failures are logged and skipped.
+        if let Err(error) = client.expand_pending_torrents() {
+            client.emit_log(
+                1,
+                format!(
+                    "cannot expand cached torrents while opening the client: {}",
+                    error.message
+                ),
+            );
+        }
+        Ok(client)
     }
 
     /// Installs (or removes) a synchronous log sink.
@@ -1158,6 +1359,10 @@ impl Client {
                 "upload limits must not be negative",
             ));
         }
+        // Sample the current upload counters before applying the new limits
+        // so `uploaded_today()` and the rate limit react immediately instead
+        // of waiting for the next service tick (matching 0.4).
+        self.service_upload_budget();
         *self
             .upload_limits
             .lock()
@@ -1205,17 +1410,31 @@ impl Client {
         self.sync_upload_rate()
     }
 
+    /// Returns the currently known network cost without probing.
+    ///
+    /// This is a pure read: querying from a UI or C ABI caller never blocks
+    /// on a platform probe. Probing happens in [`Client::refresh_network_cost`]
+    /// and on the service tick (`service_upload_budget`).
     pub fn network_cost(&self) -> NetworkCost {
-        self.refresh_network_cost()
+        self.peek_network_cost()
     }
 
-    /// Re-probes the platform network cost while no cost was declared.
+    /// Reads the cached cost without probing the platform.
+    fn peek_network_cost(&self) -> NetworkCost {
+        self.network_cost
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cost
+    }
+
+    /// Explicitly re-probes the platform network cost while no cost was
+    /// declared.
     ///
     /// Probing happens at most once every 30 seconds, only when
     /// `upload_policy.detect_network_cost` is on and the launcher has
     /// not declared a non-Unknown cost. `set_network_cost(Unknown)` hands
-    /// detection back to the probe.
-    fn refresh_network_cost(&self) -> NetworkCost {
+    /// detection back to the probe. Returns the cost known after this call.
+    pub fn refresh_network_cost(&self) -> NetworkCost {
         let policy = self.upload_policy();
         {
             let mut state = self
@@ -1556,6 +1775,17 @@ impl Client {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         for (level, message) in logs {
             self.emit_log(level, message);
+        }
+        // A newer manifest can publish torrents whose cached .torrent files
+        // were written but never expanded; recovery is idempotent.
+        if let Err(error) = self.expand_pending_torrents() {
+            self.emit_log(
+                1,
+                format!(
+                    "cannot expand cached torrents after the manifest refresh: {}",
+                    error.message
+                ),
+            );
         }
         Ok(revision)
     }
@@ -2191,33 +2421,28 @@ impl Client {
             .effective_max_parallel_torrents()
             .map(|value| value.max(1) as usize)
             .unwrap_or(usize::MAX);
-        while !pending_torrents.is_empty() {
+        if !pending_torrents.is_empty() {
             check_cancel(&cancel)?;
-            let take = pending_torrents.len().min(parallel_limit);
-            let chunk: Vec<(usize, Option<String>, ResolvedTorrent)> =
-                pending_torrents.drain(..take).collect();
-            if chunk.len() == 1 {
-                let (index, _target_path, resolved) = chunk.into_iter().next().unwrap();
-                let outcome = self.download_torrent_file(
-                    &requests[index],
-                    resolved,
-                    index,
-                    &mut tracker,
-                    &mut progress,
-                    &cancel,
-                );
+            // One group call handles every pending torrent: buckets sharing an
+            // info-hash are added once and at most `parallel_limit` torrents
+            // run at a time, with a freed slot starting the next bucket
+            // immediately (no chunk barrier).
+            //
+            // With `max_parallel_torrents == 1` the previous chunked layout
+            // ran each torrent as a standalone item that kept going after a
+            // failure (fail_fast then aborted at the results loop); preserve
+            // that observable order for single-slot batches.
+            let group_fail_fast = fail_fast && parallel_limit > 1;
+            let group = self.download_torrent_group(
+                pending_torrents,
+                &mut tracker,
+                &mut progress,
+                &cancel,
+                group_fail_fast,
+                parallel_limit,
+            )?;
+            for (index, outcome) in group {
                 torrent_outcomes.insert(index, outcome);
-            } else {
-                let group = self.download_torrent_group(
-                    chunk,
-                    &mut tracker,
-                    &mut progress,
-                    &cancel,
-                    fail_fast,
-                )?;
-                for (index, outcome) in group {
-                    torrent_outcomes.insert(index, outcome);
-                }
             }
         }
         let mut results: Vec<BatchItem> = Vec::with_capacity(requests.len());
@@ -2672,6 +2897,7 @@ impl Client {
             progress,
             cancel,
             false,
+            1,
         )?;
         outcomes
             .pop()
@@ -2695,6 +2921,7 @@ impl Client {
         progress: &mut Option<&mut dyn FnMut(Progress)>,
         cancel: &CancelHandle,
         fail_fast: bool,
+        max_parallel: usize,
     ) -> Result<Vec<(usize, Result<FileOutcome>)>> {
         struct Entry {
             index: usize,
@@ -2709,6 +2936,9 @@ impl Client {
             hash: String,
             first_nsfid: String,
             torrent_file: String,
+            /// Set once the torrent was handed to the engine (successfully or
+            /// not); unstarted buckets wait for a free parallel slot.
+            started: bool,
             id: Option<TorrentId>,
             entries: Vec<Entry>,
             selected: Vec<u32>,
@@ -2718,20 +2948,28 @@ impl Client {
             done_bytes: i64,
             last_emit: Option<Instant>,
             last_activity: Instant,
-            last_wanted_done: u64,
+            /// Last observed `total_done` (bytes done), the progress metric
+            /// 0.4 used for stall detection.
+            last_done_bytes: u64,
             stall_retried: bool,
+            /// Set by `stop_seed` for an in-progress download of this hash.
+            stop: Option<Arc<AtomicBool>>,
         }
         let mut buckets: Vec<Bucket> = Vec::new();
+        let mut stop_guards: Vec<DownloadStopGuard<'_>> = Vec::new();
         for (index, target_path, resolved) in works {
             check_cancel(cancel)?;
             let hash = resolved.row.torrenthash.to_ascii_lowercase();
             let position = match buckets.iter().position(|bucket| bucket.hash == hash) {
                 Some(position) => position,
                 None => {
+                    let (stop, guard) = self.register_download_stop(&hash);
+                    stop_guards.push(guard);
                     buckets.push(Bucket {
                         hash: hash.clone(),
                         first_nsfid: resolved.row.nsfid.clone(),
                         torrent_file: resolved.meta.torrent_file.clone(),
+                        started: false,
                         id: None,
                         entries: Vec::new(),
                         selected: Vec::new(),
@@ -2741,8 +2979,9 @@ impl Client {
                         done_bytes: 0,
                         last_emit: None,
                         last_activity: Instant::now(),
-                        last_wanted_done: 0,
+                        last_done_bytes: 0,
                         stall_retried: false,
+                        stop: Some(stop),
                     });
                     buckets.len() - 1
                 }
@@ -2809,57 +3048,7 @@ impl Client {
                 current_options.stall_timeout_seconds as u64,
             ))
         };
-        for bucket in buckets.iter_mut() {
-            if bucket.pending == 0 {
-                continue;
-            }
-            let bytes = match fs::read(&bucket.torrent_file) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    let failure = Error::new(
-                        ErrorCode::StorageFailure,
-                        format!(
-                            "cannot read cached torrent {}: {error}",
-                            bucket.torrent_file
-                        ),
-                    )
-                    .with_phase(ErrorPhase::Engine);
-                    for entry in bucket.entries.iter_mut() {
-                        if entry.result.is_none() {
-                            entry.result =
-                                Some(Err(Error::new(failure.code, failure.message.clone())
-                                    .with_phase(failure.phase)
-                                    .with_nsfid(&entry.nsfid)));
-                        }
-                    }
-                    bucket.pending = 0;
-                    continue;
-                }
-            };
-            let mut add = AddTorrentOptions::new(&self.config.download_dir);
-            add.selected_files = Some(std::mem::take(&mut bucket.selected));
-            add.force_recheck = true;
-            add.renames = std::mem::take(&mut bucket.renames);
-            match session.add_torrent(&bytes, &add) {
-                Ok(id) => bucket.id = Some(id),
-                Err(error) => {
-                    let failure = engine_failure(
-                        "cannot add torrent to the engine",
-                        error,
-                        &bucket.first_nsfid,
-                    );
-                    for entry in bucket.entries.iter_mut() {
-                        if entry.result.is_none() {
-                            entry.result =
-                                Some(Err(Error::new(failure.code, failure.message.clone())
-                                    .with_phase(failure.phase)
-                                    .with_nsfid(&entry.nsfid)));
-                        }
-                    }
-                    bucket.pending = 0;
-                }
-            }
-        }
+        let max_parallel = max_parallel.max(1);
         let remove_all = |buckets: &[Bucket]| {
             for bucket in buckets {
                 if let Some(id) = &bucket.id {
@@ -2874,6 +3063,75 @@ impl Client {
                 .sum::<i64>(),
         );
         loop {
+            // Keep at most `max_parallel` torrents in the engine. A slot freed
+            // by a finished torrent starts the next pending one immediately
+            // instead of waiting for the rest of a chunk (0.4 semantics).
+            let mut active = buckets
+                .iter()
+                .filter(|bucket| bucket.id.is_some() && bucket.pending > 0)
+                .count();
+            for bucket in buckets.iter_mut() {
+                if active >= max_parallel {
+                    break;
+                }
+                if bucket.started || bucket.pending == 0 {
+                    continue;
+                }
+                bucket.started = true;
+                let bytes = match fs::read(&bucket.torrent_file) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let failure = Error::new(
+                            ErrorCode::StorageFailure,
+                            format!(
+                                "cannot read cached torrent {}: {error}",
+                                bucket.torrent_file
+                            ),
+                        )
+                        .with_phase(ErrorPhase::Engine);
+                        for entry in bucket.entries.iter_mut() {
+                            if entry.result.is_none() {
+                                entry.result = Some(Err(Error::new(
+                                    failure.code,
+                                    failure.message.clone(),
+                                )
+                                .with_phase(failure.phase)
+                                .with_nsfid(&entry.nsfid)));
+                            }
+                        }
+                        bucket.pending = 0;
+                        continue;
+                    }
+                };
+                let mut add = AddTorrentOptions::new(&self.config.download_dir);
+                add.selected_files = Some(std::mem::take(&mut bucket.selected));
+                add.force_recheck = true;
+                add.renames = std::mem::take(&mut bucket.renames);
+                match session.add_torrent(&bytes, &add) {
+                    Ok(id) => {
+                        bucket.id = Some(id);
+                        active += 1;
+                    }
+                    Err(error) => {
+                        let failure = engine_failure(
+                            "cannot add torrent to the engine",
+                            error,
+                            &bucket.first_nsfid,
+                        );
+                        for entry in bucket.entries.iter_mut() {
+                            if entry.result.is_none() {
+                                entry.result = Some(Err(Error::new(
+                                    failure.code,
+                                    failure.message.clone(),
+                                )
+                                .with_phase(failure.phase)
+                                .with_nsfid(&entry.nsfid)));
+                            }
+                        }
+                        bucket.pending = 0;
+                    }
+                }
+            }
             let active = buckets
                 .iter()
                 .filter(|bucket| bucket.id.is_some() && bucket.pending > 0)
@@ -2899,6 +3157,30 @@ impl Client {
                 let Some(id) = bucket.id.clone() else {
                     continue;
                 };
+                if bucket
+                    .stop
+                    .as_ref()
+                    .map(|flag| flag.load(Ordering::Acquire))
+                    .unwrap_or(false)
+                {
+                    // `stop_seed` was called for this hash while the download
+                    // was still running: remove the torrent and report the
+                    // item as cancelled rather than failing it.
+                    for entry in bucket.entries.iter_mut() {
+                        if entry.result.is_none() {
+                            entry.result = Some(Err(Error::new(
+                                ErrorCode::Cancelled,
+                                format!("torrent {} download was stopped", bucket.hash),
+                            )
+                            .with_phase(ErrorPhase::Engine)
+                            .with_nsfid(&entry.nsfid)));
+                        }
+                    }
+                    bucket.pending = 0;
+                    let _ = session.remove_torrent(&id, false);
+                    bucket.id = None;
+                    continue;
+                }
                 let status = match session.torrent_status(&id) {
                     Ok(status) => status,
                     Err(error) => {
@@ -2926,12 +3208,7 @@ impl Client {
                     }
                 };
                 if status.errc != 0 {
-                    let failure = Error::new(
-                        ErrorCode::DownloadFailed,
-                        format!("libtorrent reported torrent error {}", status.errc),
-                    )
-                    .with_phase(ErrorPhase::Engine)
-                    .with_nsfid(&bucket.first_nsfid);
+                    let failure = torrent_status_failure(status.errc, &bucket.first_nsfid);
                     for entry in bucket.entries.iter_mut() {
                         if entry.result.is_none() {
                             entry.result =
@@ -2950,9 +3227,16 @@ impl Client {
                     continue;
                 }
                 let wanted_done = status.total_wanted_done.min(status.total_wanted);
-                let completed = status.is_finished
-                    || status.is_seeding
-                    || (status.total_wanted > 0 && wanted_done >= status.total_wanted);
+                // While libtorrent is still checking files or resume data the
+                // torrent is not complete, even if stale flags say otherwise.
+                let checking = matches!(
+                    status.state,
+                    TorrentState::CheckingFiles | TorrentState::CheckingResumeData
+                );
+                let completed = !checking
+                    && (status.is_finished
+                        || status.is_seeding
+                        || (status.total_wanted > 0 && wanted_done >= status.total_wanted));
                 let fraction = if status.total_wanted > 0 {
                     wanted_done as f64 / status.total_wanted as f64
                 } else if completed {
@@ -3000,15 +3284,13 @@ impl Client {
                         bucket.last_emit = Some(Instant::now());
                     }
                 }
-                let downloading = matches!(
-                    status.state,
-                    TorrentState::Downloading | TorrentState::DownloadingMetadata
-                );
-                if !downloading {
+                // 0.4 applied stall detection to every non-completed state
+                // (including the checking states) using the byte counter.
+                if completed {
                     bucket.last_activity = now;
-                    bucket.last_wanted_done = status.total_wanted_done;
-                } else if status.total_wanted_done > bucket.last_wanted_done {
-                    bucket.last_wanted_done = status.total_wanted_done;
+                    bucket.last_done_bytes = status.total_done;
+                } else if status.total_done > bucket.last_done_bytes {
+                    bucket.last_done_bytes = status.total_done;
                     bucket.last_activity = now;
                 } else if let Some(limit) = stall_limit {
                     if bucket.last_activity.elapsed() >= limit {
@@ -3024,7 +3306,7 @@ impl Client {
                                 );
                             }
                             bucket.last_activity = now;
-                            bucket.last_wanted_done = status.total_wanted_done;
+                            bucket.last_done_bytes = status.total_done;
                         } else {
                             let window = limit.as_secs();
                             let message = if status.num_peers == 0 {
@@ -3116,7 +3398,7 @@ impl Client {
                         };
                         let outcome = match fs::metadata(destination) {
                             Err(error) => Err(Error::new(
-                                ErrorCode::DownloadFailed,
+                                ErrorCode::StorageFailure,
                                 format!(
                                     "torrent completed without creating {}: {error}",
                                     destination.display()
@@ -4276,11 +4558,21 @@ impl Client {
         for (level, message) in logs {
             self.emit_log(level, message);
         }
+        // Compare file stems exactly on case-sensitive filesystems (like
+        // 0.4) and case-insensitively on Windows, where the filesystem
+        // itself is case-insensitive.
+        let normalize = |hash: &str| {
+            if cfg!(windows) {
+                hash.to_ascii_lowercase()
+            } else {
+                hash.to_string()
+            }
+        };
         let known: HashSet<String> = self
             .store
             .torrent_hashes()?
             .into_iter()
-            .map(|hash| hash.to_ascii_lowercase())
+            .map(|hash| normalize(&hash))
             .collect();
         let mut removed = 0usize;
         let Ok(entries) = fs::read_dir(self.store.torrents_dir()) else {
@@ -4292,13 +4584,26 @@ impl Client {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            let hash = name.trim_end_matches(".torrent").to_ascii_lowercase();
-            if known.contains(&hash) {
+            // Strip exactly one suffix; `trim_end_matches` would fold names
+            // such as `abc.torrent.torrent` into `abc` and delete a file the
+            // previous SDK kept.
+            let Some(hash) = name.strip_suffix(".torrent") else {
+                continue;
+            };
+            if known.contains(&normalize(hash)) {
                 continue;
             }
-            if fs::remove_file(&path).is_ok() {
-                removed += 1;
-                self.emit_log(0, format!("pruned stale torrent {hash}"));
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    removed += 1;
+                    self.emit_log(0, format!("pruned stale torrent {hash}"));
+                }
+                Err(error) => {
+                    self.emit_log(
+                        1,
+                        format!("cannot prune stale torrent {hash}: {error}"),
+                    );
+                }
             }
         }
         if removed > 0 {
@@ -4394,6 +4699,28 @@ impl Client {
             crate::config::ProxyMode::Disabled => "disabled",
             crate::config::ProxyMode::Explicit => "explicit",
         };
+        let (proxy_source, proxy_url, proxy_no_proxy) = proxy_diagnostics(&options);
+        let tls_trust = self
+            .http
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .tls_trust_info();
+        let tls_trust_sources = tls_trust.sources.clone();
+        let (refresh_retry_in_seconds, refresh_last_error) = match self
+            .manifest_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            Some((until, error)) => {
+                let remaining = until.saturating_duration_since(Instant::now());
+                (
+                    remaining.as_secs() as i64 + if remaining.subsec_nanos() > 0 { 1 } else { 0 },
+                    error.message.clone(),
+                )
+            }
+            None => (0, String::new()),
+        };
         Diagnostics {
             sdk_version: options
                 .client_id
@@ -4404,7 +4731,14 @@ impl Client {
             ncp_version: crate::NCP_VERSION.to_string(),
             libtorrent_version: crate::libtorrent_version().to_string(),
             proxy_mode: proxy_mode.to_string(),
-            tls_extra_root_certificates: options.tls.extra_root_certificates.len(),
+            proxy_source,
+            proxy_url,
+            proxy_no_proxy,
+            tls_extra_root_certificates: tls_trust.extra_roots,
+            tls_system_roots: tls_trust.native_roots > 0,
+            tls_trust_sources,
+            refresh_retry_in_seconds,
+            refresh_last_error,
             source_filter: options.source_filter.label().to_string(),
             max_web_seed_connections: options.effective_max_web_seed_connections(),
             stall_timeout_seconds: options.effective_stall_timeout_seconds(),
@@ -5046,11 +5380,32 @@ impl Client {
         let _operation = self.begin_operation();
         self.require_running()?;
         let hash = torrenthash.trim().to_ascii_lowercase();
+        // 0.4's stopSeed could also stop a torrent that was still downloading.
+        // Signal every in-flight download of this hash to end; the download
+        // loop removes its engine torrent and reports `Cancelled`.
+        let stopped_download = {
+            let downloads = self
+                .active_downloads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match downloads.get(&hash) {
+                Some(flags) if !flags.is_empty() => {
+                    for flag in flags {
+                        flag.store(true, Ordering::Release);
+                    }
+                    true
+                }
+                _ => false,
+            }
+        };
         let mut seeds = self
             .seeds
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(entry) = seeds.remove(&hash) else {
+            if stopped_download {
+                return Ok(());
+            }
             return Err(Error::new(
                 ErrorCode::TorrentUnavailable,
                 format!("torrent is not being seeded: {hash}"),
@@ -5067,6 +5422,22 @@ impl Client {
         }
         discard_seed_resume(&self.session_state_dir(), &hash);
         Ok(())
+    }
+
+    fn register_download_stop(&self, hash: &str) -> (Arc<AtomicBool>, DownloadStopGuard<'_>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.active_downloads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(hash.to_string())
+            .or_default()
+            .push(Arc::clone(&flag));
+        let guard = DownloadStopGuard {
+            client: self,
+            hash: hash.to_string(),
+            flag: Arc::clone(&flag),
+        };
+        (flag, guard)
     }
 
     pub fn cache_size(&self) -> Result<u64> {
@@ -5092,7 +5463,7 @@ impl Client {
 }
 
 fn remove_wrong_sized_target(destination: &Path, expected_size: i64) -> std::io::Result<bool> {
-    if expected_size < 0 {
+    if expected_size <= 0 {
         return Ok(false);
     }
     let metadata = match fs::metadata(destination) {
@@ -5545,15 +5916,48 @@ fn seed_progress_from_engine(
 }
 
 fn engine_failure(context: &str, error: EngineError, nsfid: &str) -> Error {
+    let message = format!("{context}: {error}");
+    let lower = message.to_ascii_lowercase();
+    let out_of_space = lower.contains("no space left")
+        || lower.contains("not enough space")
+        || lower.contains("disk full")
+        || lower.contains("enospc");
     let code = match error {
         EngineError::InvalidArgument(_) => ErrorCode::InvalidArgument,
         EngineError::InvalidTorrent(_) => ErrorCode::TorrentInvalid,
-        EngineError::NotFound(_) => ErrorCode::TorrentUnavailable,
+        EngineError::NotFound(_) | EngineError::NoMetadata(_) => ErrorCode::TorrentUnavailable,
+        EngineError::Io(_) if out_of_space => ErrorCode::DiskFull,
+        EngineError::Io(_) => ErrorCode::StorageFailure,
+        EngineError::Libtorrent(_) | EngineError::Internal(_) if out_of_space => {
+            ErrorCode::DiskFull
+        }
         _ => ErrorCode::DownloadFailed,
     };
-    Error::new(code, format!("{context}: {error}"))
+    Error::new(code, message)
         .with_phase(ErrorPhase::Engine)
         .with_nsfid(nsfid)
+}
+
+/// Maps a libtorrent torrent error code (`TorrentStatus::errc`) to an SDK
+/// error: `ENOSPC` (28) means the disk is full; anything else is a generic
+/// download failure.
+fn torrent_status_failure(errc: i32, nsfid: &str) -> Error {
+    const ENOSPC: i32 = 28;
+    if errc == ENOSPC {
+        Error::new(
+            ErrorCode::DiskFull,
+            format!("libtorrent reported no space left on device ({errc})"),
+        )
+        .with_phase(ErrorPhase::Engine)
+        .with_nsfid(nsfid)
+    } else {
+        Error::new(
+            ErrorCode::DownloadFailed,
+            format!("libtorrent reported torrent error {errc}"),
+        )
+        .with_phase(ErrorPhase::Engine)
+        .with_nsfid(nsfid)
+    }
 }
 
 fn magnet_display_name(magnet: &str) -> String {
