@@ -1318,7 +1318,8 @@ int32_t nse_session_create(nse_session_config const* config, nse_session** out_s
             trackers.emplace_back(tracker);
         }
 
-        int32_t const listen_start = config->listen_port_start > 0 ? config->listen_port_start : 6881;
+        // 0 means the OS picks the listen port (matching 0.4's "0.0.0.0:0").
+        int32_t const listen_start = config->listen_port_start;
         int32_t const listen_end = config->listen_port_end > listen_start ? config->listen_port_end : listen_start;
 
         std::string err;
@@ -1331,7 +1332,8 @@ int32_t nse_session_create(nse_session_config const* config, nse_session** out_s
         lt::settings_pack pack;
         pack.set_str(lt::settings_pack::listen_interfaces,
                      "0.0.0.0:" + std::to_string(listen_start) + ",[::]:" + std::to_string(listen_start));
-        pack.set_int(lt::settings_pack::max_retry_port_bind, listen_end - listen_start);
+        pack.set_int(lt::settings_pack::max_retry_port_bind,
+                     listen_start > 0 ? listen_end - listen_start : 0);
         // If the configured port is taken, let the OS pick one instead of
         // running with no sockets at all.
         pack.set_bool(lt::settings_pack::listen_system_port_fallback, true);
@@ -1903,6 +1905,36 @@ int32_t nse_session_torrent_force_recheck(nse_session* session, char const* id)
         lt::torrent_handle& handle = find_handle_locked(*session, id);
         handle.force_recheck();
         return NSE_OK;
+    });
+}
+
+int32_t nse_session_torrent_flush(nse_session* session, char const* id, int32_t timeout_ms)
+{
+    return call<int32_t>([&]() -> int32_t {
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        std::lock_guard<std::mutex> lock(session->mutex);
+        if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is not running");
+        lt::torrent_handle& handle = find_handle_locked(*session, id);
+        if (!handle.is_valid()) throw_error(NSE_ERR_NOT_FOUND, "torrent is not active");
+        handle.flush_cache();
+        if (timeout_ms <= 0) return NSE_OK;
+        auto const deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        auto const target = handle.info_hashes();
+        for (;;) {
+            std::vector<lt::alert*> alerts;
+            session->session->pop_alerts(&alerts);
+            for (lt::alert* raw : alerts) {
+                if (auto const* flushed = lt::alert_cast<lt::cache_flushed_alert>(raw)) {
+                    if (flushed->handle.is_valid()
+                        && flushed->handle.info_hashes() == target) {
+                        return NSE_OK;
+                    }
+                }
+            }
+            if (std::chrono::steady_clock::now() >= deadline) return NSE_OK;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
     });
 }
 

@@ -138,7 +138,7 @@
  * {
  *   "enable_dht": true | false,          // default true
  *   "enable_lsd": true | false,          // default false
- *   "fail_fast": true | false,           // default true
+ *   "fail_fast": true | false,           // default false
  *   "listen_port_start": 6881,           // i32, 0 normalizes to 6881
  *   "listen_port_end": 6891,             // i32, 0 normalizes to 6891
  *   "extra_trackers": ["udp://..."],     // array<string>

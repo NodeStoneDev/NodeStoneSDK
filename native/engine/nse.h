@@ -365,6 +365,10 @@ int32_t nse_session_torrent_pause(nse_session *session, const char *id);
 int32_t nse_session_torrent_resume(nse_session *session, const char *id);
 /* Force a full hash check of all files. */
 int32_t nse_session_torrent_force_recheck(nse_session *session, const char *id);
+/* Flush the disk cache of a torrent and wait up to timeout_ms for the
+ * cache_flushed_alert. Returns 0 when the flush completed or the timeout
+ * elapsed; non-zero when the session or torrent is unavailable. */
+int32_t nse_session_torrent_flush(nse_session *session, const char *id, int32_t timeout_ms);
 /* Request an immediate tracker reannounce. */
 int32_t nse_session_torrent_force_reannounce(nse_session *session, const char *id);
 /* Set file priorities: selected files get default priority, all others

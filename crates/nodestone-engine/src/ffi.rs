@@ -325,6 +325,11 @@ extern "C" {
     pub fn nse_session_torrent_pause(session: *mut NseSession, id: *const c_char) -> i32;
     pub fn nse_session_torrent_resume(session: *mut NseSession, id: *const c_char) -> i32;
     pub fn nse_session_torrent_force_recheck(session: *mut NseSession, id: *const c_char) -> i32;
+    pub fn nse_session_torrent_flush(
+        session: *mut NseSession,
+        id: *const c_char,
+        timeout_ms: i32,
+    ) -> i32;
     pub fn nse_session_torrent_force_reannounce(session: *mut NseSession, id: *const c_char)
         -> i32;
     pub fn nse_session_torrent_set_file_priorities(

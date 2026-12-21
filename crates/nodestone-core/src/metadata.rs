@@ -271,17 +271,28 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     {
         let mut file = fs::File::create(&temporary)?;
         file.write_all(bytes)?;
-        file.flush()?;
+        // Durability before the rename: a crash after this point must not
+        // leave a renamed-but-empty metadata document behind.
+        file.sync_all()?;
     }
-    match fs::rename(&temporary, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = fs::remove_file(&temporary);
-            // Windows cannot rename over an existing file reliably.
-            let _ = fs::remove_file(path);
-            fs::rename(&temporary, path)
+    // Rust's `fs::rename` replaces an existing destination on both Unix and
+    // Windows (MoveFileExW with MOVEFILE_REPLACE_EXISTING), so never delete the
+    // previous valid file before the new one is in place.
+    let result = fs::rename(&temporary, path);
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    if result.is_ok() {
+        // Best effort: persist the directory entry as well on platforms where
+        // a directory can be fsynced.
+        #[cfg(not(windows))]
+        if let Some(parent) = path.parent() {
+            if let Ok(directory) = fs::File::open(parent) {
+                let _ = directory.sync_all();
+            }
         }
     }
+    result
 }
 
 fn find_url_path(url: &str) -> Option<String> {

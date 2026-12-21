@@ -63,7 +63,7 @@ impl TempDirs {
     fn config(&self) -> String {
         let root = self.root.to_string_lossy().replace('\\', "/");
         format!(
-            "{{\"cache_dir\":\"{root}/cache\",\"download_dir\":\"{root}/dl\",\"providers\":[{{\"namespace\":\"minecraft\",\"urls\":[\"http://127.0.0.1:1/manifest.json\"],\"keys\":[\"{KEY}\"]}}],\"options\":{{\"manifest_ttl_seconds\":-1,\"connect_timeout_seconds\":1,\"request_timeout_seconds\":1,\"max_sources_to_try\":1}}}}"
+            "{{\"cache_dir\":\"{root}/cache\",\"download_dir\":\"{root}/dl\",\"providers\":[{{\"namespace\":\"minecraft\",\"urls\":[\"http://127.0.0.1:1/manifest.json\"],\"keys\":[\"{KEY}\"]}}],\"options\":{{\"manifest_ttl_seconds\":-1,\"connect_timeout_seconds\":1,\"request_timeout_seconds\":1,\"max_sources_to_try\":1,\"fail_fast\":true}}}}"
         )
     }
 

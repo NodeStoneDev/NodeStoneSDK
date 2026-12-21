@@ -274,7 +274,7 @@ pub struct SessionConfig {
     pub user_agent: Option<String>,
     /// Extra tracker URLs added to every torrent.
     pub extra_trackers: Vec<String>,
-    /// First port to try (0 selects the default 6881).
+    /// First port to try (0 lets the OS pick; matching 0.4).
     pub listen_port_start: u16,
     /// Last port to try (0 or less than `listen_port_start` means only
     /// `listen_port_start`).
@@ -836,6 +836,15 @@ impl Session {
     pub fn force_recheck(&self, id: &TorrentId) -> Result<()> {
         let id = id_cstring(id)?;
         check(unsafe { ffi::nse_session_torrent_force_recheck(self.handle, id.as_ptr()) })
+    }
+
+    /// Flushes the torrent's disk cache and waits for libtorrent's
+    /// `cache_flushed_alert`. The wait is bounded by `timeout`; a timeout is
+    /// reported as success because the flush is best-effort.
+    pub fn flush_torrent(&self, id: &TorrentId, timeout: std::time::Duration) -> Result<()> {
+        let id = id_cstring(id)?;
+        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        check(unsafe { ffi::nse_session_torrent_flush(self.handle, id.as_ptr(), timeout_ms) })
     }
 
     /// Requests a tracker reannounce for the torrent.
