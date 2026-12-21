@@ -123,12 +123,16 @@ if [ -z "$python_cmd" ] || ! "$python_cmd" -c 'import sys; raise SystemExit(0 if
     exit 1
 fi
 
-# Git Bash/MSYS ships native Windows Python for `python`, which needs Windows
-# paths for every path argument (including KEY=VALUE arguments that MSYS does
-# not auto-convert). MSYS Python accepts these paths as well.
+# Git Bash/MSYS native Windows Python needs Windows paths; MSYS/Cygwin Python
+# (os.name == "posix") needs POSIX paths. Detect the interpreter flavor once.
+python_os_name="$("$python_cmd" -c 'import os; print(os.name)' 2>/dev/null || true)"
 py_path() {
     if [ "$os" = windows ] && command -v cygpath >/dev/null 2>&1; then
-        cygpath -m "$1"
+        if [ "$python_os_name" = posix ]; then
+            cygpath -u "$1"
+        else
+            cygpath -m "$1"
+        fi
     else
         printf '%s\n' "$1"
     fi
