@@ -1,0 +1,45 @@
+name: security-audit
+
+# Weekly RustSec audit and cargo-deny pass on the locked dependency graph.
+# The same deny.toml is used by the pull-request security job in ci.yml.
+on:
+  schedule:
+    # Mondays 04:23 UTC; offsetting the minute avoids compounding with hourly
+    # GitHub cron spikes.
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-deny:
+    name: cargo-deny
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: cargo deny check
+        run: cargo deny check
+
+  cargo-audit:
+    name: cargo-audit (non-blocking)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: cargo audit
+        run: cargo audit
