@@ -13,7 +13,7 @@ mtimes), so packing the same inputs twice produces the same document.
 
 Usage:
   gen-sbom.py --bundle-dir STAGE --out STAGE/sbom.cdx.json \\
-      --name nodestone-sdk --sdk-version 0.5.0-pre.5 --sdk-commit <sha> \\
+      --name nodestone-sdk --sdk-version 0.5.0-pre.6 --sdk-commit <sha> \\
       --target windows-x64 --abi 0 --ncp-version v0.11 \\
       --cargo-lock Cargo.lock --repo-root . --pin-json .pin.json \\
       --source-date-epoch 1700000000
@@ -266,6 +266,10 @@ KB_RULES = [
     (r"^libatomic", "libatomic", "GPL-3.0-or-later WITH GCC-exception-3.1", "https://gcc.gnu.org/"),
     (r"^libssp", "libssp", "GPL-3.0-or-later WITH GCC-exception-3.1", "https://gcc.gnu.org/"),
     (r"^libwinpthread", "libwinpthread", "MIT AND BSD-3-Clause", "https://gcc.gnu.org/"),
+    (r"^libc\+\+abi", "libc++abi", "Apache-2.0 WITH LLVM-exception", "https://libcxxabi.llvm.org/"),
+    (r"^libc\+\+", "libc++", "Apache-2.0 WITH LLVM-exception", "https://libcxx.llvm.org/"),
+    (r"^libunwind", "libunwind", "Apache-2.0 WITH LLVM-exception", "https://libunwind.llvm.org/"),
+    (r"^libomp", "libomp", "Apache-2.0 WITH LLVM-exception", "https://openmp.llvm.org/"),
     (r"^(lib)?z(?:lib|\.so|\.1\.dylib|dll)", "zlib", "Zlib", "https://zlib.net/"),
     (r"^(lib)?sqlite3", "sqlite", "blessing", "https://www.sqlite.org/"),
     (r"^(lib)?boost", "boost", "BSL-1.0", "https://www.boost.org/"),

@@ -2,7 +2,7 @@
 
 本文面向从源码构建 NodeStone SDK 的开发者与维护者。项目由 Rust 工作区、C ABI 0 共享库以及 Java、.NET 绑定组成：Rust 部分由 Cargo 构建，CMake 只用于构建固定提交的 libtorrent 和 Java JNI 绑定。模块划分见 [architecture.md](architecture.md)，测试分层见 [testing.md](testing.md)。
 
-持续集成当前验证六个目标：Linux x64、Linux arm64、Windows x64（GNU 工具链）、Windows arm64（gnullvm 工具链）、macOS arm64 和 macOS x64；发布工作流仍只包含前五个目标。`crates/nodestone-engine/build.rs` 接受 `*-windows-gnu`、`*-windows-gnullvm`、`*-linux-*` 与 `*-apple-darwin` 目标；MSVC 目标会被拒绝。Windows arm64 需要 MSYS2 CLANGARM64、clang 工具链以及显式设置的 `NODESTONE_LIBTORRENT_PREFIX`、`NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`。Linux 发布归档在 Ubuntu 24.04 上构建，运行时需要 glibc 2.39 或更新版本。
+持续集成与发布当前验证六个目标：Linux x64、Linux arm64、Windows x64（GNU 工具链）、Windows arm64（gnullvm 工具链）、macOS arm64 和 macOS x64。`crates/nodestone-engine/build.rs` 接受 `*-windows-gnu`、`*-windows-gnullvm`、`*-linux-*` 与 `*-apple-darwin` 目标；MSVC 目标会被拒绝。Windows arm64 需要 MSYS2 CLANGARM64、clang 工具链以及显式设置的 `NODESTONE_LIBTORRENT_PREFIX`、`NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`。Linux 发布归档在 Ubuntu 24.04 上构建，运行时需要 glibc 2.39 或更新版本。
 
 ## 环境前置
 
@@ -127,4 +127,4 @@ bash scripts/verify-package.sh dist
 - **工具组件缺失。** `cargo fmt` 或 `cargo clippy` 报错时，用 `rustup component add rustfmt clippy` 安装组件；格式化、Clippy 与测试命令应与 CI 保持一致。
 - **拉取脚本失败。** 先检查网络能否访问锁文件中的仓库与提交，以及目标目录是否可写；脚本会删除并重建目标目录，并用 Python 3 生成 `.pin.json`。补丁无法干净应用时会立即中止，按 [fork-pending/README.md](../cmake/fork-pending/README.md) 处理补丁，不要跳过脚本自行改写源码。
 
-适用 SDK 0.5.0-pre.5 · 最后核对 2026-12-22
+适用 SDK 0.5.0-pre.6 · 最后核对 2026-12-22

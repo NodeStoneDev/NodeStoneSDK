@@ -59,10 +59,10 @@ ctest --test-dir build/java --output-on-failure
 ### .NET 绑定测试
 
 ```bash
-dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.5
-dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.5
-dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.5
-dotnet build bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.5
+dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.6
+dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.6
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.6
+dotnet build bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.6
 dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke --no-build
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bindings/test-fixtures/seeding
 dotnet run --project bindings/dotnet/Nodestone.Sdk.OfflineTests --no-build
@@ -91,7 +91,7 @@ scripts/benchmark.sh -o baseline.json -- --http-iterations 3 --loopback-iteratio
 | `windows-arm64` | MSYS2 CLANGARM64 与 `aarch64-pc-windows-gnullvm` 目标执行与 Linux 相同的 Rust、C、Java、.NET 步骤；libtorrent 使用 clang 构建 |
 | `macos-arm64`、`macos-x64` | Homebrew 安装依赖并构建 libtorrent；运行 Rust 检查与测试、C 冒烟测试以及 Java 与 .NET 绑定构建、冒烟与离线一致性测试 |
 
-发布工作流 `.github/workflows/native-release.yml` 在 `native-v*` 标签上执行五个平台的构建、测试与打包，随后由 `verify` 任务解包校验每个平台的归档，全部通过后才发布。详见 [release-playbook.md](release-playbook.md)。
+发布工作流 `.github/workflows/native-release.yml` 在 `native-v*` 标签上执行六个平台的构建、测试与打包，随后由 `verify` 任务解包校验每个平台的归档，全部通过后才发布。详见 [release-playbook.md](release-playbook.md)。
 
 ## 本地环境
 
@@ -113,4 +113,4 @@ python3 scripts/docs-lint.py --list
 
 脚本检查行数预算、代码围栏语言、中文占比、纯英文段落、本地链接与锚点、禁止出现的术语、版本字面量以及文档末尾的版本/日期页脚。
 
-适用 SDK 0.5.0-pre.5 · 最后核对 2026-12-22
+适用 SDK 0.5.0-pre.6 · 最后核对 2026-12-22

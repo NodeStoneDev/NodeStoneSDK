@@ -89,6 +89,9 @@ def make_fixture(base):
     write_file(stage / "lib" / "libstdc++-6.dll", b"libstdc++ runtime payload\n")
     write_file(stage / "lib" / "libgcc_s_seh-1.dll", b"libgcc runtime payload\n")
     write_file(stage / "lib" / "libwinpthread-1.dll", b"libwinpthread runtime payload\n")
+    write_file(stage / "lib" / "libc++.dll", b"libc++ runtime payload\n")
+    write_file(stage / "lib" / "libc++abi.dll", b"libc++abi runtime payload\n")
+    write_file(stage / "lib" / "libunwind.dll", b"libunwind runtime payload\n")
     write_file(
         stage / "include" / "nodestone" / "nodestone.h",
         "#define NODESTONE_ABI_VERSION 0u\n",
@@ -297,7 +300,8 @@ def check_metadata_tree(root, pin_version="2.0.12",
     lt_props = {p["name"]: p["value"] for p in libtorrent["properties"]}
     assert lt_props["nodestone:libtorrent_commit"] == COMMIT
     for rel in ("bin/libtorrent-rasterbar.dll", "lib/libstdc++-6.dll",
-                "lib/libgcc_s_seh-1.dll", "lib/libwinpthread-1.dll"):
+                "lib/libgcc_s_seh-1.dll", "lib/libwinpthread-1.dll",
+                "lib/libc++.dll", "lib/libc++abi.dll", "lib/libunwind.dll"):
         comp = by_ref["obj:" + rel]
         props = {p["name"]: p["value"] for p in comp["properties"]}
         assert comp["hashes"][0]["alg"] == "SHA-256"
@@ -312,6 +316,8 @@ def check_metadata_tree(root, pin_version="2.0.12",
     assert COMMIT in notices
     assert "GCC-exception-3.1" in notices
     assert "libstdc++" in notices and "libwinpthread" in notices
+    assert "LLVM-exception" in notices
+    assert "libc++" in notices and "libc++abi" in notices and "libunwind" in notices
     license_files = sorted(
         rel for rel in actual if rel.startswith("licenses/")
     )

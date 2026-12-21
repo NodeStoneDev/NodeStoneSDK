@@ -17,7 +17,7 @@
 - **系统依赖未固定。** libtorrent 使用锁定的源码，但它通过 CMake 查找并链接宿主机的 Boost、OpenSSL、SQLite 与 zlib；具体版本、编译选项和库路径由各平台环境决定。Rust 构建脚本通过 `NODESTONE_BOOST_PREFIX`、`NODESTONE_OPENSSL_PREFIX` 或 pkg-config/系统搜索路径定位 Boost 与 OpenSSL，并链接系统的 sqlite3、zlib 等库；Windows 还会从编译器目录复制 MinGW 运行库，Linux 与 macOS 会从系统库目录收集 `.so`/`.dylib`。打包时的 `ldd`、`otool` 或运行库收集结果会受这些版本影响，并会反映在 SBOM 与 `native.json` 的随包文件哈希中。
 - **库字节未归一化。** 归档时间戳与权限已由 `pack.py` 归一化，但随包共享库与可执行文件仍受编译器、链接器、系统库和构建路径影响；`native.json` 不记录绝对路径，但会如实记录提交、标签与工具链版本。即使元数据一致，只要主机工具链或系统依赖不同，库哈希与归档仍可能不同。
 - **主机与路径状态。** 检出目录、依赖前缀、临时暂存目录和编译器绝对路径可能进入调试信息、RPATH 或构建缓存；不同机器上的用户名、挂载点与文件系统时间也会影响库内容。当前没有容器化的固定构建环境，也没有对产物计算构建证明。
-- **范围限制。** 持续集成验证 Linux x64、Linux arm64、Windows x64（GNU 工具链）、Windows arm64（gnullvm 工具链）、macOS arm64 与 macOS x64；发布工作流只覆盖其中除 Windows arm64 外的五个目标。MSVC 等其他平台未经验证，不提供可复现性承诺。
+- **范围限制。** 持续集成与发布工作流验证 Linux x64、Linux arm64、Windows x64（GNU 工具链）、Windows arm64（gnullvm 工具链）、macOS arm64 与 macOS x64；MSVC 等其他平台未经验证，不提供可复现性承诺。
 
 ## 验证两次构建
 
@@ -71,4 +71,4 @@ python3 -m json.tool /tmp/nodestone-lt-pin-check/.pin.json
 4. **修改构建、打包、元数据或工作流。** 如果改动会影响编译器参数、依赖收集、剥离、SBOM/NOTICES 生成或归档方式，至少在对应平台执行一次双构建比较，并在变更说明中记录工具链版本、系统依赖版本、比较命令与结果。运行 `python3 scripts/test_packaging.py` 与 `bash scripts/verify-package.sh <dist>`；涉及发布工作流时，按 [release-playbook.md](release-playbook.md) 先做手动试运行。
 5. **保持产物可追溯。** 不在打包后手工替换归档；需要修正时修改源码、脚本或工作流并重新运行。若新增构建元数据或固定工具链机制，应同步更新本页与本页所述的生成脚本，而不是依赖未写入仓库的约定。
 
-适用 SDK 0.5.0-pre.5 · 最后核对 2026-12-22
+适用 SDK 0.5.0-pre.6 · 最后核对 2026-12-22

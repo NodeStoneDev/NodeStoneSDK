@@ -142,4 +142,4 @@ nodestone_jni   Nodestone.Sdk         |
 
 版本元数据校验支持 `disabled`、`mojang`、`bmclapi` 与 `auto` 四种模式；`auto` 按可用性选择镜像，`metadata_base_url` 为空时使用内置镜像地址。
 
-适用 SDK 0.5.0-pre.5 · 最后核对 2026-12-22
+适用 SDK 0.5.0-pre.6 · 最后核对 2026-12-22

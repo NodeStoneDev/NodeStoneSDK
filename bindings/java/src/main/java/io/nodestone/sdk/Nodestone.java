@@ -128,7 +128,7 @@ public final class Nodestone {
 
     /**
      * The SDK version this native library was built as, as reported by
-     * {@code nodestone_version()} (e.g. {@code "0.5.0-pre.5"}).
+     * {@code nodestone_version()} (e.g. {@code "0.5.0-pre.6"}).
      *
      * <p>Goes through {@link #ensureLoaded()} first: a native method called
      * before the library loaded raises a bare {@code UnsatisfiedLinkError}

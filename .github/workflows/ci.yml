@@ -507,6 +507,7 @@ jobs:
           cmake --build "$(cygpath -m "$LT_BUILD")"
           cmake --install "$(cygpath -m "$LT_BUILD")"
           echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
+          echo "NODESTONE_LIBTORRENT_PIN=$(cygpath -m "$LT_SRC")/.pin.json" >> "$GITHUB_ENV"
           echo "NODESTONE_BOOST_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
           echo "NODESTONE_OPENSSL_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
           echo "LT_PREFIX_WIN=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
@@ -635,6 +636,7 @@ jobs:
           cmake --build "$(cygpath -m "$LT_BUILD")"
           cmake --install "$(cygpath -m "$LT_BUILD")"
           echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
+          echo "NODESTONE_LIBTORRENT_PIN=$(cygpath -m "$LT_SRC")/.pin.json" >> "$GITHUB_ENV"
           echo "NODESTONE_BOOST_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
           echo "NODESTONE_OPENSSL_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
           echo "LT_PREFIX_WIN=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
@@ -691,6 +693,18 @@ jobs:
 
       - name: Packaging and metadata script tests
         run: python scripts/test_packaging.py
+
+      - name: Package and verify native archive (dry run)
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$CARGO_HOME")/bin:/clangarm64/bin:$PATH"
+          cargo build --workspace --release --target aarch64-pc-windows-gnullvm --locked
+          VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          export NODESTONE_TARGET_DIR="$PWD/target/aarch64-pc-windows-gnullvm/release"
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          rm -rf "$RUNNER_TEMP/dist-arm64"
+          bash scripts/package-050.sh native "$VERSION" "$RUNNER_TEMP/dist-arm64"
+          bash scripts/verify-package.sh "$RUNNER_TEMP/dist-arm64"
 
   macos:
     name: macos-${{ matrix.arch }}
