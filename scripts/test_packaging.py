@@ -643,10 +643,21 @@ def test_symlinks_and_rejections(tmp):
     base = tmp / "links"
     base.mkdir(parents=True)
     write_file(base / "data.txt", "hello\n")
+    link_path = base / "link.txt"
     try:
-        os.symlink("data.txt", base / "link.txt")
+        os.symlink("data.txt", link_path)
     except (OSError, NotImplementedError) as exc:
         print("  note: symlinks unavailable on this host (%s); skipping" % exc)
+        return
+    with os.scandir(base) as entries:
+        visible_symlink = any(
+            entry.name == "link.txt" and entry.is_symlink()
+            for entry in entries
+        )
+    if not (visible_symlink
+            and os.path.islink(link_path)
+            and stat.S_ISLNK(os.lstat(link_path).st_mode)):
+        print("  note: os.symlink produced a non-symlink on this host; skipping")
         return
     zip_out = tmp / "links.zip"
     tar_out = tmp / "links.tar.gz"
