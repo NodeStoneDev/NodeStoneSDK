@@ -98,6 +98,7 @@ fn last_error_message() -> String {
     String::from_utf8_lossy(&buffer[..length]).into_owned()
 }
 
+#[allow(clippy::unnecessary_cast)] // c_char is i8 on x86_64 and u8 on some targets
 fn c_char_array_to_string(buffer: &[c_char]) -> String {
     let bytes = buffer
         .iter()
