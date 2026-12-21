@@ -332,6 +332,7 @@ struct OptionsWire {
     enable_dht: Option<bool>,
     enable_lsd: Option<bool>,
     fail_fast: Option<bool>,
+    resume: Option<bool>,
     listen_port_start: Option<i32>,
     listen_port_end: Option<i32>,
     extra_trackers: Option<Vec<String>>,
@@ -373,6 +374,9 @@ impl OptionsWire {
         }
         if let Some(value) = self.fail_fast {
             options.fail_fast = Some(value);
+        }
+        if let Some(value) = self.resume {
+            options.resume = Some(value);
         }
         if let Some(value) = self.listen_port_start {
             options.listen_port_start = value;

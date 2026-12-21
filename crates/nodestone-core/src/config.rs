@@ -209,6 +209,9 @@ pub struct Options {
     pub enable_lsd: Option<bool>,
     /// Stop at the first usable source instead of racing all of them.
     pub fail_fast: Option<bool>,
+    /// Resume interrupted direct downloads from a stable partial file
+    /// (default `true`; `NODESTONE_RESUME=off` disables it).
+    pub resume: Option<bool>,
     /// First port to try for the libtorrent listen socket (0 = OS assigned).
     pub listen_port_start: i32,
     /// Last port to try for the libtorrent listen socket (0 = no range).
@@ -279,6 +282,7 @@ impl Default for Options {
             enable_dht: None,
             enable_lsd: None,
             fail_fast: None,
+            resume: None,
             listen_port_start: 6881,
             listen_port_end: 6891,
             extra_trackers: Vec::new(),
@@ -327,6 +331,21 @@ impl Options {
     /// results and only whole-operation failures are returned as errors).
     pub fn fail_fast_enabled(&self) -> bool {
         self.fail_fast.unwrap_or(false)
+    }
+
+    /// Whether interrupted direct downloads resume from their partial file
+    /// (default `true`). `NODESTONE_RESUME=off` (or `0`/`false`) disables
+    /// resuming regardless of the option.
+    pub fn resume_enabled(&self) -> bool {
+        let disabled = std::env::var("NODESTONE_RESUME")
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "off" | "0" | "false" | "no"
+                )
+            })
+            .unwrap_or(false);
+        !disabled && self.resume.unwrap_or(true)
     }
 
     /// The configured stall timeout (the default is 30 seconds). Values <= 0
