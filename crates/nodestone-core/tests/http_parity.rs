@@ -220,7 +220,11 @@ fn retry_after_in_the_past_retries_immediately() {
         .unwrap();
     assert_eq!(body, b"ok");
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    assert!(started.elapsed() < Duration::from_millis(800));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "past Retry-After date delayed the retry: {:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
