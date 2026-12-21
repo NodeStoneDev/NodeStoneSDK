@@ -216,9 +216,16 @@ namespace Nodestone.Sdk.OfflineTests
             }
         }
 
+        private static NodestoneOptions FailFastOptions()
+        {
+            NodestoneOptions options = OfflineOptions();
+            options.FailFast = true;
+            return options;
+        }
+
         private static void OfflineErrorMatrix(string dir)
         {
-            using NodestoneClient client = CreateOffline(dir);
+            using NodestoneClient client = CreateOffline(dir, FailFastOptions());
 
             // The loopback provider refuses immediately; the manifest cannot load.
             ExpectNodestone(ErrorCode.SourceUnreachable, () => client.RefreshManifest(), "refreshManifest(loopback)");

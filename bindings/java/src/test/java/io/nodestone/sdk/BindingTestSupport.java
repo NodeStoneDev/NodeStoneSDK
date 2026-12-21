@@ -140,6 +140,21 @@ final class BindingTestSupport {
         return NodestoneClient.create(offlineProvider(providerUrls), cache, download, offlineOptions(1));
     }
 
+    /** Offline client with fail_fast enabled (the C conformance matrix default). */
+    static NodestoneClient offlineFailFastClient(Path root, String... providerUrls) throws IOException {
+        Path cache = Files.createDirectories(root.resolve("cache"));
+        Path download = Files.createDirectories(root.resolve("download"));
+        Options options = Options.builder()
+                .metadataBaseUrl(LOCAL_METADATA)
+                .connectTimeoutSeconds(1)
+                .requestTimeoutSeconds(1)
+                .enableDht(Options.TriState.DISABLED)
+                .enableLsd(Options.TriState.DISABLED)
+                .failFast(Options.TriState.ENABLED)
+                .build();
+        return NodestoneClient.create(offlineProvider(providerUrls), cache, download, options);
+    }
+
     /**
      * Options for batch/loop-heavy stress tests: like {@link #offlineOptions}
      * but with manifest refresh disabled (-1). With the default TTL every

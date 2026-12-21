@@ -104,7 +104,7 @@ public final class OfflineConsistencyTest {
     }
 
     private static void checkOfflineMatrix(Path root) throws Exception {
-        try (NodestoneClient client = BindingTestSupport.offlineClient(root)) {
+        try (NodestoneClient client = BindingTestSupport.offlineFailFastClient(root)) {
             // A failed loopback manifest fetch maps to SourceUnreachable (10) and
             // must leave the client fully usable.
             long started = System.nanoTime();
