@@ -39,7 +39,7 @@ NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下�
 
 ## 构建
 
-环境要求：Rust 1.74 及以上、CMake 3.20 及以上、C 编译器（Windows 使用 MSYS2 UCRT64 的 GCC，Linux 使用 GCC/Clang），Java 绑定需要 JDK 17，.NET 绑定需要 .NET SDK 8 及以上。libtorrent 2.x、Boost 与 OpenSSL 需预先准备，或使用仓库脚本拉取锁定版本的 libtorrent。
+环境要求：Rust 1.89 及以上、CMake 3.20 及以上、C 编译器（Windows 使用 MSYS2 UCRT64 的 GCC，Linux 使用 GCC/Clang），Java 绑定需要 JDK 17，.NET 绑定需要 .NET SDK 8 及以上。libtorrent 2.x、Boost 与 OpenSSL 需预先准备，或使用仓库脚本拉取锁定版本的 libtorrent。
 
 拉取固定提交的 libtorrent 源码并按 `cmake/fork-pending/` 应用补丁：
 

@@ -3083,8 +3083,14 @@ mod tests {
         .expect("client");
         let info = client.tls_trust_info();
         assert_eq!(info.extra_roots, 1);
-        assert!(info.sources.iter().any(|source| source == "extra_root_certificates"));
-        assert!(info.sources.iter().any(|source| source.starts_with("system:")));
+        assert!(info
+            .sources
+            .iter()
+            .any(|source| source == "extra_root_certificates"));
+        assert!(info
+            .sources
+            .iter()
+            .any(|source| source.starts_with("system:")));
         let _ = fs::remove_dir_all(dir);
     }
 

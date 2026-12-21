@@ -432,11 +432,7 @@ impl std::fmt::Display for Diagnostics {
         writeln!(f, "revision {}", self.revision)?;
         writeln!(f, "manifest ttl {} s", self.manifest_ttl_seconds)?;
         if self.refresh_retry_in_seconds > 0 {
-            writeln!(
-                f,
-                "refresh retry in {} s",
-                self.refresh_retry_in_seconds
-            )?;
+            writeln!(f, "refresh retry in {} s", self.refresh_retry_in_seconds)?;
         }
         if !self.refresh_last_error.is_empty() {
             writeln!(f, "refresh last error {}", self.refresh_last_error)?;

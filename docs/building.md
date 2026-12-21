@@ -8,7 +8,7 @@
 
 | 组件 | 要求 | 用途 |
 | --- | --- | --- |
-| Rust | 1.74 或更新，带 `rustfmt` 与 `clippy` | 构建和测试整个工作区 |
+| Rust | 1.89 或更新，带 `rustfmt` 与 `clippy` | 构建和测试整个工作区 |
 | CMake / Ninja | CMake 3.20 或更新，使用 Ninja 生成器 | 构建 libtorrent 与 Java JNI |
 | C 工具链 | Linux 使用 GCC 或 Clang，Windows 使用 MSYS2 UCRT64 GCC；还需一个 `CXX` 可调用的编译器（默认 `g++`） | 编译 C 冒烟测试与引擎垫片 |
 | libtorrent | 2.x 共享库开发前缀，或由锁文件拉取的源码 | BitTorrent 会话引擎 |

@@ -189,8 +189,8 @@ mod target_tests {
         #[cfg(unix)]
         let linked = std::os::unix::fs::symlink(&outside, root.join("dir").join("link")).is_ok();
         #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_dir(&outside, root.join("dir").join("link"))
-            .is_ok();
+        let linked =
+            std::os::windows::fs::symlink_dir(&outside, root.join("dir").join("link")).is_ok();
         if linked {
             assert!(safe_join(&root, "dir/link/file.bin").is_none());
         }
@@ -573,10 +573,7 @@ fn url_file_name(url: &str) -> String {
     if before_query.ends_with('/') {
         return "download.bin".to_string();
     }
-    let segment = before_query
-        .rsplit('/')
-        .next()
-        .unwrap_or("");
+    let segment = before_query.rsplit('/').next().unwrap_or("");
     if segment.is_empty() {
         return "download.bin".to_string();
     }
@@ -595,7 +592,9 @@ fn orig_url_from_url_nsfid(nsfid: &str) -> Option<String> {
 /// `no_proxy` exemptions in effect.
 fn proxy_diagnostics(options: &Options) -> (String, String, String) {
     match options.proxy.mode {
-        crate::config::ProxyMode::Disabled => ("disabled".to_string(), String::new(), String::new()),
+        crate::config::ProxyMode::Disabled => {
+            ("disabled".to_string(), String::new(), String::new())
+        }
         crate::config::ProxyMode::Explicit => {
             let url = options
                 .proxy
@@ -3091,12 +3090,10 @@ impl Client {
                         .with_phase(ErrorPhase::Engine);
                         for entry in bucket.entries.iter_mut() {
                             if entry.result.is_none() {
-                                entry.result = Some(Err(Error::new(
-                                    failure.code,
-                                    failure.message.clone(),
-                                )
-                                .with_phase(failure.phase)
-                                .with_nsfid(&entry.nsfid)));
+                                entry.result =
+                                    Some(Err(Error::new(failure.code, failure.message.clone())
+                                        .with_phase(failure.phase)
+                                        .with_nsfid(&entry.nsfid)));
                             }
                         }
                         bucket.pending = 0;
@@ -3120,12 +3117,10 @@ impl Client {
                         );
                         for entry in bucket.entries.iter_mut() {
                             if entry.result.is_none() {
-                                entry.result = Some(Err(Error::new(
-                                    failure.code,
-                                    failure.message.clone(),
-                                )
-                                .with_phase(failure.phase)
-                                .with_nsfid(&entry.nsfid)));
+                                entry.result =
+                                    Some(Err(Error::new(failure.code, failure.message.clone())
+                                        .with_phase(failure.phase)
+                                        .with_nsfid(&entry.nsfid)));
                             }
                         }
                         bucket.pending = 0;
@@ -4599,10 +4594,7 @@ impl Client {
                     self.emit_log(0, format!("pruned stale torrent {hash}"));
                 }
                 Err(error) => {
-                    self.emit_log(
-                        1,
-                        format!("cannot prune stale torrent {hash}: {error}"),
-                    );
+                    self.emit_log(1, format!("cannot prune stale torrent {hash}: {error}"));
                 }
             }
         }

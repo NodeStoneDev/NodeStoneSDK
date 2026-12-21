@@ -6,7 +6,7 @@
 
 | 组件 | 要求 |
 | --- | --- |
-| Rust | 1.74 及以上（`rust-toolchain` 未固定时以工作区 `Cargo.toml` 的 `rust-version` 为准） |
+| Rust | 1.89 及以上（`rust-toolchain` 未固定时以工作区 `Cargo.toml` 的 `rust-version` 为准） |
 | C 编译器 | 支持 C11 的 GCC 或 Clang；Windows 使用 MSYS2 UCRT64 的 GCC |
 | CMake 与 Ninja | CMake 3.20 及以上；Java 绑定与 libtorrent 构建使用 Ninja 生成器 |
 | libtorrent 依赖 | libtorrent 2.x、Boost 与 OpenSSL 3；可用 `scripts/fetch-libtorrent.sh` 拉取锁定提交后自行构建 |
