@@ -89,7 +89,7 @@ unsafe fn open_client(temp: &TempDir) -> *mut nodestone_client {
 
 unsafe fn open_client_with(config: &str) -> *mut nodestone_client {
     let config = CString::new(config).expect("config CString");
-    let mut error_json: *mut c_char = 1 as *mut c_char; // sentinel: success must clear it
+    let mut error_json: *mut c_char = std::ptr::NonNull::<c_char>::dangling().as_ptr(); // sentinel: success must clear it
     let client = unsafe { nodestone_client_open(config.as_ptr(), &mut error_json) };
     if client.is_null() {
         let message = if error_json.is_null() {

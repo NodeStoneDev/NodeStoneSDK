@@ -1450,7 +1450,7 @@ impl Client {
                 && policy.detect_network_cost
                 && state
                     .last_probe
-                    .map_or(true, |last| last.elapsed() >= Duration::from_secs(30));
+                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(30));
             if !due {
                 return state.cost;
             }

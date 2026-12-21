@@ -171,7 +171,7 @@ impl LogDispatcher {
                 .borrow()
                 .iter()
                 .filter(|(dispatcher, current)| {
-                    *dispatcher == self_ptr && generation.map_or(true, |g| *current == g)
+                    *dispatcher == self_ptr && generation.is_none_or(|g| *current == g)
                 })
                 .count()
         })
@@ -297,29 +297,29 @@ pub extern "C" fn nodestone_libtorrent_version() -> *const c_char {
 #[no_mangle]
 pub extern "C" fn nodestone_error_code_name(code: i32) -> *const c_char {
     catch_unwind(|| match ErrorCode::from_i32(code) {
-        Some(ErrorCode::Ok) => b"Ok\0".as_ptr() as *const c_char,
-        Some(ErrorCode::InvalidArgument) => b"InvalidArgument\0".as_ptr() as *const c_char,
-        Some(ErrorCode::NotInitialised) => b"NotInitialised\0".as_ptr() as *const c_char,
-        Some(ErrorCode::SourceUnreachable) => b"SourceUnreachable\0".as_ptr() as *const c_char,
-        Some(ErrorCode::ManifestRejected) => b"ManifestRejected\0".as_ptr() as *const c_char,
-        Some(ErrorCode::NoUsableSource) => b"NoUsableSource\0".as_ptr() as *const c_char,
-        Some(ErrorCode::RevisionRollback) => b"RevisionRollback\0".as_ptr() as *const c_char,
-        Some(ErrorCode::IntegrityFailure) => b"IntegrityFailure\0".as_ptr() as *const c_char,
-        Some(ErrorCode::NotFound) => b"NotFound\0".as_ptr() as *const c_char,
-        Some(ErrorCode::TorrentUnavailable) => b"TorrentUnavailable\0".as_ptr() as *const c_char,
-        Some(ErrorCode::TorrentInvalid) => b"TorrentInvalid\0".as_ptr() as *const c_char,
-        Some(ErrorCode::DownloadFailed) => b"DownloadFailed\0".as_ptr() as *const c_char,
-        Some(ErrorCode::Cancelled) => b"Cancelled\0".as_ptr() as *const c_char,
-        Some(ErrorCode::StorageFailure) => b"StorageFailure\0".as_ptr() as *const c_char,
-        Some(ErrorCode::SignatureFailure) => b"SignatureFailure\0".as_ptr() as *const c_char,
-        Some(ErrorCode::CaBundleMissing) => b"CaBundleMissing\0".as_ptr() as *const c_char,
-        Some(ErrorCode::UploadDisabled) => b"UploadDisabled\0".as_ptr() as *const c_char,
-        Some(ErrorCode::MetadataUnavailable) => b"MetadataUnavailable\0".as_ptr() as *const c_char,
-        Some(ErrorCode::DiskFull) => b"DiskFull\0".as_ptr() as *const c_char,
-        Some(ErrorCode::InternalError) => b"InternalError\0".as_ptr() as *const c_char,
-        None => b"Unknown\0".as_ptr() as *const c_char,
+        Some(ErrorCode::Ok) => c"Ok".as_ptr(),
+        Some(ErrorCode::InvalidArgument) => c"InvalidArgument".as_ptr(),
+        Some(ErrorCode::NotInitialised) => c"NotInitialised".as_ptr(),
+        Some(ErrorCode::SourceUnreachable) => c"SourceUnreachable".as_ptr(),
+        Some(ErrorCode::ManifestRejected) => c"ManifestRejected".as_ptr(),
+        Some(ErrorCode::NoUsableSource) => c"NoUsableSource".as_ptr(),
+        Some(ErrorCode::RevisionRollback) => c"RevisionRollback".as_ptr(),
+        Some(ErrorCode::IntegrityFailure) => c"IntegrityFailure".as_ptr(),
+        Some(ErrorCode::NotFound) => c"NotFound".as_ptr(),
+        Some(ErrorCode::TorrentUnavailable) => c"TorrentUnavailable".as_ptr(),
+        Some(ErrorCode::TorrentInvalid) => c"TorrentInvalid".as_ptr(),
+        Some(ErrorCode::DownloadFailed) => c"DownloadFailed".as_ptr(),
+        Some(ErrorCode::Cancelled) => c"Cancelled".as_ptr(),
+        Some(ErrorCode::StorageFailure) => c"StorageFailure".as_ptr(),
+        Some(ErrorCode::SignatureFailure) => c"SignatureFailure".as_ptr(),
+        Some(ErrorCode::CaBundleMissing) => c"CaBundleMissing".as_ptr(),
+        Some(ErrorCode::UploadDisabled) => c"UploadDisabled".as_ptr(),
+        Some(ErrorCode::MetadataUnavailable) => c"MetadataUnavailable".as_ptr(),
+        Some(ErrorCode::DiskFull) => c"DiskFull".as_ptr(),
+        Some(ErrorCode::InternalError) => c"InternalError".as_ptr(),
+        None => c"Unknown".as_ptr(),
     })
-    .unwrap_or(b"Unknown\0".as_ptr() as *const c_char)
+    .unwrap_or(c"Unknown".as_ptr())
 }
 
 /// Returns the implemented NCP revision as a static NUL-terminated string.

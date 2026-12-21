@@ -527,7 +527,7 @@ impl DeflateStage {
             let flg = self.held[1];
             let zlib_wrapped = (cmf & 0x0f) == 8
                 && (cmf >> 4) <= 7
-                && ((((cmf as u16) << 8) | flg as u16) % 31) == 0;
+                && (((cmf as u16) << 8) | flg as u16).is_multiple_of(31);
             self.inflater = Some(Decompress::new(zlib_wrapped));
             self.transferred = true;
             let header = self.held;

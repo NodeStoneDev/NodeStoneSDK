@@ -556,7 +556,7 @@ mod tests {
     use super::*;
 
     fn fixture_hash(byte: char) -> String {
-        std::iter::repeat(byte).take(64).collect()
+        std::iter::repeat_n(byte, 64).collect()
     }
 
     fn sample_manifest() -> String {

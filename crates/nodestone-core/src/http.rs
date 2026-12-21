@@ -2169,7 +2169,7 @@ fn compile_proxy(config: &ProxyConfig) -> Result<CompiledProxy> {
                     )))
                 }
             }
-            if parsed.host_str().map_or(true, str::is_empty) {
+            if parsed.host_str().is_none_or(str::is_empty) {
                 return Err(invalid_argument(format!(
                     "invalid proxy url '{raw}': missing host"
                 )));
