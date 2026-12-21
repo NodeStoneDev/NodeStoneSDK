@@ -27,7 +27,7 @@ NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下�
 
 ## C ABI 0
 
-公开 ABI 的头文件是 `include/nodestone/nodestone.h`，库名为 `nodestone`。SDK 尚未发布稳定版本，因此当前 ABI 版本固定为 0：
+公开 ABI 的头文件是 `include/nodestone/nodestone.h`，库名为 `nodestone`。SDK 当前稳定版本为 0.5.0，ABI 版本为 0：
 
 | 平台 | 共享库 | 说明 |
 | --- | --- | --- |
@@ -35,7 +35,7 @@ NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下�
 | Linux | `libnodestone.so.0` | SONAME 为 `libnodestone.so.0`，附带 `libnodestone.so` 符号链接 |
 | macOS | `libnodestone.0.dylib` | install name 为 `@rpath/libnodestone.0.dylib`，附带 `libnodestone.dylib` 符号链接 |
 
-`nodestone_abi_version()` 返回 `NODESTONE_ABI_VERSION`（值为 `0`）。在首个稳定版本发布前，ABI 0 内的符号与 JSON 模式保持稳定；任何不兼容变更都必须提升 ABI 版本。调用约定见 [docs/c-api-v0.md](docs/c-api-v0.md)。
+`nodestone_abi_version()` 返回 `NODESTONE_ABI_VERSION`（值为 `0`）。ABI 0 内的符号与 JSON 模式保持稳定；任何不兼容变更都必须提升 ABI 版本。调用约定见 [docs/c-api-v0.md](docs/c-api-v0.md)。
 
 ## 构建
 
@@ -81,9 +81,9 @@ ctest --test-dir build/java --output-on-failure
 .NET 绑定构建 `Nodestone.Sdk` 及冒烟测试工程，版本号通过 `-p:NodestoneSdkVersion` 传入：
 
 ```bash
-dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.7
-dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.7
-dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0-pre.7
+dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.0
+dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0
 dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke --no-build
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bindings/test-fixtures/seeding
 ```
@@ -108,4 +108,4 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bi
 
 本项目基于 Apache License 2.0 发布，详见 [LICENSE](LICENSE)。
 
-适用 SDK 0.5.0-pre.7 · 最后核对 2026-12-22
+适用 SDK 0.5.0 · 最后核对 2026-12-22

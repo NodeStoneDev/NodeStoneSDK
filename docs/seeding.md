@@ -63,7 +63,7 @@
 {"op": "service_seed", "args": {"torrenthash": "6f1d2c9a4b8e7f0a1b2c3d4e5f60718293a4b5c6d7e8f901234567890abcdef1", "run_for_ms": 1000}}
 ```
 
-`pause_seed` 将指定种子暂停并标记为显式暂停；`resume_seed` 会重新执行准入检查，通过后恢复被显式或策略暂停的种子；`stop_seed` 把种子从会话移除但保留磁盘文件，同时丢弃其恢复数据与指纹。三者对不存在的哈希都返回 `TorrentUnavailable`。停止后若想再次做种，需要重新调用 `seed_torrent` 或 `seed_downloaded`。
+`pause_seed` 将指定种子暂停并标记为显式暂停；`resume_seed` 会重新执行准入检查，通过后恢复被显式或策略暂停的种子；`stop_seed` 把种子从会话移除但保留磁盘文件，同时丢弃其恢复数据与指纹。三者对不存在的哈希都返回 `TorrentUnavailable`。停止后若想再次做种，需要重新调用 `seed_torrent` 或 `seed_downloaded`。若该哈希仍在进行下载，`stop_seed` 会同时取消该下载并返回成功；下载调用以 `Cancelled`（33）结束并提示下载已停止，随后该哈希不再处于做种或下载注册状态，再次 `stop_seed` 返回 `TorrentUnavailable`。
 
 ## 6. 上传限速、每日额度与策略
 
@@ -109,4 +109,4 @@ Java 绑定通过 `seedTorrent(path, savePath, contentPath)` 添加种子，`pla
 4. 周期性调用 `service_seed` 驱动会话并更新界面；需要暂停时调用 `pause_seed`，结束时调用 `stop_seed`。
 5. 退出前停止所有做种并关闭客户端；恢复数据会在下次添加同一内容时自动尝试复用。
 
-适用 SDK 0.5.0-pre.7 · 最后核对 2026-12-22
+适用 SDK 0.5.0 · 最后核对 2026-12-22

@@ -141,4 +141,4 @@ bash scripts/verify-package.sh dist
 - **工具组件缺失。** `cargo fmt` 或 `cargo clippy` 报错时，用 `rustup component add rustfmt clippy` 安装组件；格式化、Clippy 与测试命令应与 CI 保持一致。
 - **拉取脚本失败。** 先检查网络能否访问锁文件中的仓库与提交，以及目标目录是否可写；脚本会删除并重建目标目录，并用 Python 3 生成 `.pin.json`。补丁无法干净应用时会立即中止，按 [fork-pending/README.md](../cmake/fork-pending/README.md) 处理补丁，不要跳过脚本自行改写源码。
 
-适用 SDK 0.5.0-pre.7 · 最后核对 2026-12-22
+适用 SDK 0.5.0 · 最后核对 2026-12-22

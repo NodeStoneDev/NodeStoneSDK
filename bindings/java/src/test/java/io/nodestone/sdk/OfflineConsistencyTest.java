@@ -45,6 +45,7 @@ public final class OfflineConsistencyTest {
             root = BindingTestSupport.freshDir("consistency");
             checkStaticHelpersAndErrorNames();
             checkOfflineMatrix(root);
+            checkAsyncWrappers(root);
             checkClosedClient(root);
             System.out.println("OfflineConsistencyTest passed");
         } catch (Throwable error) {
@@ -275,6 +276,71 @@ public final class OfflineConsistencyTest {
             requireEquals(-1L, client.localRevision(), "localRevision after shutdown");
             client.close();
             require(client.isClosed(), "isClosed after close");
+        }
+    }
+
+    private static void checkAsyncWrappers(Path root) throws Exception {
+        try (NodestoneClient client =
+                BindingTestSupport.offlineFailFastClient(root.resolve("async"))) {
+            BatchResult emptyGet = client.getFilesAsync(Collections.emptyList())
+                    .get(30, TimeUnit.SECONDS);
+            requireEquals(0, emptyGet.files().size(), "getFilesAsync(empty) files");
+            requireEquals(0, emptyGet.failures().size(), "getFilesAsync(empty) failures");
+            requireEquals(0, client.fetchFilesAsync(Collections.emptyList())
+                    .get(30, TimeUnit.SECONDS).failures().size(), "fetchFilesAsync(empty) failures");
+            requireEquals(0, client.downloadFilesAsync(Collections.emptyList())
+                    .get(30, TimeUnit.SECONDS).failures().size(),
+                    "downloadFilesAsync(empty) failures");
+
+            BatchResult urlBatch = client.getFilesAsync(List.of(URL_A)).get(30, TimeUnit.SECONDS);
+            requireEquals(1, urlBatch.failures().size(), "getFilesAsync(UrlA) failures");
+            requireEquals(ErrorCode.SOURCE_UNREACHABLE,
+                    urlBatch.failures().get(BindingTestSupport.expectedNsfid(URL_A)),
+                    "getFilesAsync(UrlA) failure code");
+
+            expectAsyncNodestoneException(ErrorCode.INVALID_ARGUMENT,
+                    client.getFileAsync("not-a-url"), "getFileAsync(not-a-url)");
+            expectAsyncNodestoneException(ErrorCode.SOURCE_UNREACHABLE,
+                    client.getFileAsync(URL_A), "getFileAsync(UrlA)");
+            expectAsyncNodestoneException(ErrorCode.SOURCE_UNREACHABLE,
+                    client.fetchFilesAsync(List.of(URL_A)), "fetchFilesAsync(UrlA)");
+            expectAsyncNodestoneException(ErrorCode.SOURCE_UNREACHABLE,
+                    client.downloadFilesAsync(List.of(FileRequest.of(URL_A))),
+                    "downloadFilesAsync(UrlA)");
+
+            expectAsyncNodestoneException(ErrorCode.NOT_FOUND,
+                    client.planSeedAsync(ZERO_HASH), "planSeedAsync(unknown hash)");
+            expectAsyncNodestoneException(ErrorCode.NOT_FOUND,
+                    client.seedDownloadedAsync(ZERO_HASH), "seedDownloadedAsync(unknown hash)");
+            expectAsyncNodestoneException(ErrorCode.TORRENT_UNAVAILABLE,
+                    client.seedStatusAsync(ZERO_HASH), "seedStatusAsync(unknown hash)");
+            expectAsyncNodestoneException(ErrorCode.TORRENT_UNAVAILABLE,
+                    client.pauseSeedAsync(ZERO_HASH), "pauseSeedAsync(unknown hash)");
+            expectAsyncNodestoneException(ErrorCode.TORRENT_UNAVAILABLE,
+                    client.resumeSeedAsync(ZERO_HASH), "resumeSeedAsync(unknown hash)");
+            expectAsyncNodestoneException(ErrorCode.TORRENT_UNAVAILABLE,
+                    client.stopSeedAsync(ZERO_HASH), "stopSeedAsync(unknown hash)");
+            expectAsyncNodestoneException(ErrorCode.TORRENT_UNAVAILABLE,
+                    client.seedTorrentAsync(root.resolve("missing.torrent").toString()),
+                    "seedTorrentAsync(missing file)");
+            expectAsyncNodestoneException(ErrorCode.INVALID_ARGUMENT,
+                    client.seedVersionAsync("{", root.toString()),
+                    "seedVersionAsync(malformed json)");
+        }
+    }
+
+    private static NodestoneException expectAsyncNodestoneException(
+            ErrorCode expected, CompletableFuture<?> future, String label) throws Exception {
+        try {
+            future.get(30, TimeUnit.SECONDS);
+            throw new AssertionError(label + ": expected " + expected);
+        } catch (ExecutionException failure) {
+            Throwable cause = failure.getCause();
+            require(cause instanceof NodestoneException,
+                    label + " cause: " + cause);
+            NodestoneException error = (NodestoneException) cause;
+            requireEquals(expected, error.errorCode(), label + " error code");
+            return error;
         }
     }
 

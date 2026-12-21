@@ -255,6 +255,59 @@ namespace Nodestone.Sdk.OfflineTests
                 Require(error.Code == ErrorCode.SourceUnreachable,
                     "refreshManifestAsync error code: " + error.Code);
             }
+            BatchResult fetchEmptyAsync = client.FetchFilesAsync(Array.Empty<string>())
+                .GetAwaiter().GetResult();
+            Require(fetchEmptyAsync.Failures.Count == 0, "fetchFilesAsync(empty)");
+            BatchResult downloadEmptyAsync = client.DownloadFilesAsync(Array.Empty<FileRequest>())
+                .GetAwaiter().GetResult();
+            Require(downloadEmptyAsync.Failures.Count == 0, "downloadFilesAsync(empty)");
+            BatchResult urlBatchAsync = client.GetFilesAsync(new[] { UrlA })
+                .GetAwaiter().GetResult();
+            Require(urlBatchAsync.Failures.Count == 1, "getFilesAsync(UrlA) failure count");
+            Require(urlBatchAsync.Failures.TryGetValue(ExpectedNsfid(UrlA), out ErrorCode asyncUrlCode)
+                && asyncUrlCode == ErrorCode.SourceUnreachable,
+                "getFilesAsync(UrlA) failure code");
+            ExpectNodestone(ErrorCode.InvalidArgument,
+                () => client.GetFileAsync("not-a-url").GetAwaiter().GetResult(),
+                "getFileAsync(not-a-url)");
+            ExpectNodestone(ErrorCode.SourceUnreachable,
+                () => client.GetFileAsync(UrlA).GetAwaiter().GetResult(), "getFileAsync(UrlA)");
+            ExpectNodestone(ErrorCode.SourceUnreachable,
+                () => client.FetchFilesAsync(new[] { UrlA }).GetAwaiter().GetResult(),
+                "fetchFilesAsync(UrlA)");
+            ExpectNodestone(ErrorCode.SourceUnreachable,
+                () => client.DownloadFilesAsync(new[] { new FileRequest(UrlA) })
+                    .GetAwaiter().GetResult(), "downloadFilesAsync(UrlA)");
+            ExpectNodestone(ErrorCode.NotFound,
+                () => client.PlanSeedAsync(ZeroHash).GetAwaiter().GetResult(),
+                "planSeedAsync(unknown hash)");
+            ExpectNodestone(ErrorCode.NotFound,
+                () => client.SeedDownloadedAsync(ZeroHash).GetAwaiter().GetResult(),
+                "seedDownloadedAsync(unknown hash)");
+            ExpectNodestone(ErrorCode.TorrentUnavailable,
+                () => client.SeedStatusAsync(ZeroHash).GetAwaiter().GetResult(),
+                "seedStatusAsync(unknown hash)");
+            ExpectNodestone(ErrorCode.TorrentUnavailable,
+                () => client.SeedStateAsync(ZeroHash).GetAwaiter().GetResult(),
+                "seedStateAsync(unknown hash)");
+            ExpectNodestone(ErrorCode.TorrentUnavailable,
+                () => client.PauseSeedAsync(ZeroHash).GetAwaiter().GetResult(),
+                "pauseSeedAsync(unknown hash)");
+            ExpectNodestone(ErrorCode.TorrentUnavailable,
+                () => client.ResumeSeedAsync(ZeroHash).GetAwaiter().GetResult(),
+                "resumeSeedAsync(unknown hash)");
+            ExpectNodestone(ErrorCode.TorrentUnavailable,
+                () => client.StopSeedAsync(ZeroHash).GetAwaiter().GetResult(),
+                "stopSeedAsync(unknown hash)");
+            ExpectNodestone(ErrorCode.TorrentUnavailable,
+                () => client.ServiceSeedAsync(ZeroHash, 0).GetAwaiter().GetResult(),
+                "serviceSeedAsync(unknown hash)");
+            ExpectNodestone(ErrorCode.TorrentUnavailable,
+                () => client.SeedTorrentAsync(Path.Combine(dir, "missing.torrent"))
+                    .GetAwaiter().GetResult(), "seedTorrentAsync(missing file)");
+            ExpectNodestone(ErrorCode.InvalidArgument,
+                () => client.SeedVersionAsync("{").GetAwaiter().GetResult(),
+                "seedVersionAsync(malformed json)");
 
             // Non-empty non-url batches need a manifest: whole-call failure (10).
             ExpectNodestone(ErrorCode.SourceUnreachable,

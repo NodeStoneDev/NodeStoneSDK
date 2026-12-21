@@ -5,7 +5,7 @@
 ## 版本与标签
 
 - 版本的唯一来源是根目录 `Cargo.toml` 中 `[workspace.package]` 的 `version`，工作区各 crate、Java JAR 名和 .NET 程序集版本都应与之相同。发布工作流不会读取 `Cargo.toml` 校验版本，它只使用标签或手动输入中的版本字符串；维护者必须自行确保两者一致。
-- 触发自动发布的标签格式为 `native-v<SDK 版本>`，例如当前版本的标签是 `native-v0.5.0-pre.7`。推送该格式的标签会运行六个平台的构建任务与逐平台归档校验任务，全部成功后才执行发布任务。
+- 触发自动发布的标签格式为 `native-v<SDK 版本>`，例如当前版本的标签是 `native-v0.5.0`。推送该格式的标签会运行六个平台的构建任务与逐平台归档校验任务，全部成功后才执行发布任务。
 - 预发布判断基于去掉 `native-v` 前缀后的版本字符串：包含连字符 `-` 时，发布任务自动传入 `--prerelease`；不含连字符时按正式版本发布。标签名前缀不参与该判断。
 - 手动试运行（`workflow_dispatch`）用于验证六平台构建、打包与归档校验。在 Actions 页面选择 `native-release`，填入 `version` 后运行即可；此时发布任务的条件不满足，不会创建或修改 GitHub Release，只会上传六个平台的构建产物。合并发布前应先完成一次手动试运行，或确认分支上的提交已有通过的发布工作流记录。
 - 不要用 `ci.yml` 的普通分支构建代替发布验证：`ci.yml` 会在六个平台（含 Windows arm64）检查 Rust 与 C 冒烟测试，以及 Java 与 .NET 绑定构建和冒烟，但不生成发布压缩包，也不执行归档校验。
@@ -80,7 +80,7 @@ Linux 共享库的 SONAME 为 `libnodestone.so.0`，打包时用 `patchelf` 清�
 
 ## GitHub Release 约定
 
-- 标题固定为 `Nodestone native bundle <标签>`，其中 `<标签>` 包含 `native-v` 前缀，例如 `Nodestone native bundle native-v0.5.0-pre.7`。
+- 标题固定为 `Nodestone native bundle <标签>`，其中 `<标签>` 包含 `native-v` 前缀，例如 `Nodestone native bundle native-v0.5.0`。
 - 正文由工作流内嵌的中文模板生成，不读取仓库中的其它文件。模板说明这是预构建原生层，并列出 Windows x64、Linux x64/arm64、macOS arm64/x64 的原生库与头文件，Java 绑定的 JAR、JNI 库与原生库，.NET 绑定的 `Nodestone.Sdk.dll` 与原生库，以及每个包都包含 `README.md`、`LICENSE`、对应平台库和运行时依赖，以及 `sbom.cdx.json`、`THIRD-PARTY-NOTICES.txt`、`licenses/`、`native.json` 与 `sha256sums.txt`。
 - 同一标签重跑时，工作流会覆盖 Release 标题与正文，并重新上传 `dist/*`；手工修改过的 Release 说明不会保留。
 - 预发布版本自动带 `--prerelease`，无需在标签或输入中额外声明；正式版本不应带预发布后缀。
@@ -119,4 +119,4 @@ git tag -d <标签>
 
 - **只验证不发布。** 任何不确定的改动都应先用手动 `workflow_dispatch` 在分支上试运行；确认产物无误后再创建并推送 `native-v*` 标签。删除标签前不要推送同名新标签，以免触发两次并发生成 Release 的发布任务。
 
-适用 SDK 0.5.0-pre.7 · 最后核对 2026-12-22
+适用 SDK 0.5.0 · 最后核对 2026-12-22

@@ -19,6 +19,7 @@
 | [architecture.md](architecture.md) | Rust 核心、引擎垫片、C ABI 边界、绑定与数据流 |
 | [c-api-v0.md](c-api-v0.md) | C ABI 0 头文件、函数、JSON 模式、错误码与并发规则 |
 | [testing.md](testing.md) | 测试分层、工具链要求与本地验证命令 |
+| [real-network-acceptance.md](real-network-acceptance.md) | 发布前真实网络、干净安装、长时做种与性能人工验收清单 |
 | [release-playbook.md](release-playbook.md) | 版本发布、六平台打包、产物布局与失败处理 |
 | [reproducible-build.md](reproducible-build.md) | 可复现构建范围、验证流程与已知不确定因素 |
 | [roadmap.md](roadmap.md) | 已完成能力、平台覆盖现状与后续待办 |
@@ -40,7 +41,7 @@
 
 - **NCP**：NodeStone Compass Protocol，清单与内容定位协议，当前修订见 `nodestone_ncp_version()`。
 - **NSFID**：由规范化 URL 派生的内容标识，格式为 `url:` 加 URL 的 Base64。
-- **C ABI 0**：公开 C 接口，头文件为 `include/nodestone/nodestone.h`，共享库名为 `nodestone`。SDK 尚未发布稳定版本，ABI 版本固定为 0，由 `NODESTONE_ABI_VERSION` 与 `nodestone_abi_version()` 报告。
+- **C ABI 0**：公开 C 接口，头文件为 `include/nodestone/nodestone.h`，共享库名为 `nodestone`。SDK 0.5.0 为当前稳定版本，ABI 版本为 0，由 `NODESTONE_ABI_VERSION` 与 `nodestone_abi_version()` 报告。
 - **核心**：`crates/nodestone-core`，负责清单、HTTP、存储、下载编排与做种策略。
 - **引擎垫片**：`native/engine/` 与 `crates/nodestone-engine`，通过私有边界封装 libtorrent 会话。
 
@@ -52,4 +53,4 @@
 - 修改文档后运行 `python3 scripts/docs-lint.py` 检查行数预算、链接、围栏语言与术语。
 - 对外版本号以 `Cargo.toml` 工作区版本为准，引用时使用 `<SDK 版本>` 或完整预发布版本字符串。
 
-适用 SDK 0.5.0-pre.7 · 最后核对 2026-12-22
+适用 SDK 0.5.0 · 最后核对 2026-12-22
