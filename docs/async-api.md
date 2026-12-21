@@ -60,6 +60,31 @@ nodestone_cancel_free(cancel);
 
 ## Bindings
 
-- .NET and Java currently expose the synchronous API. A `Task`/`CompletableFuture`
-  wrapper over the job handles is tracked as a follow-up work item; until then
-  callers can use the C ABI directly through their own P/Invoke/JNI layer.
+- .NET exposes `Task`/`Task<T>` wrappers on `NodestoneClient` for refresh,
+  file resolution, downloads, fetching and seed lifecycle operations
+  (`RefreshManifestAsync`, `GetFileAsync`, `GetFilesAsync`,
+  `DownloadFilesAsync`, `FetchFilesAsync`, `SeedTorrentAsync`,
+  `SeedDownloadedAsync`, `PlanSeedAsync`, `SeedStatusAsync`, `SeedStateAsync`,
+  `PauseSeedAsync`, `ResumeSeedAsync`, `StopSeedAsync`, `ServiceSeedAsync`,
+  `SeedVersionAsync`). Each runs the matching synchronous call on a
+  thread-pool thread; the task completes with the same result or exception.
+  `CancellationFlag` cancels the native operation; `CancellationToken` only
+  prevents a queued operation from starting.
+- Java exposes `CompletableFuture` wrappers on `NodestoneClient` for the same
+  operations (`refreshManifestAsync`, `getFileAsync`, `getFilesAsync`,
+  `downloadFilesAsync`, `fetchFilesAsync`, `seedTorrentAsync`,
+  `seedDownloadedAsync`, `planSeedAsync`, `seedStatusAsync`, `seedStateAsync`,
+  `pauseSeedAsync`, `resumeSeedAsync`, `stopSeedAsync`, `seedVersionAsync`).
+  The future completes exceptionally with the same `NodestoneException` the
+  synchronous method throws. Progress listeners passed to async methods run
+  on the worker thread.
+- `nodestone-core` provides dependency-free future wrappers: `spawn_blocking`,
+  `open_async`, `AsyncTask`, and `Client::*_async` methods taking
+  `&Arc<Client>` (refresh, get file/files, download/fetch, seed start/status/
+  pause/resume/stop, plan/seed_version/service, plus
+  `download_files_async_with_progress`). They run the blocking core call on a
+  dedicated background thread and can be awaited on any executor; Rust callers
+  that want a particular async runtime can wrap the same `*_async` methods.
+- The C ABI `nodestone_job_*` functions remain the lowest-level asynchronous
+  interface for bindings or custom integrations that need explicit polling,
+  wait timeouts, or worker cancellation.

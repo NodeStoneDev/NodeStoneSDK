@@ -4,6 +4,7 @@
 //! cancellation is explicit, and no callback is invoked after its operation
 //! returns.
 
+pub mod async_api;
 pub mod cancel;
 pub mod client;
 pub mod config;
@@ -17,6 +18,7 @@ pub mod store;
 pub mod types;
 pub mod util;
 
+pub use async_api::{open_async, spawn_blocking, AsyncTask};
 pub use cancel::CancelHandle;
 pub use client::Client;
 pub use config::{

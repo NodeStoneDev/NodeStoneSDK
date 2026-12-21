@@ -13,8 +13,12 @@ import static io.nodestone.sdk.BindingTestSupport.require;
 import static io.nodestone.sdk.BindingTestSupport.requireEquals;
 
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Offline consistency checks against the C ABI contract shared by the Java,
@@ -115,6 +119,21 @@ public final class OfflineConsistencyTest {
             require(unreachable.localRevision() == -1,
                     "SourceUnreachable localRevision should be -1, was " + unreachable.localRevision());
             requireEquals(-1L, client.localRevision(), "localRevision after failed refresh");
+            BatchResult getEmptyAsync = client.getFilesAsync(Collections.emptyList())
+                    .get(30, TimeUnit.SECONDS);
+            requireEquals(0, getEmptyAsync.files().size(), "getFilesAsync(empty) files");
+            requireEquals(0, getEmptyAsync.failures().size(), "getFilesAsync(empty) failures");
+            CompletableFuture<Long> refreshAsync = client.refreshManifestAsync();
+            try {
+                refreshAsync.get(30, TimeUnit.SECONDS);
+                throw new AssertionError("refreshManifestAsync: expected SourceUnreachable");
+            } catch (ExecutionException failure) {
+                require(failure.getCause() instanceof NodestoneException,
+                        "refreshManifestAsync cause: " + failure.getCause());
+                NodestoneException error = (NodestoneException) failure.getCause();
+                requireEquals(ErrorCode.SOURCE_UNREACHABLE, error.errorCode(),
+                        "refreshManifestAsync error code");
+            }
             // No manifest could be fetched, so listing torrents retries the
             // provider and reports the same SourceUnreachable (10), never a
             // false empty list.

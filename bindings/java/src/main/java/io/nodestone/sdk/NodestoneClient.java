@@ -11,6 +11,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Supplier;
 
 /**
  * The SDK handle: one client per cache directory, backed by the Nodestone
@@ -339,6 +343,122 @@ public final class NodestoneClient implements AutoCloseable {
     /** {@link #fetchFiles(List, ProgressListener)} without progress reporting. */
     public BatchResult fetchFiles(List<String> origUrls) {
         return fetchFiles(origUrls, null);
+    }
+
+    // -- async ------------------------------------------------------------
+
+    /**
+     * Shared daemon pool for the {@code *Async} methods. Blocking native calls
+     * run on a worker thread while the caller's thread stays free; the
+     * returned future completes exceptionally with the same
+     * {@link NodestoneException} the synchronous method throws.
+     */
+    private static final ExecutorService ASYNC_EXECUTOR = Executors.newCachedThreadPool(runnable -> {
+        Thread thread = new Thread(runnable, "nodestone-async");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    private static <T> CompletableFuture<T> supplyAsync(Supplier<T> work) {
+        return CompletableFuture.supplyAsync(work, ASYNC_EXECUTOR);
+    }
+
+    private static CompletableFuture<Void> runAsync(Runnable work) {
+        return CompletableFuture.runAsync(work, ASYNC_EXECUTOR);
+    }
+
+    /** Async wrapper for {@link #refreshManifest()}. */
+    public CompletableFuture<Long> refreshManifestAsync() {
+        return supplyAsync(this::refreshManifest);
+    }
+
+    /** Async wrapper for {@link #getFile(String)}. */
+    public CompletableFuture<String> getFileAsync(String origUrl) {
+        return supplyAsync(() -> getFile(origUrl));
+    }
+
+    /** Async wrapper for {@link #getFile(String, String)}. */
+    public CompletableFuture<String> getFileAsync(String origUrl, String targetPath) {
+        return supplyAsync(() -> getFile(origUrl, targetPath));
+    }
+
+    /** Async wrapper for {@link #getFiles(List)}. */
+    public CompletableFuture<BatchResult> getFilesAsync(List<String> origUrls) {
+        return supplyAsync(() -> getFiles(origUrls));
+    }
+
+    /** Async wrapper for {@link #downloadFiles(List, ProgressListener)}. */
+    public CompletableFuture<BatchResult> downloadFilesAsync(List<FileRequest> requests,
+                                                             ProgressListener listener) {
+        return supplyAsync(() -> downloadFiles(requests, listener));
+    }
+
+    /** Async wrapper for {@link #downloadFiles(List)}. */
+    public CompletableFuture<BatchResult> downloadFilesAsync(List<FileRequest> requests) {
+        return supplyAsync(() -> downloadFiles(requests));
+    }
+
+    /** Async wrapper for {@link #fetchFiles(List, ProgressListener)}. */
+    public CompletableFuture<BatchResult> fetchFilesAsync(List<String> origUrls,
+                                                          ProgressListener listener) {
+        return supplyAsync(() -> fetchFiles(origUrls, listener));
+    }
+
+    /** Async wrapper for {@link #fetchFiles(List)}. */
+    public CompletableFuture<BatchResult> fetchFilesAsync(List<String> origUrls) {
+        return supplyAsync(() -> fetchFiles(origUrls));
+    }
+
+    /** Async wrapper for {@link #seedTorrent(String, String, String)}. */
+    public CompletableFuture<String> seedTorrentAsync(String torrentFile, String savePath,
+                                                      String contentPath) {
+        return supplyAsync(() -> seedTorrent(torrentFile, savePath, contentPath));
+    }
+
+    /** Async wrapper for {@link #seedTorrent(String)}. */
+    public CompletableFuture<String> seedTorrentAsync(String torrentFile) {
+        return supplyAsync(() -> seedTorrent(torrentFile));
+    }
+
+    /** Async wrapper for {@link #seedDownloaded(String)}. */
+    public CompletableFuture<String> seedDownloadedAsync(String torrenthash) {
+        return supplyAsync(() -> seedDownloaded(torrenthash));
+    }
+
+    /** Async wrapper for {@link #planSeed(String)}. */
+    public CompletableFuture<SeedPlan> planSeedAsync(String torrenthash) {
+        return supplyAsync(() -> planSeed(torrenthash));
+    }
+
+    /** Async wrapper for {@link #seedStatus(String)}. */
+    public CompletableFuture<SeedStatus> seedStatusAsync(String torrenthash) {
+        return supplyAsync(() -> seedStatus(torrenthash));
+    }
+
+    /** Async wrapper for {@link #seedState(String)}. */
+    public CompletableFuture<String> seedStateAsync(String torrenthash) {
+        return supplyAsync(() -> seedState(torrenthash));
+    }
+
+    /** Async wrapper for {@link #pauseSeed(String)}. */
+    public CompletableFuture<Void> pauseSeedAsync(String torrenthash) {
+        return runAsync(() -> pauseSeed(torrenthash));
+    }
+
+    /** Async wrapper for {@link #resumeSeed(String)}. */
+    public CompletableFuture<Void> resumeSeedAsync(String torrenthash) {
+        return runAsync(() -> resumeSeed(torrenthash));
+    }
+
+    /** Async wrapper for {@link #stopSeed(String)}. */
+    public CompletableFuture<Void> stopSeedAsync(String torrenthash) {
+        return runAsync(() -> stopSeed(torrenthash));
+    }
+
+    /** Async wrapper for {@link #seedVersion(String, String)}. */
+    public CompletableFuture<SeedVersionResult> seedVersionAsync(String versionJson,
+                                                                 String seedDir) {
+        return supplyAsync(() -> seedVersion(versionJson, seedDir));
     }
 
     // -- seeding ----------------------------------------------------------

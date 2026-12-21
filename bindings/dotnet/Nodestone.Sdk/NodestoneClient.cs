@@ -10,6 +10,7 @@ using System.Globalization;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Nodestone
 {
@@ -388,6 +389,121 @@ namespace Nodestone
         {
             if (torrentHash == null) throw new ArgumentNullException(nameof(torrentHash));
             CallRaw("stop_seed", new Dictionary<string, object?> { ["torrenthash"] = torrentHash }, null, false, null);
+        }
+
+        // -- async -------------------------------------------------------------
+        //
+        // The *Async methods run the matching synchronous operation on a
+        // thread-pool thread and complete with the same result or exception.
+        // Pass a CancellationFlag to cancel the native work; a
+        // CancellationToken only prevents an operation from starting.
+
+        /// <summary>Async wrapper for <see cref="RefreshManifest"/>.</summary>
+        public Task<long> RefreshManifestAsync(CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => RefreshManifest(), cancellationToken);
+        }
+
+        /// <summary>Async wrapper for <see cref="GetFile(string, string?)"/>.</summary>
+        public Task<string> GetFileAsync(string origUrl, string? targetPath = null,
+            CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => GetFile(origUrl, targetPath), cancellationToken);
+        }
+
+        /// <summary>Async wrapper for <see cref="GetFiles"/>.</summary>
+        public Task<BatchResult> GetFilesAsync(IEnumerable<string> origUrls,
+            CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => GetFiles(origUrls), cancellationToken);
+        }
+
+        /// <summary>Async wrapper for <see cref="DownloadFiles"/>.</summary>
+        public Task<BatchResult> DownloadFilesAsync(
+            IEnumerable<FileRequest> requests,
+            ProgressCallback? onProgress = null,
+            CancellationFlag? cancel = null,
+            CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => DownloadFiles(requests, onProgress, cancel), cancellationToken);
+        }
+
+        /// <summary>Async wrapper for <see cref="FetchFiles"/>.</summary>
+        public Task<BatchResult> FetchFilesAsync(
+            IEnumerable<string> urls,
+            ProgressCallback? onProgress = null,
+            CancellationFlag? cancel = null,
+            CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => FetchFiles(urls, onProgress, cancel), cancellationToken);
+        }
+
+        /// <summary>Async wrapper for <see cref="SeedTorrent"/>.</summary>
+        public Task<string> SeedTorrentAsync(string torrentFile, string? savePath = null,
+            string? contentPath = null, CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => SeedTorrent(torrentFile, savePath, contentPath), cancellationToken);
+        }
+
+        /// <summary>Async wrapper for <see cref="SeedDownloaded"/>.</summary>
+        public Task<string> SeedDownloadedAsync(string torrentHash,
+            CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => SeedDownloaded(torrentHash), cancellationToken);
+        }
+
+        /// <summary>Async wrapper for <see cref="PlanSeed"/>.</summary>
+        public Task<SeedPlan> PlanSeedAsync(string torrentHash,
+            CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => PlanSeed(torrentHash), cancellationToken);
+        }
+
+        /// <summary>Async wrapper for <see cref="SeedStatus"/>.</summary>
+        public Task<SeedStatus> SeedStatusAsync(string torrentHash,
+            CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => SeedStatus(torrentHash), cancellationToken);
+        }
+
+        /// <summary>Async wrapper for <see cref="SeedState"/>.</summary>
+        public Task<string> SeedStateAsync(string torrentHash,
+            CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => SeedState(torrentHash), cancellationToken);
+        }
+
+        /// <summary>Async wrapper for <see cref="PauseSeed"/>.</summary>
+        public Task PauseSeedAsync(string torrentHash, CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => PauseSeed(torrentHash), cancellationToken);
+        }
+
+        /// <summary>Async wrapper for <see cref="ResumeSeed"/>.</summary>
+        public Task ResumeSeedAsync(string torrentHash, CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => ResumeSeed(torrentHash), cancellationToken);
+        }
+
+        /// <summary>Async wrapper for <see cref="StopSeed"/>.</summary>
+        public Task StopSeedAsync(string torrentHash, CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => StopSeed(torrentHash), cancellationToken);
+        }
+
+        /// <summary>Async wrapper for <see cref="ServiceSeed"/>.</summary>
+        public Task<SeedStatus> ServiceSeedAsync(string torrentHash, int runForMs = 1000,
+            CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => ServiceSeed(torrentHash, runForMs), cancellationToken);
+        }
+
+        /// <summary>Async wrapper for <see cref="SeedVersion(string, string?, bool)"/>.</summary>
+        public Task<SeedVersionResult> SeedVersionAsync(string versionJson, string? seedDir = null,
+            bool fetchMissingMetadata = false, CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => SeedVersion(versionJson, seedDir, fetchMissingMetadata),
+                cancellationToken);
         }
 
         /// <summary>

@@ -23,6 +23,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Threading.Tasks;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -240,6 +241,20 @@ namespace Nodestone.Sdk.OfflineTests
             Require(fetchEmpty.Failures.Count == 0, "fetchFiles(empty)");
             BatchResult downloadEmpty = client.DownloadFiles(Array.Empty<FileRequest>());
             Require(downloadEmpty.Failures.Count == 0, "downloadFiles(empty)");
+            BatchResult getEmptyAsync = client.GetFilesAsync(Array.Empty<string>())
+                .GetAwaiter().GetResult();
+            Require(getEmptyAsync.Failures.Count == 0 && getEmptyAsync.Files.Count == 0,
+                "getFilesAsync(empty)");
+            try
+            {
+                client.RefreshManifestAsync().GetAwaiter().GetResult();
+                throw new Exception("ASSERT refreshManifestAsync: expected SourceUnreachable");
+            }
+            catch (NodestoneException error)
+            {
+                Require(error.Code == ErrorCode.SourceUnreachable,
+                    "refreshManifestAsync error code: " + error.Code);
+            }
 
             // Non-empty non-url batches need a manifest: whole-call failure (10).
             ExpectNodestone(ErrorCode.SourceUnreachable,
