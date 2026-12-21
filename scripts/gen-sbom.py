@@ -65,6 +65,7 @@ CARGO_LICENSES = {
     'fallible-iterator@0.3.0': 'MIT/Apache-2.0',
     'fallible-streaming-iterator@0.1.9': 'MIT/Apache-2.0',
     'fiat-crypto@0.2.9': 'MIT OR Apache-2.0 OR BSD-1-Clause',
+    'fiat-crypto@0.3.0': 'MIT OR Apache-2.0 OR BSD-1-Clause',
     'find-msvc-tools@0.1.18': 'MIT OR Apache-2.0',
     'form_urlencoded@1.2.3': 'MIT OR Apache-2.0',
     'futures-channel@0.3.34': 'MIT OR Apache-2.0',

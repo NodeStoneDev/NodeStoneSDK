@@ -550,19 +550,19 @@ fn safe_join(base: &Path, relative: &str) -> Option<PathBuf> {
 
 /// `true` when `metadata` describes a symbolic link or a Windows reparse
 /// point (which includes directory junctions and mount points).
+#[cfg(not(windows))]
 fn is_link_or_reparse_point(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
+    metadata.file_type().is_symlink()
+}
+
+/// `true` when `metadata` describes a symbolic link or a Windows reparse
+/// point (which includes directory junctions and mount points).
+#[cfg(windows)]
+fn is_link_or_reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_type().is_symlink()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 fn url_file_name(url: &str) -> String {
