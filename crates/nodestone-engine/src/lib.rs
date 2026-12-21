@@ -54,6 +54,8 @@ pub enum EngineError {
     /// A caller-provided buffer was too small (internal to the ABI; the safe
     /// wrapper sizes its buffers itself).
     BufferTooSmall(String),
+    /// The shim and libtorrent disagree on compile-time layout/trim level.
+    AbiMismatch(String),
 }
 
 impl fmt::Display for EngineError {
@@ -72,6 +74,7 @@ impl fmt::Display for EngineError {
             EngineError::Io(m) => ("i/o error", m),
             EngineError::Internal(m) => ("internal error", m),
             EngineError::BufferTooSmall(m) => ("buffer too small", m),
+            EngineError::AbiMismatch(m) => ("ABI mismatch", m),
         };
         write!(f, "{label}: {message}")
     }
@@ -128,6 +131,7 @@ fn error_from_code(code: i32) -> EngineError {
         ffi::NSE_ERR_RESUME_INVALID => EngineError::ResumeInvalid(message),
         ffi::NSE_ERR_IO => EngineError::Io(message),
         ffi::NSE_ERR_BUFFER_TOO_SMALL => EngineError::BufferTooSmall(message),
+        ffi::NSE_ERR_ABI_MISMATCH => EngineError::AbiMismatch(message),
         _ => EngineError::Internal(format!("unknown engine error code {code}: {message}")),
     }
 }

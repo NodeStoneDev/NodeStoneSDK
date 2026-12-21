@@ -5977,6 +5977,7 @@ fn engine_failure(context: &str, error: EngineError, nsfid: &str) -> Error {
         EngineError::NotFound(_) | EngineError::NoMetadata(_) => ErrorCode::TorrentUnavailable,
         EngineError::Io(_) if out_of_space => ErrorCode::DiskFull,
         EngineError::Io(_) => ErrorCode::StorageFailure,
+        EngineError::AbiMismatch(_) => ErrorCode::InternalError,
         EngineError::Libtorrent(_) | EngineError::Internal(_) if out_of_space => {
             ErrorCode::DiskFull
         }

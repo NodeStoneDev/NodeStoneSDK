@@ -65,7 +65,9 @@ enum
     NSE_ERR_INTERNAL = -10,
     NSE_ERR_RESUME_INVALID = -11,
     NSE_ERR_IO = -12,
-    NSE_ERR_BUFFER_TOO_SMALL = -13
+    NSE_ERR_BUFFER_TOO_SMALL = -13,
+    /* The SDK shim and its libtorrent build disagree on layout/trim level. */
+    NSE_ERR_ABI_MISMATCH = -14
 };
 
 /* Bit flags for nse_add_torrent_params::flags. */

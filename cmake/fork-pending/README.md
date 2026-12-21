@@ -27,4 +27,4 @@
 
 新增补丁时，把 `.patch` 文件放入本目录，运行一次 `scripts/fetch-libtorrent.sh` 确认可干净应用，再执行工作区测试与发布构建验证。移除补丁时直接删除对应文件，确认 `.pin.json` 中的 `fork_pending_patches` 为空数组且 `fork_pending_patches_count=0`。
 
-适用 SDK 0.5.0-pre.6 · 最后核对 2026-12-22
+适用 SDK 0.5.0-pre.7 · 最后核对 2026-12-22

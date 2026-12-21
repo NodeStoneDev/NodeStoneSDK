@@ -29,6 +29,7 @@ pub const NSE_ERR_INTERNAL: i32 = -10;
 pub const NSE_ERR_RESUME_INVALID: i32 = -11;
 pub const NSE_ERR_IO: i32 = -12;
 pub const NSE_ERR_BUFFER_TOO_SMALL: i32 = -13;
+pub const NSE_ERR_ABI_MISMATCH: i32 = -14;
 
 // Bit flags for `NseAddTorrentParams::flags`.
 pub const NSE_ADD_PAUSED: i32 = 1 << 0;

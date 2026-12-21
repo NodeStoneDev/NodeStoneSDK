@@ -133,4 +133,4 @@ static int32_t run_download(nodestone_client *client, const char *op_json, char 
 
 若用户点击取消，界面线程应对同一个取消句柄调用 `nodestone_cancel_cancel()`；调用返回后再释放句柄。若不需要进度与取消，可向 `nodestone_client_call()` 传入 `NULL`。
 
-适用 SDK 0.5.0-pre.6 · 最后核对 2026-12-22
+适用 SDK 0.5.0-pre.7 · 最后核对 2026-12-22

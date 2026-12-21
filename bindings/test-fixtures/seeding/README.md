@@ -14,7 +14,7 @@
 ctest --test-dir build-java -R nodestone.java.seeding --output-on-failure
 
 # .NET 绑定
-dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -p:NodestoneSdkVersion=0.5.0-pre.6
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -p:NodestoneSdkVersion=0.5.0-pre.7
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj --no-build -- bindings/test-fixtures/seeding
 ```
 
@@ -60,4 +60,4 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.Se
 
 ---
 
-适用 SDK 0.5.0-pre.6 · 最后核对 2026-12-22
+适用 SDK 0.5.0-pre.7 · 最后核对 2026-12-22

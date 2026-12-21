@@ -30,18 +30,32 @@ LT_SRC="$HOME/src/libtorrent-ns"
 LT_BUILD="$HOME/src/libtorrent-build"
 LT_PREFIX="$HOME/.local/lt-install"
 scripts/fetch-libtorrent.sh "$LT_SRC"
+LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args 1))
 cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
   -DCMAKE_BUILD_TYPE=MinSizeRel \
   -DCMAKE_INSTALL_PREFIX="$LT_PREFIX" \
   -DCMAKE_INSTALL_LIBDIR=lib \
   -DBUILD_SHARED_LIBS=ON \
   -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF \
-  -Dbuild_tools=OFF -Dpython-bindings=OFF
+  -Dbuild_tools=OFF -Dpython-bindings=OFF ${LT_TRIM_CMAKE[@]}
 cmake --build "$LT_BUILD"
 cmake --install "$LT_BUILD"
+scripts/libtorrent-trim.sh stamp "$LT_PREFIX" 1
 ```
 
 CI 使用同一组开关：`MinSizeRel` 构建类型、共享库、关闭 webtorrent、测试、示例、工具和 Python 绑定，并安装到独立前缀。Boost 或 OpenSSL 位于非默认位置时，再向 CMake 传 `-DCMAKE_PREFIX_PATH="<boost>;<openssl>"`，并在下一步设置对应的环境变量。Windows 上在 MSYS2 中可用 `cygpath -m` 把路径转成 Windows 形式，避免 CMake 把 `/c/...` 误认为相对路径。
+
+### 分级裁剪与布局自检
+
+0.5 提供三级 libtorrent 功能裁剪，由 `scripts/libtorrent-trim.sh` 统一生成 CMake 开关与 C++ 宏：
+
+| 级别 | 含义 | 主要差异 |
+| --- | --- | --- |
+| 0 | 不裁剪（本地旧工具链兼容） | 不追加裁剪开关，libtorrent 前缀不要求 stamp |
+| 1 | 保守裁剪（发布默认） | 关闭 streaming、super-seeding、share-mode |
+| 2 | 0.4 全集（显式 opt-in） | 在 1 基础上关闭 logging、mutable-torrents、I2P、mmap 磁盘读写 |
+
+构建 SDK 时设置 `NODESTONE_TRIM_LEVEL`（0/1/2，未设置时为 0）。级别 1 与 2 要求 libtorrent 前缀存在 `share/nodestone/libtorrent-trim.txt` stamp，且级别与 `NODESTONE_TRIM_LEVEL` 一致；`crates/nodestone-engine/build.rs` 会编译并运行布局探针，把 libtorrent 结构布局与裁剪开关指纹写入生成的 `nse_layout.h`。`nse_session_create` 会再次计算指纹，不一致时返回 `NSE_ERR_ABI_MISMATCH`。修改裁剪级别后必须同时重建 libtorrent 与 SDK。CI 和发布工作流默认使用级别 1，并额外用 `trim-matrix` 在 Linux x64 上测试级别 0、1、2；`native.json` 的 `libtorrent_trim` 字段记录级别、标签与宏列表。
 
 ## 指定依赖前缀
 
@@ -127,4 +141,4 @@ bash scripts/verify-package.sh dist
 - **工具组件缺失。** `cargo fmt` 或 `cargo clippy` 报错时，用 `rustup component add rustfmt clippy` 安装组件；格式化、Clippy 与测试命令应与 CI 保持一致。
 - **拉取脚本失败。** 先检查网络能否访问锁文件中的仓库与提交，以及目标目录是否可写；脚本会删除并重建目标目录，并用 Python 3 生成 `.pin.json`。补丁无法干净应用时会立即中止，按 [fork-pending/README.md](../cmake/fork-pending/README.md) 处理补丁，不要跳过脚本自行改写源码。
 
-适用 SDK 0.5.0-pre.6 · 最后核对 2026-12-22
+适用 SDK 0.5.0-pre.7 · 最后核对 2026-12-22

@@ -65,4 +65,4 @@
 - 代理不支持 `https://` 代理协议与 PAC 求值；Windows 系统代理仅读取当前用户静态注册表项。
 - 本 HTTP 栈不管理 libtorrent 的 tracker、peer、DHT 或 web seed 连接；这些连接使用引擎自身网络栈和会话代理设置。相关参数约束见 [webseed.md](webseed.md)，完整选项表见 [c-api-v0.md](../c-api-v0.md)。
 
-适用 SDK 0.5.0-pre.6 · 最后核对 2026-12-22
+适用 SDK 0.5.0-pre.7 · 最后核对 2026-12-22

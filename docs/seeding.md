@@ -109,4 +109,4 @@ Java 绑定通过 `seedTorrent(path, savePath, contentPath)` 添加种子，`pla
 4. 周期性调用 `service_seed` 驱动会话并更新界面；需要暂停时调用 `pause_seed`，结束时调用 `stop_seed`。
 5. 退出前停止所有做种并关闭客户端；恢复数据会在下次添加同一内容时自动尝试复用。
 
-适用 SDK 0.5.0-pre.6 · 最后核对 2026-12-22
+适用 SDK 0.5.0-pre.7 · 最后核对 2026-12-22

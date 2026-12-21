@@ -30,6 +30,25 @@ SELF_REFERENTIAL = ("native.json", "sha256sums.txt")
 SCHEMA = "nodestone-native/3"
 SCHEMA_VERSION = 3
 
+TRIM_PROFILES = {
+    0: ("none", []),
+    1: ("conservative", [
+        "TORRENT_DISABLE_STREAMING",
+        "TORRENT_DISABLE_SUPERSEEDING",
+        "TORRENT_DISABLE_SHARE_MODE",
+    ]),
+    2: ("full-0.4", [
+        "TORRENT_DISABLE_STREAMING",
+        "TORRENT_DISABLE_SUPERSEEDING",
+        "TORRENT_DISABLE_SHARE_MODE",
+        "TORRENT_DISABLE_LOGGING",
+        "TORRENT_DISABLE_MUTABLE_TORRENTS",
+        "TORRENT_USE_I2P=0",
+        "TORRENT_HAVE_MMAP=0",
+        "TORRENT_HAVE_MAP_VIEW_OF_FILE=0",
+    ]),
+}
+
 
 def utc_from_epoch(epoch):
     return datetime.datetime.fromtimestamp(
@@ -282,6 +301,9 @@ def main(argv=None):
                         choices=("true", "false", "unknown"))
     parser.add_argument("--abi", default="0")
     parser.add_argument("--ncp-version", default=None)
+    parser.add_argument("--trim-level", default=None,
+                        help="libtorrent trim level (0, 1 or 2; default: "
+                             "NODESTONE_TRIM_LEVEL or 0)")
     parser.add_argument("--target", default=None,
                         help="e.g. windows-x64, linux-arm64")
     parser.add_argument("--pin-json", default=None)
@@ -329,6 +351,17 @@ def main(argv=None):
         epoch = int(args.source_date_epoch)
     except ValueError:
         raise SystemExit("error: SOURCE_DATE_EPOCH must be an integer")
+
+    trim_raw = args.trim_level
+    if trim_raw is None or str(trim_raw).strip() == "":
+        trim_raw = os.environ.get("NODESTONE_TRIM_LEVEL", "0")
+    try:
+        trim_level = int(str(trim_raw).strip())
+    except ValueError:
+        raise SystemExit("error: --trim-level must be 0, 1 or 2 (got %r)" % trim_raw)
+    if trim_level not in TRIM_PROFILES:
+        raise SystemExit("error: --trim-level must be 0, 1 or 2 (got %r)" % trim_raw)
+    trim_label, trim_macros = TRIM_PROFILES[trim_level]
 
     pin = load_pin(args, repo_root)
     if (not pin.get("version") or pin.get("version") == "unknown") \
@@ -388,6 +421,11 @@ def main(argv=None):
         "abi": args.abi,
         "abi_version": int(args.abi) if str(args.abi).isdigit() else args.abi,
         "ncp_version": args.ncp_version or "",
+        "libtorrent_trim": {
+            "level": trim_level,
+            "label": trim_label,
+            "macros": trim_macros,
+        },
         "sdk_version": sdk_version,
         "sdk_version_source": version_source,
         "sdk_commit": sdk_commit,

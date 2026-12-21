@@ -10,6 +10,7 @@
 # Inputs (environment):
 #   NODESTONE_TARGET_DIR   cargo profile directory (default: <repo>/target/release)
 #   NODESTONE_LIBTORRENT_PREFIX  installed libtorrent prefix for dependency lookup
+#   NODESTONE_TRIM_LEVEL         libtorrent trim level recorded in native.json (default 0)
 #   NODESTONE_LIBTORRENT_PIN     libtorrent .pin.json (default: prefix/.pin.json,
 #                                fallback: cmake/libtorrent-ns.lock)
 #   NODESTONE_PACKAGE_LIB_DIRS   additional colon-separated library directories
@@ -761,6 +762,7 @@ generate_metadata() {
         --target "${os}-${arch}" \
         --abi "$abi_version" \
         --ncp-version "$ncp_version" \
+        --trim-level "${NODESTONE_TRIM_LEVEL:-0}" \
         --repo-root "$root_win" \
         --source-date-epoch "$source_date_epoch" \
         ${pin_args[@]+"${pin_args[@]}"} \

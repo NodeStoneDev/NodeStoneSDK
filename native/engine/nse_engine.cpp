@@ -11,6 +11,8 @@
 // machine, upload quota, fastresume fingerprints).
 
 #include "nse.h"
+#include "nse_layout.h"
+#include "nse_layout_fingerprint.h"
 
 #include <libtorrent/add_torrent_params.hpp>
 #include <libtorrent/alert.hpp>
@@ -87,6 +89,12 @@
 #if defined(TORRENT_ABI_VERSION) && TORRENT_ABI_VERSION != 2
 #error "nse_engine.cpp requires libtorrent built with TORRENT_ABI_VERSION=2"
 #endif
+
+#if !defined(NSE_LAYOUT_TRIM_LEVEL) || !defined(NSE_TRIM_LEVEL)
+#error "nse_engine.cpp requires the generated nse_layout.h and NSE_TRIM_LEVEL"
+#endif
+static_assert(NSE_LAYOUT_TRIM_LEVEL == NSE_TRIM_LEVEL,
+              "libtorrent trim level stamp does not match the SDK trim level");
 
 namespace lt = libtorrent;
 namespace fs = std::filesystem;
@@ -1328,6 +1336,15 @@ int32_t nse_probe_network_cost(uint32_t* out_cost)
 int32_t nse_session_create(nse_session_config const* config, nse_session** out_session)
 {
     return call<int32_t>([&]() -> int32_t {
+#if defined(NSE_LAYOUT_VERIFIED) && NSE_LAYOUT_VERIFIED
+        if (nse_layout::fingerprint() != static_cast<std::uint64_t>(NSE_LAYOUT_FINGERPRINT))
+        {
+            throw_error(NSE_ERR_ABI_MISMATCH,
+                        "libtorrent/SDK layout fingerprint mismatch (trim level " +
+                            std::to_string(static_cast<int>(NSE_LAYOUT_TRIM_LEVEL)) +
+                            "); rebuild the SDK and libtorrent with the same NODESTONE_TRIM_LEVEL");
+        }
+#endif
         if (!out_session) throw_error(NSE_ERR_INVALID_ARGUMENT, "out_session is null");
         *out_session = nullptr;
         if (!config) throw_error(NSE_ERR_INVALID_ARGUMENT, "config is null");

@@ -33,6 +33,9 @@ TARGET = "windows-x64"
 def run(cmd, cwd=None, env=None, expect=0):
     full_env = os.environ.copy()
     full_env.setdefault("PYTHONIOENCODING", "utf-8")
+    # These offline tests synthesize a default (untrimmed) bundle; keep the
+    # caller's CI trim profile from leaking into the expected metadata.
+    full_env.pop("NODESTONE_TRIM_LEVEL", None)
     if env:
         full_env.update(env)
     proc = subprocess.run(
@@ -263,6 +266,11 @@ def check_metadata_tree(root, pin_version="2.0.12",
     assert lt["version_revision"] == pin_revision
     assert lt["fork_pending_patches"] == []
     assert lt["pin_source"] == pin_source
+    assert native["libtorrent_trim"] == {
+        "level": 0,
+        "label": "none",
+        "macros": [],
+    }
 
     rows = native["files"]
     assert rows, "native.json files list is empty"

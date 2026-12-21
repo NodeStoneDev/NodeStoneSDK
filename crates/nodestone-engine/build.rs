@@ -39,6 +39,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Default libtorrent/Boost/OpenSSL toolchain used by the Windows dev setup.
 const DEFAULT_TOOLCHAIN_ROOT: &str = "C:/Users/Redstix/Code/NodeStone/Client/_toolchain";
@@ -46,11 +47,30 @@ const DEFAULT_TOOLCHAIN_ROOT: &str = "C:/Users/Redstix/Code/NodeStone/Client/_to
 /// Static library name produced by `cc`.
 const SHIM_LIB_NAME: &str = "nodestone_engine_nse";
 
+/// Compile definitions shared by the shim and the layout probe. They must
+/// match the prebuilt libtorrent toolchain; trim macros are added separately.
+const BASE_DEFINES: &[(&str, Option<&str>)] = &[
+    ("TORRENT_ABI_VERSION", Some("2")),
+    ("TORRENT_USE_OPENSSL", None),
+    ("TORRENT_SSL_PEERS", None),
+    ("TORRENT_USE_LIBCRYPTO", None),
+    ("TORRENT_USE_RTC", Some("0")),
+    ("BOOST_ASIO_NO_DEPRECATED", None),
+    ("BOOST_EXCEPTION_DISABLE", None),
+    ("BOOST_ASIO_HAS_PTHREADS", Some("1")),
+    ("OPENSSL_NO_SSL2", None),
+    ("OPENSSL_NO_SSL3", None),
+    ("OPENSSL_NO_TLS1", None),
+    ("OPENSSL_NO_TLS1_1", None),
+    ("OPENSSL_NO_DTLS1", None),
+];
+
 fn main() {
     println!("cargo:rerun-if-env-changed=NODESTONE_TOOLCHAIN_ROOT");
     println!("cargo:rerun-if-env-changed=NODESTONE_LIBTORRENT_PREFIX");
     println!("cargo:rerun-if-env-changed=NODESTONE_BOOST_PREFIX");
     println!("cargo:rerun-if-env-changed=NODESTONE_OPENSSL_PREFIX");
+    println!("cargo:rerun-if-env-changed=NODESTONE_TRIM_LEVEL");
     println!("cargo:rerun-if-env-changed=CXX");
     println!("cargo:rerun-if-env-changed=PATH");
 
@@ -65,6 +85,7 @@ fn main() {
              *-windows-gnu, *-windows-gnullvm, *-linux-* and *-apple-darwin"
         );
     }
+    let trim_level = trim_level();
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     // crates/nodestone-engine -> workspace root -> native/engine
@@ -145,12 +166,31 @@ fn main() {
 
     // --- compile the shim -------------------------------------------------
     let cxx = env::var("CXX").ok().filter(|s| !s.trim().is_empty());
+    check_trim_stamp(&lt_prefix, trim_level);
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set by cargo"));
+    write_layout_header(
+        &out_dir,
+        &native_dir,
+        &lt_prefix,
+        if is_windows_gnu && lt_prefix == default_lt {
+            Some(&default_lt_deps)
+        } else {
+            None
+        },
+        boost_prefix.as_deref(),
+        openssl_prefix.as_deref(),
+        is_windows,
+        trim_level,
+        cxx.as_deref(),
+    );
     let mut build = cc::Build::new();
+    let trim_level_text = trim_level.to_string();
     build
         .cpp(true)
         .file(native_dir.join("nse_engine.cpp"))
         .std("c++17")
         .include(&native_dir)
+        .include(&out_dir)
         .include(lt_prefix.join("include"))
         // Must match how the prebuilt libtorrent was configured.
         .define("TORRENT_ABI_VERSION", "2")
@@ -166,7 +206,11 @@ fn main() {
         .define("OPENSSL_NO_TLS1", None)
         .define("OPENSSL_NO_TLS1_1", None)
         .define("OPENSSL_NO_DTLS1", None)
+        .define("NSE_TRIM_LEVEL", trim_level_text.as_str())
         .warnings(false);
+    for (name, value) in trim_defines(trim_level) {
+        build.define(name, value);
+    }
     if is_windows_gnu && lt_prefix == default_lt {
         build.include(&default_lt_deps);
     }
@@ -228,7 +272,6 @@ fn main() {
     let openssl_prefix = openssl_prefix.expect("windows targets always have an OpenSSL prefix");
 
     // --- stage runtime DLLs beside the test binaries ----------------------
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set by cargo"));
     // OUT_DIR = <target>/<profile>/build/<pkg>-<hash>/out
     let profile_dir = out_dir
         .ancestors()
@@ -357,6 +400,239 @@ fn main() {
             copy_if_changed(src, dest);
         }
     }
+}
+
+fn trim_level() -> u32 {
+    let raw = env::var("NODESTONE_TRIM_LEVEL").unwrap_or_default();
+    match raw.trim() {
+        "" | "0" => 0,
+        "1" => 1,
+        "2" => 2,
+        other => panic!(
+            "nodestone-engine: NODESTONE_TRIM_LEVEL must be 0, 1 or 2 (got `{other}`); \
+             see scripts/libtorrent-trim.sh"
+        ),
+    }
+}
+
+/// Trim macros shared with scripts/libtorrent-trim.sh. Level 1 is the
+/// conservative release profile; level 2 adds the rest of the 0.4 set.
+fn trim_defines(level: u32) -> Vec<(&'static str, Option<&'static str>)> {
+    let mut out = Vec::new();
+    if level >= 1 {
+        out.extend([
+            ("TORRENT_DISABLE_STREAMING", None),
+            ("TORRENT_DISABLE_SUPERSEEDING", None),
+            ("TORRENT_DISABLE_SHARE_MODE", None),
+        ]);
+    }
+    if level >= 2 {
+        out.extend([
+            ("TORRENT_DISABLE_LOGGING", None),
+            ("TORRENT_DISABLE_MUTABLE_TORRENTS", None),
+            ("TORRENT_USE_I2P", Some("0")),
+            ("TORRENT_HAVE_MMAP", Some("0")),
+            ("TORRENT_HAVE_MAP_VIEW_OF_FILE", Some("0")),
+        ]);
+    }
+    out
+}
+
+fn check_trim_stamp(lt_prefix: &Path, level: u32) {
+    let stamp = lt_prefix
+        .join("share")
+        .join("nodestone")
+        .join("libtorrent-trim.txt");
+    println!("cargo:rerun-if-changed={}", stamp.display());
+    if !stamp.is_file() {
+        if level > 0 {
+            panic!(
+                "nodestone-engine: NODESTONE_TRIM_LEVEL={level} but {} is missing; \
+                 rebuild libtorrent with scripts/libtorrent-trim.sh (cmake-args + stamp) \
+                 or use the same level as the installed prefix",
+                stamp.display()
+            );
+        }
+        return;
+    }
+    let text = fs::read_to_string(&stamp)
+        .unwrap_or_else(|e| panic!("nodestone-engine: cannot read {}: {e}", stamp.display()));
+    let stamped = text
+        .lines()
+        .find_map(|line| line.strip_prefix("level="))
+        .map(str::trim)
+        .unwrap_or("");
+    if stamped != level.to_string() {
+        panic!(
+            "nodestone-engine: libtorrent at {} was built with trim level `{stamped}` but \
+             this SDK build selects NODESTONE_TRIM_LEVEL={level}; rebuild both with the same level",
+            lt_prefix.display()
+        );
+    }
+}
+
+fn arch_of(triple: &str) -> &str {
+    triple.split('-').next().unwrap_or(triple)
+}
+
+fn probe_defines(level: u32, is_windows: bool) -> Vec<(&'static str, Option<&'static str>)> {
+    let mut out = BASE_DEFINES.to_vec();
+    if is_windows {
+        out.push(("BOOST_ASIO_ENABLE_CANCELIO", None));
+    }
+    out.extend(trim_defines(level));
+    out
+}
+
+fn define_flag(name: &str, value: Option<&str>) -> String {
+    match value {
+        Some(v) => format!("-D{name}={v}"),
+        None => format!("-D{name}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_layout_header(
+    out_dir: &Path,
+    native_dir: &Path,
+    lt_prefix: &Path,
+    deps_dir: Option<&Path>,
+    boost_prefix: Option<&Path>,
+    openssl_prefix: Option<&Path>,
+    is_windows: bool,
+    level: u32,
+    cxx: Option<&str>,
+) {
+    let host = env::var("HOST").unwrap_or_default();
+    let target = env::var("TARGET").unwrap_or_default();
+    let same_arch = arch_of(&host) == arch_of(&target);
+    let allow_unverified = env::var_os("NODESTONE_ALLOW_UNVERIFIED_LAYOUT").is_some();
+    let (fingerprint, verified) = if same_arch {
+        (
+            run_layout_probe(
+                out_dir,
+                native_dir,
+                lt_prefix,
+                deps_dir,
+                boost_prefix,
+                openssl_prefix,
+                is_windows,
+                level,
+                cxx,
+            ),
+            true,
+        )
+    } else if allow_unverified {
+        (0, false)
+    } else {
+        panic!(
+            "nodestone-engine: cannot execute a layout probe when building for {target} on {host}; \
+             build on a host of the target architecture or set NODESTONE_ALLOW_UNVERIFIED_LAYOUT=1"
+        )
+    };
+    let header = format!(
+        "/* generated by crates/nodestone-engine/build.rs */\n\
+         #ifndef NSE_LAYOUT_H\n\
+         #define NSE_LAYOUT_H\n\
+         #define NSE_LAYOUT_TRIM_LEVEL {level}\n\
+         #define NSE_LAYOUT_VERIFIED {verified}\n\
+         #define NSE_LAYOUT_FINGERPRINT 0x{fingerprint:016x}ULL\n\
+         #endif\n"
+    );
+    let path = out_dir.join("nse_layout.h");
+    fs::write(&path, header)
+        .unwrap_or_else(|e| panic!("nodestone-engine: cannot write {}: {e}", path.display()));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_layout_probe(
+    out_dir: &Path,
+    native_dir: &Path,
+    lt_prefix: &Path,
+    deps_dir: Option<&Path>,
+    boost_prefix: Option<&Path>,
+    openssl_prefix: Option<&Path>,
+    is_windows: bool,
+    level: u32,
+    cxx: Option<&str>,
+) -> u64 {
+    let mut compiler = cc::Build::new();
+    compiler.cpp(true).std("c++17").warnings(false);
+    if let Some(cxx) = cxx {
+        compiler.compiler(cxx.trim());
+    }
+    let mut includes = vec![native_dir.to_path_buf(), lt_prefix.join("include")];
+    if let Some(deps) = deps_dir {
+        includes.push(deps.to_path_buf());
+    }
+    if let Some(boost) = boost_prefix {
+        includes.push(boost.join("include"));
+    }
+    if let Some(openssl) = openssl_prefix {
+        includes.push(openssl.join("include"));
+    }
+    let defines = probe_defines(level, is_windows);
+    for include in &includes {
+        compiler.include(include);
+    }
+    for (name, value) in &defines {
+        compiler.define(name, *value);
+    }
+    let tool = compiler.try_get_compiler().unwrap_or_else(|e| {
+        panic!("nodestone-engine: cannot locate the C++ compiler for the layout probe: {e}")
+    });
+    let exe = out_dir.join(if is_windows {
+        "nse_layout_probe.exe"
+    } else {
+        "nse_layout_probe"
+    });
+    let mut cmd = tool.to_command();
+    cmd.arg("-std=c++17").arg("-w");
+    for include in &includes {
+        cmd.arg(format!("-I{}", include.display()));
+    }
+    for (name, value) in &defines {
+        cmd.arg(define_flag(name, *value));
+    }
+    cmd.arg(native_dir.join("nse_layout_probe.cpp"))
+        .arg("-o")
+        .arg(&exe);
+    if is_windows {
+        cmd.arg("-lws2_32");
+    }
+    let output = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("nodestone-engine: cannot run the layout probe compiler: {e}"));
+    if !output.status.success() {
+        panic!(
+            "nodestone-engine: layout probe compilation failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let mut run = Command::new(&exe);
+    if let Some(dir) = tool.path().parent() {
+        let mut paths = vec![dir.to_path_buf()];
+        if let Some(path) = env::var_os("PATH") {
+            paths.extend(env::split_paths(&path));
+        }
+        if let Ok(joined) = env::join_paths(paths) {
+            run.env("PATH", joined);
+        }
+    }
+    let output = run
+        .output()
+        .unwrap_or_else(|e| panic!("nodestone-engine: cannot execute the layout probe: {e}"));
+    if !output.status.success() {
+        panic!(
+            "nodestone-engine: layout probe execution failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let text = stdout.trim();
+    u64::from_str_radix(text, 16)
+        .unwrap_or_else(|e| panic!("nodestone-engine: invalid layout probe output `{text}`: {e}"))
 }
 
 fn require(path: &Path, what: &str) {

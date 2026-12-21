@@ -223,7 +223,7 @@ native_path = os.path.join(root, "native.json")
 native = json.load(open(native_path, encoding="utf-8"))
 for key in ("schema", "schema_version", "name", "target", "os", "arch",
             "sdk_version", "sdk_commit", "abi", "abi_version", "ncp_version",
-            "libtorrent", "toolchain", "sbom", "notices", "checksums",
+            "libtorrent", "libtorrent_trim", "toolchain", "sbom", "notices", "checksums",
             "source_date_epoch", "built_utc", "files"):
     if key not in native:
         die("native.json missing field %s" % key)
@@ -255,6 +255,10 @@ if not isinstance(libtorrent.get("commit"), str) or not re.fullmatch(
 if not libtorrent.get("version") or not isinstance(
         libtorrent.get("fork_pending_patches"), list):
     die("native.json libtorrent pin fields are incomplete")
+trim = native["libtorrent_trim"]
+if not isinstance(trim, dict) or trim.get("level") not in (0, 1, 2) \
+        or not isinstance(trim.get("macros"), list):
+    die("native.json libtorrent_trim fields are incomplete")
 
 file_rows = native["files"]
 if not isinstance(file_rows, list) or not file_rows:
