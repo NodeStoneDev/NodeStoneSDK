@@ -461,7 +461,7 @@ jobs:
 
       - uses: actions/setup-java@v4
         with:
-          distribution: microsoft
+          distribution: temurin
           java-version: "17"
 
       - uses: actions/setup-dotnet@v4
@@ -586,7 +586,7 @@ jobs:
 
       - uses: actions/setup-java@v4
         with:
-          distribution: temurin
+          distribution: microsoft
           java-version: "17"
 
       - uses: actions/setup-dotnet@v4
