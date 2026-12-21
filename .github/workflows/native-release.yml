@@ -329,6 +329,7 @@ jobs:
     env:
       CC: clang
       CXX: clang++
+      PKG_ARCH: arm64
     defaults:
       run:
         shell: msys2 {0}

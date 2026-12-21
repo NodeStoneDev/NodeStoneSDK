@@ -579,6 +579,7 @@ jobs:
     env:
       CC: clang
       CXX: clang++
+      PKG_ARCH: arm64
     defaults:
       run:
         shell: msys2 {0}
@@ -698,12 +699,28 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$(cygpath -u "$CARGO_HOME")/bin:/clangarm64/bin:$PATH"
+          export JAVA_HOME="$(cygpath -m "$JAVA_HOME")"
+          export PATH="$JAVA_HOME/bin:$PATH"
           cargo build --workspace --release --target aarch64-pc-windows-gnullvm --locked
           VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
           export NODESTONE_TARGET_DIR="$PWD/target/aarch64-pc-windows-gnullvm/release"
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          JAVA_BUILD="$PWD/build-java-release"
+          cmake -S bindings/java -B "$(cygpath -m "$JAVA_BUILD")" -G Ninja \
+            -DNODESTONE_LIBRARY="$(cygpath -m "$NODESTONE_TARGET_DIR/libnodestone.dll.a")"
+          cmake --build "$(cygpath -m "$JAVA_BUILD")" --target \
+            nodestone_jni nodestone_java_classes jar
+          DOTNET="$(cygpath -u "${DOTNET_ROOT:-C:/Program Files/dotnet}")/dotnet.exe"
+          if [ ! -x "$DOTNET" ]; then DOTNET="$(command -v dotnet)"; fi
+          "$DOTNET" build "$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj")" \
+            -c Release -p:NodestoneSdkVersion="$VERSION"
           rm -rf "$RUNNER_TEMP/dist-arm64"
           bash scripts/package-050.sh native "$VERSION" "$RUNNER_TEMP/dist-arm64"
+          JAVA_JNI_LIB="$JAVA_BUILD/nodestone_jni.dll" \
+            JAVA_JAR="$JAVA_BUILD/nodestone-sdk.jar" \
+            bash scripts/package-050.sh java "$VERSION" "$RUNNER_TEMP/dist-arm64"
+          DOTNET_DLL="$PWD/bindings/dotnet/Nodestone.Sdk/bin/Release/netstandard2.0/Nodestone.Sdk.dll" \
+            bash scripts/package-050.sh dotnet "$VERSION" "$RUNNER_TEMP/dist-arm64"
           bash scripts/verify-package.sh "$RUNNER_TEMP/dist-arm64"
 
   macos:
