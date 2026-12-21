@@ -61,5 +61,5 @@ nodestone_cancel_free(cancel);
 ## Bindings
 
 - .NET and Java currently expose the synchronous API. A `Task`/`CompletableFuture`
-  wrapper over the job handles is tracked in the pre.5 work items; until then
+  wrapper over the job handles is tracked as a follow-up work item; until then
   callers can use the C ABI directly through their own P/Invoke/JNI layer.
