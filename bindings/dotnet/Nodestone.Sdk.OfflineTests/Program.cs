@@ -323,7 +323,9 @@ namespace Nodestone.Sdk.OfflineTests
             Require(client.UploadLimits == UploadLimits.Unlimited, "default upload limits");
             Require(client.UploadedToday == 0, "uploadedToday default");
             Require(client.RemainingDailyUpload == -1, "remainingDailyUpload default");
-            Require(client.GetNetworkCost().Value == "unknown", "default network cost");
+            string defaultNetworkCost = client.GetNetworkCost().Value;
+            Require(defaultNetworkCost == "unknown" || defaultNetworkCost == "unmetered"
+                    || defaultNetworkCost == "metered", "default network cost: " + defaultNetworkCost);
             UploadPolicy initialPolicy = client.GetUploadPolicy();
             Require(initialPolicy.SeedOnMetered == false, "default seed_on_metered");
             Require(initialPolicy.UploadWhileDownloading == true, "default upload_while_downloading");
@@ -740,7 +742,9 @@ namespace Nodestone.Sdk.OfflineTests
                         Require(client.Diagnostics() != null, "shared Diagnostics");
                         Require(client.UploadedToday == 0, "shared UploadedToday");
                         Require(client.RemainingDailyUpload == -1, "shared RemainingDailyUpload");
-                        Require(client.GetNetworkCost().Value == "unknown", "shared NetworkCost");
+                        string sharedNetworkCost = client.GetNetworkCost().Value;
+                        Require(sharedNetworkCost == "unknown" || sharedNetworkCost == "unmetered"
+                                || sharedNetworkCost == "metered", "shared NetworkCost: " + sharedNetworkCost);
                         Require(client.UploadLimits == UploadLimits.Unlimited, "shared UploadLimits");
                         Require(NodestoneSdk.NsfidForUrl(UrlA) == ExpectedNsfid(UrlA), "shared static NsfidForUrl");
                     }

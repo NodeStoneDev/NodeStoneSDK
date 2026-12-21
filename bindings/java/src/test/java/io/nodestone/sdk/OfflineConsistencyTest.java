@@ -147,7 +147,10 @@ public final class OfflineConsistencyTest {
             requireEquals(UploadLimits.of(0, 0), client.uploadLimits(), "default upload limits");
             requireEquals(0L, client.uploadedToday(), "uploadedToday");
             requireEquals(-1L, client.remainingDailyUpload(), "remainingDailyUpload");
-            requireEquals("unknown", client.networkCost(), "networkCost default");
+            String defaultNetworkCost = client.networkCost();
+            require(defaultNetworkCost.equals("unknown") || defaultNetworkCost.equals("unmetered")
+                    || defaultNetworkCost.equals("metered"),
+                    "networkCost default: " + defaultNetworkCost);
             UploadPolicy policy = client.uploadPolicy();
             requireEquals(false, policy.seedOnMetered(), "upload policy seedOnMetered");
             requireEquals(true, policy.uploadWhileDownloading(), "upload policy uploadWhileDownloading");

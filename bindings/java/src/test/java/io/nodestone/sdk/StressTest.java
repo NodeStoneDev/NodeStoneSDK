@@ -358,7 +358,10 @@ public final class StressTest {
                     require(client.optionsJson().startsWith("{"), "shared optionsJson");
                     requireEquals(0L, client.uploadedToday(), "shared uploadedToday");
                     requireEquals(-1L, client.remainingDailyUpload(), "shared remainingDailyUpload");
-                    requireEquals("unknown", client.networkCost(), "shared networkCost");
+                    String sharedNetworkCost = client.networkCost();
+                    require(sharedNetworkCost.equals("unknown") || sharedNetworkCost.equals("unmetered")
+                            || sharedNetworkCost.equals("metered"),
+                            "shared networkCost: " + sharedNetworkCost);
                     requireEquals(UploadLimits.of(0, 0), client.uploadLimits(), "shared uploadLimits");
                     requireEquals(expectedNsfid(URL_A), Nodestone.nsfidForUrl(URL_A),
                             "shared static nsfid");

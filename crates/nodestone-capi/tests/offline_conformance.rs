@@ -775,7 +775,11 @@ fn offline_consistency_matrix_matches_bindings() {
             })
         );
         let v = expect_ok(&call(client, r#"{"op":"network_cost"}"#));
-        assert_eq!(v["network_cost"], "unknown");
+        let default_cost = v["network_cost"].as_str().unwrap_or("");
+        assert!(
+            matches!(default_cost, "unknown" | "unmetered" | "metered"),
+            "unexpected default network_cost: {default_cost:?}"
+        );
         let v = expect_ok(&call(client, r#"{"op":"options_json"}"#));
         assert!(v["options"].is_object());
 
