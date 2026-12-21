@@ -20,8 +20,8 @@ pub mod util;
 pub use cancel::CancelHandle;
 pub use client::Client;
 pub use config::{
-    Config, MetadataVerification, NetworkCost, Options, Provider, ProxyConfig, ProxyMode,
-    SourceFilter, TlsConfig, UploadLimits, UploadPolicy,
+    Config, MetadataVerification, NatTraversal, NetworkCost, Options, Provider, ProxyConfig,
+    ProxyMode, SourceFilter, TlsConfig, UploadLimits, UploadPolicy,
 };
 pub use error::{Error, ErrorCode, ErrorPhase, Result};
 pub use metadata::{VerifyOutcome, VerifyVerdict};

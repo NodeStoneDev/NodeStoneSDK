@@ -105,6 +105,37 @@ enum
     NSE_PROXY_EXPLICIT = 2
 };
 
+/* NAT traversal selection for nse_session_config::nat_traversal. */
+enum
+{
+    /* No router port mapping is attempted. */
+    NSE_NAT_OFF = 0,
+    /* Try both UPnP and NAT-PMP (the default). */
+    NSE_NAT_AUTO = 1,
+    /* UPnP IGD only. */
+    NSE_NAT_UPNP = 2,
+    /* NAT-PMP only. */
+    NSE_NAT_NATPMP = 3
+};
+
+/* Snapshot of the router port-mapping state, refreshed from libtorrent
+ * alerts. Strings are fixed-size UTF-8 buffers, always NUL-terminated. */
+typedef struct nse_port_mapping_state
+{
+    /* Effective nat_traversal value (NSE_NAT_*). */
+    int32_t nat_traversal;
+    /* 1 when a TCP mapping has been reported as successful. */
+    int32_t mapped;
+    /* 0 none, 1 NAT-PMP/PCP, 2 UPnP IGD (of the last mapping alert). */
+    int32_t transport;
+    /* External TCP port of the mapping, 0 when unknown. */
+    int32_t external_port;
+    /* Last port-mapping error text (empty when none). */
+    char last_error[256];
+    /* Last external IP reported by libtorrent (empty when unknown). */
+    char external_address[64];
+} nse_port_mapping_state;
+
 /* Network cost reported by nse_probe_network_cost. */
 enum
 {
@@ -158,6 +189,9 @@ typedef struct nse_session_config
     /* Explicit-only: comma-separated no_proxy exemptions for web seeds.
      * Must be NULL in auto/disabled mode. */
     const char *no_proxy;
+    /* NSE_NAT_*. Default (zeroed) is NSE_NAT_OFF; callers normally pass
+     * NSE_NAT_AUTO explicitly. */
+    int32_t nat_traversal;
 } nse_session_config;
 
 typedef struct nse_file_rename
@@ -270,6 +304,8 @@ typedef struct nse_runtime_settings
     int32_t web_seed_stall_limit;
     /* 0 leaves libtorrent's default; callers normally pass the computed cap. */
     int32_t connections_limit;
+    /* NSE_NAT_*. Applied to the running session. */
+    int32_t nat_traversal;
 } nse_runtime_settings;
 
 /* ------------------------------------------------------------------------ */
@@ -326,6 +362,11 @@ int32_t nse_session_set_proxy(nse_session *session, int32_t proxy_mode,
                                const char *proxy_url, const char *no_proxy);
 /* Apply a new session-wide connection limit. 0 restores libtorrent's default. */
 int32_t nse_session_set_connections_limit(nse_session *session, int32_t connections_limit);
+/* Snapshot the router port-mapping state. Drains queued libtorrent alerts to
+ * refresh the snapshot; call it from the thread that also drives shutdown /
+ * flush so resume-data alerts are not consumed elsewhere. */
+int32_t nse_session_port_mapping_state(nse_session *session,
+                                       nse_port_mapping_state *out_state);
 /* Aggregate rates, transfer totals and swarm counts over all torrents. */
 int32_t nse_session_totals(nse_session *session, nse_totals *out_totals);
 /* Snapshot the cumulative upload counter of every active torrent. On entry

@@ -21,6 +21,7 @@
 #include <libtorrent/info_hash.hpp>
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
+#include <libtorrent/portmap.hpp>
 #include <libtorrent/read_resume_data.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/session_handle.hpp>
@@ -118,6 +119,12 @@ struct nse_session
     std::vector<std::string> extra_trackers;
     std::string state_dir;
     bool shut_down = false;
+    int32_t nat_traversal = NSE_NAT_OFF;
+    int32_t port_mapping_mapped = 0;
+    int32_t port_mapping_transport = 0;
+    int32_t port_mapping_external_port = 0;
+    std::string port_mapping_last_error;
+    std::string port_mapping_external_address;
 };
 
 namespace {
@@ -502,6 +509,50 @@ lt::torrent_handle& find_handle_locked(nse_session& self, char const* id)
     return it->second;
 }
 
+void apply_nat_traversal(lt::settings_pack& pack, int32_t nat_traversal)
+{
+    pack.set_bool(lt::settings_pack::enable_upnp,
+                  nat_traversal == NSE_NAT_AUTO || nat_traversal == NSE_NAT_UPNP);
+    pack.set_bool(lt::settings_pack::enable_natpmp,
+                  nat_traversal == NSE_NAT_AUTO || nat_traversal == NSE_NAT_NATPMP);
+}
+
+void copy_fixed_text(char* destination, std::size_t capacity, std::string const& source)
+{
+    if (capacity == 0) return;
+    std::size_t const length = std::min(source.size(), capacity - 1);
+    std::memcpy(destination, source.data(), length);
+    destination[length] = '\0';
+}
+
+void update_port_mapping_from_alerts(nse_session& self, std::vector<lt::alert*> const& alerts)
+{
+    for (lt::alert* raw : alerts)
+    {
+        if (auto const* mapped = lt::alert_cast<lt::portmap_alert>(raw))
+        {
+            self.port_mapping_transport = mapped->map_transport == lt::portmap_transport::upnp ? 2 : 1;
+            if (mapped->map_protocol == lt::portmap_protocol::tcp)
+            {
+                self.port_mapping_mapped = 1;
+                self.port_mapping_external_port = mapped->external_port;
+            }
+            self.port_mapping_last_error.clear();
+        }
+        else if (auto const* failed = lt::alert_cast<lt::portmap_error_alert>(raw))
+        {
+            self.port_mapping_transport = failed->map_transport == lt::portmap_transport::upnp ? 2 : 1;
+            self.port_mapping_last_error = failed->error.message();
+            if (self.port_mapping_last_error.empty()) self.port_mapping_last_error = failed->message();
+        }
+        else if (auto const* external = lt::alert_cast<lt::external_ip_alert>(raw))
+        {
+            std::string const text = external->external_address.to_string();
+            if (!text.empty()) self.port_mapping_external_address = text;
+        }
+    }
+}
+
 // Stop the session: ask every live torrent for fresh resume data (bounded
 // wait, at most 1 second), write <state_dir>/fastresume/<id>.resume and
 // session.state, release all handles and destroy the lt::session. Idempotent.
@@ -514,6 +565,16 @@ int32_t shutdown_locked(nse_session& self)
 
     if (self.session)
     {
+        if (self.nat_traversal != NSE_NAT_OFF)
+        {
+            // Ask libtorrent to stop the UPnP/NAT-PMP threads before tearing
+            // the session down; a router that never answers must not make
+            // shutdown wait for the mapping timeout.
+            lt::settings_pack pack;
+            apply_nat_traversal(pack, NSE_NAT_OFF);
+            self.session->apply_settings(pack);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
         if (!self.state_dir.empty())
         {
             // Drop alerts queued before shutdown so they cannot be matched
@@ -1290,6 +1351,8 @@ int32_t nse_session_create(nse_session_config const* config, nse_session** out_s
             config->web_seed_dwell_seconds < 0 ||
             config->web_seed_stall_limit < 0)
             throw_error(NSE_ERR_OUT_OF_RANGE, "web-seed stall settings must not be negative");
+        if (config->nat_traversal < NSE_NAT_OFF || config->nat_traversal > NSE_NAT_NATPMP)
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "nat_traversal must be 0 (off), 1 (auto), 2 (upnp), or 3 (natpmp)");
         if (config->proxy_mode < NSE_PROXY_AUTO || config->proxy_mode > NSE_PROXY_EXPLICIT)
             throw_error(NSE_ERR_INVALID_ARGUMENT, "proxy_mode must be 0 (auto), 1 (disabled), or 2 (explicit)");
         if (config->proxy_mode == NSE_PROXY_EXPLICIT)
@@ -1338,13 +1401,11 @@ int32_t nse_session_create(nse_session_config const* config, nse_session** out_s
         // running with no sockets at all.
         pack.set_bool(lt::settings_pack::listen_system_port_fallback, true);
         pack.set_int(lt::settings_pack::alert_mask,
-                     lt::alert_category::error | lt::alert_category::status | lt::alert_category::storage);
+                     lt::alert_category::error | lt::alert_category::status | lt::alert_category::storage
+                         | lt::alert_category::port_mapping);
         pack.set_bool(lt::settings_pack::enable_dht, config->enable_dht != 0);
         pack.set_bool(lt::settings_pack::enable_lsd, config->enable_lsd != 0);
-        // No NAT traversal in the SDK. UPnP/NAT-PMP can make session teardown
-        // wait about 20 seconds for a router that is not answering.
-        pack.set_bool(lt::settings_pack::enable_natpmp, false);
-        pack.set_bool(lt::settings_pack::enable_upnp, false);
+        apply_nat_traversal(pack, config->nat_traversal);
         pack.set_int(lt::settings_pack::active_limit, 40);
         pack.set_bool(lt::settings_pack::allow_multiple_connections_per_ip, true);
         pack.set_int(lt::settings_pack::ns_source_filter, config->source_filter);
@@ -1387,6 +1448,7 @@ int32_t nse_session_create(nse_session_config const* config, nse_session** out_s
         auto created = std::make_unique<nse_session>();
         created->state_dir = state_dir;
         created->extra_trackers = std::move(trackers);
+        created->nat_traversal = config->nat_traversal;
         created->session = std::make_unique<lt::session>(std::move(params));
         *out_session = created.release();
         return NSE_OK;
@@ -1455,6 +1517,29 @@ int32_t nse_session_set_connections_limit(nse_session* session, int32_t connecti
     });
 }
 
+int32_t nse_session_port_mapping_state(nse_session* session, nse_port_mapping_state* out_state)
+{
+    return call<int32_t>([&]() -> int32_t {
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        if (!out_state) throw_error(NSE_ERR_INVALID_ARGUMENT, "out_state is null");
+        *out_state = nse_port_mapping_state{};
+        std::lock_guard<std::mutex> lock(session->mutex);
+        if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
+        std::vector<lt::alert*> alerts;
+        session->session->pop_alerts(&alerts);
+        update_port_mapping_from_alerts(*session, alerts);
+        out_state->nat_traversal = session->nat_traversal;
+        out_state->mapped = session->port_mapping_mapped;
+        out_state->transport = session->port_mapping_transport;
+        out_state->external_port = session->port_mapping_external_port;
+        copy_fixed_text(out_state->last_error, sizeof(out_state->last_error),
+                        session->port_mapping_last_error);
+        copy_fixed_text(out_state->external_address, sizeof(out_state->external_address),
+                        session->port_mapping_external_address);
+        return NSE_OK;
+    });
+}
+
 int32_t nse_session_set_proxy(nse_session* session, int32_t proxy_mode,
                                char const* proxy_url, char const* no_proxy)
 {
@@ -1503,6 +1588,8 @@ int32_t nse_session_apply_settings(nse_session* session, nse_runtime_settings co
             throw_error(NSE_ERR_OUT_OF_RANGE, "web-seed stall settings must not be negative");
         if (settings->connections_limit < 0)
             throw_error(NSE_ERR_OUT_OF_RANGE, "connections_limit must not be negative");
+        if (settings->nat_traversal < NSE_NAT_OFF || settings->nat_traversal > NSE_NAT_NATPMP)
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "nat_traversal must be 0 (off), 1 (auto), 2 (upnp), or 3 (natpmp)");
         std::lock_guard<std::mutex> lock(session->mutex);
         if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
         lt::settings_pack pack;
@@ -1525,6 +1612,8 @@ int32_t nse_session_apply_settings(nse_session* session, nse_runtime_settings co
                      settings->web_seed_stall_limit);
         if (settings->connections_limit > 0)
             pack.set_int(lt::settings_pack::connections_limit, settings->connections_limit);
+        apply_nat_traversal(pack, settings->nat_traversal);
+        session->nat_traversal = settings->nat_traversal;
         session->session->apply_settings(pack);
         return NSE_OK;
     });

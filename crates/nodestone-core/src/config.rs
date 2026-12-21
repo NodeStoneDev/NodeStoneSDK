@@ -117,6 +117,36 @@ impl SourceFilter {
     }
 }
 
+/// Router port-mapping selection for the libtorrent listening socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NatTraversal {
+    /// Do not attempt router port mapping.
+    Off,
+    /// Try UPnP and NAT-PMP (the default).
+    #[default]
+    Auto,
+    /// UPnP IGD only.
+    Upnp,
+    /// NAT-PMP only.
+    Natpmp,
+}
+
+impl NatTraversal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NatTraversal::Off => "off",
+            NatTraversal::Auto => "auto",
+            NatTraversal::Upnp => "upnp",
+            NatTraversal::Natpmp => "natpmp",
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, NatTraversal::Off)
+    }
+}
+
 /// How the HTTP client chooses a proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -229,6 +259,9 @@ pub struct Options {
     pub max_web_seed_connections: i32,
     /// Which delivery paths torrents may use.
     pub source_filter: SourceFilter,
+    /// Router port mapping for the libtorrent listening socket (default
+    /// [`NatTraversal::Auto`]).
+    pub nat_traversal: NatTraversal,
     /// Payload-byte-progress window in seconds. Zero or negative disables the
     /// check; the default is 30.
     pub stall_timeout_seconds: i32,
@@ -291,6 +324,7 @@ impl Default for Options {
             client_id: None,
             max_web_seed_connections: 32,
             source_filter: SourceFilter::Both,
+            nat_traversal: NatTraversal::Auto,
             stall_timeout_seconds: 30,
             max_parallel_torrents: 8,
             upload_limits: UploadLimits::UNLIMITED,
@@ -346,6 +380,24 @@ impl Options {
             })
             .unwrap_or(false);
         !disabled && self.resume.unwrap_or(true)
+    }
+
+    /// Effective router port-mapping mode. `NODESTONE_NAT=off` (or
+    /// `0`/`false`/`no`) forces mapping off regardless of the option.
+    pub fn effective_nat_traversal(&self) -> NatTraversal {
+        let disabled = std::env::var("NODESTONE_NAT")
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "off" | "0" | "false" | "no"
+                )
+            })
+            .unwrap_or(false);
+        if disabled {
+            NatTraversal::Off
+        } else {
+            self.nat_traversal
+        }
     }
 
     /// The configured stall timeout (the default is 30 seconds). Values <= 0

@@ -16,8 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nodestone_engine::{
     engine_abi_version, libtorrent_version, parse_torrent, probe_network_cost, AddTorrentOptions,
-    EngineError, MagnetOptions, NetworkCost, ProxyMode, Session, SessionConfig, TorrentId,
-    TorrentInfo, TorrentState, TorrentStatus,
+    EngineError, MagnetOptions, NatTraversal, NetworkCost, ProxyMode, Session, SessionConfig,
+    TorrentId, TorrentInfo, TorrentState, TorrentStatus,
 };
 
 const TORRENT: &[u8] = include_bytes!("fixtures/nse-fixture.torrent");
@@ -87,6 +87,7 @@ fn base_config(root: &Path) -> SessionConfig {
         enable_dht: false,
         enable_lsd: false,
         proxy_mode: ProxyMode::Disabled,
+        nat_traversal: NatTraversal::Off,
         ..SessionConfig::default()
     }
 }
@@ -464,6 +465,59 @@ fn session_defaults_match_050_contract() {
     assert_eq!(config.proxy_mode, ProxyMode::Auto);
     assert!(config.proxy_url.is_none());
     assert!(config.no_proxy.is_none());
+    assert_eq!(config.nat_traversal, NatTraversal::Auto);
+}
+
+#[test]
+fn nat_traversal_settings_and_port_mapping_snapshot() {
+    let temp = TempDir::new("nat");
+    let root = temp.path();
+    let mut config = base_config(root);
+    config.nat_traversal = NatTraversal::Auto;
+    let session = Session::new(&config).expect("session with nat auto");
+    let state = session.port_mapping().expect("port mapping snapshot");
+    assert_eq!(state.nat_traversal, NatTraversal::Auto);
+    assert!(matches!(
+        state.transport.as_str(),
+        "none" | "natpmp" | "upnp"
+    ));
+
+    let mut runtime = nodestone_engine::RuntimeSettings {
+        user_agent: None,
+        enable_dht: false,
+        enable_lsd: false,
+        source_filter: 0,
+        max_web_seed_connections: 0,
+        web_seed_stall_timeout_seconds: 15,
+        web_seed_stall_rate_bytes: 1,
+        web_seed_dwell_seconds: 8,
+        web_seed_stall_limit: 24,
+        connections_limit: 0,
+        nat_traversal: NatTraversal::Upnp,
+    };
+    session.apply_settings(&runtime).expect("apply nat upnp");
+    assert_eq!(
+        session.port_mapping().expect("snapshot").nat_traversal,
+        NatTraversal::Upnp
+    );
+    runtime.nat_traversal = NatTraversal::Off;
+    session.apply_settings(&runtime).expect("apply nat off");
+    assert_eq!(
+        session.port_mapping().expect("snapshot").nat_traversal,
+        NatTraversal::Off
+    );
+
+    let started = Instant::now();
+    session.shutdown().expect("shutdown");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "shutdown with NAT took {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(
+        session.port_mapping(),
+        Err(EngineError::NotRunning(_))
+    ));
 }
 
 #[test]

@@ -180,6 +180,7 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 | `enable_lsd` | `false` | 是否启用本地服务发现 |
 | `fail_fast` | `false` | 批量操作中单个文件失败时是否中止整批并返回顶层错误；关闭（默认）时失败写入逐项结果 |
 | `resume` | `true` | 直链下载是否从稳定的 `.part` 与 `.part.meta` 续传（Range/If-Range）；`NODESTONE_RESUME=off` 可强制关闭 |
+| `nat_traversal` | `"auto"` | 内置端口映射：`"off"`、`"auto"`、`"upnp"` 或 `"natpmp"`。`auto` 同时尝试 UPnP 与 NAT-PMP；`NODESTONE_NAT=off` 可强制关闭 |
 | `listen_port_start` | `6881` | 监听起始端口；0 由系统分配（与 0.4 一致） |
 | `listen_port_end` | `6891` | 监听结束端口；小于起始端口时只用起始端口；起始端口为 0 时不启用端口范围 |
 | `extra_trackers` | 空 | 额外 tracker 列表 |
@@ -212,6 +213,8 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 `upload_policy` 三个字段的默认值为 `seed_on_metered: false`、`upload_while_downloading: true`、`detect_network_cost: true`。显式代理模式必须提供 `url`（支持 `http`、`https`、`socks5`、`socks5h`），其他模式拒绝 `url` 与 `no_proxy`；代理配置非法或额外根证书不可读、非 PEM 时，打开客户端返回 `InvalidArgument`。系统根证书之外还可增量加载 `NODESTONE_CA_BUNDLE`、Windows 模块旁 `nodestone-ca.pem` 与 `SSL_CERT_FILE` 中的 PEM 证书，这类兼容来源缺失或无效时忽略。`options_json` 返回生效后的选项值，其中包括归一化后的数值枚举常量、生效上限与 `proxy`、`tls` 对象。
 
 四个 `web_seed_*` 数值遵循旧 C ABI 约定：`0` 保留当前值（打开客户端时为默认值），正数按上限 `3600` 秒、`1048576` 字节、`3600` 秒、`256` 次钳制；`web_seed_stall_timeout_seconds` 为负数时关闭停滞切换，其余三个字段的负数忽略。
+
+`nat_traversal` 默认由库内的 libtorrent 会话尝试 UPnP/NAT-PMP 端口映射，并在关闭会话时停止映射，不阻塞调用方；可通过 `set_options` 动态修改（`off`/`auto`/`upnp`/`natpmp`），`NODESTONE_NAT=off` 会强制关闭端口映射（优先于选项）。映射失败不会阻塞下载或种子；诊断快照中的 `nat_traversal`、`port_mapping_*` 与 `nat_hint` 用于展示当前与建议的手动端口转发状态。
 
 ## 操作信封与操作表
 
@@ -283,7 +286,7 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 | `SeedStatus` | `torrenthash`、`name`、`state`、`progress`、`total_size`、`total_done`、`total_upload`、`total_download`、`upload_rate`、`download_rate`、`num_peers`、`num_seeds`、`num_complete` |
 | `SeedPlan` | `torrenthash`、`name`、`content_path`、`files`（`SeedFilePlan` 数组）、`missing`、`size_mismatch` |
 | `SeedFilePlan` | `file_index`、`rel_path`、`expected_path`、`size`、`actual_size`、`present` |
-| `Diagnostics` | `sdk_version`、`ncp_version`、`libtorrent_version`、代理与 TLS 配置、选项摘要、目录、`revision`、清单元数据、`providers`、`torrents`、`direct_files`、`entries`、上传统计、`network_cost`、`shut_down` 等字段 |
+| `Diagnostics` | `sdk_version`、`ncp_version`、`libtorrent_version`、代理与 TLS 配置、`nat_traversal`、`port_mapping_mapped`、`port_mapping_transport`、`port_mapping_external_port`、`port_mapping_external_address`、`port_mapping_last_error`、`nat_hint`、选项摘要、目录、`revision`、清单元数据、`providers`、`torrents`、`direct_files`、`entries`、上传统计、`network_cost`、`shut_down` 等字段 |
 
 直链交付的 `TorrentMeta` 是合成元数据，`delivery_kind` 为 `"raw_file"`，文件数为 1，`local_path` 指向已校验并保存的文件；种子交付的 `local_path` 为 `null`，`meta` 描述缓存的种子文件与文件树。批结果中的 `files_verified` 与 `files_unverifiable` 表示已与版本元数据比对和缺少可比对元数据的文件数，未执行元数据校验时均为 0。
 

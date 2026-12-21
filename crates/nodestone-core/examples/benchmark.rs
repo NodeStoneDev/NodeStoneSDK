@@ -39,7 +39,9 @@ use nodestone_core::store::Store;
 use nodestone_core::types::{FileRequest, Progress, ProgressScope};
 use nodestone_core::util::base64_encode;
 use nodestone_core::Client;
-use nodestone_engine::{AddTorrentOptions, ProxyMode, Session, SessionConfig, TorrentStatus};
+use nodestone_engine::{
+    AddTorrentOptions, NatTraversal, ProxyMode, Session, SessionConfig, TorrentStatus,
+};
 use serde_json::{json, Map, Value};
 use sha2::Sha256;
 
@@ -1018,6 +1020,7 @@ fn engine_config(download_dir: &Path, listen_start: u16, listen_end: u16) -> Ses
         enable_dht: false,
         enable_lsd: false,
         proxy_mode: ProxyMode::Disabled,
+        nat_traversal: NatTraversal::Off,
         ..SessionConfig::default()
     }
 }

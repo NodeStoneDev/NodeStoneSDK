@@ -360,6 +360,20 @@ pub struct Diagnostics {
     /// Trust sources in effect in addition to the native store: `extra-root:<path>`,
     /// `NODESTONE_CA_BUNDLE`, `SSL_CERT_FILE`.
     pub tls_trust_sources: Vec<String>,
+    /// Effective router port-mapping mode: `off`, `auto`, `upnp` or `natpmp`.
+    pub nat_traversal: String,
+    /// Whether libtorrent has reported a successful TCP port mapping.
+    pub port_mapping_mapped: bool,
+    /// Port-mapping transport of the last mapping alert: `none`, `natpmp` or `upnp`.
+    pub port_mapping_transport: String,
+    /// External TCP port of the mapping (0 when unknown).
+    pub port_mapping_external_port: u16,
+    /// External IP reported by libtorrent (empty when unknown).
+    pub port_mapping_external_address: String,
+    /// Last port-mapping error text (empty when none).
+    pub port_mapping_last_error: String,
+    /// Manual port-forwarding hint when mapping is enabled but not established.
+    pub nat_hint: String,
     /// Seconds until an automatic manifest refresh may retry after the last
     /// recorded failure; 0 when no retry backoff is active.
     pub refresh_retry_in_seconds: i64,
@@ -413,6 +427,35 @@ impl std::fmt::Display for Diagnostics {
         writeln!(f, "tls system roots {}", self.tls_system_roots)?;
         if !self.tls_trust_sources.is_empty() {
             writeln!(f, "tls trust sources {}", self.tls_trust_sources.join(", "))?;
+        }
+        writeln!(f, "nat traversal {}", self.nat_traversal)?;
+        writeln!(
+            f,
+            "port mapping {} via {} external port {}",
+            if self.port_mapping_mapped {
+                "mapped"
+            } else {
+                "not mapped"
+            },
+            self.port_mapping_transport,
+            self.port_mapping_external_port
+        )?;
+        if !self.port_mapping_external_address.is_empty() {
+            writeln!(
+                f,
+                "port mapping external address {}",
+                self.port_mapping_external_address
+            )?;
+        }
+        if !self.port_mapping_last_error.is_empty() {
+            writeln!(
+                f,
+                "port mapping last error {}",
+                self.port_mapping_last_error
+            )?;
+        }
+        if !self.nat_hint.is_empty() {
+            writeln!(f, "nat hint {}", self.nat_hint)?;
         }
         writeln!(
             f,

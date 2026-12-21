@@ -3692,6 +3692,12 @@ impl Client {
                 crate::config::SourceFilter::MirrorOnly => 1,
                 crate::config::SourceFilter::OriginOnly => 2,
             },
+            nat_traversal: match options.effective_nat_traversal() {
+                crate::config::NatTraversal::Off => nodestone_engine::NatTraversal::Off,
+                crate::config::NatTraversal::Auto => nodestone_engine::NatTraversal::Auto,
+                crate::config::NatTraversal::Upnp => nodestone_engine::NatTraversal::Upnp,
+                crate::config::NatTraversal::Natpmp => nodestone_engine::NatTraversal::Natpmp,
+            },
             max_web_seed_connections: options.effective_max_web_seed_connections(),
             web_seed_stall_timeout_seconds: options.web_seed_stall_timeout_seconds,
             web_seed_stall_rate_bytes: options.web_seed_stall_rate_bytes,
@@ -4704,6 +4710,38 @@ impl Client {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .tls_trust_info();
         let tls_trust_sources = tls_trust.sources.clone();
+        let port_mapping = {
+            let guard = self
+                .engine
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .as_ref()
+                .and_then(|session| session.port_mapping().ok())
+        };
+        let port_mapping_mapped = port_mapping.as_ref().is_some_and(|state| state.mapped);
+        let port_mapping_transport = port_mapping
+            .as_ref()
+            .map(|state| state.transport.clone())
+            .unwrap_or_else(|| "none".to_owned());
+        let port_mapping_external_port = port_mapping
+            .as_ref()
+            .map(|state| state.external_port)
+            .unwrap_or(0);
+        let port_mapping_external_address = port_mapping
+            .as_ref()
+            .map(|state| state.external_address.clone())
+            .unwrap_or_default();
+        let port_mapping_last_error = port_mapping
+            .as_ref()
+            .map(|state| state.last_error.clone())
+            .unwrap_or_default();
+        let effective_nat = options.effective_nat_traversal();
+        let nat_hint = if effective_nat.is_enabled() && !port_mapping_mapped {
+            "port mapping is not established; if the router does not support UPnP/NAT-PMP or is behind a symmetric NAT, forward the listen port manually".to_owned()
+        } else {
+            String::new()
+        };
         let (refresh_retry_in_seconds, refresh_last_error) = match self
             .manifest_failure
             .lock()
@@ -4735,6 +4773,13 @@ impl Client {
             tls_extra_root_certificates: tls_trust.extra_roots,
             tls_system_roots: tls_trust.native_roots > 0,
             tls_trust_sources,
+            nat_traversal: effective_nat.as_str().to_owned(),
+            port_mapping_mapped,
+            port_mapping_transport,
+            port_mapping_external_port,
+            port_mapping_external_address,
+            port_mapping_last_error,
+            nat_hint,
             refresh_retry_in_seconds,
             refresh_last_error,
             source_filter: options.source_filter.label().to_string(),
@@ -5492,6 +5537,12 @@ fn runtime_settings_for(options: &Options) -> RuntimeSettings {
             crate::config::SourceFilter::Both => 0,
             crate::config::SourceFilter::MirrorOnly => 1,
             crate::config::SourceFilter::OriginOnly => 2,
+        },
+        nat_traversal: match options.effective_nat_traversal() {
+            crate::config::NatTraversal::Off => nodestone_engine::NatTraversal::Off,
+            crate::config::NatTraversal::Auto => nodestone_engine::NatTraversal::Auto,
+            crate::config::NatTraversal::Upnp => nodestone_engine::NatTraversal::Upnp,
+            crate::config::NatTraversal::Natpmp => nodestone_engine::NatTraversal::Natpmp,
         },
         max_web_seed_connections: options.effective_max_web_seed_connections(),
         web_seed_stall_timeout_seconds: options.web_seed_stall_timeout_seconds,
