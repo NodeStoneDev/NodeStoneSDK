@@ -179,6 +179,7 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 | `enable_dht` | `true` | 是否启用 DHT |
 | `enable_lsd` | `false` | 是否启用本地服务发现 |
 | `fail_fast` | `false` | 批量操作中单个文件失败时是否中止整批并返回顶层错误；关闭（默认）时失败写入逐项结果 |
+| `resume` | `true` | 直链下载是否从稳定的 `.part` 与 `.part.meta` 续传（Range/If-Range）；`NODESTONE_RESUME=off` 可强制关闭 |
 | `listen_port_start` | `6881` | 监听起始端口；0 由系统分配（与 0.4 一致） |
 | `listen_port_end` | `6891` | 监听结束端口；小于起始端口时只用起始端口；起始端口为 0 时不启用端口范围 |
 | `extra_trackers` | 空 | 额外 tracker 列表 |

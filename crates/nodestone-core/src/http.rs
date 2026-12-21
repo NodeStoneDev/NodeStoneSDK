@@ -9,15 +9,20 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use reqwest::header::{HeaderMap, ACCEPT_ENCODING, LOCATION, RETRY_AFTER};
+use reqwest::header::{
+    HeaderMap, ACCEPT_ENCODING, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE,
+    RETRY_AFTER,
+};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Response, Url};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
 
@@ -26,6 +31,7 @@ use crate::config::{ProxyConfig, ProxyMode, TlsConfig};
 use crate::content_encoding::ContentDecoder;
 use crate::error::{Error, ErrorCode, ErrorPhase, Result};
 
+#[cfg(test)]
 static PART_COUNTER: AtomicU64 = AtomicU64::new(0);
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 
@@ -99,6 +105,8 @@ pub struct HttpSettings {
     pub max_redirects: u32,
     pub proxy: ProxyConfig,
     pub tls: TlsConfig,
+    /// Resume interrupted file downloads from a stable partial file.
+    pub resume: bool,
 }
 
 impl Default for HttpSettings {
@@ -113,6 +121,7 @@ impl Default for HttpSettings {
             max_redirects: DEFAULT_MAX_REDIRECTS,
             proxy: ProxyConfig::default(),
             tls: TlsConfig::default(),
+            resume: true,
         }
     }
 }
@@ -183,6 +192,7 @@ impl HttpClient {
             max_redirects: settings.max_redirects,
             proxy,
             root_certificates,
+            resume: settings.resume,
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -313,6 +323,7 @@ impl HttpClient {
                     &deadlines,
                     &settings,
                     cancel,
+                    None,
                 )
                 .await;
             match send {
@@ -462,13 +473,20 @@ impl HttpClient {
         })?;
         fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
         let part = part_path(destination)?;
+        let meta_path = part_meta_path(&part);
         let spec_limit = match (spec.max_bytes, spec.exact_size) {
             (Some(max), Some(exact)) => max.min(exact),
             (Some(max), None) => max,
             (None, Some(exact)) => exact,
             (None, None) => 0,
         };
-        let file = open_download_file(&part)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&part)
+            .map_err(|error| io_error(&part, error))?;
         let mut state = DownloadState::new(
             file,
             on_progress,
@@ -476,299 +494,472 @@ impl HttpClient {
             spec_limit,
             settings.max_file_bytes,
         );
+        let mut etag: Option<String> = None;
+        let mut last_modified: Option<String> = None;
+        let mut total: Option<u64> = None;
+        let mut resumed = false;
+        if settings.resume {
+            if let Some(meta) = read_resume_meta(&meta_path, spec, &part) {
+                if state.resume_at(&part, meta.written, meta.total).is_ok() {
+                    etag = meta.etag.clone();
+                    last_modified = meta.last_modified.clone();
+                    total = meta.total.or(spec.exact_size);
+                    resumed = true;
+                }
+            }
+        }
+        if !resumed {
+            let _ = fs::remove_file(&meta_path);
+            state.reset(&part)?;
+        }
         let mut current = original.clone();
         let mut deadlines =
             Deadlines::new(settings.request_timeout, settings.connect_timeout, true);
         let mut retries = 0u32;
+        let mut integrity_retry_used = false;
 
-        'attempts: loop {
-            let mut redirects = 0u32;
-            let mut response = loop {
-                match self
-                    .send_hop(
-                        reqwest::Method::GET,
-                        &current,
-                        &deadlines,
-                        &settings,
-                        cancel,
-                    )
-                    .await
-                {
-                    SendHop::Cancelled => {
-                        cleanup_part(&mut state, &part);
-                        return Err(cancelled_error(url));
-                    }
-                    SendHop::Failed(detail) => {
-                        if retries < MAX_RETRIES && retryable_transport(&detail) {
-                            match wait_before_retry(retry_delay(None, retries), &deadlines, cancel)
-                                .await
-                            {
-                                WaitOutcome::Cancelled => {
-                                    cleanup_part(&mut state, &part);
-                                    return Err(cancelled_error(url));
-                                }
-                                WaitOutcome::NoBudget => {}
-                                WaitOutcome::Ready => {
-                                    retries += 1;
-                                    deadlines.renew_connect(settings.connect_timeout);
-                                    state.reset(&part)?;
-                                    current = original.clone();
-                                    continue 'attempts;
-                                }
-                            }
+        'download: loop {
+            'attempts: loop {
+                let resume_from = if settings.resume { state.written } else { 0 };
+                let validator = etag.clone().or_else(|| last_modified.clone());
+                let range = (resume_from > 0 && validator.is_some())
+                    .then(|| (resume_from, validator.clone().unwrap_or_default()));
+                let mut redirects = 0u32;
+                let mut response = loop {
+                    match self
+                        .send_hop(
+                            reqwest::Method::GET,
+                            &current,
+                            &deadlines,
+                            &settings,
+                            cancel,
+                            range.clone(),
+                        )
+                        .await
+                    {
+                        SendHop::Cancelled => {
+                            cleanup_download(&mut state, &part);
+                            return Err(cancelled_error(url));
                         }
-                        cleanup_part(&mut state, &part);
-                        return Err(transport_failure(url, &detail));
-                    }
-                    SendHop::Redirect(location) => {
-                        deadlines.refresh_total();
-                        if redirects >= settings.max_redirects {
-                            cleanup_part(&mut state, &part);
-                            return Err(source_unreachable(
-                                format!(
-                                    "GET {url} failed: maximum ({}) redirects followed",
-                                    settings.max_redirects
-                                ),
-                                url,
-                            ));
-                        }
-                        match resolve_location(&current, &location) {
-                            Ok(next) => {
-                                current = next;
-                                redirects += 1;
-                                state.reset(&part)?;
-                                continue;
-                            }
-                            Err(detail) => {
-                                cleanup_part(&mut state, &part);
-                                return Err(transport_failure(url, &detail));
-                            }
-                        }
-                    }
-                    SendHop::Response(response) => {
-                        deadlines.refresh_total();
-                        let status = response.status().as_u16();
-                        if !(200..300).contains(&status) {
-                            let retry_after = parse_retry_after(response.headers());
-                            if retryable_status(status) && retries < MAX_RETRIES {
-                                drop(response);
+                        SendHop::Failed(detail) => {
+                            if retries < MAX_RETRIES && retryable_transport(&detail) {
                                 match wait_before_retry(
-                                    retry_delay(retry_after, retries),
+                                    retry_delay(None, retries),
                                     &deadlines,
                                     cancel,
                                 )
                                 .await
                                 {
                                     WaitOutcome::Cancelled => {
-                                        cleanup_part(&mut state, &part);
+                                        cleanup_download(&mut state, &part);
                                         return Err(cancelled_error(url));
                                     }
-                                    WaitOutcome::NoBudget => {
-                                        cleanup_part(&mut state, &part);
-                                        return Err(http_status_error(url, status));
-                                    }
+                                    WaitOutcome::NoBudget => {}
                                     WaitOutcome::Ready => {
                                         retries += 1;
                                         deadlines.renew_connect(settings.connect_timeout);
-                                        state.reset(&part)?;
                                         current = original.clone();
                                         continue 'attempts;
                                     }
                                 }
                             }
-                            cleanup_part(&mut state, &part);
-                            return Err(http_status_error(url, status));
+                            return Err(finish_resumable_failure(
+                                &mut state,
+                                &part,
+                                &meta_path,
+                                &original,
+                                &etag,
+                                &last_modified,
+                                total,
+                                spec,
+                                transport_failure(url, &detail),
+                            ));
                         }
-                        break response;
-                    }
-                }
-            };
-
-            let announced = response.content_length();
-            let mut decoder = match ContentDecoder::from_headers(response.headers()) {
-                Ok(decoder) => decoder,
-                Err(detail) => {
-                    cleanup_part(&mut state, &part);
-                    return Err(transport_failure(url, &detail));
-                }
-            };
-            if !decoder.active() && spec_limit > 0 {
-                if let Some(length) = announced {
-                    if length > spec_limit {
-                        cleanup_part(&mut state, &part);
-                        return Err(Error::new(
-                            ErrorCode::IntegrityFailure,
-                            format!("response from {url} is {length} bytes, limit is {spec_limit}"),
-                        )
-                        .with_phase(ErrorPhase::Http)
-                        .with_url(url));
-                    }
-                }
-            }
-            let expected_length = if decoder.active() {
-                spec.exact_size
-            } else {
-                announced.or(spec.exact_size)
-            };
-            if let Some(length) = expected_length {
-                if let Some(error) = check_free_space(destination, length) {
-                    cleanup_part(&mut state, &part);
-                    return Err(error);
-                }
-            }
-            if decoder.active() {
-                state.announced = None;
-                state.total_hint = spec.exact_size;
-            } else {
-                state.announced = announced;
-                state.total_hint = announced.or(spec.exact_size);
-            }
-            (state.on_progress)(0, state.total_hint);
-
-            let body_result = read_body_download(
-                &mut response,
-                &mut deadlines,
-                &mut state,
-                &mut decoder,
-                cancel,
-            )
-            .await;
-            match body_result {
-                BodyResult::Complete => {
-                    if !decoder.active() {
-                        if let Some(expected) = announced {
-                            if state.written < expected {
-                                let written = state.written;
-                                cleanup_part(&mut state, &part);
+                        SendHop::Redirect(location) => {
+                            deadlines.refresh_total();
+                            if redirects >= settings.max_redirects {
+                                cleanup_download(&mut state, &part);
                                 return Err(source_unreachable(
-                                    format!("GET {url} ended after {written} of {expected} bytes"),
+                                    format!(
+                                        "GET {url} failed: maximum ({}) redirects followed",
+                                        settings.max_redirects
+                                    ),
                                     url,
                                 ));
                             }
+                            match resolve_location(&current, &location) {
+                                Ok(next) => {
+                                    current = next;
+                                    redirects += 1;
+                                    continue;
+                                }
+                                Err(detail) => {
+                                    cleanup_download(&mut state, &part);
+                                    return Err(transport_failure(url, &detail));
+                                }
+                            }
+                        }
+                        SendHop::Response(response) => {
+                            deadlines.refresh_total();
+                            let status = response.status().as_u16();
+                            if status == 206 && range.is_some() {
+                                match parse_content_range_start(response.headers()) {
+                                    Some(start) if start == resume_from => {
+                                        if let Some(full) =
+                                            parse_content_range_total(response.headers())
+                                        {
+                                            if full > 0 {
+                                                total = Some(full);
+                                            }
+                                        }
+                                        break response;
+                                    }
+                                    _ => {
+                                        drop(response);
+                                        cleanup_download(&mut state, &part);
+                                        state.reset(&part)?;
+                                        etag = None;
+                                        last_modified = None;
+                                        total = spec.exact_size;
+                                        continue 'download;
+                                    }
+                                }
+                            }
+                            if status == 416 && range.is_some() {
+                                drop(response);
+                                cleanup_download(&mut state, &part);
+                                state.reset(&part)?;
+                                etag = None;
+                                last_modified = None;
+                                total = spec.exact_size;
+                                current = original.clone();
+                                continue 'download;
+                            }
+                            if !(200..300).contains(&status) {
+                                let retry_after = parse_retry_after(response.headers());
+                                if retryable_status(status) && retries < MAX_RETRIES {
+                                    drop(response);
+                                    match wait_before_retry(
+                                        retry_delay(retry_after, retries),
+                                        &deadlines,
+                                        cancel,
+                                    )
+                                    .await
+                                    {
+                                        WaitOutcome::Cancelled => {
+                                            cleanup_download(&mut state, &part);
+                                            return Err(cancelled_error(url));
+                                        }
+                                        WaitOutcome::NoBudget => {}
+                                        WaitOutcome::Ready => {
+                                            retries += 1;
+                                            deadlines.renew_connect(settings.connect_timeout);
+                                            current = original.clone();
+                                            continue 'attempts;
+                                        }
+                                    }
+                                }
+                                return Err(finish_resumable_failure(
+                                    &mut state,
+                                    &part,
+                                    &meta_path,
+                                    &original,
+                                    &etag,
+                                    &last_modified,
+                                    total,
+                                    spec,
+                                    http_status_error(url, status),
+                                ));
+                            }
+                            if status != 206 {
+                                // A full response replaces any cached partial file.
+                                if state.written > 0 || range.is_some() {
+                                    state.reset(&part)?;
+                                }
+                                let (response_etag, response_modified) =
+                                    response_validators(response.headers());
+                                etag = response_etag;
+                                last_modified = response_modified;
+                                total = response
+                                    .content_length()
+                                    .map(|length| length + state.written);
+                            } else {
+                                let (response_etag, response_modified) =
+                                    response_validators(response.headers());
+                                if etag.is_none() {
+                                    etag = response_etag;
+                                }
+                                if last_modified.is_none() {
+                                    last_modified = response_modified;
+                                }
+                                if total.is_none() {
+                                    total = response
+                                        .content_length()
+                                        .map(|length| length + state.written);
+                                }
+                            }
+                            break response;
                         }
                     }
-                    break 'attempts;
-                }
-                BodyResult::Cancelled => {
-                    cleanup_part(&mut state, &part);
-                    return Err(cancelled_error(url));
-                }
-                BodyResult::TooLarge(message) => {
-                    cleanup_part(&mut state, &part);
-                    return Err(Error::new(ErrorCode::IntegrityFailure, message)
-                        .with_phase(ErrorPhase::Http)
-                        .with_url(url));
-                }
-                BodyResult::SinkStopped => {
-                    if state.write_failed {
-                        let error = state.write_error.take().unwrap_or_else(|| {
-                            std::io::Error::other("write to the partial file failed")
-                        });
-                        cleanup_part(&mut state, &part);
-                        return Err(download_write_error(&part, error));
+                };
+
+                let status = response.status().as_u16();
+                let announced = response.content_length();
+                let mut decoder = match ContentDecoder::from_headers(response.headers()) {
+                    Ok(decoder) => decoder,
+                    Err(detail) => {
+                        cleanup_download(&mut state, &part);
+                        return Err(transport_failure(url, &detail));
                     }
-                    if state.spec_limit_exceeded {
-                        let limit = spec_limit;
-                        cleanup_part(&mut state, &part);
-                        return Err(Error::new(
-                            ErrorCode::IntegrityFailure,
-                            format!("{url} exceeded the allowed size of {limit} bytes"),
-                        )
-                        .with_phase(ErrorPhase::Http)
-                        .with_url(url));
-                    }
-                    if state.oversized {
-                        let written = state.written;
-                        let announced = state.announced.unwrap_or(0) > 0;
-                        cleanup_part(&mut state, &part);
-                        return Err(source_unreachable(
-                            format!(
-                                "GET {url} sent more than the {}; stopped at {written} bytes",
-                                if announced {
-                                    "announced length"
-                                } else {
-                                    "accepted maximum"
-                                }
+                };
+                if status == 206 && decoder.active() {
+                    cleanup_download(&mut state, &part);
+                    return Err(source_unreachable(
+                        format!("GET {url} returned encoded partial content"),
+                        url,
+                    ));
+                }
+                if decoder.active() {
+                    total = spec.exact_size;
+                }
+                let expected_final = total
+                    .or(spec.exact_size)
+                    .or_else(|| announced.map(|length| length + state.written));
+                if !decoder.active() && spec_limit > 0 {
+                    if let Some(final_total) = expected_final {
+                        if final_total > spec_limit {
+                            cleanup_download(&mut state, &part);
+                            return Err(Error::new(
+                                ErrorCode::IntegrityFailure,
+                                format!(
+                                "response from {url} is {final_total} bytes, limit is {spec_limit}"
                             ),
-                            url,
+                            )
+                            .with_phase(ErrorPhase::Http)
+                            .with_url(url));
+                        }
+                    }
+                }
+                if let Some(final_total) = expected_final {
+                    if let Some(error) =
+                        check_free_space(destination, final_total.saturating_sub(state.written))
+                    {
+                        cleanup_download(&mut state, &part);
+                        return Err(error);
+                    }
+                }
+                state.announced = if decoder.active() { None } else { announced };
+                state.total_hint = expected_final.or(spec.exact_size);
+                if settings.resume && !decoder.active() {
+                    let _ = write_resume_meta(
+                        &meta_path,
+                        &original,
+                        &etag,
+                        &last_modified,
+                        total.or(expected_final),
+                        &state,
+                        spec,
+                    );
+                }
+                (state.on_progress)(state.written, state.total_hint);
+
+                let body_result = read_body_download(
+                    &mut response,
+                    &mut deadlines,
+                    &mut state,
+                    &mut decoder,
+                    cancel,
+                )
+                .await;
+                if settings.resume && state.written > 0 {
+                    let _ = write_resume_meta(
+                        &meta_path,
+                        &original,
+                        &etag,
+                        &last_modified,
+                        total.or(expected_final),
+                        &state,
+                        spec,
+                    );
+                }
+                match body_result {
+                    BodyResult::Complete => {
+                        if !decoder.active() {
+                            if let Some(expected) = expected_final {
+                                if state.written < expected {
+                                    let written = state.written;
+                                    return Err(finish_resumable_failure(
+                                        &mut state,
+                                        &part,
+                                        &meta_path,
+                                        &original,
+                                        &etag,
+                                        &last_modified,
+                                        total,
+                                        spec,
+                                        source_unreachable(
+                                            format!(
+                                            "GET {url} ended after {written} of {expected} bytes"
+                                        ),
+                                            url,
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        break 'attempts;
+                    }
+                    BodyResult::Cancelled => {
+                        cleanup_download(&mut state, &part);
+                        return Err(cancelled_error(url));
+                    }
+                    BodyResult::TooLarge(message) => {
+                        cleanup_download(&mut state, &part);
+                        return Err(Error::new(ErrorCode::IntegrityFailure, message)
+                            .with_phase(ErrorPhase::Http)
+                            .with_url(url));
+                    }
+                    BodyResult::SinkStopped => {
+                        if state.write_failed {
+                            let error = state.write_error.take().unwrap_or_else(|| {
+                                std::io::Error::other("write to the partial file failed")
+                            });
+                            cleanup_download(&mut state, &part);
+                            return Err(download_write_error(&part, error));
+                        }
+                        if state.spec_limit_exceeded {
+                            let limit = spec_limit;
+                            cleanup_download(&mut state, &part);
+                            return Err(Error::new(
+                                ErrorCode::IntegrityFailure,
+                                format!("{url} exceeded the allowed size of {limit} bytes"),
+                            )
+                            .with_phase(ErrorPhase::Http)
+                            .with_url(url));
+                        }
+                        if state.oversized {
+                            let written = state.written;
+                            let announced = state.announced.unwrap_or(0) > 0;
+                            cleanup_download(&mut state, &part);
+                            return Err(source_unreachable(
+                                format!(
+                                    "GET {url} sent more than the {}; stopped at {written} bytes",
+                                    if announced {
+                                        "announced length"
+                                    } else {
+                                        "accepted maximum"
+                                    }
+                                ),
+                                url,
+                            ));
+                        }
+                        cleanup_download(&mut state, &part);
+                        return Err(cancelled_error(url));
+                    }
+                    BodyResult::Failed(detail) => {
+                        if retries < MAX_RETRIES && retryable_transport(&detail) {
+                            match wait_before_retry(retry_delay(None, retries), &deadlines, cancel)
+                                .await
+                            {
+                                WaitOutcome::Cancelled => {
+                                    cleanup_download(&mut state, &part);
+                                    return Err(cancelled_error(url));
+                                }
+                                WaitOutcome::NoBudget => {}
+                                WaitOutcome::Ready => {
+                                    retries += 1;
+                                    deadlines.renew_connect(settings.connect_timeout);
+                                    current = original.clone();
+                                    continue 'attempts;
+                                }
+                            }
+                        }
+                        return Err(finish_resumable_failure(
+                            &mut state,
+                            &part,
+                            &meta_path,
+                            &original,
+                            &etag,
+                            &last_modified,
+                            total,
+                            spec,
+                            transport_failure(url, &detail),
                         ));
                     }
-                    cleanup_part(&mut state, &part);
-                    return Err(cancelled_error(url));
-                }
-                BodyResult::Failed(detail) => {
-                    if retries < MAX_RETRIES && retryable_transport(&detail) {
-                        match wait_before_retry(retry_delay(None, retries), &deadlines, cancel)
-                            .await
-                        {
-                            WaitOutcome::Cancelled => {
-                                cleanup_part(&mut state, &part);
-                                return Err(cancelled_error(url));
-                            }
-                            WaitOutcome::NoBudget => {}
-                            WaitOutcome::Ready => {
-                                retries += 1;
-                                deadlines.renew_connect(settings.connect_timeout);
-                                state.reset(&part)?;
-                                current = original.clone();
-                                continue 'attempts;
-                            }
-                        }
-                    }
-                    cleanup_part(&mut state, &part);
-                    return Err(transport_failure(url, &detail));
                 }
             }
-        }
 
-        let written = state.written;
-        if let Some(expected) = spec.exact_size {
-            if written != expected {
-                cleanup_part(&mut state, &part);
-                return Err(Error::new(
-                    ErrorCode::IntegrityFailure,
-                    format!("{url} delivered {written} bytes, expected {expected}"),
-                )
-                .with_phase(ErrorPhase::Verify)
-                .with_url(url));
+            // Verify the complete file; one integrity failure gets a fresh retry.
+            let written = state.written;
+            let mut verify_error: Option<Error> = None;
+            if let Some(expected) = spec.exact_size {
+                if written != expected {
+                    verify_error = Some(
+                        Error::new(
+                            ErrorCode::IntegrityFailure,
+                            format!("{url} delivered {written} bytes, expected {expected}"),
+                        )
+                        .with_phase(ErrorPhase::Verify)
+                        .with_url(url),
+                    );
+                }
             }
-        }
-        if let Some(expected) = &spec.sha256 {
-            let hasher = std::mem::replace(&mut state.hasher, Sha256::new());
-            let actual = crate::util::to_hex(&hasher.finalize());
-            if !actual.eq_ignore_ascii_case(expected) {
-                cleanup_part(&mut state, &part);
-                return Err(Error::new(
-                    ErrorCode::IntegrityFailure,
-                    format!("{url} hashed to {actual}, expected SHA-256 {expected}"),
-                )
-                .with_phase(ErrorPhase::Verify)
-                .with_url(url));
+            if verify_error.is_none() {
+                if let Some(expected) = &spec.sha256 {
+                    let hasher = std::mem::replace(&mut state.hasher, Sha256::new());
+                    let actual = crate::util::to_hex(&hasher.finalize());
+                    if !actual.eq_ignore_ascii_case(expected) {
+                        verify_error = Some(
+                            Error::new(
+                                ErrorCode::IntegrityFailure,
+                                format!("{url} hashed to {actual}, expected SHA-256 {expected}"),
+                            )
+                            .with_phase(ErrorPhase::Verify)
+                            .with_url(url),
+                        );
+                    }
+                }
             }
-        }
-        let mut file = match state.file.take() {
-            Some(file) => file,
-            None => {
-                cleanup_part(&mut state, &part);
-                return Err(Error::new(
-                    ErrorCode::StorageFailure,
-                    format!("partial file {} was closed unexpectedly", part.display()),
-                )
-                .with_phase(ErrorPhase::Io));
+            if let Some(error) = verify_error {
+                cleanup_download(&mut state, &part);
+                let _ = fs::remove_file(&meta_path);
+                if !integrity_retry_used {
+                    integrity_retry_used = true;
+                    state.reset(&part)?;
+                    etag = None;
+                    last_modified = None;
+                    total = spec.exact_size;
+                    retries = 0;
+                    current = original.clone();
+                    continue 'download;
+                }
+                return Err(error);
             }
-        };
-        if let Err(error) = file.flush().and_then(|_| file.sync_all()) {
+            let mut file = match state.file.take() {
+                Some(file) => file,
+                None => {
+                    cleanup_download(&mut state, &part);
+                    return Err(Error::new(
+                        ErrorCode::StorageFailure,
+                        format!("partial file {} was closed unexpectedly", part.display()),
+                    )
+                    .with_phase(ErrorPhase::Io));
+                }
+            };
+            if let Err(error) = file.flush().and_then(|_| file.sync_all()) {
+                drop(file);
+                cleanup_download(&mut state, &part);
+                return Err(io_error(&part, error));
+            }
             drop(file);
-            cleanup_part(&mut state, &part);
-            return Err(io_error(&part, error));
+            if let Err(error) = fs::rename(&part, destination) {
+                cleanup_download(&mut state, &part);
+                return Err(io_error(destination, error));
+            }
+            let _ = fs::remove_file(&meta_path);
+            sync_parent(parent);
+            return Ok(written);
         }
-        drop(file);
-        if let Err(error) = fs::rename(&part, destination) {
-            cleanup_part(&mut state, &part);
-            return Err(io_error(destination, error));
-        }
-        sync_parent(parent);
-        Ok(written)
     }
 
     async fn send_hop(
@@ -778,6 +969,7 @@ impl HttpClient {
         deadlines: &Deadlines,
         settings: &CompiledSettings,
         cancel: &CancelHandle,
+        range: Option<(u64, String)>,
     ) -> SendHop {
         let proxy = match decide_proxy(settings, url) {
             Ok(proxy) => proxy,
@@ -787,10 +979,15 @@ impl HttpClient {
             Ok(client) => client,
             Err(detail) => return SendHop::Failed(detail),
         };
-        let request = client
+        let mut request = client
             .request(method, url.clone())
-            .header(ACCEPT_ENCODING, "gzip, deflate")
-            .send();
+            .header(ACCEPT_ENCODING, "gzip, deflate");
+        if let Some((start, validator)) = range {
+            request = request
+                .header(RANGE, format!("bytes={start}-"))
+                .header(IF_RANGE, validator);
+        }
+        let request = request.send();
         tokio::pin!(request);
         let deadline = earliest_deadline(deadlines.connect, deadlines.total);
         let timed = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
@@ -850,6 +1047,7 @@ struct CompiledSettings {
     max_redirects: u32,
     proxy: CompiledProxy,
     root_certificates: Vec<reqwest::Certificate>,
+    resume: bool,
 }
 
 enum SendHop {
@@ -1021,6 +1219,28 @@ impl<'a, F: FnMut(u64, Option<u64>)> DownloadState<'a, F> {
         Ok(())
     }
 
+    fn resume_at(&mut self, part: &Path, written: u64, total: Option<u64>) -> Result<()> {
+        self.file = None;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(part)
+            .map_err(|error| io_error(part, error))?;
+        file.seek(SeekFrom::End(0))
+            .map_err(|error| io_error(part, error))?;
+        let hasher = hash_file_prefix(part)?;
+        self.file = Some(file);
+        self.hasher = hasher;
+        self.written = written;
+        self.announced = None;
+        self.total_hint = total;
+        self.spec_limit_exceeded = false;
+        self.oversized = false;
+        self.write_failed = false;
+        self.write_error = None;
+        self.cancelled = false;
+        Ok(())
+    }
+
     fn feed(&mut self, chunk: &[u8]) {
         let Some(file) = self.file.as_mut() else {
             self.write_failed = true;
@@ -1046,9 +1266,26 @@ impl<'a, F: FnMut(u64, Option<u64>)> DownloadState<'a, F> {
     }
 }
 
-fn cleanup_part<F: FnMut(u64, Option<u64>)>(state: &mut DownloadState<'_, F>, part: &Path) {
+fn cleanup_download<F: FnMut(u64, Option<u64>)>(state: &mut DownloadState<'_, F>, part: &Path) {
     state.file = None;
     let _ = fs::remove_file(part);
+    let _ = fs::remove_file(part_meta_path(part));
+}
+
+fn hash_file_prefix(part: &Path) -> Result<Sha256> {
+    let mut file = File::open(part).map_err(|error| io_error(part, error))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| io_error(part, error))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher)
 }
 
 enum ChunkOutcome {
@@ -1187,10 +1424,14 @@ async fn read_body_download<F: FnMut(u64, Option<u64>)>(
     let decoding = decoder.active();
     if decoding {
         state.announced = None;
-        state.total_hint = state.exact_hint;
+        if state.total_hint.is_none() {
+            state.total_hint = state.exact_hint;
+        }
     } else {
         state.announced = announced;
-        state.total_hint = announced.or(state.exact_hint);
+        if state.total_hint.is_none() {
+            state.total_hint = announced.or(state.exact_hint);
+        }
     }
     if response.status() == 204 || response.status() == 304 || announced == Some(0) {
         return BodyResult::Complete;
@@ -1501,11 +1742,127 @@ fn part_path(destination: &Path) -> Result<PathBuf> {
                 ),
             )
         })?;
-    let counter = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut part_name = std::ffi::OsString::from(".");
     part_name.push(name);
-    part_name.push(format!(".{}.{}.part", std::process::id(), counter));
+    part_name.push(".part");
     Ok(destination.with_file_name(part_name))
+}
+
+fn part_meta_path(part: &Path) -> PathBuf {
+    let mut name = part.as_os_str().to_os_string();
+    name.push(".meta");
+    PathBuf::from(name)
+}
+
+/// Sidecar metadata describing a stable partial download.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ResumeMeta {
+    url: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    total: Option<u64>,
+    written: u64,
+    sha256: Option<String>,
+    exact_size: Option<u64>,
+}
+
+fn read_resume_meta(meta_path: &Path, spec: &DownloadSpec, part: &Path) -> Option<ResumeMeta> {
+    let bytes = fs::read(meta_path).ok()?;
+    let meta: ResumeMeta = serde_json::from_slice(&bytes).ok()?;
+    if meta.sha256 != spec.sha256 || meta.exact_size != spec.exact_size {
+        return None;
+    }
+    if meta.written == 0 || meta.written != fs::metadata(part).ok()?.len() {
+        return None;
+    }
+    if let Some(expected) = spec.exact_size {
+        if meta.written > expected {
+            return None;
+        }
+        if let Some(total) = meta.total {
+            if total != expected {
+                return None;
+            }
+        }
+    }
+    if meta.etag.is_none() && meta.last_modified.is_none() {
+        return None;
+    }
+    Some(meta)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_resume_meta<F: FnMut(u64, Option<u64>)>(
+    meta_path: &Path,
+    url: &Url,
+    etag: &Option<String>,
+    last_modified: &Option<String>,
+    total: Option<u64>,
+    state: &DownloadState<'_, F>,
+    spec: &DownloadSpec,
+) -> std::io::Result<()> {
+    let meta = ResumeMeta {
+        url: url.to_string(),
+        etag: etag.clone(),
+        last_modified: last_modified.clone(),
+        total,
+        written: state.written,
+        sha256: spec.sha256.clone(),
+        exact_size: spec.exact_size,
+    };
+    let bytes = serde_json::to_vec(&meta).map_err(std::io::Error::other)?;
+    fs::write(meta_path, bytes)
+}
+
+fn response_validators(headers: &HeaderMap) -> (Option<String>, Option<String>) {
+    let etag = headers
+        .get(ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let last_modified = headers
+        .get(LAST_MODIFIED)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    (etag, last_modified)
+}
+
+fn parse_content_range_start(headers: &HeaderMap) -> Option<u64> {
+    let raw = headers.get(CONTENT_RANGE)?.to_str().ok()?;
+    let (range, _) = raw.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (start, _) = range.split_once('-')?;
+    start.trim().parse().ok()
+}
+
+fn parse_content_range_total(headers: &HeaderMap) -> Option<u64> {
+    let raw = headers.get(CONTENT_RANGE)?.to_str().ok()?;
+    let (_, total) = raw.trim().strip_prefix("bytes ")?.split_once('/')?;
+    if total.trim() == "*" {
+        None
+    } else {
+        total.trim().parse().ok()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_resumable_failure<F: FnMut(u64, Option<u64>)>(
+    state: &mut DownloadState<'_, F>,
+    part: &Path,
+    meta_path: &Path,
+    url: &Url,
+    etag: &Option<String>,
+    last_modified: &Option<String>,
+    total: Option<u64>,
+    spec: &DownloadSpec,
+    error: Error,
+) -> Error {
+    if state.written > 0 && (etag.is_some() || last_modified.is_some()) {
+        state.file = None;
+        let _ = write_resume_meta(meta_path, url, etag, last_modified, total, state, spec);
+    } else {
+        cleanup_download(state, part);
+        let _ = fs::remove_file(meta_path);
+    }
+    error
 }
 
 fn sync_parent(parent: &Path) {
@@ -2759,11 +3116,18 @@ mod tests {
 
     #[test]
     fn checksum_mismatch_keeps_destination_and_removes_part() {
-        let port = spawn_server(|mut stream| {
-            let _ = read_request(&mut stream);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad")
-                .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = read_request(&mut stream);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad",
+                );
+            }
         });
         let client = test_client(Some(Duration::from_secs(2)));
         let dir = temp_dir("checksum");

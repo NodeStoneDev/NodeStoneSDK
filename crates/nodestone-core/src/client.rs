@@ -265,6 +265,7 @@ fn http_settings_for(options: &Options, metadata: bool) -> HttpSettings {
         max_body_bytes: max_body,
         proxy: options.proxy.clone(),
         tls: options.tls.clone(),
+        resume: options.resume_enabled(),
         ..HttpSettings::default()
     }
 }
@@ -1403,10 +1404,7 @@ impl Client {
                 state.manifest.is_some()
                     || self
                         .store
-                        .get_meta(&format!(
-                            "manifest.{}.json",
-                            state.provider.namespace
-                        ))
+                        .get_meta(&format!("manifest.{}.json", state.provider.namespace))
                         .ok()
                         .flatten()
                         .map(|text| !text.trim().is_empty())
@@ -2583,9 +2581,7 @@ impl Client {
                                 succeeded = Some(size);
                                 break;
                             }
-                            Err(error) if error.code == ErrorCode::Cancelled => {
-                                return Err(error)
-                            }
+                            Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
                             Err(error) => {
                                 last_error = Some(error);
                             }
@@ -2607,13 +2603,11 @@ impl Client {
                         refreshed = true;
                         match self.refresh_manifest_with_cancel(cancel) {
                             Ok(_) => {}
-                            Err(error) if error.code == ErrorCode::Cancelled => {
-                                return Err(error)
-                            }
+                            Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
                             Err(_) => break,
                         }
-                        let Some((delivery, refreshed_size)) = self
-                            .direct_source(&hash, Some(&resolved.row.nsfid))
+                        let Some((delivery, refreshed_size)) =
+                            self.direct_source(&hash, Some(&resolved.row.nsfid))
                         else {
                             break;
                         };
@@ -2679,12 +2673,15 @@ impl Client {
             cancel,
             false,
         )?;
-        outcomes.pop().map(|(_, outcome)| outcome).unwrap_or_else(|| {
-            Err(Error::new(
-                ErrorCode::InternalError,
-                "torrent download produced no outcome",
-            ))
-        })
+        outcomes
+            .pop()
+            .map(|(_, outcome)| outcome)
+            .unwrap_or_else(|| {
+                Err(Error::new(
+                    ErrorCode::InternalError,
+                    "torrent download produced no outcome",
+                ))
+            })
     }
 
     /// Downloads a batch of torrent-backed files, grouping entries that share
@@ -2774,8 +2771,12 @@ impl Client {
             match prepared {
                 Ok(destination) => {
                     bucket.selected.push(resolved.file_index);
-                    bucket.renames.push((resolved.file_index, destination.clone()));
-                    bucket.expected_total = bucket.expected_total.saturating_add(resolved.expected_size.max(0));
+                    bucket
+                        .renames
+                        .push((resolved.file_index, destination.clone()));
+                    bucket.expected_total = bucket
+                        .expected_total
+                        .saturating_add(resolved.expected_size.max(0));
                     bucket.pending += 1;
                     bucket.entries.push(Entry {
                         index,
@@ -2825,12 +2826,10 @@ impl Client {
                     .with_phase(ErrorPhase::Engine);
                     for entry in bucket.entries.iter_mut() {
                         if entry.result.is_none() {
-                            entry.result = Some(Err(Error::new(
-                                failure.code,
-                                failure.message.clone(),
-                            )
-                            .with_phase(failure.phase)
-                            .with_nsfid(&entry.nsfid)));
+                            entry.result =
+                                Some(Err(Error::new(failure.code, failure.message.clone())
+                                    .with_phase(failure.phase)
+                                    .with_nsfid(&entry.nsfid)));
                         }
                     }
                     bucket.pending = 0;
@@ -2851,12 +2850,10 @@ impl Client {
                     );
                     for entry in bucket.entries.iter_mut() {
                         if entry.result.is_none() {
-                            entry.result = Some(Err(Error::new(
-                                failure.code,
-                                failure.message.clone(),
-                            )
-                            .with_phase(failure.phase)
-                            .with_nsfid(&entry.nsfid)));
+                            entry.result =
+                                Some(Err(Error::new(failure.code, failure.message.clone())
+                                    .with_phase(failure.phase)
+                                    .with_nsfid(&entry.nsfid)));
                         }
                     }
                     bucket.pending = 0;
@@ -2870,8 +2867,12 @@ impl Client {
                 }
             }
         };
-        let mut aggregate_total =
-            base_all.saturating_add(buckets.iter().map(|bucket| bucket.done_bytes.max(0)).sum::<i64>());
+        let mut aggregate_total = base_all.saturating_add(
+            buckets
+                .iter()
+                .map(|bucket| bucket.done_bytes.max(0))
+                .sum::<i64>(),
+        );
         loop {
             let active = buckets
                 .iter()
@@ -2908,12 +2909,10 @@ impl Client {
                         );
                         for entry in bucket.entries.iter_mut() {
                             if entry.result.is_none() {
-                                entry.result = Some(Err(Error::new(
-                                    failure.code,
-                                    failure.message.clone(),
-                                )
-                                .with_phase(failure.phase)
-                                .with_nsfid(&entry.nsfid)));
+                                entry.result =
+                                    Some(Err(Error::new(failure.code, failure.message.clone())
+                                        .with_phase(failure.phase)
+                                        .with_nsfid(&entry.nsfid)));
                             }
                         }
                         bucket.pending = 0;
@@ -2935,12 +2934,10 @@ impl Client {
                     .with_nsfid(&bucket.first_nsfid);
                     for entry in bucket.entries.iter_mut() {
                         if entry.result.is_none() {
-                            entry.result = Some(Err(Error::new(
-                                failure.code,
-                                failure.message.clone(),
-                            )
-                            .with_phase(failure.phase)
-                            .with_nsfid(&entry.nsfid)));
+                            entry.result =
+                                Some(Err(Error::new(failure.code, failure.message.clone())
+                                    .with_phase(failure.phase)
+                                    .with_nsfid(&entry.nsfid)));
                         }
                     }
                     bucket.pending = 0;
@@ -3206,11 +3203,10 @@ impl Client {
             }
             for entry in bucket.entries {
                 let outcome = entry.result.unwrap_or_else(|| {
-                    Err(Error::new(
-                        ErrorCode::InternalError,
-                        "torrent download did not finish",
+                    Err(
+                        Error::new(ErrorCode::InternalError, "torrent download did not finish")
+                            .with_nsfid(&entry.nsfid),
                     )
-                    .with_nsfid(&entry.nsfid))
                 });
                 outcomes.push((entry.index, outcome));
             }
@@ -5384,7 +5380,10 @@ fn common_ancestor(paths: &[PathBuf]) -> Option<PathBuf> {
         for (left, right) in prefix.iter().zip(path.components()) {
             let same = match (left, right) {
                 (Component::Prefix(a), Component::Prefix(b)) => {
-                    let (a, b) = (a.as_os_str().to_string_lossy(), b.as_os_str().to_string_lossy());
+                    let (a, b) = (
+                        a.as_os_str().to_string_lossy(),
+                        b.as_os_str().to_string_lossy(),
+                    );
                     if ignore_case {
                         a.eq_ignore_ascii_case(&b)
                     } else {
