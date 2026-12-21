@@ -572,6 +572,127 @@ jobs:
       - name: Packaging and metadata script tests
         run: python scripts/test_packaging.py
 
+  windows-arm64:
+    name: windows-arm64
+    runs-on: windows-11-arm
+    env:
+      CC: clang
+      CXX: clang++
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANGARM64
+          release: true
+          update: true
+          install: >-
+            base-devel
+            git
+            python
+          pacboy: >-
+            clang:p
+            lld:p
+            cmake:p
+            ninja:p
+            openssl:p
+            sqlite3:p
+            zlib:p
+            boost:p
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-gnullvm
+
+      - name: Build pinned libtorrent (shared)
+        run: |
+          set -euo pipefail
+          LT_SRC="$RUNNER_TEMP/libtorrent-ns"
+          LT_BUILD="$RUNNER_TEMP/libtorrent-build"
+          LT_PREFIX_WIN="$(cygpath -m "$RUNNER_TEMP")/lt-install"
+          scripts/fetch-libtorrent.sh "$LT_SRC"
+          cmake -S "$(cygpath -m "$LT_SRC")" -B "$(cygpath -m "$LT_BUILD")" -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="-fno-declone-ctor-dtor" \
+            -DCMAKE_INSTALL_PREFIX="$LT_PREFIX_WIN" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=ON \
+            -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF \
+            -Dbuild_tools=OFF -Dpython-bindings=OFF
+          cmake --build "$(cygpath -m "$LT_BUILD")"
+          cmake --install "$(cygpath -m "$LT_BUILD")"
+          echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
+          echo "NODESTONE_BOOST_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
+          echo "NODESTONE_OPENSSL_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
+          echo "LT_PREFIX_WIN=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
+
+      - name: Rust tests (gnullvm)
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$CARGO_HOME")/bin:/clangarm64/bin:$PATH"
+          cargo test --workspace --target aarch64-pc-windows-gnullvm --locked
+
+      - name: C ABI smoke
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$CARGO_HOME")/bin:/clangarm64/bin:$PATH"
+          cargo build -p nodestone-capi --target aarch64-pc-windows-gnullvm --locked
+          mkdir -p "$RUNNER_TEMP/smoke-root-arm64"
+          clang -std=c11 -Wall -Wextra -Werror c/tests/smoke.c -Iinclude \
+            -Ltarget/aarch64-pc-windows-gnullvm/debug -lnodestone \
+            -o "$RUNNER_TEMP/c-smoke-arm64.exe"
+          PATH="$PWD/target/aarch64-pc-windows-gnullvm/debug:$LT_PREFIX_WIN/bin:/clangarm64/bin:$PATH" \
+            "$RUNNER_TEMP/c-smoke-arm64.exe" "$(cygpath -w "$RUNNER_TEMP/smoke-root-arm64")"
+
+      - name: Java binding smoke
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$(cygpath -m "$JAVA_HOME")"
+          export PATH="$PWD/target/aarch64-pc-windows-gnullvm/debug:$LT_PREFIX_WIN/bin:/clangarm64/bin:$PATH"
+          cmake -S bindings/java -B "$(cygpath -m "$RUNNER_TEMP/build-java-arm64")" -G Ninja \
+            -DNODESTONE_LIBRARY="$(cygpath -m "$PWD/target/aarch64-pc-windows-gnullvm/debug/libnodestone.dll.a")"
+          cmake --build "$(cygpath -m "$RUNNER_TEMP/build-java-arm64")" --target \
+            nodestone_jni nodestone_java_classes nodestone_java_test_classes
+          ctest --test-dir "$(cygpath -m "$RUNNER_TEMP/build-java-arm64")" --output-on-failure
+
+      - name: .NET binding smoke
+        run: |
+          set -euo pipefail
+          export NODESTONE_NATIVE_DIR="$(cygpath -w "$PWD/target/aarch64-pc-windows-gnullvm/debug")"
+          export PATH="$PWD/target/aarch64-pc-windows-gnullvm/debug:$LT_PREFIX_WIN/bin:/clangarm64/bin:$PATH"
+          SDK="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj")"
+          SMOKE="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj")"
+          SEED="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj")"
+          OFFLINE="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj")"
+          FIXTURE="$(cygpath -w "$PWD/bindings/test-fixtures/seeding")"
+          DOTNET="$(cygpath -u "${DOTNET_ROOT:-C:/Program Files/dotnet}")/dotnet.exe"
+          if [ ! -x "$DOTNET" ]; then DOTNET="$(command -v dotnet)"; fi
+          VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          "$DOTNET" build "$SDK" -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" build "$SMOKE" -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" run --project "$SMOKE" --no-build
+          "$DOTNET" build "$SEED" -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" run --project "$SEED" --no-build -- "$FIXTURE"
+          "$DOTNET" build "$OFFLINE" -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" run --project "$OFFLINE" --no-build
+
+      - name: Packaging and metadata script tests
+        run: python scripts/test_packaging.py
+
   macos:
     name: macos-${{ matrix.arch }}
     strategy:

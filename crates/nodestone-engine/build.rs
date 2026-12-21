@@ -20,6 +20,10 @@
 //! Supported targets:
 //!   * `*-windows-gnu`: defaults to the developer toolchain layout above
 //!     (still overridable with the prefix variables below).
+//!   * `*-windows-gnullvm` (e.g. `aarch64-pc-windows-gnullvm`): requires
+//!     explicit `NODESTONE_LIBTORRENT_PREFIX`, `NODESTONE_BOOST_PREFIX` and
+//!     `NODESTONE_OPENSSL_PREFIX`; the C++ shim is compiled with clang and the
+//!     clang runtime DLLs are staged instead of the MinGW g++ runtime.
 //!   * Linux (`*-linux-*`) and macOS (`*-apple-darwin`): set
 //!     `NODESTONE_LIBTORRENT_PREFIX` to an installed libtorrent 2.x prefix
 //!     (headers in `include/`, shared library in `lib/` or `lib64/`).
@@ -52,11 +56,13 @@ fn main() {
 
     let target = env::var("TARGET").expect("TARGET is set by cargo");
     let is_windows_gnu = target.ends_with("-windows-gnu");
+    let is_windows_gnullvm = target.ends_with("-windows-gnullvm");
+    let is_windows = is_windows_gnu || is_windows_gnullvm;
     let is_unix = target.contains("-linux-") || target.ends_with("-apple-darwin");
-    if !is_windows_gnu && !is_unix {
+    if !is_windows && !is_unix {
         panic!(
             "nodestone-engine: unsupported target `{target}`; supported targets are \
-             *-windows-gnu, *-linux-* and *-apple-darwin"
+             *-windows-gnu, *-windows-gnullvm, *-linux-* and *-apple-darwin"
         );
     }
 
@@ -170,7 +176,7 @@ fn main() {
     if let Some(openssl_prefix) = &openssl_prefix {
         build.include(openssl_prefix.join("include"));
     }
-    if is_windows_gnu {
+    if is_windows {
         build.define("BOOST_ASIO_ENABLE_CANCELIO", None);
     } else {
         build.flag_if_supported("-fPIC");
@@ -188,7 +194,7 @@ fn main() {
     if let Some(boost_prefix) = &boost_prefix {
         link_dirs.push(boost_prefix.join("lib"));
     }
-    if is_windows_gnu {
+    if is_windows {
         if let Some(openssl_prefix) = &openssl_prefix {
             // The DLLs live in `bin`, not `lib`; these search paths also put the
             // DLL directories on the test process's library search path.
@@ -200,7 +206,7 @@ fn main() {
         println!("cargo:rustc-link-search=native={}", dir.display());
     }
     println!("cargo:rustc-link-lib=dylib=torrent-rasterbar");
-    if is_windows_gnu {
+    if is_windows {
         for lib in ["ssl", "crypto"] {
             println!("cargo:rustc-link-lib=dylib={lib}");
         }
@@ -215,11 +221,11 @@ fn main() {
         }
     }
 
-    if !is_windows_gnu {
+    if !is_windows {
         return;
     }
 
-    let openssl_prefix = openssl_prefix.expect("windows-gnu always has an OpenSSL prefix");
+    let openssl_prefix = openssl_prefix.expect("windows targets always have an OpenSSL prefix");
 
     // --- stage runtime DLLs beside the test binaries ----------------------
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set by cargo"));
@@ -261,8 +267,15 @@ fn main() {
         }
         dlls.extend(found);
     }
-    // MinGW runtime matching the compiler cc actually used.
-    let compiler = cxx.clone().unwrap_or_else(|| "g++".to_string());
+    // C++ runtime matching the compiler cc actually used: MinGW's g++ runtime
+    // for *-windows-gnu, or clang's libc++/libunwind for *-windows-gnullvm.
+    let compiler = cxx.clone().unwrap_or_else(|| {
+        if is_windows_gnullvm {
+            "clang++".to_string()
+        } else {
+            "g++".to_string()
+        }
+    });
     let compiler_path = resolve_program(compiler.trim()).unwrap_or_else(|| {
         panic!(
             "nodestone-engine: cannot locate compiler `{}` on PATH; set CXX to the full \
@@ -279,28 +292,43 @@ fn main() {
             )
         })
         .to_path_buf();
-    let stdcpp = compiler_dir.join("libstdc++-6.dll");
-    if !stdcpp.is_file() {
-        panic!(
-            "nodestone-engine: {} not found next to the compiler {}; set CXX to the \
-             MinGW g++ whose bin directory holds the runtime DLLs",
-            stdcpp.display(),
-            compiler_path.display()
-        );
+    if is_windows_gnullvm {
+        let libcxx = dlls_matching(&compiler_dir, "libc++");
+        if libcxx.is_empty() {
+            panic!(
+                "nodestone-engine: no libc++*.dll next to the compiler {}; set CXX to the \
+                 clang++ whose bin directory holds the C++ runtime DLLs",
+                compiler_path.display()
+            );
+        }
+        dlls.extend(libcxx);
+        dlls.extend(dlls_matching(&compiler_dir, "libunwind"));
+    } else {
+        let stdcpp = compiler_dir.join("libstdc++-6.dll");
+        if !stdcpp.is_file() {
+            panic!(
+                "nodestone-engine: {} not found next to the compiler {}; set CXX to the \
+                 MinGW g++ whose bin directory holds the runtime DLLs",
+                stdcpp.display(),
+                compiler_path.display()
+            );
+        }
+        dlls.push(stdcpp);
     }
-    dlls.push(stdcpp);
     // Put the compiler's `bin` directory on the test process's DLL search path.
     println!("cargo:rustc-link-search=native={}", compiler_dir.display());
-    for runtime in ["libgcc_s_seh-1.dll", "libwinpthread-1.dll"] {
-        let candidate = compiler_dir.join(runtime);
-        if candidate.is_file() {
-            dlls.push(candidate);
-        } else {
-            println!(
-                "cargo:warning=nodestone-engine: {runtime} not found in {}; the test binary \
-                 will need it on PATH",
-                compiler_dir.display()
-            );
+    if !is_windows_gnullvm {
+        for runtime in ["libgcc_s_seh-1.dll", "libwinpthread-1.dll"] {
+            let candidate = compiler_dir.join(runtime);
+            if candidate.is_file() {
+                dlls.push(candidate);
+            } else {
+                println!(
+                    "cargo:warning=nodestone-engine: {runtime} not found in {}; the test binary \
+                     will need it on PATH",
+                    compiler_dir.display()
+                );
+            }
         }
     }
 
