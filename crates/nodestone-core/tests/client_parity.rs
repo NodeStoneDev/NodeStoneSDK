@@ -271,6 +271,32 @@ fn set_options_rejects_immutable_fields_and_applies_mutable_ones() {
 }
 
 #[test]
+fn diagnostics_report_nat_default_and_mutable_option() {
+    let temp = TempRoot::new("nat-options");
+    let client = open_client(&temp, Options::default());
+    let snapshot = client.diagnostics_snapshot();
+    assert_eq!(snapshot.nat_traversal, "auto");
+    assert!(matches!(
+        snapshot.port_mapping_transport.as_str(),
+        "none" | "natpmp" | "upnp"
+    ));
+    assert!(
+        client.diagnostics().contains("nat traversal auto"),
+        "diagnostics should print the NAT mode"
+    );
+
+    client
+        .set_options(Options {
+            nat_traversal: nodestone_core::NatTraversal::Off,
+            ..Options::default()
+        })
+        .unwrap();
+    let snapshot = client.diagnostics_snapshot();
+    assert_eq!(snapshot.nat_traversal, "off");
+    assert!(snapshot.nat_hint.is_empty(), "no hint when NAT is off");
+}
+
+#[test]
 fn seed_version_cancellation_returns_cancelled_before_reading() {
     let temp = TempRoot::new("seed-cancel");
     let client = open_client(&temp, Options::default());

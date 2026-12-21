@@ -571,6 +571,48 @@ int32_t nodestone_cancel_is_cancelled(nodestone_cancel *cancel);
  * used again after this returns. */
 void nodestone_cancel_free(nodestone_cancel *cancel);
 
+/* Asynchronous jobs. Jobs run one operation on a background thread with the
+ * same semantics as nodestone_client_call; the caller polls or waits for the
+ * result. */
+typedef struct nodestone_job nodestone_job;
+
+#define NODESTONE_JOB_WAIT_TIMEOUT (-1)
+
+/* Submits one operation JSON envelope for asynchronous execution and returns
+ * a job handle immediately, or NULL on invalid input/allocation failure (with
+ * *error_json populated when error_json is non-NULL). progress_cb, log_cb and
+ * user are retained until the job finishes and must stay valid until
+ * nodestone_job_free returns. cancel is cloned at submission and may be freed
+ * or cancelled by the caller; nodestone_job_cancel also cancels the job. */
+nodestone_job *nodestone_job_submit(nodestone_client *client,
+                                    const char *op_json,
+                                    nodestone_progress_callback progress_cb,
+                                    nodestone_log_callback log_cb,
+                                    void *user,
+                                    nodestone_cancel *cancel,
+                                    nodestone_job **out_job,
+                                    char **error_json);
+
+/* Waits up to timeout_ms milliseconds: 0 polls without waiting and
+ * UINT32_MAX waits indefinitely. Returns NODESTONE_JOB_WAIT_TIMEOUT (-1) while
+ * still running, otherwise the operation result code (0 success, nonzero core
+ * error) and writes a caller-owned result/error JSON to *out_json when
+ * out_json is non-NULL. May be called repeatedly; does not free the job. */
+int32_t nodestone_job_wait(nodestone_job *job,
+                           uint32_t timeout_ms,
+                           char **out_json);
+
+/* Requests cancellation of the job. NULL is a no-op. */
+void nodestone_job_cancel(nodestone_job *job);
+
+/* Returns 1 when the job has finished, 0 while running or for NULL. */
+int32_t nodestone_job_is_done(nodestone_job *job);
+
+/* Releases a job handle. If still running, requests cancellation and blocks
+ * until the worker thread has finished; no callback runs after it returns.
+ * NULL is a no-op; do not call from the job's own callback/thread. */
+void nodestone_job_free(nodestone_job *job);
+
 #ifdef __cplusplus
 }
 #endif

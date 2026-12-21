@@ -98,6 +98,15 @@ fn last_error_message() -> String {
     String::from_utf8_lossy(&buffer[..length]).into_owned()
 }
 
+fn c_char_array_to_string(buffer: &[c_char]) -> String {
+    let bytes = buffer
+        .iter()
+        .take_while(|&&value| value != 0)
+        .map(|&value| value as u8)
+        .collect::<Vec<u8>>();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 fn error_from_code(code: i32) -> EngineError {
     let message = last_error_message();
     let message = if message.is_empty() {
@@ -261,6 +270,44 @@ pub enum ProxyMode {
     Explicit,
 }
 
+/// Router port-mapping selection for the libtorrent session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NatTraversal {
+    /// Do not attempt router port mapping.
+    Off,
+    /// Try UPnP and NAT-PMP (the SDK default).
+    #[default]
+    Auto,
+    /// UPnP IGD only.
+    Upnp,
+    /// NAT-PMP only.
+    Natpmp,
+}
+
+impl NatTraversal {
+    fn as_ffi(self) -> i32 {
+        match self {
+            NatTraversal::Off => ffi::NSE_NAT_OFF,
+            NatTraversal::Auto => ffi::NSE_NAT_AUTO,
+            NatTraversal::Upnp => ffi::NSE_NAT_UPNP,
+            NatTraversal::Natpmp => ffi::NSE_NAT_NATPMP,
+        }
+    }
+}
+
+/// Snapshot of the router port-mapping state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PortMappingState {
+    pub nat_traversal: NatTraversal,
+    /// True when libtorrent reported a successful TCP mapping.
+    pub mapped: bool,
+    /// `none`, `natpmp` or `upnp`.
+    pub transport: String,
+    pub external_port: u16,
+    pub last_error: String,
+    pub external_address: String,
+}
+
 /// Session configuration.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -306,6 +353,8 @@ pub struct SessionConfig {
     /// Explicit-mode comma-separated web-seed proxy exemptions. Must be
     /// `None` otherwise.
     pub no_proxy: Option<String>,
+    /// Router port-mapping mode (default [`NatTraversal::Auto`]).
+    pub nat_traversal: NatTraversal,
 }
 
 /// Session tuning knobs that may be changed while the session is running.
@@ -322,6 +371,7 @@ pub struct RuntimeSettings {
     pub web_seed_dwell_seconds: i32,
     pub web_seed_stall_limit: i32,
     pub connections_limit: u32,
+    pub nat_traversal: NatTraversal,
 }
 
 impl Default for SessionConfig {
@@ -345,6 +395,7 @@ impl Default for SessionConfig {
             proxy_mode: ProxyMode::Auto,
             proxy_url: None,
             no_proxy: None,
+            nat_traversal: NatTraversal::Auto,
         }
     }
 }
@@ -493,6 +544,7 @@ impl Session {
             proxy_mode,
             proxy_url: proxy_url.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
             no_proxy: no_proxy.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            nat_traversal: config.nat_traversal.as_ffi(),
         };
 
         let mut handle: *mut ffi::NseSession = ptr::null_mut();
@@ -527,6 +579,33 @@ impl Session {
         }
         u16::try_from(value)
             .map_err(|_| EngineError::Internal(format!("invalid listen port {value}")))
+    }
+
+    /// Snapshot of the router port-mapping state. Drains queued libtorrent
+    /// alerts to refresh the snapshot.
+    pub fn port_mapping(&self) -> Result<PortMappingState> {
+        let mut raw = ffi::NsePortMappingState::default();
+        check(unsafe { ffi::nse_session_port_mapping_state(self.handle, &mut raw) })?;
+        let nat_traversal = match raw.nat_traversal {
+            ffi::NSE_NAT_OFF => NatTraversal::Off,
+            ffi::NSE_NAT_AUTO => NatTraversal::Auto,
+            ffi::NSE_NAT_UPNP => NatTraversal::Upnp,
+            ffi::NSE_NAT_NATPMP => NatTraversal::Natpmp,
+            _ => NatTraversal::Off,
+        };
+        let transport = match raw.transport {
+            1 => "natpmp".to_owned(),
+            2 => "upnp".to_owned(),
+            _ => "none".to_owned(),
+        };
+        Ok(PortMappingState {
+            nat_traversal,
+            mapped: raw.mapped != 0,
+            transport,
+            external_port: u16::try_from(raw.external_port.max(0)).unwrap_or(0),
+            last_error: c_char_array_to_string(&raw.last_error),
+            external_address: c_char_array_to_string(&raw.external_address),
+        })
     }
 
     /// Changes the upload rate limit (0 = unlimited) on the running session.
@@ -956,6 +1035,7 @@ impl Session {
             web_seed_dwell_seconds: settings.web_seed_dwell_seconds,
             web_seed_stall_limit: settings.web_seed_stall_limit,
             connections_limit: settings.connections_limit as i32,
+            nat_traversal: settings.nat_traversal.as_ffi(),
         };
         check(unsafe { ffi::nse_session_apply_settings(self.handle, &raw) })
     }

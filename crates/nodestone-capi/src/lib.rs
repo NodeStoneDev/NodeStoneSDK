@@ -17,6 +17,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use nodestone_core::{
     CancelHandle, Client, Error, ErrorCode, ErrorPhase, LogEvent, Progress, ProgressScope, Result,
@@ -24,6 +25,9 @@ use nodestone_core::{
 
 /// The ABI version implemented by this crate.
 pub const ABI_VERSION: u32 = 0;
+
+/// `nodestone_job_wait` return value when the timeout expired.
+pub const JOB_WAIT_TIMEOUT: i32 = -1;
 
 /// C callback receiving one JSON event. The string is valid only for the
 /// duration of the callback invocation.
@@ -734,50 +738,20 @@ pub unsafe extern "C" fn nodestone_cancel_free(cancel: *mut nodestone_cancel) {
     }));
 }
 
-/// Executes one operation described by a JSON envelope. Returns 0 on success;
-/// on failure returns the core error code (nonzero) and writes an error JSON
-/// object to `out_json`. `out_json` must be non-NULL and is always populated on
-/// return except when it is NULL itself. Progress and log callbacks run
-/// synchronously on the calling thread and are never invoked after this
-/// function returns.
-///
-/// # Safety
-///
-/// `client` must be NULL or a live handle returned by `nodestone_client_open`.
-/// `op_json` must be NULL or a valid NUL-terminated string readable for the
-/// call. `progress_cb` / `log_cb` must be NULL or valid C-ABI function
-/// pointers that do not unwind across the boundary. `user` must be safe to
-/// pass to the callbacks during the call. `cancel` must be NULL or a live
-/// cancellation handle. `out_json` must be NULL or a valid, aligned, writable
-/// `char *` slot. Concurrent calls and closes must synchronize on handle
-/// lifetime as described in the C header.
-#[no_mangle]
-pub unsafe extern "C" fn nodestone_client_call(
-    client: *mut nodestone_client,
-    op_json: *const c_char,
+fn execute_call(
+    state: Option<Arc<ClientState>>,
+    op_text: Result<String>,
     progress_cb: ProgressCallback,
     log_cb: LogCallback,
     user: *mut c_void,
-    cancel: *mut nodestone_cancel,
-    out_json: *mut *mut c_char,
-) -> i32 {
-    if out_json.is_null() {
-        return ErrorCode::InvalidArgument.as_i32();
-    }
-    unsafe {
-        *out_json = ptr::null_mut();
-    }
-
+    cancel: Option<CancelHandle>,
+) -> (i32, String) {
     let mut known_revision = -1i64;
     let mut early_progress_scope: Option<Option<ProgressScope>> = None;
-    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| -> (i32, String) {
         let operation = (|| -> Result<serde_json::Value> {
-            let envelope_result = read_c_string(op_json, "op_json")
-                .and_then(|op_text| wire::parse_op_envelope(&op_text));
-            // Look the handle up in the registry instead of dereferencing it:
-            // a concurrent close can free the token box at any time.
-            let state = lookup_client(client);
-            if state.is_none() {
+            let envelope_result = op_text.and_then(|text| wire::parse_op_envelope(&text));
+            let Some(state) = state else {
                 early_progress_scope = Some(match &envelope_result {
                     Ok(envelope) => dispatch::progress_scope_for_op(&envelope.op),
                     Err(_) => Some(ProgressScope::Batch),
@@ -786,7 +760,7 @@ pub unsafe extern "C" fn nodestone_client_call(
                     Error::new(ErrorCode::NotInitialised, "client handle is null")
                         .with_phase(ErrorPhase::Unknown),
                 );
-            }
+            };
             let envelope = match envelope_result {
                 Ok(envelope) => envelope,
                 Err(error) => {
@@ -794,26 +768,16 @@ pub unsafe extern "C" fn nodestone_client_call(
                     return Err(error);
                 }
             };
-            let state = state.expect("client state was checked above");
             let client_arc = Arc::clone(&state.inner);
             let logs = Arc::clone(&state.logs);
             known_revision = client_arc.local_revision();
             let scope = dispatch::progress_scope_for_op(&envelope.op);
-            early_progress_scope = Some(scope);
-            let cancel_token = if cancel.is_null() {
-                CancelHandle::new()
-            } else {
-                unsafe { (*cancel).inner.clone() }
-            };
+            let cancel_token = cancel.unwrap_or_default();
             let mut emitter = wire::ProgressEmitter::new(
                 if scope.is_some() { progress_cb } else { None },
                 user,
                 scope.unwrap_or(ProgressScope::Batch),
             );
-            // From here on the emitter owns the terminal frame, including the
-            // error path below. Clear the fallback so a second terminal frame
-            // is never delivered.
-            early_progress_scope = None;
             emitter.set_item_nsfids(dispatch::item_nsfids_for_op(&envelope.op, &envelope.args));
             let log_target = log_cb.map(|callback| LogTarget {
                 callback,
@@ -856,43 +820,382 @@ pub unsafe extern "C" fn nodestone_client_call(
 
         match operation {
             Ok(value) => match wire::value_to_json(&value) {
-                Ok(json) => {
-                    unsafe {
-                        write_output(out_json, &json);
-                    }
-                    ErrorCode::Ok.as_i32()
-                }
+                Ok(json) => (ErrorCode::Ok.as_i32(), json),
                 Err(error) => {
-                    unsafe {
-                        write_error_output_with_revision(out_json, &error, known_revision);
-                    }
-                    error.code.as_i32()
+                    let code = error.code.as_i32();
+                    (code, wire::error_to_json(&error, known_revision))
                 }
             },
             Err(error) => {
-                unsafe {
-                    write_error_output_with_revision(out_json, &error, known_revision);
-                }
                 let code = error.code.as_i32();
-                if code == 0 {
+                let code = if code == 0 {
                     ErrorCode::InternalError.as_i32()
                 } else {
                     code
-                }
+                };
+                (code, wire::error_to_json(&error, known_revision))
             }
         }
     }));
+    match result {
+        Ok(pair) => pair,
+        Err(_) => {
+            let error = wire::internal_panic("nodestone_client_call");
+            (
+                error.code.as_i32(),
+                wire::error_to_json(&error, known_revision),
+            )
+        }
+    }
+}
+
+/// Executes one operation described by a JSON envelope. Returns 0 on success;
+/// on failure returns the core error code (nonzero) and writes an error JSON
+/// object to `out_json`. `out_json` must be non-NULL and is always populated on
+/// return except when it is NULL itself. Progress and log callbacks run
+/// synchronously on the calling thread and are never invoked after this
+/// function returns.
+///
+/// # Safety
+///
+/// `client` must be NULL or a live handle returned by `nodestone_client_open`.
+/// `op_json` must be NULL or a valid NUL-terminated string readable for the
+/// call. `progress_cb` / `log_cb` must be NULL or valid C-ABI function
+/// pointers that do not unwind across the boundary. `user` must be safe to
+/// pass to the callbacks during the call. `cancel` must be NULL or a live
+/// cancellation handle. `out_json` must be NULL or a valid, aligned, writable
+/// `char *` slot. Concurrent calls and closes must synchronize on handle
+/// lifetime as described in the C header.
+#[no_mangle]
+pub unsafe extern "C" fn nodestone_client_call(
+    client: *mut nodestone_client,
+    op_json: *const c_char,
+    progress_cb: ProgressCallback,
+    log_cb: LogCallback,
+    user: *mut c_void,
+    cancel: *mut nodestone_cancel,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    if out_json.is_null() {
+        return ErrorCode::InvalidArgument.as_i32();
+    }
+    unsafe {
+        *out_json = ptr::null_mut();
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| -> (i32, String) {
+        let op_text = read_c_string(op_json, "op_json");
+        let state = lookup_client(client);
+        let cancel_token = if cancel.is_null() {
+            None
+        } else {
+            unsafe { Some((*cancel).inner.clone()) }
+        };
+        execute_call(state, op_text, progress_cb, log_cb, user, cancel_token)
+    }));
 
     match result {
-        Ok(code) => code,
+        Ok((code, json)) => {
+            unsafe {
+                write_output(out_json, &json);
+            }
+            code
+        }
         Err(_) => {
             let error = wire::internal_panic("nodestone_client_call");
             let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-                write_error_output_with_revision(out_json, &error, known_revision);
+                write_error_output_with_revision(out_json, &error, -1);
             }));
             error.code.as_i32()
         }
     }
+}
+
+/// Opaque asynchronous job handle. A job owns one operation running on a
+/// background thread.
+#[allow(non_camel_case_types)]
+pub struct nodestone_job {
+    shared: Arc<JobShared>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+struct JobShared {
+    state: Mutex<JobState>,
+    condvar: Condvar,
+    cancel: CancelHandle,
+}
+
+struct JobState {
+    done: bool,
+    code: i32,
+    json: String,
+}
+
+struct SendPtr(*mut c_void);
+// The C caller owns the pointee and keeps it valid until the job has finished.
+// The ABI contract requires the user pointer to stay valid for the job; the
+// wrapper only moves it to the worker thread.
+unsafe impl Send for SendPtr {}
+impl SendPtr {
+    fn into_ptr(self) -> *mut c_void {
+        self.0
+    }
+}
+
+/// Submits one operation JSON envelope for execution on a background thread.
+/// Returns a job handle immediately; the operation runs asynchronously.
+/// `progress_cb`, `log_cb`, and `user` are retained until the job finishes and
+/// must stay valid until `nodestone_job_wait`/`nodestone_job_free` completes.
+/// `cancel` is cloned at submission and may be freed or cancelled by the
+/// caller; `nodestone_job_cancel` also cancels the job.
+///
+/// Returns NULL on invalid input or allocation failure and, when
+/// `error_json` is non-NULL, stores a caller-owned JSON error object.
+///
+/// # Safety
+///
+/// `client` must be NULL or a live client handle.
+/// `op_json` must be NULL or a valid NUL-terminated UTF-8 string readable for
+/// the duration of this call only (the job owns a copy afterwards).
+/// `progress_cb` / `log_cb` must be NULL or valid C-ABI function pointers that
+/// do not unwind across the boundary. `user` must remain valid until the job
+/// finishes. `out_job` must be a valid writable `nodestone_job *` slot.
+#[no_mangle]
+pub unsafe extern "C" fn nodestone_job_submit(
+    client: *mut nodestone_client,
+    op_json: *const c_char,
+    progress_cb: ProgressCallback,
+    log_cb: LogCallback,
+    user: *mut c_void,
+    cancel: *mut nodestone_cancel,
+    out_job: *mut *mut nodestone_job,
+    error_json: *mut *mut c_char,
+) -> *mut nodestone_job {
+    if !out_job.is_null() {
+        unsafe {
+            *out_job = ptr::null_mut();
+        }
+    }
+    if !error_json.is_null() {
+        unsafe {
+            *error_json = ptr::null_mut();
+        }
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<*mut nodestone_job> {
+        if out_job.is_null() {
+            return Err(wire::parse_err("out_job is null"));
+        }
+        let op_text = read_c_string(op_json, "op_json")?;
+        // Parse and validate before spawning so malformed input fails in the
+        // caller's thread and no job/callback is ever created.
+        let _ = wire::parse_op_envelope(&op_text)?;
+        let state = lookup_client(client).ok_or_else(|| {
+            Error::new(ErrorCode::NotInitialised, "client handle is null")
+                .with_phase(ErrorPhase::Unknown)
+        })?;
+        let cancel_token = if cancel.is_null() {
+            CancelHandle::new()
+        } else {
+            unsafe { (*cancel).inner.clone() }
+        };
+        let shared = Arc::new(JobShared {
+            state: Mutex::new(JobState {
+                done: false,
+                code: ErrorCode::Ok.as_i32(),
+                json: String::new(),
+            }),
+            condvar: Condvar::new(),
+            cancel: cancel_token.clone(),
+        });
+        let shared_bg = Arc::clone(&shared);
+        let user = SendPtr(user);
+        let handle = std::thread::Builder::new()
+            .name("nodestone-job".to_owned())
+            .spawn(move || {
+                let user = user.into_ptr();
+                let (code, json) = execute_call(
+                    Some(state),
+                    Ok(op_text),
+                    progress_cb,
+                    log_cb,
+                    user,
+                    Some(cancel_token),
+                );
+                let mut guard = shared_bg
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.done = true;
+                guard.code = code;
+                guard.json = json;
+                drop(guard);
+                shared_bg.condvar.notify_all();
+            })
+            .map_err(|_| wire::internal_panic("nodestone_job_submit"))?;
+        let job = Box::new(nodestone_job {
+            shared,
+            thread: Mutex::new(Some(handle)),
+        });
+        let raw = Box::into_raw(job);
+        unsafe {
+            *out_job = raw;
+        }
+        Ok(raw)
+    }));
+
+    match result {
+        Ok(Ok(job)) => job,
+        Ok(Err(error)) => {
+            unsafe {
+                write_error_output(error_json, &error);
+            }
+            ptr::null_mut()
+        }
+        Err(_) => {
+            let error = wire::internal_panic("nodestone_job_submit");
+            unsafe {
+                write_error_output(error_json, &error);
+            }
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Waits for a job up to `timeout_ms` milliseconds (`0` polls without waiting,
+/// `UINT32_MAX` waits indefinitely). Returns `NODESTONE_JOB_TIMEOUT` (-1) when
+/// the job is still running, otherwise returns the operation result code
+/// (0 success, nonzero core error) and, when `out_json` is non-NULL, stores
+/// the caller-owned result or error JSON. May be called repeatedly; does not
+/// free the job.
+///
+/// # Safety
+///
+/// `job` must be NULL or a live handle returned by `nodestone_job_submit` and
+/// not yet freed. `out_json` must be NULL or a valid writable `char *` slot.
+#[no_mangle]
+pub unsafe extern "C" fn nodestone_job_wait(
+    job: *mut nodestone_job,
+    timeout_ms: u32,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    if out_json.is_null() {
+        // still allow a poll without an output slot
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        if job.is_null() {
+            return ErrorCode::InvalidArgument.as_i32();
+        }
+        let shared = unsafe { &(*job).shared };
+        let mut guard = shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if timeout_ms == u32::MAX {
+            while !guard.done {
+                guard = shared
+                    .condvar
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        } else if timeout_ms > 0 {
+            let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+            while !guard.done {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (next, _) = shared
+                    .condvar
+                    .wait_timeout(guard, deadline - now)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard = next;
+            }
+        }
+        if !guard.done {
+            return -1i32;
+        }
+        let code = guard.code;
+        let json = guard.json.clone();
+        drop(guard);
+        if !out_json.is_null() {
+            unsafe {
+                write_output(out_json, &json);
+            }
+        }
+        code
+    }));
+    result.unwrap_or(ErrorCode::InternalError.as_i32())
+}
+
+/// Requests cancellation of a running job. NULL is a no-op. Safe from any
+/// thread, including progress callbacks.
+///
+/// # Safety
+///
+/// `job` must be NULL or a live handle not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn nodestone_job_cancel(job: *mut nodestone_job) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if job.is_null() {
+            return;
+        }
+        let shared = unsafe { &(*job).shared };
+        shared.cancel.cancel();
+    }));
+}
+
+/// Returns 1 when the job has finished, 0 while running or when `job` is NULL.
+///
+/// # Safety
+///
+/// `job` must be NULL or a live handle not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn nodestone_job_is_done(job: *mut nodestone_job) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if job.is_null() {
+            return 0;
+        }
+        let shared = unsafe { &(*job).shared };
+        let guard = shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.done {
+            1
+        } else {
+            0
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Releases a job handle. If the job is still running, cancellation is
+/// requested and the call blocks until the worker thread has finished; no
+/// callback is invoked after this function returns. Passing NULL is a no-op.
+/// Must not be called from the job's own callback/thread.
+///
+/// # Safety
+///
+/// `job` must be NULL or a live handle returned by `nodestone_job_submit` and
+/// not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn nodestone_job_free(job: *mut nodestone_job) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if job.is_null() {
+            return;
+        }
+        let boxed = unsafe { Box::from_raw(job) };
+        boxed.shared.cancel.cancel();
+        let handle = boxed
+            .thread
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }));
 }
 
 /// Convenience function used by Rust callers and tests: reports whether the

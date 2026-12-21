@@ -49,6 +49,15 @@ pub const NSE_PROXY_AUTO: i32 = 0;
 pub const NSE_PROXY_DISABLED: i32 = 1;
 pub const NSE_PROXY_EXPLICIT: i32 = 2;
 
+// `NseSessionConfig::nat_traversal` values.
+pub const NSE_NAT_OFF: i32 = 0;
+pub const NSE_NAT_AUTO: i32 = 1;
+pub const NSE_NAT_UPNP: i32 = 2;
+pub const NSE_NAT_NATPMP: i32 = 3;
+
+pub const NSE_MAX_PORT_MAPPING_ERROR_LEN: usize = 256;
+pub const NSE_MAX_EXTERNAL_ADDRESS_LEN: usize = 64;
+
 // `nse_probe_network_cost` results.
 pub const NSE_NETWORK_COST_UNKNOWN: u32 = 0;
 pub const NSE_NETWORK_COST_UNMETERED: u32 = 1;
@@ -88,6 +97,7 @@ pub struct NseSessionConfig {
     pub proxy_mode: i32,
     pub proxy_url: *const c_char,
     pub no_proxy: *const c_char,
+    pub nat_traversal: i32,
 }
 
 impl Default for NseSessionConfig {
@@ -112,6 +122,7 @@ impl Default for NseSessionConfig {
             proxy_mode: 0,
             proxy_url: std::ptr::null(),
             no_proxy: std::ptr::null(),
+            nat_traversal: 0,
         }
     }
 }
@@ -235,6 +246,7 @@ pub struct NseRuntimeSettings {
     pub web_seed_dwell_seconds: i32,
     pub web_seed_stall_limit: i32,
     pub connections_limit: i32,
+    pub nat_traversal: i32,
 }
 
 impl Default for NseRuntimeSettings {
@@ -250,6 +262,31 @@ impl Default for NseRuntimeSettings {
             web_seed_dwell_seconds: 0,
             web_seed_stall_limit: 0,
             connections_limit: 0,
+            nat_traversal: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NsePortMappingState {
+    pub nat_traversal: i32,
+    pub mapped: i32,
+    pub transport: i32,
+    pub external_port: i32,
+    pub last_error: [c_char; NSE_MAX_PORT_MAPPING_ERROR_LEN],
+    pub external_address: [c_char; NSE_MAX_EXTERNAL_ADDRESS_LEN],
+}
+
+impl Default for NsePortMappingState {
+    fn default() -> Self {
+        Self {
+            nat_traversal: 0,
+            mapped: 0,
+            transport: 0,
+            external_port: 0,
+            last_error: [0; NSE_MAX_PORT_MAPPING_ERROR_LEN],
+            external_address: [0; NSE_MAX_EXTERNAL_ADDRESS_LEN],
         }
     }
 }
@@ -280,6 +317,10 @@ extern "C" {
     pub fn nse_session_set_connections_limit(
         session: *mut NseSession,
         connections_limit: i32,
+    ) -> i32;
+    pub fn nse_session_port_mapping_state(
+        session: *mut NseSession,
+        out_state: *mut NsePortMappingState,
     ) -> i32;
     pub fn nse_session_apply_settings(
         session: *mut NseSession,

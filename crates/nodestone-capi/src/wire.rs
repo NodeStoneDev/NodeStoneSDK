@@ -10,8 +10,8 @@ use serde_json::{json, Map, Value};
 
 use nodestone_core::{
     BatchItem, BatchOutcome, Delivery, Error, ErrorCode, ErrorPhase, MetadataVerification,
-    NetworkCost, Options, Progress, ProgressScope, Provider, ProxyConfig, ProxyMode, SourceFilter,
-    TlsConfig, UploadLimits, UploadPolicy,
+    NatTraversal, NetworkCost, Options, Progress, ProgressScope, Provider, ProxyConfig, ProxyMode,
+    SourceFilter, TlsConfig, UploadLimits, UploadPolicy,
 };
 
 pub(crate) const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
@@ -341,6 +341,7 @@ struct OptionsWire {
     client_id: Option<String>,
     max_web_seed_connections: Option<i32>,
     source_filter: Option<SourceFilterWire>,
+    nat_traversal: Option<NatTraversal>,
     stall_timeout_seconds: Option<i32>,
     max_parallel_torrents: Option<i32>,
     upload_limits: Option<UploadLimitsWire>,
@@ -401,6 +402,9 @@ impl OptionsWire {
         }
         if let Some(value) = self.source_filter {
             options.source_filter = SourceFilter::from(value);
+        }
+        if let Some(value) = self.nat_traversal {
+            options.nat_traversal = value;
         }
         if let Some(value) = self.stall_timeout_seconds {
             options.stall_timeout_seconds = value;
@@ -555,6 +559,7 @@ pub(crate) fn options_to_json(options: &Options) -> Value {
         "enable_lsd": options.lsd_enabled(),
         "max_web_seed_connections": options.effective_max_web_seed_connections(),
         "source_filter": SourceFilterWire::wire_value(options.source_filter),
+        "nat_traversal": options.nat_traversal.as_str(),
         "stall_timeout_seconds": options.effective_stall_timeout_seconds(),
         "max_parallel_torrents": options.effective_max_parallel_torrents().unwrap_or(-1),
         "upload_limits": {
@@ -1018,6 +1023,20 @@ mod tests {
         assert!(
             result.is_err(),
             "a start above the defaulted end must be rejected"
+        );
+    }
+
+    #[test]
+    fn nat_traversal_defaults_to_auto_and_roundtrips() {
+        let options = Options::default();
+        assert_eq!(options.nat_traversal, NatTraversal::Auto);
+        let json = options_to_json(&options);
+        assert_eq!(json["nat_traversal"], "auto");
+        let patched = apply_options_patch(json!({"nat_traversal": "upnp"}), Options::default())
+            .expect("nat_traversal is a valid option");
+        assert_eq!(patched.nat_traversal, NatTraversal::Upnp);
+        assert!(
+            apply_options_patch(json!({"nat_traversal": "bogus"}), Options::default()).is_err()
         );
     }
 
