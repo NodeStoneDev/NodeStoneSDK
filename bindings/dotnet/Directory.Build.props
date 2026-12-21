@@ -8,7 +8,7 @@
     The SDK version is supplied at build time so it stays in step with the
     workspace version in the root Cargo.toml. Pass it explicitly:
 
-        dotnet build ... -p:NodestoneSdkVersion=0.5.0-pre.3
+        dotnet build ... -p:NodestoneSdkVersion=0.5.0-pre.4
 
     `<Version>` takes that value and the two assembly attributes are derived
     from it, a three-part version becoming a four-part one by appending `.0`.
@@ -30,7 +30,7 @@
 
   <Target Name="NodestoneVersionCheck" BeforeTargets="BeforeBuild">
     <Warning Condition="'$(NodestoneSdkVersion)' == ''"
-             Text="NodestoneSdkVersion is not set, so this assembly gets no SDK version. Pass -p:NodestoneSdkVersion=&lt;version&gt; matching the workspace version in the root Cargo.toml (for example -p:NodestoneSdkVersion=0.5.0-pre.3)." />
+             Text="NodestoneSdkVersion is not set, so this assembly gets no SDK version. Pass -p:NodestoneSdkVersion=&lt;version&gt; matching the workspace version in the root Cargo.toml (for example -p:NodestoneSdkVersion=0.5.0-pre.4)." />
   </Target>
 
 </Project>

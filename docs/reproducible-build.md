@@ -71,4 +71,4 @@ python3 -m json.tool /tmp/nodestone-lt-pin-check/.pin.json
 4. **修改构建、打包、元数据或工作流。** 如果改动会影响编译器参数、依赖收集、剥离、SBOM/NOTICES 生成或归档方式，至少在对应平台执行一次双构建比较，并在变更说明中记录工具链版本、系统依赖版本、比较命令与结果。运行 `python3 scripts/test_packaging.py` 与 `bash scripts/verify-package.sh <dist>`；涉及发布工作流时，按 [release-playbook.md](release-playbook.md) 先做手动试运行。
 5. **保持产物可追溯。** 不在打包后手工替换归档；需要修正时修改源码、脚本或工作流并重新运行。若新增构建元数据或固定工具链机制，应同步更新本页与本页所述的生成脚本，而不是依赖未写入仓库的约定。
 
-适用 SDK 0.5.0-pre.3 · 最后核对 2026-12-21
+适用 SDK 0.5.0-pre.4 · 最后核对 2026-12-21

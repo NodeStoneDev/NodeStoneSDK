@@ -189,4 +189,4 @@ Java 的 `Provider.minecraft()` 与 .NET 的 `Provider.Minecraft()` 使用内置
 
 典型顺序是：取得动态库与头文件并核对 ABI；准备可写目录与 Provider 后打开客户端；先读本地修订号，再在后台线程刷新清单；用 `get_file` 只解析路径、用 `download_files` 或 `fetch_files` 下载字节并检查批量结果；退出前等待工作线程结束再关闭客户端。字段与错误码以 [c-api-v0.md](c-api-v0.md) 为唯一参考，本文只覆盖接入约定与最短路径；启动器的完整流程见 [launcher-integration.md](launcher-integration.md)，做种与上传控制见 [seeding.md](seeding.md)，构建与验证命令见 [testing.md](testing.md)。
 
-适用 SDK 0.5.0-pre.3 · 最后核对 2026-12-21
+适用 SDK 0.5.0-pre.4 · 最后核对 2026-12-21

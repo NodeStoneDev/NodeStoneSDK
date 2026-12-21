@@ -13,7 +13,7 @@ mtimes), so packing the same inputs twice produces the same document.
 
 Usage:
   gen-sbom.py --bundle-dir STAGE --out STAGE/sbom.cdx.json \\
-      --name nodestone-sdk --sdk-version 0.5.0-pre.3 --sdk-commit <sha> \\
+      --name nodestone-sdk --sdk-version 0.5.0-pre.4 --sdk-commit <sha> \\
       --target windows-x64 --abi 0 --ncp-version v0.11 \\
       --cargo-lock Cargo.lock --repo-root . --pin-json .pin.json \\
       --source-date-epoch 1700000000
