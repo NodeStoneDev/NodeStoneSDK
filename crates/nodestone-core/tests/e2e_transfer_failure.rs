@@ -551,6 +551,9 @@ fn stalled_direct_body_times_out_and_leaves_no_partial_file() {
     options.request_timeout_seconds = 1;
     options.connect_timeout_seconds = 2;
     options.stall_timeout_seconds = 10;
+    // Exercise the default fail-fast mode so the stalled transfer surfaces as a
+    // top-level error; the fail_fast=false default returns per-item results.
+    options.fail_fast = Some(true);
     let client = Client::open(Config {
         providers: vec![provider(&base, namespace, public_key)],
         cache_dir: temp.cache(),
