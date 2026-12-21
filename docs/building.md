@@ -2,7 +2,7 @@
 
 本文面向从源码构建 NodeStone SDK 的开发者与维护者。项目由 Rust 工作区、C ABI 0 共享库以及 Java、.NET 绑定组成：Rust 部分由 Cargo 构建，CMake 只用于构建固定提交的 libtorrent 和 Java JNI 绑定。模块划分见 [architecture.md](architecture.md)，测试分层见 [testing.md](testing.md)。
 
-持续集成与发布当前验证五个目标：Linux x64、Linux arm64、Windows x64（GNU 工具链）、macOS arm64 和 macOS x64。`crates/nodestone-engine/build.rs` 只接受 `*-windows-gnu`、`*-linux-*` 与 `*-apple-darwin` 目标；其他平台或架构（例如 Windows arm64）没有验证，不属于本文承诺的范围。Linux 发布归档在 Ubuntu 24.04 上构建，运行时需要 glibc 2.39 或更新版本。
+持续集成当前验证六个目标：Linux x64、Linux arm64、Windows x64（GNU 工具链）、Windows arm64（gnullvm 工具链）、macOS arm64 和 macOS x64；发布工作流仍只包含前五个目标。`crates/nodestone-engine/build.rs` 接受 `*-windows-gnu`、`*-windows-gnullvm`、`*-linux-*` 与 `*-apple-darwin` 目标；MSVC 目标会被拒绝。Windows arm64 需要 MSYS2 CLANGARM64、clang 工具链以及显式设置的 `NODESTONE_LIBTORRENT_PREFIX`、`NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`。Linux 发布归档在 Ubuntu 24.04 上构建，运行时需要 glibc 2.39 或更新版本。
 
 ## 环境前置
 
@@ -17,7 +17,7 @@
 | .NET SDK | 8.0.x（CI 验证版本） | 构建与运行 .NET 绑定和冒烟项目 |
 | 其他工具 | Git、Python 3.8+；Linux 打包时另需 `patchelf` | 拉取脚本写 `.pin.json`；打包脚本生成 SBOM、NOTICES、`native.json` 与归档 |
 
-Linux CI 的完整依赖集合为 `build-essential cmake ninja-build git pkg-config libboost-dev libssl-dev libsqlite3-dev zlib1g-dev`；macOS CI 使用 Homebrew 的 `cmake`、`ninja`、`boost`、`openssl@3`；Windows CI 在 MSYS2 UCRT64 中安装 GCC、CMake、Ninja、OpenSSL、SQLite、zlib、Boost、Python 与 Git。Rust 使用 `stable` 工具链并安装 `rustfmt`、`clippy` 组件；Windows 使用 `stable-x86_64-pc-windows-gnu`。
+Linux CI 的完整依赖集合为 `build-essential cmake ninja-build git pkg-config libboost-dev libssl-dev libsqlite3-dev zlib1g-dev`；macOS CI 使用 Homebrew 的 `cmake`、`ninja`、`boost`、`openssl@3`；Windows x64 CI 在 MSYS2 UCRT64 中安装 GCC、CMake、Ninja、OpenSSL、SQLite、zlib、Boost、Python 与 Git；Windows arm64 CI 在 MSYS2 CLANGARM64 中安装 clang、lld、CMake、Ninja、OpenSSL、SQLite、zlib、Boost、Python 与 Git。Rust 使用 `stable` 工具链并安装 `rustfmt`、`clippy` 组件；Windows x64 使用 `stable-x86_64-pc-windows-gnu`，Windows arm64 使用 `stable` 并安装 `aarch64-pc-windows-gnullvm` 目标。
 
 ## 拉取与构建固定提交的 libtorrent
 
@@ -120,7 +120,7 @@ bash scripts/verify-package.sh dist
 
 ## 常见问题
 
-- **Windows 目标选择。** 只支持 `*-windows-gnu`，请使用 MSYS2 UCRT64 与 Rust 的 `x86_64-pc-windows-gnu` 标准库；MSVC 目标会在构建脚本中被拒绝。CMake 也使用 Ninja，并在 UCRT64 环境中加入 `/ucrt64/bin`。
+- **Windows 目标选择。** 支持 `*-windows-gnu` 与 `*-windows-gnullvm`：x64 使用 MSYS2 UCRT64 与 Rust 的 `x86_64-pc-windows-gnu` 标准库，arm64 使用 MSYS2 CLANGARM64、clang 与 Rust 的 `aarch64-pc-windows-gnullvm` 标准库；`gnullvm` 必须显式设置三个依赖前缀。MSVC 目标会在构建脚本中被拒绝。CMake 也使用 Ninja，UCRT64 与 CLANGARM64 环境分别加入 `/ucrt64/bin` 与 `/clangarm64/bin`。
 - **默认工具链路径不存在。** 如果构建脚本报告缺少 libtorrent 头文件、Boost 头文件或 OpenSSL 头文件，先检查 `NODESTONE_TOOLCHAIN_ROOT`。未设置时它会读取开发机的绝对路径；请指向包含前述四个子目录的根目录，或改用三个独立前缀变量。
 - **找不到动态库。** Rust 测试、C 冒烟测试、Java `ctest` 与 .NET 冒烟项目各有自己的加载时机：Linux 用 `LD_LIBRARY_PATH`，macOS 用 `DYLD_LIBRARY_PATH`，Windows 用 `PATH`。把 `target/debug`（发布构建用 `target/release`）、libtorrent 的库目录以及 OpenSSL 等依赖目录一起列出，或按上文为 Rust 构建添加 rpath。
 - **CMake 找不到 JNI 或 `nodestone`。** 设置 `JAVA_HOME` 并确认其中有 `include/jni.h`、`javac` 与 `jar`；若 CMake 已找到 JNI 但没有 `javac`，只会构建 `nodestone_jni`，Java 类与测试目标被跳过。找不到 `nodestone` 时先构建工作区，再传 `-DNODESTONE_LIBRARY=<路径>`，Windows 通常指向 `target/debug/libnodestone.dll.a`。

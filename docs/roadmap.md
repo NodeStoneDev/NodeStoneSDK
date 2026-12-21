@@ -13,19 +13,19 @@
 
 ## 平台与验证现状
 
-| 范围 | Linux x64 / arm64 | Windows x64 | macOS arm64 / x64 |
-| --- | --- | --- | --- |
-| 持续集成 `ci.yml` | Rust 格式、Clippy 与工作区测试；C 冒烟；Java 与 .NET 绑定构建及冒烟 | 与 Linux 相同的 Rust、C 与绑定步骤 | 与 Linux 相同的 Rust、C 与绑定步骤 |
-| 发布 `native-release.yml` | release 构建与测试；C 冒烟；Java 与 .NET 构建测试；打包 | 同左 | 同左 |
-| 发布产物 | native、java、dotnet 三类归档及校验文件 | 同左 | 同左 |
+| 范围 | Linux x64 / arm64 | Windows x64 | Windows arm64 | macOS arm64 / x64 |
+| --- | --- | --- | --- | --- |
+| 持续集成 `ci.yml` | Rust 格式、Clippy 与工作区测试；C 冒烟；Java 与 .NET 绑定构建及冒烟 | 与 Linux 相同的 Rust、C 与绑定步骤 | 与 Linux 相同的 Rust、C 与绑定步骤（gnullvm） | 与 Linux 相同的 Rust、C 与绑定步骤 |
+| 发布 `native-release.yml` | release 构建与测试；C 冒烟；Java 与 .NET 构建测试；打包 | 同左 | 不发布 | 同左 |
+| 发布产物 | native、java、dotnet 三类归档及校验文件 | 同左 | 无 | 同左 |
 
-发布工作流在推送 `native-v*` 标签时执行打包、逐平台归档校验并发布；手动触发只构建、校验并上传工作流产物，不创建发布。带后缀的版本号会自动标记为预发布。持续集成还覆盖分支推送与拉取请求，当前在 Linux x64/arm64、Windows x64 与 macOS arm64/x64 上执行。
+发布工作流在推送 `native-v*` 标签时执行打包、逐平台归档校验并发布；手动触发只构建、校验并上传工作流产物，不创建发布。带后缀的版本号会自动标记为预发布。持续集成还覆盖分支推送与拉取请求，当前在 Linux x64/arm64、Windows x64、Windows arm64 与 macOS arm64/x64 上执行。
 
 ## 待办与缺口
 
 ### 平台与发布
 
-1. **Windows arm64 与其他平台**：当前构建与发布矩阵为 Linux x64/arm64、Windows x64、macOS arm64/x64；Windows arm64 等平台尚未验证或发布，构建脚本只声明支持 Windows GNU、Linux 与 macOS 目标。需要评估工具链与交叉构建方案后再加入工作流。
+1. **Windows arm64 发布与其他平台**：Windows arm64 已进入持续集成（MSYS2 CLANGARM64、`aarch64-pc-windows-gnullvm`），但尚未加入发布矩阵；需要评估 Java/.NET 绑定产物与打包校验后再纳入发布。当前构建与发布矩阵为 Linux x64/arm64、Windows x64、macOS arm64/x64；MSVC 等其他平台仍不支持。
 2. **归档安装冒烟**：`verify` 任务已解包检查布局、动态库标识、运行时依赖闭包与 ABI 标识，但尚未在干净环境实际编译并运行 C/Java/.NET 冒烟；可继续扩展为安装后的运行验证。
 
 ### 离线端到端测试
