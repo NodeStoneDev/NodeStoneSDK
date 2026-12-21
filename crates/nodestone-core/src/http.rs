@@ -81,6 +81,23 @@ pub struct DownloadSpec {
     pub sha256: Option<String>,
 }
 
+/// Report of the root certificates an [`HttpClient`] trusts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct TlsTrustInfo {
+    /// Roots loaded from the operating system trust store (Windows
+    /// HKCU/LocalMachine ROOT and CA, macOS Keychain, Linux system store).
+    pub native_roots: usize,
+    /// Roots loaded from `TlsConfig::extra_root_certificates`.
+    pub extra_roots: usize,
+    /// Roots loaded from compatibility bundles (`NODESTONE_CA_BUNDLE`, the
+    /// Windows module `nodestone-ca.pem`, `SSL_CERT_FILE`).
+    pub legacy_roots: usize,
+    /// Human-readable source labels.
+    pub sources: Vec<String>,
+    /// Non-fatal errors while reading the native store or compatibility files.
+    pub errors: Vec<String>,
+}
+
 /// Full HTTP client configuration: a 10 s connect timeout, a 60 s total
 /// request budget, a 32 MiB in-memory body limit, a 64 GiB file limit, and
 /// at most 8 redirects.
@@ -165,9 +182,20 @@ impl HttpClient {
     /// Builds a client from a full [`HttpSettings`] value.
     pub fn with_settings(settings: HttpSettings) -> Result<Self> {
         let proxy = compile_proxy(&settings.proxy)?;
-        let mut root_certificates = load_extra_root_certificates(&settings.tls)?;
+        let mut trust = TlsTrustInfo::default();
+        let mut root_certificates = load_native_root_certificates(&mut trust);
+        trust.native_roots = root_certificates.len();
+        let extra = load_extra_root_certificates(&settings.tls)?;
+        trust.extra_roots = extra.len();
+        if !extra.is_empty() {
+            trust.sources.push("extra_root_certificates".to_string());
+        }
+        root_certificates.extend(extra);
+        let (legacy, legacy_sources) = load_legacy_root_certificates();
+        trust.legacy_roots = legacy.len();
+        trust.sources.extend(legacy_sources);
+        root_certificates.extend(legacy);
         let has_extra_roots = !settings.tls.extra_root_certificates.is_empty();
-        root_certificates.extend(load_legacy_root_certificates());
         let user_agent = settings
             .user_agent
             .as_deref()
@@ -193,6 +221,7 @@ impl HttpClient {
             proxy,
             root_certificates,
             resume: settings.resume,
+            tls_trust: trust,
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -241,6 +270,11 @@ impl HttpClient {
     ) -> Result<HttpResponse> {
         self.runtime
             .block_on(self.get_response_async(url, max_bytes, cancel))
+    }
+
+    /// Returns the root trust sources that were loaded for this client.
+    pub fn tls_trust_info(&self) -> TlsTrustInfo {
+        self.settings.tls_trust.clone()
     }
 
     /// GETs a body and requires HTTP 200.
@@ -1048,6 +1082,7 @@ struct CompiledSettings {
     proxy: CompiledProxy,
     root_certificates: Vec<reqwest::Certificate>,
     resume: bool,
+    tls_trust: TlsTrustInfo,
 }
 
 enum SendHop {
@@ -2214,16 +2249,54 @@ fn load_extra_root_certificates(tls: &TlsConfig) -> Result<Vec<reqwest::Certific
 /// old OpenSSL stack: each file contributes every valid certificate it holds,
 /// and an unreadable or unparsable file contributes none. They never replace
 /// the native root store or the explicitly configured certificates above.
-fn load_legacy_root_certificates() -> Vec<reqwest::Certificate> {
+fn load_legacy_root_certificates() -> (Vec<reqwest::Certificate>, Vec<String>) {
     #[cfg(windows)]
     let module_directory = windows_module_directory();
     #[cfg(not(windows))]
     let module_directory: Option<PathBuf> = None;
-    load_legacy_root_certificates_from(
-        non_empty_env_path("NODESTONE_CA_BUNDLE"),
+    let ca_bundle = non_empty_env_path("NODESTONE_CA_BUNDLE");
+    let ssl_cert_file = non_empty_env_path("SSL_CERT_FILE");
+    let certificates = load_legacy_root_certificates_from(
+        ca_bundle.clone(),
         module_directory.as_deref(),
-        non_empty_env_path("SSL_CERT_FILE"),
-    )
+        ssl_cert_file.clone(),
+    );
+    let mut sources = Vec::new();
+    if ca_bundle.is_some() {
+        sources.push("NODESTONE_CA_BUNDLE".to_string());
+    }
+    #[cfg(windows)]
+    if let Some(directory) = module_directory.as_deref() {
+        if directory.join("nodestone-ca.pem").is_file() {
+            sources.push("nodestone-ca.pem".to_string());
+        }
+    }
+    if ssl_cert_file.is_some() {
+        sources.push("SSL_CERT_FILE".to_string());
+    }
+    (certificates, sources)
+}
+
+fn load_native_root_certificates(info: &mut TlsTrustInfo) -> Vec<reqwest::Certificate> {
+    #[cfg(windows)]
+    let source = "system: Windows ROOT/CA stores (HKCU + LocalMachine)";
+    #[cfg(target_os = "macos")]
+    let source = "system: macOS Keychain";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let source = "system: Unix CA bundle";
+    info.sources.push(source.to_string());
+    let result = rustls_native_certs::load_native_certs();
+    for error in result.errors {
+        info.errors.push(format!("native root store: {error}"));
+    }
+    let mut certificates = Vec::with_capacity(result.certs.len());
+    for der in result.certs {
+        match reqwest::Certificate::from_der(der.as_ref()) {
+            Ok(certificate) => certificates.push(certificate),
+            Err(error) => info.errors.push(format!("native root: {error}")),
+        }
+    }
+    certificates
 }
 
 fn load_legacy_root_certificates_from(
@@ -2991,6 +3064,28 @@ mod tests {
             &TlsConfig::default(),
         )
         .expect("test HTTP client")
+    }
+
+    #[test]
+    fn tls_trust_info_reports_extra_roots_and_native_source() {
+        let dir = temp_dir("trust-info");
+        let extra = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy-ca.pem");
+        let client = HttpClient::with_settings(HttpSettings {
+            proxy: ProxyConfig {
+                mode: ProxyMode::Disabled,
+                ..ProxyConfig::default()
+            },
+            tls: TlsConfig {
+                extra_root_certificates: vec![extra],
+            },
+            ..HttpSettings::default()
+        })
+        .expect("client");
+        let info = client.tls_trust_info();
+        assert_eq!(info.extra_roots, 1);
+        assert!(info.sources.iter().any(|source| source == "extra_root_certificates"));
+        assert!(info.sources.iter().any(|source| source.starts_with("system:")));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
