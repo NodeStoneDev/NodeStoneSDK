@@ -142,11 +142,17 @@ fn read_content(dir: &Path) {
     );
     let hello = fs::read(&hello_path).unwrap();
     assert_eq!(hello, HELLO, "hello.txt content");
-    let blob = fs::read(&blob_path).unwrap();
-    assert_eq!(blob.len(), BLOB_LEN, "blob.bin length");
+    let expected_blob: Vec<u8> = (0..BLOB_LEN).map(blob_byte).collect();
+    // The file reaches its full length before libtorrent's disk thread has
+    // necessarily written every piece, especially on loaded CI runners.
+    let blob_ready = wait_until(Duration::from_secs(10), || {
+        fs::read(&blob_path)
+            .map(|blob| blob == expected_blob)
+            .unwrap_or(false)
+    });
     assert!(
-        blob.iter().enumerate().all(|(i, &b)| b == blob_byte(i)),
-        "blob.bin content"
+        blob_ready,
+        "blob.bin content did not match before the deadline"
     );
 }
 

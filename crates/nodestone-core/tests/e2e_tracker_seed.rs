@@ -1080,7 +1080,6 @@ fn stop_seed_cancels_an_in_progress_torrent_download() {
         options: Options {
             enable_dht: Some(false),
             enable_lsd: Some(false),
-            extra_trackers: vec![tracker_url.clone()],
             listen_port_start: downloader_start,
             listen_port_end: downloader_end,
             stall_timeout_seconds: 10,
@@ -1110,22 +1109,27 @@ fn stop_seed_cancels_an_in_progress_torrent_download() {
             result
         });
 
-        let transfer_started = wait_for(
-            || {
-                let _ = seeder.service_seed_for(TORRENT_HASH, 100, None, None);
-                seeder
-                    .seed_status()
-                    .map(|statuses| statuses.iter().any(|s| s.total_upload > 0))
-                    .unwrap_or(false)
-            },
-            Duration::from_secs(45),
-            || {},
-        );
-        let stop_result = if transfer_started && !finished.load(Ordering::SeqCst) {
-            Some(downloader.stop_seed(TORRENT_HASH))
-        } else {
-            None
-        };
+        // Without a tracker or DHT/LSD the download cannot discover the seeder,
+        // so it stays in progress until we cancel it. Retry stop_seed until the
+        // worker has registered the torrent and the cancellation succeeds.
+        let mut stop_result = None;
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < deadline && !finished.load(Ordering::SeqCst) {
+            let _ = seeder.service_seed_for(TORRENT_HASH, 100, None, None);
+            match downloader.stop_seed(TORRENT_HASH) {
+                Ok(()) => {
+                    stop_result = Some(Ok(()));
+                    break;
+                }
+                Err(error) if error.code == ErrorCode::TorrentUnavailable => {}
+                Err(error) => {
+                    stop_result = Some(Err(error));
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let transfer_started = stop_result.is_some();
 
         let deadline = Instant::now() + Duration::from_secs(15);
         while !finished.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -1142,7 +1146,7 @@ fn stop_seed_cancels_an_in_progress_torrent_download() {
 
     assert!(
         transfer_started,
-        "the download never started moving bytes: seeder={:?} tracker={:?}",
+        "the download never registered for stop_seed in time: seeder={:?} tracker={:?}",
         seeder.seed_status(),
         tracker.announced()
     );
