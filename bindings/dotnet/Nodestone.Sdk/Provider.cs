@@ -18,7 +18,7 @@ namespace Nodestone
     /// <remarks>
     /// A launcher ships these constants. They are the trust root — the namespace
     /// pins which manifest may be used, and the public keys pin who may sign it.
-    /// Mirrors the C++ <c>nodestone::Provider</c>.
+    /// Mirrors the provider description accepted by the C ABI.
     /// </remarks>
     public sealed class Provider
     {
@@ -83,13 +83,13 @@ namespace Nodestone
         /// this provider's manifest. False by default, which is what the protocol
         /// requires; the switch exists only so an operator running an old
         /// publisher can opt back in. Mirrors
-        /// <c>Provider::allow_legacy_signatures</c>.
+        /// <c>allow_legacy_signatures</c> JSON field.
         /// </summary>
         public bool AllowLegacySignatures { get; }
 
         /// <summary>
         /// The provider used for the official Minecraft namespace — the managed
-        /// equivalent of the C++ <c>Provider::minecraft()</c>.
+        /// equivalent of the provider description the SDK registers for it.
         /// </summary>
         /// <remarks>
         /// The URL comes from <see cref="NodestoneSdk.DefaultCompassUrl"/> rather
@@ -102,7 +102,7 @@ namespace Nodestone
         {
             return new Provider(
                 "minecraft",
-                new[] { NodestoneSdk.DefaultCompassUrl },
+                new[] { "https://compass.nodest.one" },
                 new[] { "RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk" });
         }
     }

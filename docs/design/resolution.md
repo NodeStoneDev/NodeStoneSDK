@@ -1,64 +1,52 @@
-# 解析、停滞与取消
+# 解析与本地路径
 
-本篇讲一次 `downloadFiles()` 内部怎么推进：URL 先被解析成哪个本地路径，卡住时
-怎么判定失败，取消怎么生效，以及多个种子怎么在一个线程上共享一个轮询器。
-接入时需要知道的只有结论，见 [`../launcher-integration.md`](../launcher-integration.md)。
+本文说明 SDK 0.5 如何把 URL、NSFID 标识与版本元数据解析为交付对象和本地路径，以及路径安全、缓存布局、超时与并发约束。实现位于 `crates/nodestone-core/src/client.rs`、`protocol/url.rs`、`metadata.rs` 与 `store.rs`。
 
-## URL 解析：从原始 URL 到磁盘路径
+## 输入类型与规范化
 
-解析阶段不下载任何东西，只把清单里的 URL 变成调用方将来会看到的本地路径。这条
-路径同时是下载的落点，所以两边必须由同一个函数算出来，否则「解析说会写到 A、
-下载写到了 B」。
+`nsfid_from_input` 先裁剪首尾空白：空输入返回 `InvalidArgument`。以 `url:` 或 `sha256:` 开头的字符串按原样作为标识使用；其他字符串必须是绝对 `http` 或 `https` URL，并转换为 `url:` 后接规范化 URL 的 Base64 字节串。`sha256:` 仅在冒号后恰为 64 位十六进制字符（大小写不敏感，匹配时转小写）时被识别为直接哈希。
 
-- **NSFID**：`"url:" + base64(规范化后的 URL)`。同一 URL 换个写法（默认端口、
-  主机名大小写、百分号编码差异）会折叠到同一个 NSFID。
-- **相对路径**：取自种子的文件树，`segments[0]` 是**原始主机名**，于是
-  `libraries.minecraft.net/a/b.jar` 落到
-  `<download_dir>/libraries.minecraft.net/a/b.jar`。保留主机名这一层，是为了让
-  两个主机发布相同子路径时不打架。
-- **落点**：调用方给了 `target_path` 就用它，否则用相对路径；raw_file 没有文件
-  树，取 URL 最后一段当文件名（`?`/`#` 之后丢掉，取不到就用 `download.bin`）。
-- **绝对化**：libtorrent 把重命名目标当作「相对 `save_path`」，所以 SDK 在交给
-  它之前先把目标解析成绝对路径，否则 `downloadFiles()` 会写到比它报告的位置深
-  一层的地方。
+`normalize_url` 的规则是：拒绝含查询串或片段、userinfo、方括号 IPv6、控制字符的 URL；主机转小写并去掉一个尾点；默认端口 80/443 省略，其余端口保留并校验数值；空路径写成 `/`；逐段解码百分号转义并拒绝非法转义、NUL、`.`、`..`、控制字符、`/`、`\`；路径字节只保留 `A-Za-z0-9-_.~!*()`，其余字节以大写 `%HH` 重新编码。因此同一资源的不同书写形式会归并为同一 URL 与 NSFID。
 
-## 停滞窗口 `stall_timeout_seconds`
+解析只接受 URL 与 NSFID 两种输入；版本元数据不作为普通解析的输入，而是在做种规划（`seed_version`）与下载后校验（`download_files` 的 `version_metadata_ids` 与 `metadata_verification`）中把清单条目映射到本地路径。
 
-判据是**载荷字节有没有进展**，与连了几个对等体无关：`total_wanted_done` 涨了
-就重置窗口，否则窗口走完即失败。这样才盖得住旧判据漏掉的形态——对等体连着、
-或者一条 web 种子的 TCP 连接明明活着，却一个字节都不来；从传输层看连接从没
-空闲过，任何 socket 级超时都不会触发。所以错误信息分成两条：`no connected
-peers` 与 `despite N connected peer(s)`，调用方一眼能看出该查网络还是该查源。
-默认 30 秒。C++ 侧填 `0` 关闭这项检查；C ABI 侧填**负数**关闭、填 `0` 是
-"用默认值"，因为 `0` 在那里已经被"取默认值"的约定占掉了（见
-[`c-api.md`](../c-api.md)）。
+## 解析顺序与交付类型
 
-## 取消真的能打断 HTTP
+1. `resolve` 先查询存储中的 NSFI 索引。命中后触发一次按需清单刷新；刷新失败被忽略，再读取最新行或原行返回，避免已知缓存因网络不可用而失效。
+2. 未命中时，若输入为 `sha256:` 加 64 位十六进制，则触发按需刷新并把刷新错误传播给调用方，然后重新查询。若仍无行但聚合清单的直链集合（或带内嵌原始文件的种子条目）声明了该哈希，则合成只含哈希的直接交付行。
+3. 否则返回 `NotFound`。直接交付优先：`download_files` 先调用 `resolve_direct`，仅在得到 `TorrentUnavailable` 时回退到 `resolve_torrent`。`get_file` 与 `get_files` 只解析路径，不下载字节。
+4. 种子解析调用 `get_torrent_internal`：必要时按需刷新清单、从内嵌、URL、磁力或已发布种子缓存取得种子并展开索引；随后按 `rel_path` 或 NSFID 匹配非填充文件。索引为负返回 `TorrentInvalid`；种子存在但未发布目标文件返回 `TorrentUnavailable`。
 
-`HttpClient::get` / `download_to_file` 不再用裸 `ioc.run()` 跑到完成，而是每
-50 ms 让出一次并检查 token（`drive()`）。因此卡住的 DNS 解析、卡住的 TLS
-握手、正在拉取的 `latest.json` / `.minisig` / `.torrent` 都会在下一个 50 ms
-切片被打断，报 `NS_ERROR_CANCELLED`，而不是先把 `total_timeout` 走满。这里
-**没有**引入后台 io 线程：仍然是阻塞、驱动到完成，只是驱动改成了带截止的循环。
+## 目标路径与安全
 
-## 并发下载：一个轮询器，多个种子
+- 显式目标路径（`target_path` 或 `target`）非空时：绝对路径原样使用，相对路径拼接在 `download_dir` 之下；实现不对显式目标做 `safe_join` 或 `..` 清理，路径安全由调用方负责。
+- 直链接收方未给目标时，依次使用直链状态中记录的 `local_path`、`safe_join(download_dir, rel_path)`，最后回退为 `download_dir` 下由来源 URL 生成的可移植文件名，或 `<torrenthash>.bin`。
+- 种子文件未给目标时，先尝试 `safe_join(download_dir, rel_path)`，失败后回退到 URL 文件名或 `<torrenthash>.bin`。
+- `safe_join` 要求相对路径非空、非绝对且所有组件均为普通文件名；出现 `..`、根目录、盘符或前缀即返回空并触发回退。种子解析同时拒绝不可移植的文件路径段，以及仅按 ASCII 小写折叠会冲突的路径。
+- `url_file_name` 与 `make_portable_segment` 会替换非法字节、去掉结尾空格与点，并避开 Windows 保留设备名；回退文件名不会逃出下载目录。
 
-`downloadFiles()` 先把整批的种子都 `add()` 进去（或对已在会话里的
-`prioritize()`），然后**一次** `wait_for_all()` 把最多 `max_parallel_torrents`
-个种子放在同一个线程上轮询；一个完成就补下一个。
+## 版本元数据到本地路径
 
-不能靠"多开几个线程各调 `wait_for()`"来并行：会话只有一条告警队列，每个线程
-`pop_alerts()` 都会抢走别人的告警，于是等待 `cache_flushed_alert` 的那段会空转
-满 60 秒预算。并发上限也不能只写在轮询器里——libtorrent 的 `active_limit`（40）
-和动态计算的 `connections_limit`（`max_parallel_torrents × max_web_seed_connections + 128`，夹在 512–4096，默认 512）是会话级的，`max_web_seed_connections` 是**每种子**
-的，所以把一整批种子提前全加进会话，就等于让它们全部同时传输。这也是为什么
-`add()`/`prioritize()` 被搬进了 `wait_for_all()`，由它按上限逐个放行。
+`seed_version` 从 `version_json` 指向的本地文件读取版本文档；`seed_dir` 为空时以该 JSON 所在目录为 `game_dir`，否则使用 `seed_dir`。`assets_dir` 与 `libraries_dir` 若显式给出则为绝对路径，否则优先使用 `game_dir/<name>`（若为目录），其次使用其同级目录 `<name>`（若为目录），最后仍取 `game_dir/<name>`。
 
-`Progress` 是整批聚合的：`bytes_done`/`files_done` 是已完成组的累计加上在飞
-组的实时值，`bytes_total`/`files_total` 是调用方已知的批次总量。
-`current_nsfid` 取第一个仍在等待的种子的 NSFID——结构体本身没动（它镜像在 C
-ABI 里），一个回调也带不了多个种子名。
+`metadata_local_path` 的映射为：客户端文件映射到 `game_dir/<version_id>.jar`；资源对象按 URL 相对路径映射到 `assets_dir/objects/<path>`；库与本地库去掉前导 `libraries/` 后映射到 `libraries_dir/<path>`；资源索引去掉 `assets/` 后映射到 `assets_dir/<path>`。每条路径都经过 `safe_join`，无法安全映射或缺少 URL 的条目计入 `unknown`。只有文件已存在且大小匹配、并且其来源 URL 的 NSFID 能对应缓存中带种子哈希的行时，才加入做种计划；不修改已有文件。
 
----
+## 缓存目录与下载目录
 
-适用 SDK <SDK 版本> · 最后核对 2026-12-07
+| 位置 | 内容与生命周期 |
+| --- | --- |
+| `cache_dir` | 客户端状态根目录；状态库、清单与元数据缓存、默认会话目录与种子缓存都位于 `<cache_dir>/.nodestone/` 下 |
+| `download_dir` | 最终交付文件、下载中的隐藏 `.part` 文件、版本校验缓存 `.nsverify.json` |
+| `session_state_path` | 覆盖默认会话恢复目录；未设置时使用 `<cache_dir>/.nodestone/session` |
+
+`prune` 先应用当前聚合清单，再只删除 `<cache_dir>/.nodestone/torrents` 下哈希已不在已知种子集合中的 `*.torrent` 文件，不触碰其他缓存或下载目录。`cache_size` 递归统计 `<cache_dir>/.nodestone/` 的字节数，不包含 `cache_dir` 下的其他文件。
+
+## 取消、超时与并发
+
+所有解析、批量与下载入口接受 `CancelHandle`；取消在刷新、HTTP 连接与读取、批量迭代之间轮询，命中时返回错误码 `Cancelled`（33）。批量下载在 `fail_fast` 生效时遇到首个文件失败即返回，否则把逐项失败写入结果；成功文件在启用元数据校验时还会按 `version_metadata_ids` 与 `metadata_verification` 核对版本元数据。
+
+`stall_timeout_seconds` 默认 30 秒，同时用作 HTTP 单次读取超时与种子停滞窗口，取值不大于 0 时关闭；`request_timeout_seconds` 默认 60 秒，`connect_timeout_seconds` 默认 10 秒，版本元数据请求使用 `metadata_timeout_seconds`（默认 15 秒）。HTTP 文件下载把总预算当作空闲限制，每次收到响应块后重新计时。
+
+`max_parallel_torrents` 默认 8，控制单次批量下载中同时推进的种子数量；取值不大于 0 表示不限制。直链文件在批量中按解析结果串行交付，版本元数据校验与种子分组会改变实际完成顺序，但结果仍按请求顺序返回。
+
+适用 SDK 0.5.0 · 最后核对 2026-12-22

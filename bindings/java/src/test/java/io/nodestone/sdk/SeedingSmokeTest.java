@@ -33,9 +33,6 @@ import java.nio.file.Paths;
  */
 public final class SeedingSmokeTest {
 
-    /** How long to keep servicing before giving up on reaching "seeding". */
-    private static final long VERIFY_TIMEOUT_MILLIS = 60_000;
-
     private SeedingSmokeTest() {
         // Static entry point only.
     }
@@ -72,7 +69,6 @@ public final class SeedingSmokeTest {
                     // Seeding needs a listening socket, not the internet.
                     .enableDht(Options.TriState.DISABLED)
                     .enableLsd(Options.TriState.DISABLED)
-                    .manifestTtlSeconds(0)
                     .build();
 
             NodestoneClient client = NodestoneClient.create(
@@ -97,16 +93,16 @@ public final class SeedingSmokeTest {
 
     private static void run(NodestoneClient client, Path torrentFile, Path payload,
                             Path expectedHashFile) throws IOException {
-        // An unreadable .torrent must fail loudly rather than seeding nothing.
-        // The SDK reads it through read_file(), which reports a missing path as
-        // StorageFailure rather than NotFound.
+        // A missing .torrent must fail loudly rather than seeding nothing.
+        // nodestone-core reports a path that is not a torrent file as
+        // TorrentUnavailable (a read failure on an existing file is
+        // StorageFailure).
         try {
             client.seedTorrent(torrentFile.resolveSibling("does-not-exist.torrent").toString());
             throw new AssertionError("seeding a missing .torrent should have thrown");
         } catch (NodestoneException expected) {
-            require(expected.errorCode() == ErrorCode.STORAGE_FAILURE
-                            || expected.errorCode() == ErrorCode.INVALID_ARGUMENT,
-                    "missing .torrent should report STORAGE_FAILURE or INVALID_ARGUMENT, got "
+            require(expected.errorCode() == ErrorCode.TORRENT_UNAVAILABLE,
+                    "missing .torrent should report TORRENT_UNAVAILABLE, got "
                             + expected.errorCode());
             System.out.println("  missing .torrent   -> " + expected.errorCode());
         }
@@ -124,19 +120,14 @@ public final class SeedingSmokeTest {
         }
         System.out.println("  torrenthash        = " + hash);
 
-        SeedStatus status = null;
-        long deadline = System.currentTimeMillis() + VERIFY_TIMEOUT_MILLIS;
-        while (System.currentTimeMillis() < deadline) {
-            status = client.serviceSeed(hash, 100);
-            if (SeedStatus.STATE_SEEDING.equals(status.state())) {
-                break;
-            }
-        }
-        require(status != null, "serviceSeed never returned a status");
+        // service_seed blocks until the torrent reaches seeding/finished (or
+        // fails); it no longer takes a run-for-milliseconds argument.
+        SeedStatus status = client.serviceSeed(hash);
         System.out.println("  state              = " + status.state()
                 + " (" + status.fraction() + " done)");
 
-        require(SeedStatus.STATE_SEEDING.equals(status.state()),
+        require(SeedStatus.STATE_SEEDING.equals(status.state())
+                        || SeedStatus.STATE_FINISHED.equals(status.state()),
                 "the payload never verified; the last state was " + status.state());
         require(hash.equals(status.torrenthash()),
                 "status reported " + status.torrenthash() + " for " + hash);

@@ -6,13 +6,12 @@
 package io.nodestone.sdk;
 
 /**
- * The live state of one seeded torrent, mirroring {@code NodestoneSeedStatus}.
+ * The live state of one seeded torrent, decoded from a {@code seeds} item in
+ * the {@code seed_status} JSON result.
  *
- * <p>The C struct points its string fields at buffers owned by the client, and
- * the C ABI only guarantees them until the next seed-status or service call on
- * that client. So the JNI layer copies all three strings into Java
- * {@code String}s before returning, and an instance is safe to keep, log or
- * hand to another thread.
+ * <p>Every field, including the three strings, is copied into Java
+ * {@code String}s before the native result is released, so an instance is safe
+ * to keep, log or hand to another thread.
  *
  * <p>{@link #state()} is a coarse classification, not a progress measure: a
  * torrent can sit in {@code "stalled"} at 40% for hours. Use

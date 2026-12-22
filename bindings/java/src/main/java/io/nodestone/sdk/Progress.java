@@ -8,10 +8,10 @@ package io.nodestone.sdk;
 /**
  * A snapshot of a batch download's progress.
  *
- * <p>The C ABI hands the SDK's own {@code current_nsfid} pointer to the callback
- * and documents it as valid only for the duration of the call, so this class
- * copies it into a Java {@code String}. Instances are therefore safe to keep
- * (for example to build a log line later), unlike the struct they came from.
+ * <p>The {@code current_nsfid} value in the callback's progress JSON is only
+ * valid for the duration of the call, so this class copies it into a Java
+ * {@code String}. Instances are therefore safe to keep (for example to build a
+ * log line later).
  */
 public final class Progress {
 

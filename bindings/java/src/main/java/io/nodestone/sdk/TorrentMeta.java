@@ -10,8 +10,8 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * A torrent the SDK resolved from {@code latest.json}, mirroring
- * {@code NodestoneTorrentMeta}.
+ * A torrent the SDK resolved from {@code latest.json}, decoded from the
+ * {@code meta} object of a delivery result.
  *
  * <p>The torrent itself already lives in the SDK's store, so the launcher never
  * has to parse a .torrent file or build a magnet link. {@link #files()} is a
@@ -54,7 +54,7 @@ public final class TorrentMeta {
 
     /**
      * Builds a meta from the scalar fields plus the parallel per-file arrays the
-     * JNI layer reads out of {@code NodestoneTorrentMeta}.
+     * JNI layer decodes from the torrent metadata JSON.
      *
      * <p>Arrays rather than objects, for the same reason as
      * {@link BatchResult#fromNative}: the glue stays index arithmetic.

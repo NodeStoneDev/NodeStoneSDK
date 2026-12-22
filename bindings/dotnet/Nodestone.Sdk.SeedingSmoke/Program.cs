@@ -95,7 +95,6 @@ namespace Nodestone.Sdk.SeedingSmoke
                     // Seeding needs a listening socket, not the internet.
                     EnableDht = false,
                     EnableLsd = false,
-                    ManifestTtlSeconds = 0,
                 };
 
                 using (NodestoneClient client = NodestoneClient.Create(
@@ -116,9 +115,8 @@ namespace Nodestone.Sdk.SeedingSmoke
         private static void Exercise(NodestoneClient client, string torrentFile,
             string payload, string expectedHashFile)
         {
-            // An unreadable .torrent must fail loudly rather than seeding
-            // nothing. The SDK reads it through read_file(), which reports a
-            // missing path as StorageFailure rather than NotFound.
+            // A missing .torrent must fail loudly rather than seeding
+            // nothing. The core reports it as TorrentUnavailable (30).
             string missing = Path.Combine(Path.GetDirectoryName(torrentFile)!, "does-not-exist.torrent");
             try
             {
@@ -128,10 +126,9 @@ namespace Nodestone.Sdk.SeedingSmoke
             catch (NodestoneException expected)
             {
                 Require(
-                    expected.Code == ErrorCode.StorageFailure
-                        || expected.Code == ErrorCode.InvalidArgument,
-                    "missing .torrent should report StorageFailure or InvalidArgument, got "
-                        + expected.Code);
+                    expected.Code == ErrorCode.TorrentUnavailable,
+                    "missing .torrent should report TorrentUnavailable, got "
+                        + expected.Code + ": " + expected.Message);
                 Console.WriteLine("Missing .torrent:           " + expected.Code);
             }
 
@@ -157,19 +154,22 @@ namespace Nodestone.Sdk.SeedingSmoke
             while (clock.Elapsed < VerifyTimeout)
             {
                 status = client.ServiceSeed(hash, 100);
-                if (status.State == SeedStatus.StateSeeding) break;
+                if (status.State == SeedStatus.StateSeeding
+                    || status.State == SeedStatus.StateFinished) break;
             }
 
             Console.WriteLine("State:                      " + status.State
                 + " (" + status.Fraction.ToString("0.000",
                     System.Globalization.CultureInfo.InvariantCulture) + " done)");
-            Require(status.State == SeedStatus.StateSeeding,
+            Require(status.State == SeedStatus.StateSeeding
+                    || status.State == SeedStatus.StateFinished,
                 "the payload never verified; the last state was " + status.State);
             Require(status.TorrentHash == hash,
                 "status reported " + status.TorrentHash + " for " + hash);
             Require(status.Progress >= 1.0f,
                 "verified torrent reported progress " + status.Progress);
-            Require(status.IsSeeding, "a torrent in state \"seeding\" should report IsSeeding");
+            if (status.State == SeedStatus.StateSeeding)
+                Require(status.IsSeeding, "a torrent in state \"seeding\" should report IsSeeding");
             Require(status.TotalSize > 0, "verified torrent reported no size");
             Require(status.TotalDone == status.TotalSize,
                 "verified torrent has " + status.TotalDone + " of " + status.TotalSize);

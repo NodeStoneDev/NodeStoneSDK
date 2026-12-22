@@ -1,133 +1,123 @@
 /*
- * Nodestone Client SDK — .NET binding: cooperative cancellation.
+ * Nodestone Client SDK — .NET binding: cooperative cancellation flag.
  * Copyright (c) Nodestone contributors
  * SPDX-License-Identifier: Apache-2.0
  */
 
 using System;
-using System.Runtime.InteropServices;
+using System.Collections.Generic;
 using System.Threading;
 
 namespace Nodestone
 {
     /// <summary>
-    /// A cooperative cancellation flag for batch downloads.
+    /// A reusable cancellation flag passed to SDK operations. When
+    /// <see cref="Cancel"/> is called, in-flight calls receive a cancel
+    /// handle that has already been cancelled; <see cref="Reset"/> clears the
+    /// flag for reuse after the call returns.
     /// </summary>
-    /// <remarks>
-    /// <para>
-    /// The C ABI takes a <c>const int*</c> that the SDK reads from its own thread
-    /// and stops as soon as it becomes non-zero, so the flag must live in
-    /// unmanaged memory rather than in a managed <see cref="bool"/> field — a
-    /// managed object's address is not stable, and a <c>ref bool</c> cannot be
-    /// passed across the P/Invoke boundary as a raw pointer.
-    /// </para>
-    /// <para>
-    /// This type owns one such 4-byte block and exposes <see cref="Cancel"/>, which
-    /// is safe to call from any thread (including a UI thread while the download
-    /// runs). <see cref="Write"/> is a volatile unmanaged store, so the SDK's read
-    /// observes it without the runtime needing to know about the shared memory.
-    /// </para>
-    /// <para>
-    /// Disposal is idempotent. Do not dispose a flag while a download that uses it
-    /// is still running.
-    /// </para>
-    /// </remarks>
     public sealed class CancellationFlag : IDisposable
     {
-        /// <summary>The block the SDK reads; zero once disposed.</summary>
-        private IntPtr m_pointer;
+        private readonly object m_gate = new object();
+        private readonly List<Action> m_onCancel = new List<Action>();
+        private readonly CancellationTokenSource m_source = new CancellationTokenSource();
+        private bool m_cancelled;
+        private bool m_disposed;
 
-        /// <summary>
-         /// The same allocation, kept separately so the finalizer can still free
-         /// it after <see cref="Dispose"/> has hidden the pointer.
-         /// </summary>
-        private IntPtr m_allocation;
-
-        /// <summary>Allocates a fresh, not-yet-cancelled flag.</summary>
+        /// <summary>Creates an uncancelled flag.</summary>
         public CancellationFlag()
         {
-            m_allocation = Marshal.AllocHGlobal(sizeof(int));
-            Marshal.WriteInt32(m_allocation, 0);
-            m_pointer = m_allocation;
         }
 
-        /// <summary>
-        /// Frees the block if the caller never did.
-        ///
-        /// The allocation outlives <see cref="Dispose"/> on purpose: a download
-        /// thread may still be reading the flag when the launcher disposes it, and
-        /// freeing four bytes eagerly turns that into a use-after-free in native
-        /// code. The finalizer runs only once no managed reference is left, which
-        /// is the first moment at which that cannot happen.
-        /// </summary>
-        ~CancellationFlag()
-        {
-            IntPtr allocation = m_allocation;
-            m_allocation = IntPtr.Zero;
-            if (allocation != IntPtr.Zero) Marshal.FreeHGlobal(allocation);
-        }
-
-        /// <summary>
-        /// The native pointer to hand to the SDK. <see cref="IntPtr.Zero"/> once
-        /// the flag has been disposed, which the SDK treats as "never cancel".
-        /// </summary>
-        internal IntPtr Pointer
-        {
-            get
-            {
-                IntPtr pointer = Volatile.Read(ref m_pointer);
-                if (pointer == IntPtr.Zero)
-                    throw new ObjectDisposedException(nameof(CancellationFlag));
-                return pointer;
-            }
-        }
-
-        /// <summary>
-        /// True once <see cref="Cancel"/> has been called and the flag has been
-        /// released.
-        /// </summary>
+        /// <summary>True once <see cref="Cancel"/> has been called and until <see cref="Reset"/>.</summary>
         public bool IsCancellationRequested
         {
-            get
+            get { lock (m_gate) return m_cancelled; }
+        }
+
+        /// <summary>Requests cancellation of every operation currently using this flag.</summary>
+        public void Cancel()
+        {
+            lock (m_gate)
             {
-                // A disposed flag has been released, and a caller polling it is
-                // asking "should I stop?" — the honest answer is yes.
-                IntPtr pointer = Volatile.Read(ref m_pointer);
-                return pointer == IntPtr.Zero || Marshal.ReadInt32(pointer) != 0;
+                if (m_disposed) throw new ObjectDisposedException(nameof(CancellationFlag));
+                if (m_cancelled) return;
+                m_cancelled = true;
+                // Invoke under the lock so Unregister (and the caller freeing the
+                // native cancel handle) cannot race with an in-flight cancel.
+                foreach (Action callback in m_onCancel) callback();
             }
         }
 
-        /// <summary>Asks the SDK to stop the download.</summary>
-        /// <remarks>
-        /// The download surfaces the stop as a <see cref="NodestoneException"/> with
-        /// <see cref="ErrorCode.Cancelled"/>. Cancelling is a request, not a hard
-        /// stop: the call returns once the SDK has noticed the flag.
-        /// </remarks>
-        public void Cancel()
-        {
-            Write(1);
-        }
-
-        /// <summary>Clears the flag so the same instance can be reused.</summary>
+        /// <summary>Clears the flag so the instance can be used for a new operation.</summary>
         public void Reset()
         {
-            Write(0);
+            lock (m_gate)
+            {
+                if (m_disposed) throw new ObjectDisposedException(nameof(CancellationFlag));
+                m_cancelled = false;
+            }
         }
 
-        /// <summary>Releases the flag. Idempotent and safe from any thread.</summary>
+        /// <summary>
+        /// Registers an ABI cancel handle to be cancelled when this flag is
+        /// cancelled, and applies an already-requested cancellation. Returns a
+        /// subscription that unregisters the handle when the call ends.
+        /// </summary>
+        internal IDisposable Register(IntPtr cancelHandle)
+        {
+            if (cancelHandle == IntPtr.Zero) return NoopDisposable.Instance;
+            Action action = () => NativeMethods.nodestone_cancel_cancel(cancelHandle);
+            bool runNow = false;
+            lock (m_gate)
+            {
+                if (m_disposed) throw new ObjectDisposedException(nameof(CancellationFlag));
+                if (m_cancelled) runNow = true;
+                else m_onCancel.Add(action);
+            }
+            if (runNow) action();
+            return new Subscription(this, action);
+        }
+
+        /// <summary>Releases the managed flag. Does not free native handles owned by calls.</summary>
         public void Dispose()
         {
-            // Interlocked, so two threads racing here cannot both free the block:
-            // the loser sees zero and does nothing.
-            Interlocked.Exchange(ref m_pointer, IntPtr.Zero);
-            GC.SuppressFinalize(this);
+            lock (m_gate)
+            {
+                m_disposed = true;
+                m_onCancel.Clear();
+            }
+            m_source.Dispose();
         }
 
-        private void Write(int value)
+        private void Unregister(Action action)
         {
-            IntPtr pointer = Volatile.Read(ref m_pointer);
-            if (pointer == IntPtr.Zero) return;
-            Marshal.WriteInt32(pointer, value);
+            lock (m_gate) m_onCancel.Remove(action);
+        }
+
+        private sealed class Subscription : IDisposable
+        {
+            private CancellationFlag? m_owner;
+            private readonly Action m_action;
+
+            internal Subscription(CancellationFlag owner, Action action)
+            {
+                m_owner = owner;
+                m_action = action;
+            }
+
+            public void Dispose()
+            {
+                CancellationFlag? owner = m_owner;
+                m_owner = null;
+                owner?.Unregister(m_action);
+            }
+        }
+
+        internal sealed class NoopDisposable : IDisposable
+        {
+            internal static readonly NoopDisposable Instance = new NoopDisposable();
+            public void Dispose() { }
         }
     }
 }

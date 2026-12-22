@@ -1,16 +1,43 @@
 [workspace]
-members = ["bindings/rust/nodestone-sys", "bindings/rust/nodestone-core"]
+members = [
+    "crates/nodestone-core",
+    "crates/nodestone-engine",
+    "crates/nodestone-capi",
+]
 resolver = "2"
 
+# Release artifacts are shipped in the native, Java and .NET SDK packages, so
+# optimize for size. `panic = "unwind"` is required: the C ABI boundary catches
+# panics with `catch_unwind` instead of aborting the host process. Symbol
+# stripping of the packaged shared libraries (with an ad-hoc re-sign on macOS)
+# happens in scripts/package-050.sh.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug = false
+strip = "debuginfo"
+incremental = false
+
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
-rust-version = "1.74"
+rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/NodeStoneDev/NodeStoneSDK"
 authors = ["Nodestone contributors"]
 
 [workspace.dependencies]
+base64 = "0.22"
+blake2 = "0.10"
+crc32fast = "1"
+ed25519-dalek = { version = "3", default-features = false }
+flate2 = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "socks", "json", "system-proxy"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }

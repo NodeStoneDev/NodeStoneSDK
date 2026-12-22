@@ -49,8 +49,9 @@ namespace Nodestone
     /// into the native return value.
     /// </para>
     /// <para>
-    /// The callback runs on the SDK's download thread, so it must not block for
-    /// long and must not call back into the same client. An exception thrown here
+    /// The callback runs synchronously on the calling thread, before the batch
+    /// call returns, so it must not block for long and must not call back into
+    /// the same client. An exception thrown here
     /// cannot unwind through native frames: the binding catches it, aborts the
     /// download, and rethrows it from the batch call, which is the closest
     /// behaviour that preserves the caller's intent.

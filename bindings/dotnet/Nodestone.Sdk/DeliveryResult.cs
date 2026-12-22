@@ -13,8 +13,9 @@ namespace Nodestone
     /// </summary>
     /// <remarks>
     /// A manifest entry names either a BitTorrent v2 torrent or one raw file, so
-    /// a lookup is a tagged union. Mirrors the C++ <c>DeliveryResult</c> and the
-    /// C ABI's <c>NodestoneDeliveryResult</c>.
+    /// a lookup is a tagged union. Decoded from the <c>delivery</c> object of
+    /// <c>get_torrent</c> / <c>get_torrent_for_url</c>, tagged by its
+    /// <c>kind</c> field.
     /// </remarks>
     public sealed class DeliveryResult
     {

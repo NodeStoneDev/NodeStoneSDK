@@ -1,248 +1,205 @@
 #!/usr/bin/env python3
-"""Pack a bundle directory into a byte-for-byte reproducible archive.
+"""Create deterministic release archives from a staged directory.
 
-`zip -r` and `tar -czf` both put the wall clock into the archive: zip stores each
-file's mtime and, by default, a varying set of extra attributes; gzip stores the
-time it ran and the archive's own filename in its header. Two runs of the release
-workflow a minute apart therefore produce different SHA-256 sums for the same
-inputs, which destroys the only cheap check a sceptical user has -- "download the
-archive twice, compare the hash".
+The same staged tree packs to the same bytes regardless of file mtimes, the
+current timezone, umask, uid/gid or directory enumeration order:
 
-This script fixes every one of those fields:
+* entries are sorted by their UTF-8 archive path;
+* file modes are normalised (0644, or 0755 when any execute bit is set);
+  directory modes are 0755 and symlinks 0777;
+* mtimes come from --epoch / SOURCE_DATE_EPOCH (0 by default), never from the
+  filesystem;
+* uid/gid are 0 and user/group names are empty in tar archives;
+* gzip headers carry no file name and mtime 0;
+* zip entries use a fixed DOS timestamp derived from the epoch.
 
-  * names are sorted bytewise (LC_ALL=C equivalent) so directory traversal order
-    on the build machine cannot leak into the archive;
-  * every mtime is SOURCE_DATE_EPOCH, every uid/gid is 0, every user/group name
-    is empty;
-  * zip entries are written with a fixed external attribute set and a fixed
-    compression level, and `create_system` is forced to 3 (Unix) so the archive
-    does not change shape depending on which OS packed it;
-  * the gzip header carries mtime 0 and no embedded filename.
-
-Symlinks are stored as links (the Linux bundle relies on SONAME symlinks), never
-followed, so the archive cannot silently grow duplicates.
-
-Usage:
-  scripts/pack.py --root <dir> --out <archive> --epoch <seconds> [--prefix <name>]
-
-`--prefix` is the directory name the bundle should have inside the archive,
-defaulting to the basename of --root.
-
-Exit codes: 1 on a missing root, an unsupported format, or a symlink whose target
-escapes the archive root (which would make the archive non-relocatable).
+Only the Python standard library is used, so the script runs unchanged on
+Linux, macOS and Windows (Git Bash / MSYS2).
 """
 
 import argparse
 import gzip
 import io
 import os
-import posixpath
 import stat
 import sys
-
-import msyspath
 import tarfile
+import time
 import zipfile
 
-# Fixed mtime for every member. Zip cannot represent dates before 1980, and a
-# zero epoch would be clamped by unzip implementations anyway.
-MIN_ZIP_EPOCH = 315532800  # 1980-01-01T00:00:00Z
-
-# What the file type bits mean for the archive. Keeping these fixed is what makes
-# the external_attr column identical between builds and between platforms.
+MIN_ZIP_EPOCH = 315532800  # 1980-01-01T00:00:00Z, the earliest zip timestamp
+MAX_ZIP_EPOCH = 4354819199  # 2107-12-31T23:59:59Z
 MODE_FILE = 0o644
 MODE_EXEC = 0o755
 MODE_DIR = 0o755
 MODE_LINK = 0o777
 
 
-def die(msg):
-    sys.stderr.write("pack: %s\n" % msg)
-    raise SystemExit(1)
+def _posix(path):
+    return path.replace(os.sep, "/").replace("\\", "/")
 
 
-def collect(root):
-    """Every entry under root, as sorted (archive_name, kind, source_path).
-
-    os.walk order is filesystem-dependent, so the results are sorted before use.
-    Symlinks are recorded as links and never descended into: a link to a
-    directory would otherwise duplicate a whole subtree under a second name.
-    """
-    entries = []
-    root = os.path.abspath(root)
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames.sort()
-        rel_dir = os.path.relpath(dirpath, root)
-        if rel_dir == ".":
-            rel_dir = ""
-        for name in sorted(dirnames):
-            p = os.path.join(dirpath, name)
-            rel = posixpath.join(rel_dir.replace(os.sep, "/"), name)
-            if os.path.islink(p):
-                entries.append((rel, "link", p))
-                dirnames.remove(name)  # do not descend through a link
-            else:
-                entries.append((rel, "dir", p))
-        for name in sorted(filenames):
-            p = os.path.join(dirpath, name)
-            rel = posixpath.join(rel_dir.replace(os.sep, "/"), name)
-            kind = "link" if os.path.islink(p) else "file"
-            entries.append((rel, kind, p))
-    entries.sort(key=lambda e: e[0].encode("utf-8"))
-    return entries
+def _norm_rel(rel):
+    rel = rel.strip("/")
+    if not rel or rel == ".":
+        return ""
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise SystemExit("invalid relative path component in %r" % rel)
+    return rel
 
 
-def check_links(root, entries):
-    """Reject links that point outside the archive.
-
-    A bundle is unpacked somewhere else than it was built, so a link that
-    resolves only on the build machine is a defect that surfaces at runtime on
-    the user's machine. Catching it here turns that into a build failure.
-    """
-    root = os.path.abspath(root)
-    for rel, kind, p in entries:
-        if kind != "link":
+def _check_link(rel, target):
+    if target.startswith("/") or target.startswith("\\"):
+        raise SystemExit("refusing absolute symlink: %s -> %s" % (rel, target))
+    if len(target) > 1 and target[1] == ":":
+        raise SystemExit("refusing drive-qualified symlink: %s -> %s" % (rel, target))
+    base = rel.rsplit("/", 1)[0] if "/" in rel else ""
+    depth = 0
+    for part in (base.split("/") if base else []) + target.replace("\\", "/").split("/"):
+        if part in ("", "."):
             continue
-        target = os.readlink(p)
-        if os.path.isabs(target):
-            die("%s is an absolute symlink (%s); the archive would not be "
-                "relocatable" % (rel, target))
-        resolved = posixpath.normpath(
-            posixpath.join(posixpath.dirname(rel), target.replace(os.sep, "/")))
-        if resolved.startswith(".."):
-            die("%s points outside the archive (%s)" % (rel, target))
+        if part == "..":
+            depth -= 1
+            if depth < 0:
+                raise SystemExit("refusing symlink escaping archive root: %s -> %s" % (rel, target))
+        else:
+            depth += 1
 
 
-def mode_for(kind, p):
-    if kind == "dir":
-        return MODE_DIR
-    if kind == "link":
-        return MODE_LINK
-    st = os.lstat(p)
-    # Only the executable bit is meaningful and portable; everything else is
-    # normalised so a umask difference between runners cannot change the hash.
-    return MODE_EXEC if (st.st_mode & stat.S_IXUSR) else MODE_FILE
+def collect(root, prefix):
+    """Return sorted (kind, rel, mode, payload) entries below root."""
+    if not os.path.isdir(root):
+        raise SystemExit("stage root is not a directory: %s" % root)
+    entries = []
+
+    def walk(abs_dir, rel_dir):
+        with os.scandir(abs_dir) as it:
+            items = sorted(it, key=lambda e: e.name)
+        for item in items:
+            rel = item.name if not rel_dir else rel_dir + "/" + item.name
+            if item.is_symlink():
+                target = os.readlink(item.path)
+                _check_link(rel, target)
+                entries.append(("symlink", rel, MODE_LINK, target))
+            elif item.is_dir(follow_symlinks=False):
+                entries.append(("dir", rel, MODE_DIR, None))
+                walk(item.path, rel)
+            elif item.is_file(follow_symlinks=False):
+                st = item.stat(follow_symlinks=False)
+                mode = MODE_EXEC if (st.st_mode & 0o111) else MODE_FILE
+                with open(item.path, "rb") as fh:
+                    data = fh.read()
+                entries.append(("file", rel, mode, data))
+            else:
+                raise SystemExit("unsupported filesystem entry in stage: %s" % item.path)
+
+    walk(root, "")
+    prefix = _norm_rel(prefix) if prefix else ""
+    entries.sort(key=lambda e: e[1].encode("utf-8"))
+    if prefix:
+        entries.insert(0, ("dir", "", MODE_DIR, None))
+    return entries, prefix
 
 
-def write_zip(root, out, epoch, prefix, level):
-    when = max(epoch, MIN_ZIP_EPOCH)
-    import time
-    stamp = time.gmtime(when)[:6]  # (Y, M, D, h, m, s), all >= 1980
-    entries = collect(root)
-    check_links(root, entries)
+def _arcname(prefix, rel):
+    if not rel:
+        return prefix
+    return prefix + "/" + rel if prefix else rel
 
-    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED,
-                         compresslevel=level) as zf:
-        for rel, kind, p in entries:
-            arcname = prefix + "/" + rel if prefix else rel
+
+def write_zip(entries, prefix, out_path, epoch, level):
+    dt = tuple(time.gmtime(max(MIN_ZIP_EPOCH, min(epoch, MAX_ZIP_EPOCH)))[:6])
+    tmp_path = out_path + ".tmp"
+    with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=level) as zf:
+        for kind, rel, mode, payload in entries:
+            arc = _arcname(prefix, rel)
             if kind == "dir":
-                # An explicit directory entry keeps empty directories and makes
-                # the member list independent of which files happen to be inside.
-                zi = zipfile.ZipInfo(arcname + "/", date_time=stamp)
+                zi = zipfile.ZipInfo(arc + "/", date_time=dt)
                 zi.create_system = 3
                 zi.external_attr = ((stat.S_IFDIR | MODE_DIR) << 16) | 0x10
                 zi.compress_type = zipfile.ZIP_STORED
                 zf.writestr(zi, b"")
-                continue
-            if kind == "link":
-                target = os.readlink(p).replace(os.sep, "/")
-                zi = zipfile.ZipInfo(arcname, date_time=stamp)
+            elif kind == "symlink":
+                zi = zipfile.ZipInfo(arc, date_time=dt)
                 zi.create_system = 3
                 zi.external_attr = (stat.S_IFLNK | MODE_LINK) << 16
-                zi.compress_type = zipfile.ZIP_STORED
-                zf.writestr(zi, target.encode("utf-8"))
-                continue
-            zi = zipfile.ZipInfo(arcname, date_time=stamp)
-            zi.create_system = 3
-            zi.external_attr = (stat.S_IFREG | mode_for(kind, p)) << 16
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            # No extra field: zipfile would otherwise add a UT/ux timestamp that
-            # varies per build.
-            zi.extra = b""
-            with open(p, "rb") as fh:
-                zf.writestr(zi, fh.read())
-    return len(entries)
+                zf.writestr(zi, payload.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED,
+                            compresslevel=level)
+            else:
+                zi = zipfile.ZipInfo(arc, date_time=dt)
+                zi.create_system = 3
+                zi.external_attr = (stat.S_IFREG | mode) << 16
+                zf.writestr(zi, payload, compress_type=zipfile.ZIP_DEFLATED, compresslevel=level)
+    os.replace(tmp_path, out_path)
 
 
-def write_targz(root, out, epoch, prefix):
-    entries = collect(root)
-    check_links(root, entries)
-
-    # The gzip header must not carry the run time or the output filename.
-    raw = open(out, "wb")
-    gz = gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9)
-    try:
-        with tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as tf:
-            for rel, kind, p in entries:
-                arcname = prefix + "/" + rel if prefix else rel
-                ti = tarfile.TarInfo(arcname)
-                ti.mtime = epoch
-                ti.uid = ti.gid = 0
-                ti.uname = ti.gname = ""
-                if kind == "dir":
-                    ti.type = tarfile.DIRTYPE
-                    ti.mode = MODE_DIR
-                    ti.size = 0
-                    tf.addfile(ti)
-                elif kind == "link":
-                    ti.type = tarfile.SYMTYPE
-                    ti.mode = MODE_LINK
-                    ti.linkname = os.readlink(p).replace(os.sep, "/")
-                    ti.size = 0
-                    tf.addfile(ti)
-                else:
-                    ti.type = tarfile.REGTYPE
-                    ti.mode = mode_for(kind, p)
-                    ti.size = os.path.getsize(p)
-                    with open(p, "rb") as fh:
-                        tf.addfile(ti, fh)
-    finally:
-        gz.close()
-        raw.close()
-    return len(entries)
+def write_targz(entries, prefix, out_path, epoch):
+    tmp_path = out_path + ".tmp"
+    with open(tmp_path, "wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as gz:
+            with tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as tf:
+                for kind, rel, mode, payload in entries:
+                    arc = _arcname(prefix, rel)
+                    ti = tarfile.TarInfo(arc + "/" if kind == "dir" else arc)
+                    ti.mtime = epoch
+                    ti.uid = 0
+                    ti.gid = 0
+                    ti.uname = ""
+                    ti.gname = ""
+                    if kind == "dir":
+                        ti.type = tarfile.DIRTYPE
+                        ti.mode = MODE_DIR
+                        ti.size = 0
+                        tf.addfile(ti, io.BytesIO())
+                    elif kind == "symlink":
+                        ti.type = tarfile.SYMTYPE
+                        ti.mode = MODE_LINK
+                        ti.linkname = payload
+                        ti.size = 0
+                        tf.addfile(ti, io.BytesIO())
+                    else:
+                        ti.type = tarfile.REGTYPE
+                        ti.mode = mode
+                        ti.size = len(payload)
+                        tf.addfile(ti, io.BytesIO(payload))
+    os.replace(tmp_path, out_path)
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--root", required=True, help="bundle directory to pack")
-    ap.add_argument("--out", required=True, help="archive to write")
-    ap.add_argument("--epoch", type=int, required=True,
-                    help="SOURCE_DATE_EPOCH: the one timestamp any member may have")
-    ap.add_argument("--prefix", help="directory name inside the archive")
-    ap.add_argument("--format", choices=["zip", "tar.gz"],
-                    help="default: inferred from --out")
-    ap.add_argument("--level", type=int, default=6,
-                    help="deflate level for zip members (fixed on purpose)")
-    args = ap.parse_args(
-        msyspath.normalize_all(sys.argv[1:] if argv is None else argv))
-
-    root = os.path.abspath(args.root)
-    if not os.path.isdir(root):
-        die("bundle directory not found: %s" % root)
+    parser = argparse.ArgumentParser(description="Create a deterministic zip or tar.gz archive.")
+    parser.add_argument("--root", required=True, help="staged directory to archive")
+    parser.add_argument("--out", required=True, help="output archive path")
+    parser.add_argument("--format", choices=("zip", "tar.gz"), default=None)
+    parser.add_argument("--prefix", default="", help="optional top-level directory inside the archive")
+    parser.add_argument("--epoch", type=int, default=None,
+                        help="fixed mtime in seconds (default: SOURCE_DATE_EPOCH or 0)")
+    parser.add_argument("--level", type=int, default=9, help="zip compression level (default: 9)")
+    args = parser.parse_args(argv)
 
     fmt = args.format
     if fmt is None:
         fmt = "zip" if args.out.lower().endswith(".zip") else "tar.gz"
+    epoch = args.epoch
+    if epoch is None:
+        raw = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
+        epoch = int(raw) if raw else 0
+    if epoch < 0:
+        raise SystemExit("--epoch must be non-negative")
+    if not 0 <= args.level <= 9:
+        raise SystemExit("--level must be between 0 and 9")
 
-    prefix = args.prefix
-    if prefix is None:
-        prefix = os.path.basename(root.rstrip("/\\"))
-
+    entries, prefix = collect(args.root, args.prefix)
     out_dir = os.path.dirname(os.path.abspath(args.out))
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
-    # Remove first: appending to an existing archive would carry its old members.
     if os.path.exists(args.out):
         os.remove(args.out)
-
     if fmt == "zip":
-        n = write_zip(root, args.out, args.epoch, prefix, args.level)
+        write_zip(entries, prefix, args.out, epoch, args.level)
     else:
-        n = write_targz(root, args.out, args.epoch, prefix)
-
-    size = os.path.getsize(args.out)
-    print("packed %d entries from %s -> %s (%s, %d bytes, mtime %d)"
-          % (n, root, args.out, fmt, size, args.epoch))
+        write_targz(entries, prefix, args.out, epoch)
+    print("packed %s (%d entries, epoch %d)" % (args.out, len(entries), epoch))
     return 0
 
 

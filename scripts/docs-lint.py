@@ -16,41 +16,42 @@ import re
 import sys
 from pathlib import Path
 
-# Maximum line counts per document.  Mirrors the convention section of
-# docs/README.md.  Keys are repository-relative POSIX paths; a key containing
-# "*" expands to every matching Markdown file.
+# Maximum line counts per document.  Keys are repository-relative POSIX paths.
 LINE_BUDGETS = {
-    "README.md": 110,
-    "docs/README.md": 60,
-    "docs/launcher-integration.md": 120,
-    "docs/c-api.md": 320,
-    "docs/seeding.md": 90,
-    "docs/building.md": 300,
-    "docs/release-playbook.md": 300,
-    "docs/reproducible-build.md": 450,
-    "docs/libtorrent-patch.md": 620,
-    "bindings/dotnet/README.md": 160,
-    "bindings/java/README.md": 160,
-    "bindings/test-fixtures/seeding/README.md": 60,
-    "docs/design/*.md": 300,
-    "cmake/fork-pending/README.md": 120,
-}
-
-# Budgets recorded as debt: exceeding them is a warning, not an error, until
-# the document is reworked.
-DEFERRED_BUDGETS = {
-    "docs/reproducible-build.md",
+    "README.md": 150,
+    "docs/README.md": 90,
+    "docs/architecture.md": 160,
+    "docs/building.md": 130,
+    "docs/c-api-v0.md": 380,
+    "docs/client-guide.md": 200,
+    "docs/launcher-integration.md": 150,
+    "docs/libtorrent-patch.md": 110,
+    "docs/release-playbook.md": 130,
+    "docs/reproducible-build.md": 80,
+    "docs/roadmap.md": 60,
+    "docs/seeding.md": 130,
+    "docs/testing.md": 130,
+    "docs/design/*.md": 140,
+    "cmake/fork-pending/README.md": 60,
 }
 
 # Documents that must end with the SDK/check-date footer.
 FOOTER_REQUIRED = (
+    "README.md",
     "docs/README.md",
-    "docs/launcher-integration.md",
-    "docs/c-api.md",
-    "docs/seeding.md",
+    "docs/architecture.md",
     "docs/building.md",
+    "docs/c-api-v0.md",
+    "docs/client-guide.md",
+    "docs/launcher-integration.md",
+    "docs/libtorrent-patch.md",
+    "docs/release-playbook.md",
+    "docs/reproducible-build.md",
+    "docs/roadmap.md",
+    "docs/seeding.md",
+    "docs/testing.md",
     "docs/design/*.md",
-    "bindings/*/README.md",
+    "cmake/fork-pending/README.md",
 )
 
 # CJK ratio scopes: (label, minimum ratio, finding level, patterns).
@@ -62,10 +63,10 @@ CJK_SCOPES = (
         (
             "README.md",
             "docs/README.md",
+            "docs/c-api-v0.md",
+            "docs/client-guide.md",
             "docs/launcher-integration.md",
-            "docs/c-api.md",
             "docs/seeding.md",
-            "bindings/*/README.md",
         ),
     ),
     (
@@ -73,33 +74,36 @@ CJK_SCOPES = (
         0.70,
         "warn",
         (
+            "docs/architecture.md",
             "docs/building.md",
             "docs/libtorrent-patch.md",
             "docs/release-playbook.md",
             "docs/reproducible-build.md",
+            "docs/roadmap.md",
+            "docs/testing.md",
             "docs/design/*.md",
+            "cmake/fork-pending/README.md",
         ),
     ),
 )
 
-# Markdown documents that are linted at all (budgets may add more).
+# Markdown documents that are linted at all.
 DOC_PATTERNS = (
     "README.md",
     "docs/*.md",
     "docs/design/*.md",
-    "bindings/*/README.md",
-    "bindings/test-fixtures/seeding/README.md",
     "cmake/fork-pending/README.md",
 )
 
 FENCE_LANGUAGES = (
     "c",
-    "cpp",
     "csharp",
     "java",
+    "rust",
     "bash",
     "cmake",
     "json",
+    "toml",
     "text",
     "markdown",
 )
@@ -120,22 +124,32 @@ TABLE_LINE_RE = re.compile(r"^\s*\|")
 LINK_TARGET_ONLY_RE = re.compile(r"\]\([^)\n]*\)")
 # ASCII word boundaries so a version immediately after CJK text still matches.
 VERSION_RE = re.compile(r"\b0\.\d+\.\d+\b", re.ASCII)
-# A bare version literal is only a defect when it states the current version;
-# historical citations ("SDK 0.3.0 的 d14e31c ...") are legitimate.
+# A bare version literal is only a defect when it states the current version.
 VERSION_CLAIM_RE = re.compile(
     r"适用 SDK|当前版本|最新版本|SDK 版本|版本号|sdk_version"
 )
 FOOTER_RE = re.compile(r"^适用 SDK .+ · 最后核对 \d{4}-\d{2}-\d{2}$")
 FOOTER_EXAMPLE = "适用 SDK <SDK 版本> · 最后核对 YYYY-MM-DD"
-ERROR_TABLE_ROW_RE = re.compile(
-    r"^\s*\|\s*`(NS_ERROR_[A-Z0-9_]+)`\s*\|\s*"
-    r"(-?(?:0[xX][0-9A-Fa-f]+|\d+))\s*\|"
+
+# Terms that must not appear in the Rust-project documentation: legacy
+# implementation language references, earlier ABI wording, upgrade notices,
+# and history-file references.
+BANNED_TERMS = (
+    ("C++", re.compile(r"(?<![A-Za-z0-9])C\+\+(?![A-Za-z0-9])")),
+    ("cpp", re.compile(r"(?i)\bcpp\b")),
+    ("0.4", re.compile(r"(?<![\w.])0\.4(?!\d)")),
+    ("ns5", re.compile(r"(?i)ns5")),
+    ("nodestone5", re.compile(r"(?i)nodestone[\s_-]?5\b")),
+    ("generation 5", re.compile(r"(?i)generation[\s_-]?5\b")),
+    ("ABI 5", re.compile(r"(?i)\bABI[\s_-]?5\b")),
+    ("v5", re.compile(r"(?i)\bv5\b")),
+    ("rewrite-0.5", re.compile(r"(?i)rewrite-0\.5")),
+    ("迁移", re.compile("迁移")),
+    ("migration", re.compile(r"(?i)migrat")),
+    ("CHANGELOG", re.compile(r"(?i)changelog")),
 )
 
 SKIP_SCHEMES = ("http://", "https://", "mailto:")
-C_API_REL = "include/nodestone/c_api.h"
-TYPES_REL = "include/nodestone/types.h"
-DOC_C_API_REL = "docs/c-api.md"
 
 RULES = (
     ("line-budget", "error", "per-file maximum line counts"),
@@ -143,7 +157,7 @@ RULES = (
     ("cjk-ratio", "error/warn", "CJK-to-Latin character ratio"),
     ("english-paragraph", "error", "English-only prose paragraphs"),
     ("link-check", "error", "local link files and anchors resolve"),
-    ("error-codes", "error", "C ABI error codes match docs/c-api.md"),
+    ("banned-terms", "error", "forbidden legacy, migration or ABI wording"),
     ("version-literal", "warn", "bare 0.x.y version literals"),
     ("footer", "warn", "required SDK footer line"),
 )
@@ -155,14 +169,6 @@ _GLOB_CACHE = {}
 def is_reference_line(line):
     """True for table rows and headings, which are excluded from the ratio."""
     return TABLE_LINE_RE.match(line) is not None or HEADING_RE.match(line) is not None
-
-
-def budget_level(pattern):
-    return "warn" if pattern in DEFERRED_BUDGETS else "error"
-
-
-def deferred_note(pattern):
-    return " (deferred)" if pattern in DEFERRED_BUDGETS else ""
 
 
 def has_glob(pattern):
@@ -370,11 +376,7 @@ def parse_link_target(line, start):
     if not raw:
         return "", cursor + 1
     parts = raw.split(None, 1)
-    target = parts[0]
-    if len(parts) == 2 and parts[1][:1] in "\"'":
-        # A "title" after the URL: keep just the URL.
-        pass
-    return target, cursor + 1
+    return parts[0], cursor + 1
 
 
 def iter_link_targets(line):
@@ -396,41 +398,6 @@ def iter_link_targets(line):
         if target:
             yield target
         position = max(end, close + 2)
-
-
-def mask_comments(lines):
-    """Blank C/C++ comments while preserving line numbers and line count."""
-    text = "\n".join(lines)
-    text = re.sub(
-        r"/\*.*?\*/",
-        lambda match: "\n" * match.group(0).count("\n"),
-        text,
-        flags=re.S,
-    )
-    text = re.sub(r"//[^\n]*", "", text)
-    return text.splitlines()
-
-
-def camel_to_snake(name):
-    step = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
-    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", step).upper()
-
-
-def cxx_abi_candidates(name):
-    """Possible NS_ERROR_* names for a C++ ErrorCode enumerator."""
-    snake = camel_to_snake(name)
-    candidates = ["NS_ERROR_" + snake]
-    if snake.endswith("_ERROR") and snake != "ERROR":
-        candidates.append("NS_ERROR_" + snake[:-len("_ERROR")])
-    return candidates
-
-
-def snake_to_pascal(name):
-    return "".join(
-        part[:1].upper() + part[1:].lower()
-        for part in name.split("_")
-        if part
-    )
 
 
 def version_inside_longer_number(line, start, end):
@@ -456,6 +423,11 @@ def version_inside_sha_token(line, start, end):
     return re.fullmatch(r"[0-9a-fA-F]{7,40}", token) is not None
 
 
+def version_has_prerelease_suffix(line, end):
+    """True when the 0.x.y match continues with -pre / +build metadata."""
+    return end < len(line) and line[end] in "-+"
+
+
 def all_doc_patterns():
     patterns = list(DOC_PATTERNS)
     patterns.extend(LINE_BUDGETS)
@@ -473,8 +445,8 @@ class Linter:
     def __init__(self, root, only=None):
         self.root = root
         self.only = set(only) if only else None
-        self.findings = []
         self.docs = {}
+        self.findings = []
         self._lines = {}
         self._fences = {}
         self._links = {}
@@ -483,9 +455,7 @@ class Linter:
         return self.only is None or rule in self.only
 
     def add(self, rel_path, line, level, rule, message):
-        if not self.enabled(rule):
-            return
-        self.findings.append((rel_path, int(line), level, rule, message))
+        self.findings.append((rel_path, line, level, rule, message))
 
     def relative(self, path):
         try:
@@ -535,7 +505,7 @@ class Linter:
             ("cjk-ratio", self.check_cjk_ratios),
             ("english-paragraph", self.check_english_paragraphs),
             ("link-check", self.check_links),
-            ("error-codes", self.check_error_codes),
+            ("banned-terms", self.check_banned_terms),
             ("version-literal", self.check_version_literals),
             ("footer", self.check_footers),
         )
@@ -553,25 +523,7 @@ class Linter:
                 for rel_path in sorted(self.docs):
                     if not glob_matches(rel_path, pattern):
                         continue
-                    lines = self.get_lines(self.docs[rel_path])
-                    if lines is None:
-                        self.add(
-                            rel_path,
-                            1,
-                            "error",
-                            "line-budget",
-                            "document could not be read (line budget %d)" % budget,
-                        )
-                    elif len(lines) > budget:
-                        self.add(
-                            rel_path,
-                            budget + 1,
-                            budget_level(pattern),
-                            "line-budget",
-                            "%d lines exceeds the %d-line budget"
-                            % (len(lines), budget)
-                            + deferred_note(pattern),
-                        )
+                    self.check_budget_file(rel_path, budget)
                 continue
             path = self.root / pattern
             if not path.is_file():
@@ -583,25 +535,27 @@ class Linter:
                     "required document is missing (line budget %d)" % budget,
                 )
                 continue
-            lines = self.get_lines(path)
-            if lines is None:
-                self.add(
-                    pattern,
-                    1,
-                    "error",
-                    "line-budget",
-                    "document could not be read (line budget %d)" % budget,
-                )
-            elif len(lines) > budget:
-                self.add(
-                    pattern,
-                    budget + 1,
-                    budget_level(pattern),
-                    "line-budget",
-                    "%d lines exceeds the %d-line budget"
-                    % (len(lines), budget)
-                    + deferred_note(pattern),
-                )
+            self.check_budget_file(pattern, budget)
+
+    def check_budget_file(self, rel_path, budget):
+        path = self.root / rel_path
+        lines = self.get_lines(path)
+        if lines is None:
+            self.add(
+                rel_path,
+                1,
+                "error",
+                "line-budget",
+                "document could not be read (line budget %d)" % budget,
+            )
+        elif len(lines) > budget:
+            self.add(
+                rel_path,
+                budget + 1,
+                "error",
+                "line-budget",
+                "%d lines exceeds the %d-line budget" % (len(lines), budget),
+            )
 
     # -- 2. code-fence ------------------------------------------------------
 
@@ -613,9 +567,7 @@ class Linter:
                 continue
             _, issues = self.fence_info(path, lines)
             for line_number, message in issues:
-                self.add(
-                    rel_path, line_number, "error", "code-fence", message
-                )
+                self.add(rel_path, line_number, "error", "code-fence", message)
 
     # -- 3. cjk-ratio -------------------------------------------------------
 
@@ -675,9 +627,7 @@ class Linter:
             for index, line in enumerate(lines):
                 if index < start or mask[index] or not line.strip():
                     if block:
-                        self.report_paragraph(
-                            rel_path, block_start, block
-                        )
+                        self.report_paragraph(rel_path, block_start, block)
                         block = []
                     continue
                 if not block:
@@ -706,8 +656,7 @@ class Linter:
             line_number,
             "error",
             "english-paragraph",
-            "English-only paragraph (%d words) with no CJK text"
-            % len(words),
+            "English-only paragraph (%d words) with no CJK text" % len(words),
         )
 
     # -- 5. link-check ------------------------------------------------------
@@ -738,7 +687,7 @@ class Linter:
             if not candidate:
                 continue
             possible = doc_path.parent / candidate
-            # Directories are valid link targets (for example design/).
+            # Directories are valid link targets.
             if possible.exists():
                 resolved = possible
                 break
@@ -797,237 +746,31 @@ class Linter:
         self._links[key] = result
         return result
 
-    # -- 6. error-codes -----------------------------------------------------
+    # -- 6. banned-terms ----------------------------------------------------
 
-    def parse_c_api_codes(self, path):
-        lines = self.get_lines(path)
-        if lines is None:
-            return None
-        lines = mask_comments(lines)
-        codes = {}
-        in_enum = False
-        integer = r"-?(?:0[xX][0-9A-Fa-f]+|\d+)"
-        macro_re = re.compile(
-            r"\s*#\s*define\s+(NS_ERROR_[A-Za-z0-9_]+)\s+"
-            r"\(?\s*(" + integer + r")\s*\)?(?![0-9A-Za-z_])"
-        )
-        enum_re = re.compile(
-            r"\b(NS_(?:ERROR_)?[A-Z0-9_]+)\s*=\s*(" + integer + r")"
-        )
-        for number, line in enumerate(lines, 1):
-            macro = macro_re.match(line)
-            if macro:
-                name = macro.group(1)
-                if not name.endswith("_CAPACITY"):
-                    codes[name] = (int(macro.group(2), 0), number)
-            if not in_enum:
-                if re.search(r"\benum\s+NodestoneErrorCode\b", line):
-                    in_enum = True
-                else:
-                    continue
-            for match in enum_re.finditer(line):
-                name = match.group(1)
-                if name == "NS_OK":
-                    continue
-                codes[name] = (int(match.group(2), 0), number)
-            if "}" in line:
-                in_enum = False
-        return codes
-
-    def parse_cxx_error_codes(self, path):
-        lines = self.get_lines(path)
-        if lines is None:
-            return None
-        lines = mask_comments(lines)
-        codes = {}
-        in_enum = False
-        integer = r"-?(?:0[xX][0-9A-Fa-f]+|\d+)"
-        enumerator_re = re.compile(
-            r"\b([A-Za-z_]\w*)\s*=\s*(" + integer + r")\s*,?"
-        )
-        for number, line in enumerate(lines, 1):
-            if not in_enum:
-                if re.search(r"\benum\s+class\s+ErrorCode\b[^{]*\{", line):
-                    in_enum = True
-                else:
-                    continue
-            for match in enumerator_re.finditer(line):
-                codes[match.group(1)] = (int(match.group(2), 0), number)
-            if "}" in line:
-                in_enum = False
-        return codes
-
-    def parse_error_table(self, path):
-        lines = self.get_lines(path)
-        if lines is None:
-            return None
-        rows = {}
-        for number, line in enumerate(lines, 1):
-            match = ERROR_TABLE_ROW_RE.match(line)
-            if match:
-                name = match.group(1)
-                if name not in rows:
-                    rows[name] = (int(match.group(2), 0), number)
-        return rows
-
-    def check_error_codes(self):
-        c_api = self.parse_c_api_codes(self.root / C_API_REL)
-        types = self.parse_cxx_error_codes(self.root / TYPES_REL)
-        table = self.parse_error_table(self.root / DOC_C_API_REL)
-        if c_api is None:
-            self.add(
-                C_API_REL,
-                1,
-                "error",
-                "error-codes",
-                "header is missing or unreadable; cannot verify the "
-                "error-code table",
-            )
-        if types is None:
-            self.add(
-                TYPES_REL,
-                1,
-                "error",
-                "error-codes",
-                "header is missing or unreadable; cannot verify the "
-                "error-code table",
-            )
-        if table is None:
-            self.add(
-                DOC_C_API_REL,
-                1,
-                "error",
-                "error-codes",
-                "document is missing or unreadable; cannot verify the "
-                "error-code table",
-            )
-        if c_api is not None:
-            self.check_binding_mentions(c_api)
-        if c_api is None or types is None or table is None:
-            return
-
-        mismatches = set()
-        for name in sorted(c_api):
-            value, line_number = c_api[name]
-            if name not in table:
-                self.add(
-                    C_API_REL,
-                    line_number,
-                    "error",
-                    "error-codes",
-                    "%s is defined in c_api.h but missing from the error "
-                    "table in docs/c-api.md" % name,
-                )
-                continue
-            table_value, table_line = table[name]
-            if table_value != value:
-                self.add(
-                    DOC_C_API_REL,
-                    table_line,
-                    "error",
-                    "error-codes",
-                    "%s is %d in c_api.h but the table says %d"
-                    % (name, value, table_value),
-                )
-                mismatches.add(name)
-
-        mapped = {}
-        for name in sorted(types):
-            value, line_number = types[name]
-            if name == "Ok":
-                continue
-            candidates = cxx_abi_candidates(name)
-            chosen = candidates[0]
-            for candidate in candidates:
-                if candidate in table or candidate in c_api:
-                    chosen = candidate
-                    break
-            mapped[chosen] = name
-            if chosen not in table:
-                if chosen not in c_api:
-                    self.add(
-                        TYPES_REL,
-                        line_number,
-                        "error",
-                        "error-codes",
-                        "%s is defined in types.h (as %s) but missing from "
-                        "the error table in docs/c-api.md" % (name, chosen),
-                    )
-                continue
-            table_value, table_line = table[chosen]
-            if table_value != value and chosen not in mismatches:
-                self.add(
-                    DOC_C_API_REL,
-                    table_line,
-                    "error",
-                    "error-codes",
-                    "%s is %d in types.h (%s, line %d) but the table says %d"
-                    % (chosen, value, name, line_number, table_value),
-                )
-                mismatches.add(chosen)
-
-        for name in sorted(table):
-            if name in c_api or name in mapped:
-                continue
-            _, table_line = table[name]
-            self.add(
-                DOC_C_API_REL,
-                table_line,
-                "error",
-                "error-codes",
-                "%s is listed in the error table but no header defines it"
-                % name,
-            )
-
-    def check_binding_mentions(self, c_api):
-        targets = (
-            ("bindings/dotnet/Nodestone.Sdk/ErrorCode.cs", "dotnet"),
-            ("bindings/java/src/main/java/io/nodestone/sdk/ErrorCode.java", "java"),
-        )
-        for rel_path, style in targets:
-            lines = self.get_lines(self.root / rel_path)
+    def check_banned_terms(self):
+        for rel_path in sorted(self.docs):
+            path = self.docs[rel_path]
+            lines = self.get_lines(path)
             if lines is None:
-                self.add(
-                    rel_path,
-                    1,
-                    "warn",
-                    "error-codes",
-                    "binding enum file is missing; cannot check error-code "
-                    "coverage",
-                )
                 continue
-            text = "\n".join(lines)
-            declaration_line = 1
-            for number, line in enumerate(lines, 1):
-                if re.search(r"\benum\s+ErrorCode\b", line):
-                    declaration_line = number
-                    break
-            for name in sorted(c_api):
-                suffix = name[len("NS_ERROR_"):]
-                if style == "dotnet":
-                    expected = snake_to_pascal(suffix)
-                else:
-                    expected = suffix
-                if re.search(r"\b" + re.escape(expected) + r"\b", text):
-                    continue
-                self.add(
-                    rel_path,
-                    declaration_line,
-                    "warn",
-                    "error-codes",
-                    "does not mention %s (expected %s in the binding enum)"
-                    % (name, expected),
-                )
+            for index, line in enumerate(lines):
+                for label, pattern in BANNED_TERMS:
+                    match = pattern.search(line)
+                    if match is None:
+                        continue
+                    self.add(
+                        rel_path,
+                        index + 1,
+                        "error",
+                        "banned-terms",
+                        "forbidden term %r (%s)" % (match.group(0), label),
+                    )
 
     # -- 7. version-literal -------------------------------------------------
 
     def check_version_literals(self):
         for rel_path in sorted(self.docs):
-            base = rel_path.rsplit("/", 1)[-1].upper()
-            if rel_path == "docs/release-playbook.md":
-                continue
-            if base.startswith("CHANGELOG"):
-                continue
             path = self.docs[rel_path]
             lines = self.get_lines(path)
             if lines is None:
@@ -1043,6 +786,8 @@ class Linter:
                     if version_inside_longer_number(line, start, end):
                         continue
                     if version_inside_sha_token(line, start, end):
+                        continue
+                    if version_has_prerelease_suffix(line, end):
                         continue
                     self.add(
                         rel_path,

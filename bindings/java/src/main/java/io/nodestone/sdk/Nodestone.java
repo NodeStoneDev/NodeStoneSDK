@@ -6,14 +6,14 @@
 package io.nodestone.sdk;
 
 /**
- * Static entry points: version strings, the default endpoints and NSFID
- * computation.
+ * Static entry points: version strings and the default endpoints available
+ * through the Nodestone JSON C ABI.
  *
  * <p>Also owns loading of the {@code nodestone_jni} native library, so that
  * every other class can rely on it being loaded first.
  *
  * <p>Loading order is: the {@code nodestone.jni.path} system property (an
- * absolute path to the DLL), then {@code java.library.path} via
+ * absolute path to the native library), then {@code java.library.path} via
  * {@link System#loadLibrary(String)}, then a few well-known locations relative
  * to the jar. An explicit property is tried first because launchers commonly
  * ship the DLL next to their own executable rather than on
@@ -127,10 +127,8 @@ public final class Nodestone {
     }
 
     /**
-     * The SDK version this native library was built as, in
-     * {@code major.minor.patch} form (e.g. {@code "1.2.3"}). It comes from the
-     * CMake {@code project(... VERSION ...)} of the build that produced the
-     * native library, never from this binding.
+     * The SDK version this native library was built as, as reported by
+     * {@code nodestone_version()} (e.g. {@code "0.5.0"}).
      *
      * <p>Goes through {@link #ensureLoaded()} first: a native method called
      * before the library loaded raises a bare {@code UnsatisfiedLinkError}
@@ -145,7 +143,22 @@ public final class Nodestone {
 
     private static native String nativeSdkVersion();
 
-    /** The NCP revision this SDK implements, e.g. {@code "v0.10"}. */
+    /**
+     * The C ABI version this binding was compiled against and that the loaded
+     * native library reports. The two must match for the JNI bridge to be
+     * safe to use; this accessor exposes the negotiated value so callers (and
+     * tests) can assert it without a client.
+     */
+    public static int abiVersion() {
+        ensureLoaded();
+        return nativeAbiVersion();
+    }
+
+    private static native int nativeAbiVersion();
+
+    /**
+     * The NCP revision this SDK implements.
+     */
     public static String ncpVersion() {
         ensureLoaded();
         return nativeNcpVersion();
@@ -162,15 +175,14 @@ public final class Nodestone {
     private static native String nativeLibtorrentVersion();
 
     /**
-     * Computes the NSFID for an origin URL: {@code url:<Base64(normalize(url))>}.
+     * Computes the NSFID for an origin URL.
      *
      * <p>Exposed so a launcher can pre-compute keys for its own bookkeeping; it
      * does not need a client, because it is pure string work.
      *
      * @param origUrl an official URL
      * @return the NSFID
-     * @throws NodestoneException with {@link ErrorCode#INVALID_ARGUMENT} when the
-     *         URL is empty or not absolute
+     * @throws NodestoneException if the URL is not a valid HTTP(S) URL
      */
     public static String nsfidForUrl(String origUrl) {
         ensureLoaded();
@@ -194,7 +206,8 @@ public final class Nodestone {
 
     /**
      * The metadata (asset-verification manifest) base URL the SDK uses when
-     * {@code Options} names none; this is the official Mojang host.
+     * {@code Options} names none.
+     *
      */
     public static String defaultMetadataBaseUrl() {
         ensureLoaded();

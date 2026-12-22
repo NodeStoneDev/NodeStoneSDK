@@ -7,43 +7,41 @@
 namespace Nodestone
 {
     /// <summary>
-    /// Mirror of the C ABI's <c>source_filter</c> field: which HTTP sources a
-    /// torrent may use as web seeds.
+    /// Which HTTP sources a torrent may use as web seeds, mapping the C ABI's
+    /// <c>source_filter</c> field.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The numeric values are part of the ABI and match <c>c_api.h</c>; keep them
-    /// in sync if the header ever gains a mode. They start at 1, not 0, because 0
-    /// is the ABI's "leave the current value alone" —
-    /// <c>NODESTONE_SOURCE_ORIGIN_AND_MIRRORS</c> is 1,
-    /// <c>NODESTONE_SOURCE_MIRRORS_ONLY</c> is 2 and
-    /// <c>NODESTONE_SOURCE_ORIGIN_ONLY</c> is 3. The C side translates them to the
-    /// C++ enum by subtracting one.
+    /// The header accepts the strings <c>both</c>, <c>mirror</c> and
+    /// <c>origin</c>, or the numeric enum values 1 through 3. This binding sends
+    /// the strings for configured options, while
+    /// <see cref="NodestoneClient.OptionsJson"/> reports the effective value as
+    /// the matching numeric value.
     /// </para>
     /// <para>
-    /// <see cref="NodestoneClient.OptionsJson"/> reports this field in the same
-    /// numbering, so a value read back from the document can be cast straight to
-    /// this enum; the .NET binding does not rewrite the string it is handed.
+    /// A value read back from <see cref="NodestoneClient.OptionsJson"/> can
+    /// therefore be cast straight to this enum.
     /// </para>
     /// </remarks>
     public enum SourceFilterMode
     {
         /// <summary>
         /// Use both the origin URL and any mirrors the torrent carries. This is
-        /// the SDK default; <c>1</c> on the wire.
+        /// the SDK default; numeric value <c>1</c>, string <c>"both"</c>.
         /// </summary>
         All = 1,
 
         /// <summary>
         /// Mirrors only — never contact the origin host directly. Useful when
-        /// the origin is metered or geo-blocked. <c>2</c> on the wire.
+        /// the origin is metered or geo-blocked. Numeric value <c>2</c>, string
+        /// <c>"mirror"</c>.
         /// </summary>
         MirrorsOnly = 2,
 
         /// <summary>
         /// Origin only — ignore mirrors. Useful to reproduce a mirror-side
-        /// failure, or to pin a session to the canonical host. <c>3</c> on the
-        /// wire.
+        /// failure, or to pin a session to the canonical host. Numeric value
+        /// <c>3</c>, string <c>"origin"</c>.
         /// </summary>
         OriginOnly = 3,
     }

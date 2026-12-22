@@ -1,107 +1,463 @@
 name: ci
 
-# Full FROM-SOURCE CI for the Nodestone Client SDK.
-#
-# Unlike the "lightweight" client CI (which downloads a prebuilt native bundle so
-# the Rust client can link it), this workflow builds the entire C++ stack from
-# scratch on every push / pull request to main, on BOTH Windows and Linux:
-#
-#   1. fetch the pinned Nodestone-patched libtorrent commit
-#      (cmake/libtorrent-ns.lock, via scripts/fetch-libtorrent.sh)
-#   2. build libtorrent from source
-#   3. configure + build the SDK from source
-#   4. run the SDK test suite with ctest
-#   5. check the Rust bindings workspace (bindings/rust) against the freshly
-#      built native SDK: cargo fmt, clippy and the layout/unit tests
-#
-# The commit comes from the lock file, not from the tip of the fork's NS branch:
-# CI has to test what releases are built from, and a branch tip can move without
-# anything in this repository changing.
-#
-# Windows uses MSYS2 UCRT64 (the toolchain the SDK is developed and verified on);
-# Linux uses the distribution gcc from build-essential.
+# Rust-core CI: builds the pinned libtorrent fork, runs the Rust
+# core/engine/C ABI suites, the plain-C C ABI smoke test and the language
+# bindings on every change. No "skip bindings" switch: a binding regression is
+# a red build.
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/050-rust-core", "feat/050-windows-arm64"]
   pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# libtorrent trim: level 1 is the default for every job; the trim-matrix job
+# additionally tests levels 0, 1 and 2 on Linux x64. The level must match the
+# libtorrent prefix stamp and the probe-generated layout fingerprint.
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  NODESTONE_TRIM_LEVEL: "1"
+
 jobs:
-  build-test:
-    name: build+test (${{ matrix.platform }})
+  linux:
+    name: linux-${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            platform: windows
-          - os: ubuntu-latest
-            platform: linux
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
-      - name: Checkout SDK
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Verify the build inputs are pinned
-        run: |
-          set -euo pipefail
-          # Cheap, platform-independent assertions about the lock file itself:
-          # a malformed pin should fail here in one second, not twenty minutes
-          # into a libtorrent build.
-          test -f cmake/libtorrent-ns.lock
-          # shellcheck disable=SC1091
-          set -a; . cmake/libtorrent-ns.lock; set +a
-          echo "pinned libtorrent commit: $NS_LIBTORRENT_COMMIT"
-          [[ "$NS_LIBTORRENT_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
-            || { echo "NS_LIBTORRENT_COMMIT is not a full 40-hex sha" >&2; exit 1; }
-          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
 
-      - name: Check the release scripts' path handling
-        run: |
-          set -euo pipefail
-          # The release toolchain runs under an MSYS python on the Windows runner
-          # but under a POSIX python on Linux, and the two disagree about whether
-          # "D:\a\_temp\x.json" is absolute. scripts/msyspath.py bridges that; this
-          # asserts both halves of the contract in a second, on both platforms,
-          # so a gap cannot reach a release run (it reached two).
-          #
-          # This step runs before the MSYS2 toolchain exists on Windows, so pick
-          # whichever interpreter is already on PATH rather than assuming one.
-          PY=""
-          for candidate in python3 python py; do
-            if command -v "$candidate" >/dev/null 2>&1; then PY="$candidate"; break; fi
-          done
-          if [[ -z "$PY" ]]; then
-            echo "no python on PATH; skipping the msyspath self-check" >&2
-            exit 0
-          fi
-          "$PY" scripts/test-msyspath.py
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
 
-      # ------------------------------------------------------------------
-      # Linux toolchain
-      # ------------------------------------------------------------------
-      - name: Install Linux dependencies
-        if: matrix.platform == 'linux'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build libssl-dev libboost-dev \
-            libsqlite3-dev libz-dev pkg-config ca-certificates
+          sudo apt-get install -y build-essential cmake ninja-build git pkg-config \
+            libboost-dev libssl-dev libsqlite3-dev zlib1g-dev
 
-      # ------------------------------------------------------------------
-      # Windows toolchain (MSYS2 UCRT64, same as native-release.yml)
-      # ------------------------------------------------------------------
-      - name: Set up MSYS2 (ucrt64)
-        if: matrix.platform == 'windows'
-        uses: msys2/setup-msys2@v2
+      - name: Build pinned libtorrent (shared)
+        run: |
+          set -euo pipefail
+          LT_SRC="$RUNNER_TEMP/libtorrent-ns"
+          LT_BUILD="$RUNNER_TEMP/libtorrent-build"
+          LT_PREFIX="$RUNNER_TEMP/lt-install"
+          scripts/fetch-libtorrent.sh "$LT_SRC"
+          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-1}"))
+          cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_INSTALL_PREFIX="$LT_PREFIX" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=ON \
+            -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF \
+            -Dbuild_tools=OFF -Dpython-bindings=OFF ${LT_TRIM_CMAKE[@]}
+          cmake --build "$LT_BUILD"
+          cmake --install "$LT_BUILD"
+          scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${NODESTONE_TRIM_LEVEL:-1}"
+          echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=$LT_PREFIX/lib -C link-arg=-Wl,-rpath,$LT_PREFIX/lib" >> "$GITHUB_ENV"
+
+      - name: Rust fmt / clippy / tests
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+
+      - name: C ABI smoke
+        run: |
+          set -euo pipefail
+          cargo build -p nodestone-capi --locked
+          mkdir -p "$RUNNER_TEMP/smoke-root"
+          gcc -std=c11 -Wall -Wextra -Werror c/tests/smoke.c -Iinclude \
+            -Ltarget/debug -lnodestone -Wl,-rpath,"$PWD/target/debug" \
+            -o "$RUNNER_TEMP/c-smoke"
+          "$RUNNER_TEMP/c-smoke" "$RUNNER_TEMP/smoke-root"
+
+      - name: C ABI export check
+        run: bash scripts/check-exports.sh target/debug/libnodestone.so
+
+      - name: Java binding smoke
+        run: |
+          set -euo pipefail
+          cmake -S bindings/java -B "$RUNNER_TEMP/build-java" -G Ninja
+          cmake --build "$RUNNER_TEMP/build-java" --target \
+            nodestone_jni nodestone_java_classes nodestone_java_test_classes
+          LD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            ctest --test-dir "$RUNNER_TEMP/build-java" --output-on-failure
+
+      - name: .NET binding smoke
+        run: |
+          set -euo pipefail
+          SDK="bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj"
+          SMOKE="bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj"
+          SEED="bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj"
+          OFFLINE="bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj"
+          FIXTURE="bindings/test-fixtures/seeding"
+          VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          dotnet build "$SDK" -p:NodestoneSdkVersion="$VERSION"
+          dotnet build "$SMOKE" -p:NodestoneSdkVersion="$VERSION"
+          LD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            dotnet run --project "$SMOKE" --no-build
+          dotnet build "$SEED" -p:NodestoneSdkVersion="$VERSION"
+          LD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            dotnet run --project "$SEED" --no-build -- "$FIXTURE"
+          dotnet build "$OFFLINE" -p:NodestoneSdkVersion="$VERSION"
+          LD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            dotnet run --project "$OFFLINE" --no-build
+
+      - name: Packaging and metadata script tests
+        run: python3 scripts/test_packaging.py
+
+  trim-matrix:
+    name: linux-x64 trim-${{ matrix.trim_level }}
+    strategy:
+      fail-fast: false
+      matrix:
+        trim_level: ["0", "1", "2"]
+    runs-on: ubuntu-24.04
+    env:
+      NODESTONE_TRIM_LEVEL: ${{ matrix.trim_level }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build git pkg-config \
+            libboost-dev libssl-dev libsqlite3-dev zlib1g-dev
+
+      - name: Build pinned libtorrent (shared, trim level ${{ matrix.trim_level }})
+        run: |
+          set -euo pipefail
+          LT_SRC="$RUNNER_TEMP/libtorrent-ns"
+          LT_BUILD="$RUNNER_TEMP/libtorrent-build"
+          LT_PREFIX="$RUNNER_TEMP/lt-install"
+          scripts/fetch-libtorrent.sh "$LT_SRC"
+          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${{ matrix.trim_level }}"))
+          cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_INSTALL_PREFIX="$LT_PREFIX" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=ON \
+            -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF \
+            -Dbuild_tools=OFF -Dpython-bindings=OFF ${LT_TRIM_CMAKE[@]}
+          cmake --build "$LT_BUILD"
+          cmake --install "$LT_BUILD"
+          scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${{ matrix.trim_level }}"
+          echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=$LT_PREFIX/lib -C link-arg=-Wl,-rpath,$LT_PREFIX/lib" >> "$GITHUB_ENV"
+
+      - name: Rust tests (full suite)
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked
+
+      - name: C ABI smoke
+        run: |
+          set -euo pipefail
+          cargo build -p nodestone-capi --locked
+          mkdir -p "$RUNNER_TEMP/smoke-root"
+          gcc -std=c11 -Wall -Wextra -Werror c/tests/smoke.c -Iinclude \
+            -Ltarget/debug -lnodestone -Wl,-rpath,"$PWD/target/debug" \
+            -o "$RUNNER_TEMP/c-smoke"
+          "$RUNNER_TEMP/c-smoke" "$RUNNER_TEMP/smoke-root"
+          bash scripts/check-exports.sh target/debug/libnodestone.so
+
+      - name: Java binding smoke
+        run: |
+          set -euo pipefail
+          cmake -S bindings/java -B "$RUNNER_TEMP/build-java" -G Ninja
+          cmake --build "$RUNNER_TEMP/build-java" --target \
+            nodestone_jni nodestone_java_classes nodestone_java_test_classes
+          LD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            ctest --test-dir "$RUNNER_TEMP/build-java" --output-on-failure
+
+      - name: .NET binding smoke
+        run: |
+          set -euo pipefail
+          SDK="bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj"
+          SMOKE="bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj"
+          SEED="bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj"
+          OFFLINE="bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj"
+          FIXTURE="bindings/test-fixtures/seeding"
+          VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          dotnet build "$SDK" -p:NodestoneSdkVersion="$VERSION"
+          dotnet build "$SMOKE" -p:NodestoneSdkVersion="$VERSION"
+          LD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            dotnet run --project "$SMOKE" --no-build
+          dotnet build "$SEED" -p:NodestoneSdkVersion="$VERSION"
+          LD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            dotnet run --project "$SEED" --no-build -- "$FIXTURE"
+          dotnet build "$OFFLINE" -p:NodestoneSdkVersion="$VERSION"
+          LD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            dotnet run --project "$OFFLINE" --no-build
+
+      - name: Record trim size measurements
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/trim-sizes"
+          OUT="$RUNNER_TEMP/trim-sizes/trim-${{ matrix.trim_level }}.txt"
+          {
+            echo "trim_level=${{ matrix.trim_level }}"
+            stat -c '%n %s' target/debug/libnodestone.so "$RUNNER_TEMP/c-smoke" \
+              "$NODESTONE_LIBTORRENT_PREFIX"/lib/libtorrent-rasterbar.so*
+            du -sb target/debug/libnodestone.so "$NODESTONE_LIBTORRENT_PREFIX"
+          } | tee "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trim-sizes-level-${{ matrix.trim_level }}
+          path: ${{ runner.temp }}/trim-sizes/trim-${{ matrix.trim_level }}.txt
+          if-no-files-found: error
+
+  security:
+    name: cargo-deny + cargo-audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: cargo deny check
+        run: cargo deny check
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      # Non-blocking observation: a new RustSec advisory is surfaced in the job
+      # log without turning unrelated pull requests red.
+      - name: cargo audit (non-blocking)
+        continue-on-error: true
+        run: cargo audit
+
+  sanitizers:
+    name: linux-x64 ASan/UBSan (observational)
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build git pkg-config \
+            libboost-dev libssl-dev libsqlite3-dev zlib1g-dev
+
+      - name: Build pinned libtorrent (shared)
+        run: |
+          set -euo pipefail
+          LT_SRC="$RUNNER_TEMP/libtorrent-ns"
+          LT_BUILD="$RUNNER_TEMP/libtorrent-build"
+          LT_PREFIX="$RUNNER_TEMP/lt-install"
+          scripts/fetch-libtorrent.sh "$LT_SRC"
+          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-1}"))
+          cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_INSTALL_PREFIX="$LT_PREFIX" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=ON \
+            -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF \
+            -Dbuild_tools=OFF -Dpython-bindings=OFF ${LT_TRIM_CMAKE[@]}
+          cmake --build "$LT_BUILD"
+          cmake --install "$LT_BUILD"
+          scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${NODESTONE_TRIM_LEVEL:-1}"
+          echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX" >> "$GITHUB_ENV"
+
+      # Observational until a baseline exists: Rust code is instrumented with
+      # ASan (-Zsanitizer=address, requires nightly + rust-src + -Zbuild-std);
+      # the C++ shim and the C smoke test also get UBSan via CXXFLAGS/link args.
+      - name: Rust capi tests and C smoke under sanitizers
+        run: |
+          set -euo pipefail
+          export RUSTFLAGS="-Zsanitizer=address -C link-arg=-fsanitize=address,undefined -L native=$NODESTONE_LIBTORRENT_PREFIX/lib -C link-arg=-Wl,-rpath,$NODESTONE_LIBTORRENT_PREFIX/lib"
+          # vptr UBSan needs runtime symbols GCC does not ship for this link path;
+          # keep ASan + the rest of UBSan and drop only the C++ vptr check.
+          export CXXFLAGS="-fsanitize=address,undefined -fno-sanitize=vptr -fno-omit-frame-pointer -g"
+          export ASAN_OPTIONS="detect_leaks=0"
+          export UBSAN_OPTIONS="print_stacktrace=1"
+          cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --locked \
+            -p nodestone-capi --lib
+          cargo build -Zbuild-std --target x86_64-unknown-linux-gnu --locked \
+            -p nodestone-capi
+          mkdir -p "$RUNNER_TEMP/smoke-root-asan"
+          gcc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            c/tests/smoke.c -Iinclude \
+            -Ltarget/x86_64-unknown-linux-gnu/debug -lnodestone \
+            -Wl,-rpath,"$PWD/target/x86_64-unknown-linux-gnu/debug" \
+            -o "$RUNNER_TEMP/c-smoke-asan"
+          LD_LIBRARY_PATH="$PWD/target/x86_64-unknown-linux-gnu/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib" \
+            "$RUNNER_TEMP/c-smoke-asan" "$RUNNER_TEMP/smoke-root-asan"
+
+  coverage:
+    name: linux-x64 coverage (non-blocking)
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build git pkg-config \
+            libboost-dev libssl-dev libsqlite3-dev zlib1g-dev
+
+      - name: Build pinned libtorrent (shared)
+        run: |
+          set -euo pipefail
+          LT_SRC="$RUNNER_TEMP/libtorrent-ns"
+          LT_BUILD="$RUNNER_TEMP/libtorrent-build"
+          LT_PREFIX="$RUNNER_TEMP/lt-install"
+          scripts/fetch-libtorrent.sh "$LT_SRC"
+          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-1}"))
+          cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_INSTALL_PREFIX="$LT_PREFIX" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=ON \
+            -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF \
+            -Dbuild_tools=OFF -Dpython-bindings=OFF ${LT_TRIM_CMAKE[@]}
+          cmake --build "$LT_BUILD"
+          cmake --install "$LT_BUILD"
+          scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${NODESTONE_TRIM_LEVEL:-1}"
+          echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=$LT_PREFIX/lib -C link-arg=-Wl,-rpath,$LT_PREFIX/lib" >> "$GITHUB_ENV"
+
+      - name: Workspace tests with coverage
+        run: |
+          set -euo pipefail
+          cargo llvm-cov --locked --workspace --lcov --output-path lcov.info
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          if-no-files-found: warn
+
+  package-smoke-linux:
+    name: linux-x64 packaged native smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build git pkg-config \
+            patchelf zip unzip libboost-dev libssl-dev libsqlite3-dev zlib1g-dev
+
+      - name: Build pinned libtorrent (shared)
+        run: |
+          set -euo pipefail
+          LT_SRC="$RUNNER_TEMP/libtorrent-ns"
+          LT_BUILD="$RUNNER_TEMP/libtorrent-build"
+          LT_PREFIX="$RUNNER_TEMP/lt-install"
+          scripts/fetch-libtorrent.sh "$LT_SRC"
+          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-1}"))
+          cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_INSTALL_PREFIX="$LT_PREFIX" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=ON \
+            -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF \
+            -Dbuild_tools=OFF -Dpython-bindings=OFF ${LT_TRIM_CMAKE[@]}
+          cmake --build "$LT_BUILD"
+          cmake --install "$LT_BUILD"
+          scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${NODESTONE_TRIM_LEVEL:-1}"
+          echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX" >> "$GITHUB_ENV"
+          echo "NODESTONE_LIBTORRENT_PIN=$LT_SRC/.pin.json" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=$LT_PREFIX/lib -C link-arg=-Wl,-rpath,$LT_PREFIX/lib" >> "$GITHUB_ENV"
+
+      - name: Rust release build
+        run: cargo build --workspace --release --locked
+
+      - name: Package native artifacts
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
+          VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          bash scripts/package-050.sh native "$VERSION" "$PWD/dist"
+
+      - name: Clean-directory extraction and C ABI smoke
+        run: |
+          set -euo pipefail
+          archive="$(ls dist/nodestone-sdk-native-*.tar.gz | head -n1)"
+          test -n "$archive"
+          bash scripts/smoke-package.sh "$archive"
+
+  package-smoke-windows:
+    name: windows-x64 packaged native smoke
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
           update: true
@@ -113,161 +469,502 @@ jobs:
             mingw-w64-ucrt-x86_64-sqlite3
             mingw-w64-ucrt-x86_64-zlib
             mingw-w64-ucrt-x86_64-boost
-            git
             python
+            git
+            zip
+            unzip
 
-      # ------------------------------------------------------------------
-      # Linux: build libtorrent + SDK from source, then run ctest
-      # ------------------------------------------------------------------
-      - name: Build libtorrent + SDK and run tests (Linux)
-        if: matrix.platform == 'linux'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: Build pinned libtorrent (shared)
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$CARGO_HOME")/bin:$PATH"
+          LT_SRC="$RUNNER_TEMP/libtorrent-ns"
+          LT_BUILD="$RUNNER_TEMP/libtorrent-build"
+          LT_PREFIX_WIN="$(cygpath -m "$RUNNER_TEMP")/lt-install"
+          scripts/fetch-libtorrent.sh "$LT_SRC"
+          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-1}"))
+          cmake -S "$(cygpath -m "$LT_SRC")" -B "$(cygpath -m "$LT_BUILD")" -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_CXX_FLAGS="-fno-declone-ctor-dtor" \
+            -DCMAKE_INSTALL_PREFIX="$LT_PREFIX_WIN" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=ON \
+            -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF \
+            -Dbuild_tools=OFF -Dpython-bindings=OFF ${LT_TRIM_CMAKE[@]}
+          cmake --build "$(cygpath -m "$LT_BUILD")"
+          cmake --install "$(cygpath -m "$LT_BUILD")"
+          scripts/libtorrent-trim.sh stamp "$LT_PREFIX_WIN" "${NODESTONE_TRIM_LEVEL:-1}"
+          echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
+          echo "NODESTONE_LIBTORRENT_PIN=$(cygpath -m "$LT_SRC")/.pin.json" >> "$GITHUB_ENV"
+          echo "NODESTONE_BOOST_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
+          echo "NODESTONE_OPENSSL_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
+          echo "LT_PREFIX_WIN=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
+
+      - name: Rust release build
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$CARGO_HOME")/bin:$PATH"
+          cargo build --workspace --release --locked
+
+      - name: Package native artifacts
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
+          VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          bash scripts/package-050.sh native "$VERSION" "$PWD/dist"
+
+      - name: Clean-directory extraction and C ABI smoke
+        run: |
+          set -euo pipefail
+          export PATH="/ucrt64/bin:$PATH"
+          archive="$(ls dist/nodestone-sdk-native-*.zip | head -n1)"
+          test -n "$archive"
+          bash scripts/smoke-package.sh "$archive"
+
+  benchmark:
+    name: linux-x64 benchmark baseline (non-blocking)
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build git pkg-config \
+            libboost-dev libssl-dev libsqlite3-dev zlib1g-dev
+
+      - name: Build pinned libtorrent (shared)
         run: |
           set -euo pipefail
           LT_SRC="$RUNNER_TEMP/libtorrent-ns"
-          LT_BUILD="$RUNNER_TEMP/lt-build"
-          SDK_BUILD="$RUNNER_TEMP/sdk-build"
-          # Same entry point as the release workflow: fetch the locked commit,
-          # assert it, apply cmake/fork-pending/*.patch. If a patch no longer
-          # applies to the pin, CI says so here instead of a release failing.
+          LT_BUILD="$RUNNER_TEMP/libtorrent-build"
+          LT_PREFIX="$RUNNER_TEMP/lt-install"
           scripts/fetch-libtorrent.sh "$LT_SRC"
+          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-1}"))
           cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -Dwebtorrent=OFF \
-            -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_INSTALL_PREFIX="$LT_PREFIX" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=ON \
+            -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF \
+            -Dbuild_tools=OFF -Dpython-bindings=OFF ${LT_TRIM_CMAKE[@]}
           cmake --build "$LT_BUILD"
-          LT_LIB="$(find "$LT_BUILD" -maxdepth 2 -name 'libtorrent-rasterbar.so' | head -n1)"
-          echo "libtorrent shared library: $LT_LIB"
-          test -f "$LT_LIB"
-          cmake -S "$PWD" -B "$SDK_BUILD" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DNODESTONE_LIBTORRENT_ROOT="$LT_BUILD" \
-            -DNODESTONE_LIBTORRENT_LIBRARY="$LT_LIB" \
-            -DNODESTONE_LIBTORRENT_INCLUDE_DIR="$LT_SRC/include" \
-            -DNODESTONE_BUILD_TESTS=ON \
-            -DNODESTONE_BUILD_BINDINGS=OFF
-          cmake --build "$SDK_BUILD"
-          # No --repeat until-pass here any more. It was there to paper over the
-          # asio thread-backend ODR bug (the e2e suite would die with 0xC0000005
-          # roughly one run in two), and retrying a crash that happens for a
-          # real reason is how a regression gets to stay in the tree. The pin
-          # moved to 405eed1a8 and the macro is set on both sides now; the suite
-          # has run clean since. If this starts failing intermittently, that is
-          # the bug coming back, not noise.
-          ctest --test-dir "$SDK_BUILD" --output-on-failure
+          cmake --install "$LT_BUILD"
+          scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${NODESTONE_TRIM_LEVEL:-1}"
+          echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=$LT_PREFIX/lib -C link-arg=-Wl,-rpath,$LT_PREFIX/lib" >> "$GITHUB_ENV"
 
-      # ------------------------------------------------------------------
-      # Windows: build libtorrent + SDK from source, then run ctest
-      # ------------------------------------------------------------------
-      - name: Build libtorrent + SDK and run tests (Windows)
-        if: matrix.platform == 'windows'
-        shell: msys2 {0}
+      - name: Fetch locked crates for offline benchmark
+        run: cargo fetch --locked
+
+      - name: Run benchmark baseline
         run: |
           set -euo pipefail
-          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
-          # Derive the real ucrt64 prefix from the gcc on PATH (runner MSYS2
-          # location varies; never hardcode C:/msys64).
-          PREFIX="$(cygpath -m "$(dirname "$(dirname "$(command -v gcc)")")")"
-          TMP_M="$(cygpath -m "$RUNNER_TEMP")"
-          LT_SRC="$TMP_M/libtorrent-ns"
-          LT_BUILD="$TMP_M/lt-build"
-          SDK_BUILD="$TMP_M/sdk-build"
-          # $LT_SRC is an MSYS path via cygpath -m, which git under MSYS2 accepts.
-          scripts/fetch-libtorrent.sh "$LT_SRC"
-          cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER="$PREFIX/bin/gcc.exe" \
-            -DCMAKE_CXX_COMPILER="$PREFIX/bin/g++.exe" \
-            -Dwebtorrent=OFF \
-            -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF \
-            -DCMAKE_PREFIX_PATH="$PREFIX" \
-            -DOPENSSL_ROOT_DIR="$PREFIX"
-          cmake --build "$LT_BUILD"
-          cmake -S . -B "$SDK_BUILD" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER="$PREFIX/bin/gcc.exe" \
-            -DCMAKE_CXX_COMPILER="$PREFIX/bin/g++.exe" \
-            -DNODESTONE_LIBTORRENT_ROOT="$LT_BUILD" \
-            -DNODESTONE_LIBTORRENT_LIBRARY="$LT_BUILD/libtorrent-rasterbar.dll.a" \
-            -DNODESTONE_LIBTORRENT_INCLUDE_DIR="$LT_SRC/include" \
-            -DNODESTONE_BUILD_TESTS=ON \
-            -DNODESTONE_BUILD_BINDINGS=OFF \
-            -DCMAKE_PREFIX_PATH="$PREFIX" \
-            -DOPENSSL_ROOT_DIR="$PREFIX"
-          cmake --build "$SDK_BUILD"
-          # No retry: see the note in the Linux job. A retried crash is a crash
-          # that was not diagnosed.
-          ctest --test-dir "$SDK_BUILD" --output-on-failure
+          bash scripts/benchmark.sh -o "$RUNNER_TEMP/benchmark.json"
 
-      # ------------------------------------------------------------------
-      # Rust bindings (bindings/rust Cargo workspace)
-      # ------------------------------------------------------------------
-      - name: Install Rust toolchain (Linux)
-        if: matrix.platform == 'linux'
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-baseline
+          path: ${{ runner.temp }}/benchmark.json
+          if-no-files-found: warn
+
+  windows:
+    name: windows-x64
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-boost
+            python
+            git
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+          components: rustfmt, clippy
+
+      - name: Build pinned libtorrent (shared)
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$CARGO_HOME")/bin:$PATH"
+          LT_SRC="$RUNNER_TEMP/libtorrent-ns"
+          LT_BUILD="$RUNNER_TEMP/libtorrent-build"
+          LT_PREFIX_WIN="$(cygpath -m "$RUNNER_TEMP")/lt-install"
+          scripts/fetch-libtorrent.sh "$LT_SRC"
+          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-1}"))
+          cmake -S "$(cygpath -m "$LT_SRC")" -B "$(cygpath -m "$LT_BUILD")" -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_CXX_FLAGS="-fno-declone-ctor-dtor" \
+            -DCMAKE_INSTALL_PREFIX="$LT_PREFIX_WIN" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=ON \
+            -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF \
+            -Dbuild_tools=OFF -Dpython-bindings=OFF ${LT_TRIM_CMAKE[@]}
+          cmake --build "$(cygpath -m "$LT_BUILD")"
+          cmake --install "$(cygpath -m "$LT_BUILD")"
+          scripts/libtorrent-trim.sh stamp "$LT_PREFIX_WIN" "${NODESTONE_TRIM_LEVEL:-1}"
+          echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
+          echo "NODESTONE_LIBTORRENT_PIN=$(cygpath -m "$LT_SRC")/.pin.json" >> "$GITHUB_ENV"
+          echo "NODESTONE_BOOST_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
+          echo "NODESTONE_OPENSSL_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
+          echo "LT_PREFIX_WIN=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
+
+      - name: Rust fmt / clippy / tests
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$CARGO_HOME")/bin:$PATH"
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+
+      - name: C ABI smoke
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$CARGO_HOME")/bin:/ucrt64/bin:$PATH"
+          cargo build -p nodestone-capi --locked
+          mkdir -p "$RUNNER_TEMP/smoke-root"
+          gcc -std=c11 -Wall -Wextra -Werror c/tests/smoke.c -Iinclude \
+            -Ltarget/debug -lnodestone -o "$RUNNER_TEMP/c-smoke.exe"
+          PATH="$PWD/target/debug:$LT_PREFIX_WIN/bin:/ucrt64/bin:$PATH" \
+            "$RUNNER_TEMP/c-smoke.exe" "$(cygpath -w "$RUNNER_TEMP/smoke-root")"
+
+      - name: C ABI export check (best effort)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$CARGO_HOME")/bin:/ucrt64/bin:$PATH"
+          bash scripts/check-exports.sh target/debug/nodestone.dll
+
+      - name: Java binding smoke
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$(cygpath -m "$JAVA_HOME")"
+          export PATH="$PWD/target/debug:$LT_PREFIX_WIN/bin:/ucrt64/bin:$PATH"
+          cmake -S bindings/java -B "$(cygpath -m "$RUNNER_TEMP/build-java")" -G Ninja \
+            -DNODESTONE_LIBRARY="$(cygpath -m "$PWD/target/debug/libnodestone.dll.a")"
+          cmake --build "$(cygpath -m "$RUNNER_TEMP/build-java")" --target \
+            nodestone_jni nodestone_java_classes nodestone_java_test_classes
+          ctest --test-dir "$(cygpath -m "$RUNNER_TEMP/build-java")" --output-on-failure
+
+      - name: .NET binding smoke
+        run: |
+          set -euo pipefail
+          export NODESTONE_NATIVE_DIR="$(cygpath -w "$PWD/target/debug")"
+          export PATH="$PWD/target/debug:$LT_PREFIX_WIN/bin:/ucrt64/bin:$PATH"
+          SDK="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj")"
+          SMOKE="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj")"
+          SEED="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj")"
+          OFFLINE="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj")"
+          FIXTURE="$(cygpath -w "$PWD/bindings/test-fixtures/seeding")"
+          DOTNET="$(cygpath -u "${DOTNET_ROOT:-C:/Program Files/dotnet}")/dotnet.exe"
+          if [ ! -x "$DOTNET" ]; then DOTNET="$(command -v dotnet)"; fi
+          VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          "$DOTNET" build "$SDK" -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" build "$SMOKE" -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" run --project "$SMOKE" --no-build
+          "$DOTNET" build "$SEED" -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" run --project "$SEED" --no-build -- "$FIXTURE"
+          "$DOTNET" build "$OFFLINE" -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" run --project "$OFFLINE" --no-build
+
+      - name: Packaging and metadata script tests
+        run: python scripts/test_packaging.py
+
+  windows-arm64:
+    name: windows-arm64
+    runs-on: windows-11-arm
+    env:
+      CC: clang
+      CXX: clang++
+      PKG_ARCH: arm64
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: microsoft
+          java-version: "17"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANGARM64
+          release: true
+          update: true
+          install: >-
+            base-devel
+            git
+            python
+          pacboy: >-
+            clang:p
+            lld:p
+            cmake:p
+            ninja:p
+            openssl:p
+            sqlite3:p
+            zlib:p
+            boost:p
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-gnullvm
+
+      - name: Build pinned libtorrent (shared)
+        run: |
+          set -euo pipefail
+          LT_SRC="$RUNNER_TEMP/libtorrent-ns"
+          LT_BUILD="$RUNNER_TEMP/libtorrent-build"
+          LT_PREFIX_WIN="$(cygpath -m "$RUNNER_TEMP")/lt-install"
+          scripts/fetch-libtorrent.sh "$LT_SRC"
+          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-1}"))
+          cmake -S "$(cygpath -m "$LT_SRC")" -B "$(cygpath -m "$LT_BUILD")" -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_INSTALL_PREFIX="$LT_PREFIX_WIN" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=ON \
+            -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF \
+            -Dbuild_tools=OFF -Dpython-bindings=OFF ${LT_TRIM_CMAKE[@]}
+          cmake --build "$(cygpath -m "$LT_BUILD")"
+          cmake --install "$(cygpath -m "$LT_BUILD")"
+          scripts/libtorrent-trim.sh stamp "$LT_PREFIX_WIN" "${NODESTONE_TRIM_LEVEL:-1}"
+          echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
+          echo "NODESTONE_LIBTORRENT_PIN=$(cygpath -m "$LT_SRC")/.pin.json" >> "$GITHUB_ENV"
+          echo "NODESTONE_BOOST_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
+          echo "NODESTONE_OPENSSL_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
+          echo "LT_PREFIX_WIN=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
+
+      - name: Rust tests (gnullvm)
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$CARGO_HOME")/bin:/clangarm64/bin:$PATH"
+          cargo test --workspace --target aarch64-pc-windows-gnullvm --locked
+
+      - name: C ABI smoke
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$CARGO_HOME")/bin:/clangarm64/bin:$PATH"
+          cargo build -p nodestone-capi --target aarch64-pc-windows-gnullvm --locked
+          mkdir -p "$RUNNER_TEMP/smoke-root-arm64"
+          clang -std=c11 -Wall -Wextra -Werror c/tests/smoke.c -Iinclude \
+            -Ltarget/aarch64-pc-windows-gnullvm/debug -lnodestone \
+            -o "$RUNNER_TEMP/c-smoke-arm64.exe"
+          PATH="$PWD/target/aarch64-pc-windows-gnullvm/debug:$LT_PREFIX_WIN/bin:/clangarm64/bin:$PATH" \
+            "$RUNNER_TEMP/c-smoke-arm64.exe" "$(cygpath -w "$RUNNER_TEMP/smoke-root-arm64")"
+
+      - name: Java binding smoke
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$(cygpath -m "$JAVA_HOME")"
+          export PATH="$PWD/target/aarch64-pc-windows-gnullvm/debug:$LT_PREFIX_WIN/bin:/clangarm64/bin:$PATH"
+          cmake -S bindings/java -B "$(cygpath -m "$RUNNER_TEMP/build-java-arm64")" -G Ninja \
+            -DNODESTONE_LIBRARY="$(cygpath -m "$PWD/target/aarch64-pc-windows-gnullvm/debug/libnodestone.dll.a")"
+          cmake --build "$(cygpath -m "$RUNNER_TEMP/build-java-arm64")" --target \
+            nodestone_jni nodestone_java_classes nodestone_java_test_classes
+          ctest --test-dir "$(cygpath -m "$RUNNER_TEMP/build-java-arm64")" --output-on-failure
+
+      - name: .NET binding smoke
+        run: |
+          set -euo pipefail
+          export NODESTONE_NATIVE_DIR="$(cygpath -w "$PWD/target/aarch64-pc-windows-gnullvm/debug")"
+          export PATH="$PWD/target/aarch64-pc-windows-gnullvm/debug:$LT_PREFIX_WIN/bin:/clangarm64/bin:$PATH"
+          SDK="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj")"
+          SMOKE="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj")"
+          SEED="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj")"
+          OFFLINE="$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj")"
+          FIXTURE="$(cygpath -w "$PWD/bindings/test-fixtures/seeding")"
+          DOTNET="$(cygpath -u "${DOTNET_ROOT:-C:/Program Files/dotnet}")/dotnet.exe"
+          if [ ! -x "$DOTNET" ]; then DOTNET="$(command -v dotnet)"; fi
+          VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          "$DOTNET" build "$SDK" -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" build "$SMOKE" -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" run --project "$SMOKE" --no-build
+          "$DOTNET" build "$SEED" -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" run --project "$SEED" --no-build -- "$FIXTURE"
+          "$DOTNET" build "$OFFLINE" -p:NodestoneSdkVersion="$VERSION"
+          "$DOTNET" run --project "$OFFLINE" --no-build
+
+      - name: Packaging and metadata script tests
+        run: python scripts/test_packaging.py
+
+      - name: Package and verify native archive (dry run)
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$CARGO_HOME")/bin:/clangarm64/bin:$PATH"
+          export JAVA_HOME="$(cygpath -m "$JAVA_HOME")"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          cargo build --workspace --release --target aarch64-pc-windows-gnullvm --locked
+          VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          export NODESTONE_TARGET_DIR="$PWD/target/aarch64-pc-windows-gnullvm/release"
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          JAVA_BUILD="$PWD/build-java-release"
+          cmake -S bindings/java -B "$(cygpath -m "$JAVA_BUILD")" -G Ninja \
+            -DNODESTONE_LIBRARY="$(cygpath -m "$NODESTONE_TARGET_DIR/libnodestone.dll.a")"
+          cmake --build "$(cygpath -m "$JAVA_BUILD")" --target \
+            nodestone_jni nodestone_java_classes jar
+          DOTNET="$(cygpath -u "${DOTNET_ROOT:-C:/Program Files/dotnet}")/dotnet.exe"
+          if [ ! -x "$DOTNET" ]; then DOTNET="$(command -v dotnet)"; fi
+          "$DOTNET" build "$(cygpath -w "$PWD/bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj")" \
+            -c Release -p:NodestoneSdkVersion="$VERSION"
+          rm -rf "$RUNNER_TEMP/dist-arm64"
+          bash scripts/package-050.sh native "$VERSION" "$RUNNER_TEMP/dist-arm64"
+          JAVA_JNI_LIB="$JAVA_BUILD/nodestone_jni.dll" \
+            JAVA_JAR="$JAVA_BUILD/nodestone-sdk.jar" \
+            bash scripts/package-050.sh java "$VERSION" "$RUNNER_TEMP/dist-arm64"
+          DOTNET_DLL="$PWD/bindings/dotnet/Nodestone.Sdk/bin/Release/netstandard2.0/Nodestone.Sdk.dll" \
+            bash scripts/package-050.sh dotnet "$VERSION" "$RUNNER_TEMP/dist-arm64"
+          bash scripts/verify-package.sh "$RUNNER_TEMP/dist-arm64"
+
+  macos:
+    name: macos-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS x64 is built by native-release.yml.  The macos-15-intel runner
+        # has no Homebrew bottles (brew compiles boost/openssl from source),
+        # which makes a PR-gating job take tens of minutes.
+        include:
+          - arch: arm64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
-      - name: Install Rust toolchain (Windows)
-        if: matrix.platform == 'windows'
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnu
-          components: rustfmt, clippy
+      - name: Install native dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install cmake ninja boost openssl@3
 
-      - name: Rust fmt, clippy and tests (Linux)
-        if: matrix.platform == 'linux'
+      - name: Build pinned libtorrent (shared)
         run: |
           set -euo pipefail
-          SDK_BUILD="$RUNNER_TEMP/sdk-build"
-          LT_BUILD="$RUNNER_TEMP/lt-build"
-          STAGE="$RUNNER_TEMP/rust-sdk"
-          rm -rf "$STAGE"
-          mkdir -p "$STAGE/include/nodestone" "$STAGE/lib"
-          # Same layout as the release bundle: public headers + the generated
-          # version header, and the library under lib/.
-          cp include/nodestone/*.h "$STAGE/include/nodestone/"
-          cp "$SDK_BUILD/include/nodestone/nodestone_version.h" \
-             "$STAGE/include/nodestone/"
-          cp -a "$SDK_BUILD"/libnodestone.so* "$STAGE/lib/"
-          export NODESTONE_SDK_DIR="$STAGE"
-          # CI builds a non-self-contained libnodestone.so, so keep the
-          # libtorrent build dir on the loader path for test binaries.
-          export LD_LIBRARY_PATH="$STAGE/lib:$LT_BUILD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          LT_SRC="$RUNNER_TEMP/libtorrent-ns"
+          LT_BUILD="$RUNNER_TEMP/libtorrent-build"
+          LT_PREFIX="$RUNNER_TEMP/lt-install"
+          scripts/fetch-libtorrent.sh "$LT_SRC"
+          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-1}"))
+          cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_INSTALL_PREFIX="$LT_PREFIX" \
+            -DBUILD_SHARED_LIBS=ON \
+            -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF \
+            -Dbuild_tools=OFF -Dpython-bindings=OFF ${LT_TRIM_CMAKE[@]} \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix openssl@3);$(brew --prefix boost)"
+          cmake --build "$LT_BUILD"
+          cmake --install "$LT_BUILD"
+          scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${NODESTONE_TRIM_LEVEL:-1}"
+          echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX" >> "$GITHUB_ENV"
+          echo "NODESTONE_BOOST_PREFIX=$(brew --prefix boost)" >> "$GITHUB_ENV"
+          echo "NODESTONE_OPENSSL_PREFIX=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=$LT_PREFIX/lib -C link-arg=-Wl,-rpath,$LT_PREFIX/lib" >> "$GITHUB_ENV"
 
-      - name: Rust fmt, clippy and tests (Windows)
-        if: matrix.platform == 'windows'
-        shell: msys2 {0}
+      - name: Rust fmt / clippy / tests
         run: |
           set -euo pipefail
-          export PATH="$MINGW_PREFIX/bin:/ucrt64/bin:$PATH"
-          # cargo/rustup were installed by the toolchain step into the Windows
-          # user profile; make sure the MSYS2 shell can see them.
-          USER_HOME="$(cygpath -u "${USERPROFILE:-$HOME}")"
-          export PATH="$USER_HOME/.cargo/bin:$PATH"
-          TMP_M="$(cygpath -m "$RUNNER_TEMP")"
-          SDK_BUILD="$TMP_M/sdk-build"
-          LT_BUILD="$TMP_M/lt-build"
-          STAGE="$TMP_M/rust-sdk"
-          rm -rf "$STAGE"
-          mkdir -p "$STAGE/include/nodestone" "$STAGE/lib" "$STAGE/bin"
-          cp include/nodestone/*.h "$STAGE/include/nodestone/"
-          cp "$SDK_BUILD/include/nodestone/nodestone_version.h" \
-             "$STAGE/include/nodestone/"
-          cp "$SDK_BUILD/libnodestone.dll.a" "$STAGE/lib/"
-          cp "$SDK_BUILD/nodestone.dll" "$STAGE/bin/"
-          export NODESTONE_SDK_DIR="$STAGE"
-          # CI builds a non-self-contained nodestone.dll (libtorrent/OpenSSL/...
-          # are separate DLLs); keep their directories on PATH for test binaries.
-          # cargo 1.100 runs test executables from target/<triple>/<profile>/build/...
-          # rather than deps/, so the staged nodestone.dll has to be on PATH too.
-          # MSYS2 splits PATH at ':', so Windows-form entries like D:/... would
-          # become "D" and "/..." and be ignored by native test binaries. Keep
-          # NODESTONE_SDK_DIR in Windows form (read by build.rs) but expose
-          # POSIX paths on PATH.
-          export PATH="$(cygpath -u "$STAGE/bin"):$(cygpath -u "$LT_BUILD"):$PATH"
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
-          cargo test --workspace --target x86_64-pc-windows-gnu
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+
+      - name: C ABI smoke
+        run: |
+          set -euo pipefail
+          cargo build -p nodestone-capi --locked
+          mkdir -p "$RUNNER_TEMP/smoke-root"
+          clang -std=c11 -Wall -Wextra -Werror c/tests/smoke.c -Iinclude \
+            -Ltarget/debug -lnodestone -Wl,-rpath,"$PWD/target/debug" \
+            -o "$RUNNER_TEMP/c-smoke"
+          "$RUNNER_TEMP/c-smoke" "$RUNNER_TEMP/smoke-root"
+
+      - name: C ABI export check
+        run: bash scripts/check-exports.sh target/debug/libnodestone.dylib
+
+      - name: Java binding smoke
+        run: |
+          set -euo pipefail
+          cmake -S bindings/java -B "$RUNNER_TEMP/build-java" -G Ninja \
+            -DNODESTONE_LIBRARY="$PWD/target/debug/libnodestone.dylib"
+          cmake --build "$RUNNER_TEMP/build-java" --target \
+            nodestone_jni nodestone_java_classes nodestone_java_test_classes
+          DYLD_LIBRARY_PATH="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${DYLD_LIBRARY_PATH:-}" \
+            ctest --test-dir "$RUNNER_TEMP/build-java" --output-on-failure
+
+      - name: .NET binding smoke
+        run: |
+          set -euo pipefail
+          SDK="bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj"
+          SMOKE="bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj"
+          SEED="bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj"
+          OFFLINE="bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj"
+          FIXTURE="bindings/test-fixtures/seeding"
+          VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          NODE_LIBS="$PWD/target/debug:${NODESTONE_LIBTORRENT_PREFIX}/lib:${NODESTONE_OPENSSL_PREFIX}/lib:${NODESTONE_BOOST_PREFIX}/lib"
+          dotnet build "$SDK" -p:NodestoneSdkVersion="$VERSION"
+          dotnet build "$SMOKE" -p:NodestoneSdkVersion="$VERSION"
+          DYLD_LIBRARY_PATH="$NODE_LIBS:${DYLD_LIBRARY_PATH:-}" \
+            dotnet run --project "$SMOKE" --no-build
+          dotnet build "$SEED" -p:NodestoneSdkVersion="$VERSION"
+          DYLD_LIBRARY_PATH="$NODE_LIBS:${DYLD_LIBRARY_PATH:-}" \
+            dotnet run --project "$SEED" --no-build -- "$FIXTURE"
+          dotnet build "$OFFLINE" -p:NodestoneSdkVersion="$VERSION"
+          DYLD_LIBRARY_PATH="$NODE_LIBS:${DYLD_LIBRARY_PATH:-}" \
+            dotnet run --project "$OFFLINE" --no-build
+
+      - name: Packaging and metadata script tests
+        run: python3 scripts/test_packaging.py

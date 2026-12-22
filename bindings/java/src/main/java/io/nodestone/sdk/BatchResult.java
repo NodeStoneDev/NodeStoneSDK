@@ -12,7 +12,9 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * The outcome of a batch call, mirroring {@code NodestoneBatchResult}.
+ * The outcome of a batch call, decoded from the {@code results} array and the
+ * {@code files_verified} / {@code files_unverifiable} tallies of a batch JSON
+ * result.
  *
  * <p>The whole reason this type exists: a manifest entry that fails must not
  * abort the batch, because a launcher has to keep starting when one optional
@@ -61,8 +63,8 @@ public final class BatchResult {
     }
 
     /**
-     * Builds a result from the parallel arrays the JNI layer reads out of
-     * {@code NodestoneBatchResult}.
+     * Builds a result from the parallel arrays the JNI layer decodes from the
+     * batch JSON result.
      *
      * <p>Taking arrays rather than collections is deliberate: it keeps the JNI
      * code to plain index arithmetic instead of a second round of
@@ -108,8 +110,9 @@ public final class BatchResult {
     /**
      * The NSFIDs that failed, with their decoded error codes.
      *
-     * <p>The C ABI carries a code per failure but no message, so this is all the
-     * detail there is; an empty map means everything succeeded.
+     * <p>This map keeps only the decoded error code per failed NSFID; the
+     * operation JSON also carries a message and phase for each failure, but they
+     * are not retained here. An empty map means everything succeeded.
      */
     public Map<String, ErrorCode> failures() {
         return failures;

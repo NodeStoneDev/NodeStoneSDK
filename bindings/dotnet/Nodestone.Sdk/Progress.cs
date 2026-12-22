@@ -10,11 +10,11 @@ namespace Nodestone
 {
     /// <summary>Progress of a batch download.</summary>
     /// <remarks>
-    /// Mirrors the C ABI's <c>NodestoneProgress</c> and the C++ <c>Progress</c>.
-    /// The native struct is only valid for the duration of one callback
-    /// invocation and its <c>current_nsfid</c> points at memory the SDK owns, so
-    /// this type is a detached copy: everything, including the NSFID, has already
-    /// been copied into managed memory by the time an application sees it.
+    /// Decoded from the <c>progress_json</c> object passed to a progress
+    /// callback. That JSON is only valid for the duration of one callback
+    /// invocation, so this type is a detached copy: everything, including the
+    /// <c>current_nsfid</c> string, has already been copied into managed memory
+    /// by the time an application sees it.
     /// </remarks>
     public sealed class Progress
     {

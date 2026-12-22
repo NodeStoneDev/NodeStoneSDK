@@ -9,7 +9,7 @@ using System;
 namespace Nodestone
 {
     /// <summary>One entry of a batch download request.</summary>
-    /// <remarks>Mirrors the C ABI's <c>NodestoneFileRequest</c>.</remarks>
+    /// <remarks>Serialized as one entry of the <c>requests</c> array in a batch download operation.</remarks>
     public sealed class FileRequest
     {
         /// <summary>Creates a request.</summary>

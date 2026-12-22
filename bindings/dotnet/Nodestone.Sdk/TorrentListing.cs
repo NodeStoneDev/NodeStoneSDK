@@ -12,19 +12,15 @@ namespace Nodestone
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Mirrors the C ABI's <c>NodestoneTorrentListing</c>. The C struct's strings
-    /// are owned by the enclosing listing and freed as a whole by
-    /// <c>nodestone_torrent_listing_free()</c>; here they have been copied into
-    /// managed strings before that free ran, so this object keeps working after
-    /// the call returns and can be handed to another thread.
+    /// Decoded from a <c>torrents</c> entry in the <c>list_torrents</c> JSON
+    /// result. Every string is copied into managed memory while parsing, so this
+    /// object keeps working after the call returns and can be handed to another
+    /// thread.
     /// </para>
     /// <para>
-    /// <b>There is nothing to release.</b> Unlike <see cref="SeedVersionResult"/>,
-    /// which mirrors a C struct that a ported launcher may still be calling
-    /// <c>nodestone_seed_version_result_free()</c> on, this type follows
-    /// <see cref="FileResult"/> and <see cref="BatchResult"/>: the native listing
-    /// is released inside <see cref="NodestoneClient.ListTorrents"/> on every
-    /// path, so no <c>Free()</c> exists to call twice.
+    /// <b>There is nothing to release.</b> The native listing JSON is freed
+    /// inside <see cref="NodestoneClient.ListTorrents"/> on every path, so no
+    /// <c>Free()</c> exists to call twice.
     /// </para>
     /// <para>
     /// A listing is a description, not a download: it says what the manifest

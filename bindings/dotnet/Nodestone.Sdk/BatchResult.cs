@@ -16,17 +16,17 @@ namespace Nodestone
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Mirrors the C ABI's <c>NodestoneBatchResult</c>, which is a
-    /// <c>NodestoneFileResult[]</c> plus two parallel arrays holding the NSFID
-    /// and the <see cref="ErrorCode"/> of each failure. Here that is exposed as
-    /// an ordered list plus a dictionary, which is what a launcher actually
-    /// consumes. Nothing points back into the native buffers: every string is
-    /// copied out before <c>nodestone_batch_result_free()</c> runs.
+    /// Decoded from the batch JSON result: a <c>results</c> array whose
+    /// successful items become <see cref="FileResult"/> entries and whose
+    /// failures carry the input NSFID and the numeric <see cref="ErrorCode"/>.
+    /// Here that is exposed as an ordered list plus a dictionary, which is what
+    /// a launcher actually consumes. Nothing points back into the native result
+    /// buffer: every string is copied into managed memory while parsing.
     /// </para>
     /// <para>
     /// A batch call has two distinct failure styles, and they do not mix:
-    /// with fail-fast enabled the C++ layer throws on the first failed file, so
-    /// the native result is left zeroed and the failure arrives as a thrown
+    /// with fail-fast enabled the core reports the failure as a top-level error
+    /// object and it arrives as a thrown
     /// <see cref="NodestoneException"/> with no partial batch; with fail-fast
     /// disabled the call succeeds and the failures are reported here, in
     /// <see cref="Failures"/>, alongside the files that did arrive.

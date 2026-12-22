@@ -23,11 +23,12 @@
     <AssemblyName>Nodestone.Sdk</AssemblyName>
 
     <!-- The version (and the assembly/file versions derived from it) is set in
-         bindings/dotnet/Directory.Build.props out of the CMake project version.
+         bindings/dotnet/Directory.Build.props from -p:NodestoneSdkVersion,
+         matching the workspace version in the root Cargo.toml.
          Do not add a <Version> here: that would be a second source of truth. -->
     <Authors>Nodestone contributors</Authors>
     <Copyright>Copyright (c) Nodestone contributors</Copyright>
-    <Description>Nodestone Compass Protocol (NCP) client SDK — managed binding over nodestone.dll.</Description>
+    <Description>Nodestone Compass Protocol (NCP) client SDK — managed binding over the nodestone C ABI library.</Description>
     <PackageId>Nodestone.Sdk</PackageId>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <IsPackable>false</IsPackable>

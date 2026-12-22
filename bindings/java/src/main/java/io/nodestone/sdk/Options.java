@@ -11,39 +11,34 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Tuning knobs, mirroring {@code NodestoneOptions} from the C ABI.
+ * Tuning knobs for a client, serialized into the {@code options} object of
+ * the JSON C ABI ({@code include/nodestone/nodestone.h}).
  *
- * <p><b>Zero means "unset" everywhere.</b> The C struct reads {@code 0} as "use
- * the SDK default" for every numeric knob and {@code NULL} as "unset" for every
- * string; {@link NodestoneClient#setOptions(Options)} reads the same zeros as
- * "keep the client's current value". The three booleans ({@code enable_dht},
- * {@code enable_lsd}, {@code fail_fast}) therefore spell "off" as an explicit
- * constant rather than as zero: {@code 0} leaves the decision to the SDK,
- * {@code 1} is on and {@code 2} is off. Passing a plain Java {@code boolean}
- * would silently turn "unset" into "off" for DHT and fail-fast, so they are
- * modelled as {@link TriState}.
+ * <p><b>Zero means "unset" everywhere.</b> The JSON ABI omits an unset
+ * numeric knob and lets the SDK apply its default. The three booleans
+ * ({@code enable_dht}, {@code enable_lsd}, {@code fail_fast}) therefore spell
+ * "off" as an explicit constant rather than as zero, because "unset" and
+ * "off" are different decisions: {@link TriState#DEFAULT} omits the field,
+ * {@link TriState#ENABLED} sends {@code true}, {@link TriState#DISABLED}
+ * sends {@code false}.
  *
- * <p>Fields here must stay in step with {@code NodestoneOptions} in
- * {@code include/nodestone/c_api.h}: the JNI layer names every field
- * explicitly, so a struct field with no counterpart here is simply
- * unreachable from Java rather than silently wrong.
- *
- * <p>Otherwise the defaults are the right answer for a launcher; these exist so
- * that tests can shrink timeouts and so a self-hosted deployment can be tuned
- * without forking the SDK.
+ * <p>Every option is carried by the options object, including the
+ * timeout, metadata and web-seed stall knobs. Zero, null and
+ * {@link TriState#DEFAULT} omit a field so the SDK applies its documented
+ * default.
  */
 public final class Options {
 
     /**
      * Explicit tri-state, because {@code false} and "not specified" are not the
-     * same thing to the C ABI.
+     * same thing in the options JSON: unset booleans are omitted.
      */
     public enum TriState {
-        /** Let the SDK choose; {@code 0} on the wire. */
+        /** Let the SDK choose; the field is omitted from the options JSON. */
         DEFAULT(0),
-        /** Explicitly enabled; {@code NODESTONE_ON} {@code (1)} on the wire. */
+        /** Explicitly enabled; serialized as JSON {@code true}. */
         ENABLED(1),
-        /** Explicitly disabled; {@code NODESTONE_OFF} {@code (2)} on the wire. */
+        /** Explicitly disabled; serialized as JSON {@code false}. */
         DISABLED(2);
 
         private final int wireValue;
@@ -52,7 +47,7 @@ public final class Options {
             this.wireValue = wireValue;
         }
 
-        /** The value the C struct expects. */
+        /** Binding-internal marker: 0 = default, 1 = enabled, 2 = disabled. */
         public int wireValue() {
             return wireValue;
         }
@@ -80,6 +75,8 @@ public final class Options {
     private final String userAgent;
     private final String clientId;
     private final UploadLimits uploadLimits;
+    private final boolean uploadLimitsSet;
+    private final UploadPolicy uploadPolicy;
     private final Integer metadataVerification;
     private final String metadataBaseUrl;
     private final Integer metadataTimeoutSeconds;
@@ -90,6 +87,10 @@ public final class Options {
     private final Integer webSeedStallLimit;
     private final Integer stallTimeoutSeconds;
     private final Integer maxParallelTorrents;
+    private final String proxyMode;
+    private final String proxyUrl;
+    private final String proxyNoProxy;
+    private final List<String> tlsExtraRootCertificates;
 
     private Options(Builder builder) {
         this.manifestTtlSeconds = builder.manifestTtlSeconds;
@@ -110,6 +111,8 @@ public final class Options {
         this.userAgent = builder.userAgent;
         this.clientId = builder.clientId;
         this.uploadLimits = builder.uploadLimits;
+        this.uploadLimitsSet = builder.uploadLimitsSet;
+        this.uploadPolicy = builder.uploadPolicy;
         this.metadataVerification = builder.metadataVerification;
         this.metadataBaseUrl = builder.metadataBaseUrl;
         this.metadataTimeoutSeconds = builder.metadataTimeoutSeconds;
@@ -122,6 +125,11 @@ public final class Options {
         this.webSeedStallLimit = builder.webSeedStallLimit;
         this.stallTimeoutSeconds = builder.stallTimeoutSeconds;
         this.maxParallelTorrents = builder.maxParallelTorrents;
+        this.proxyMode = builder.proxyMode;
+        this.proxyUrl = builder.proxyUrl;
+        this.proxyNoProxy = builder.proxyNoProxy;
+        this.tlsExtraRootCertificates = Collections.unmodifiableList(
+                new ArrayList<>(builder.tlsExtraRootCertificates));
     }
 
     /** Everything left at {@link TriState#DEFAULT} and zero, i.e. the SDK's own defaults. */
@@ -154,6 +162,8 @@ public final class Options {
         builder.userAgent = userAgent;
         builder.clientId = clientId;
         builder.uploadLimits = uploadLimits;
+        builder.uploadLimitsSet = uploadLimitsSet;
+        builder.uploadPolicy = uploadPolicy;
         builder.metadataVerification = metadataVerification;
         builder.metadataBaseUrl = metadataBaseUrl;
         builder.metadataTimeoutSeconds = metadataTimeoutSeconds;
@@ -164,6 +174,10 @@ public final class Options {
         builder.webSeedStallLimit = webSeedStallLimit;
         builder.stallTimeoutSeconds = stallTimeoutSeconds;
         builder.maxParallelTorrents = maxParallelTorrents;
+        builder.proxyMode = proxyMode;
+        builder.proxyUrl = proxyUrl;
+        builder.proxyNoProxy = proxyNoProxy;
+        builder.tlsExtraRootCertificates.addAll(tlsExtraRootCertificates);
         return builder;
     }
 
@@ -278,35 +292,55 @@ public final class Options {
     }
 
     /**
-     * {@link #metadataVerification()} value: metadata verification is off;
-     * {@code NODESTONE_VERIFY_DISABLED} {@code (1)} on the wire.
+     * Whether {@link Builder#uploadLimits(UploadLimits)} was called. An unset
+     * budget is omitted from the JSON patch so {@link NodestoneClient#setOptions}
+     * leaves the client's current limits untouched.
+     */
+    public boolean hasUploadLimits() {
+        return uploadLimitsSet;
+    }
+
+    /**
+     * The upload behaviour policy this client starts with; never null.
+     * {@link UploadPolicy#DEFAULT} leaves the SDK defaults in place.
+     */
+    public UploadPolicy uploadPolicy() {
+        return uploadPolicy;
+    }
+
+    /**
+     * {@link #metadataVerification()} value: metadata verification is off.
+     * Serialized as the numeric enum value {@code 1} (the header also accepts
+     * the string {@code "disabled"}).
      */
     public static final int VERIFY_DISABLED = 0;
 
     /**
      * {@link #metadataVerification()} value: verify against Mojang's own
-     * metadata; {@code NODESTONE_VERIFY_MOJANG} {@code (2)} on the wire.
+     * metadata. Serialized as the numeric enum value {@code 2} ({@code "mojang"}
+     * is also accepted).
      */
     public static final int VERIFY_MOJANG = 1;
 
     /**
-     * {@link #metadataVerification()} value: verify against the BMCLAPI mirror;
-     * {@code NODESTONE_VERIFY_BMCLAPI} {@code (3)} on the wire.
+     * {@link #metadataVerification()} value: verify against the BMCLAPI mirror.
+     * Serialized as the numeric enum value {@code 3} ({@code "bmclapi"} is also
+     * accepted).
      */
     public static final int VERIFY_BMCLAPI = 2;
 
     /**
-     * {@link #metadataVerification()} value: let the SDK pick the endpoint;
-     * {@code NODESTONE_VERIFY_AUTO} {@code (4)} on the wire.
+     * {@link #metadataVerification()} value: let the SDK pick the endpoint.
+     * Serialized as the numeric enum value {@code 4} ({@code "auto"} is also
+     * accepted).
      */
     public static final int VERIFY_AUTO = 3;
 
     /**
      * How downloaded Minecraft metadata is verified, or null to leave it unset
      * (the SDK default, {@code Auto}). Accepted values are the {@code VERIFY_*}
-     * constants — verification disabled is a real mode, so "unset" travels as
-     * {@code 0} and the modes start at {@code 1} on the wire; the SDK rejects
-     * anything else.
+     * constants, sent as the numeric enum values {@code 1} through {@code 4}
+     * (disabled, mojang, bmclapi, auto); the SDK rejects anything else.
      */
     public Integer metadataVerification() {
         return metadataVerification;
@@ -377,21 +411,190 @@ public final class Options {
         return maxParallelTorrents;
     }
 
+    /** Proxy selection mode ({@code auto}, {@code disabled} or {@code explicit}), or null for the SDK default. */
+    public String proxyMode() {
+        return proxyMode;
+    }
+
+    /** Explicit proxy URL; required when {@link #proxyMode()} is {@code explicit}. */
+    public String proxyUrl() {
+        return proxyUrl;
+    }
+
+    /** Comma-separated no-proxy exemptions; only valid with an explicit proxy. */
+    public String proxyNoProxy() {
+        return proxyNoProxy;
+    }
+
+    /** Additional PEM root certificate files trusted for HTTPS requests. */
+    public List<String> tlsExtraRootCertificates() {
+        return tlsExtraRootCertificates;
+    }
+
     /**
-     * A nullable knob on the wire, where 0 means "SDK default" at creation and
-     * "keep the current value" in {@link NodestoneClient#setOptions(Options)}.
+     * A nullable knob in binding form; 0 means unset (SDK default at creation,
+     * keep the current value in {@link NodestoneClient#setOptions(Options)}).
      */
     static int wireValue(Integer value) {
         return value == null ? 0 : value;
     }
 
     /**
-     * {@code metadata_verification} on the wire, where {@code 0} is "unset" and
-     * the modes are shifted up by one ({@code VERIFY_DISABLED} travels as
-     * {@code NODESTONE_VERIFY_DISABLED} {@code (1)}).
+     * {@code metadata_verification} wire value: {@code 0} means unset and the
+     * modes are shifted up by one, so {@code VERIFY_DISABLED} travels as
+     * {@code 1}, {@code VERIFY_MOJANG} as {@code 2}, {@code VERIFY_BMCLAPI} as
+     * {@code 3} and {@code VERIFY_AUTO} as {@code 4}.
      */
     static int verificationWireValue(Integer value) {
         return value == null ? 0 : value + 1;
+    }
+
+    /**
+     * The JSON {@code options} object for {@code nodestone_client_open} and
+     * {@code set_options}. Only fields that differ from the SDK default are
+     * emitted.
+     */
+    String toJson() {
+        StringBuilder out = new StringBuilder();
+        out.append('{');
+        boolean first = true;
+        if (enableDht != TriState.DEFAULT) {
+            first = appendField(out, first, "enable_dht", enableDht == TriState.ENABLED);
+        }
+        if (enableLsd != TriState.DEFAULT) {
+            first = appendField(out, first, "enable_lsd", enableLsd == TriState.ENABLED);
+        }
+        if (failFast != TriState.DEFAULT) {
+            first = appendField(out, first, "fail_fast", failFast == TriState.ENABLED);
+        }
+        if (manifestTtlSeconds != 0) {
+            first = appendField(out, first, "manifest_ttl_seconds", manifestTtlSeconds);
+        }
+        if (connectTimeoutSeconds != 0) {
+            first = appendField(out, first, "connect_timeout_seconds", connectTimeoutSeconds);
+        }
+        if (requestTimeoutSeconds != 0) {
+            first = appendField(out, first, "request_timeout_seconds", requestTimeoutSeconds);
+        }
+        if (maxManifestBytes != 0) {
+            first = appendField(out, first, "max_manifest_bytes", maxManifestBytes);
+        }
+        if (maxTorrentBytes != 0) {
+            first = appendField(out, first, "max_torrent_bytes", maxTorrentBytes);
+        }
+        if (maxSourcesToTry != 0) {
+            first = appendField(out, first, "max_sources_to_try", maxSourcesToTry);
+        }
+        if (listenPortStart > 0) {
+            first = appendField(out, first, "listen_port_start", listenPortStart);
+        }
+        if (listenPortEnd > 0) {
+            first = appendField(out, first, "listen_port_end", listenPortEnd);
+        }
+        if (!extraTrackers.isEmpty()) {
+            first = appendRawField(out, first, "extra_trackers", Json.array(extraTrackers));
+        }
+        if (userAgent != null && !userAgent.isEmpty()) {
+            first = appendRawField(out, first, "user_agent", Json.quote(userAgent));
+        }
+        if (sessionStatePath != null && !sessionStatePath.isEmpty()) {
+            first = appendRawField(out, first, "session_state_path", Json.quote(sessionStatePath));
+        }
+        if (clientId != null && !clientId.isEmpty()) {
+            first = appendRawField(out, first, "client_id", Json.quote(clientId));
+        }
+        if (maxWebSeedConnections > 0) {
+            first = appendField(out, first, "max_web_seed_connections", maxWebSeedConnections);
+        }
+        if (sourceFilter != SourceFilter.ALL) {
+            String wire = sourceFilter == SourceFilter.MIRRORS_ONLY ? "mirror" : "origin";
+            first = appendRawField(out, first, "source_filter", Json.quote(wire));
+        }
+        if (stallTimeoutSeconds != null && stallTimeoutSeconds != 0) {
+            first = appendField(out, first, "stall_timeout_seconds", stallTimeoutSeconds);
+        }
+        if (maxParallelTorrents != null && maxParallelTorrents != 0) {
+            first = appendField(out, first, "max_parallel_torrents", maxParallelTorrents);
+        }
+        if (uploadLimitsSet) {
+            first = appendRawField(out, first, "upload_limits",
+                    "{\"rate_limit\":" + uploadLimits.rateLimit()
+                            + ",\"daily_limit\":" + uploadLimits.dailyLimit() + "}");
+        }
+        if (!uploadPolicy.equals(UploadPolicy.DEFAULT)) {
+            first = appendRawField(out, first, "upload_policy", uploadPolicy.toJson());
+        }
+        if (metadataVerification != null) {
+            first = appendField(out, first, "metadata_verification",
+                    verificationWireValue(metadataVerification));
+        }
+        if (metadataBaseUrl != null && !metadataBaseUrl.isEmpty()) {
+            first = appendRawField(out, first, "metadata_base_url", Json.quote(metadataBaseUrl));
+        }
+        if (metadataTimeoutSeconds != null && metadataTimeoutSeconds != 0) {
+            first = appendField(out, first, "metadata_timeout_seconds", metadataTimeoutSeconds);
+        }
+        if (versionMetadataIds != null) {
+            first = appendRawField(out, first, "version_metadata_ids",
+                    Json.array(versionMetadataIds));
+        }
+        if (webSeedStallTimeoutSeconds != null && webSeedStallTimeoutSeconds != 0) {
+            first = appendField(out, first, "web_seed_stall_timeout_seconds",
+                    webSeedStallTimeoutSeconds);
+        }
+        if (webSeedStallRateBytes != null && webSeedStallRateBytes != 0) {
+            first = appendField(out, first, "web_seed_stall_rate_bytes",
+                    webSeedStallRateBytes);
+        }
+        if (webSeedDwellSeconds != null && webSeedDwellSeconds != 0) {
+            first = appendField(out, first, "web_seed_dwell_seconds",
+                    webSeedDwellSeconds);
+        }
+        if (webSeedStallLimit != null && webSeedStallLimit != 0) {
+            first = appendField(out, first, "web_seed_stall_limit",
+                    webSeedStallLimit);
+        }
+        if (proxyMode != null || proxyUrl != null || proxyNoProxy != null) {
+            StringBuilder proxy = new StringBuilder("{");
+            boolean proxyFirst = true;
+            if (proxyMode != null) {
+                proxy.append(Json.quote("mode")).append(':').append(Json.quote(proxyMode));
+                proxyFirst = false;
+            }
+            if (proxyUrl != null) {
+                if (!proxyFirst) proxy.append(',');
+                proxy.append(Json.quote("url")).append(':').append(Json.quote(proxyUrl));
+                proxyFirst = false;
+            }
+            if (proxyNoProxy != null) {
+                if (!proxyFirst) proxy.append(',');
+                proxy.append(Json.quote("no_proxy")).append(':').append(Json.quote(proxyNoProxy));
+            }
+            proxy.append('}');
+            first = appendRawField(out, first, "proxy", proxy.toString());
+        }
+        if (!tlsExtraRootCertificates.isEmpty()) {
+            first = appendRawField(out, first, "tls",
+                    "{\"extra_root_certificates\":" + Json.array(tlsExtraRootCertificates) + "}");
+        }
+        out.append('}');
+        return out.toString();
+    }
+
+    private static boolean appendField(StringBuilder out, boolean first, String name, boolean value) {
+        return appendRawField(out, first, name, Boolean.toString(value));
+    }
+
+    private static boolean appendField(StringBuilder out, boolean first, String name, long value) {
+        return appendRawField(out, first, name, Long.toString(value));
+    }
+
+    private static boolean appendRawField(StringBuilder out, boolean first, String name, String raw) {
+        if (!first) {
+            out.append(',');
+        }
+        out.append(Json.quote(name)).append(':').append(raw);
+        return false;
     }
 
     @Override
@@ -402,6 +605,7 @@ public final class Options {
                 + ", webSeeds=" + maxWebSeedConnections + ", sources=" + sourceFilter
                 + ", failFast=" + failFast
                 + ", trackers=" + extraTrackers.size() + ", upload=" + uploadLimits
+                + ", uploadPolicy=" + uploadPolicy
                 + ", metadataVerification=" + metadataVerification
                 + ", metadataBaseUrl=" + metadataBaseUrl
                 + ", metadataTimeout=" + metadataTimeoutSeconds
@@ -409,7 +613,9 @@ public final class Options {
                 + ", webSeedStall=" + webSeedStallTimeoutSeconds + "s/" + webSeedStallRateBytes + "B/window"
                 + ", webSeedDwell=" + webSeedDwellSeconds + ", webSeedStallLimit=" + webSeedStallLimit
                 + ", stallTimeout=" + stallTimeoutSeconds + "s"
-                + ", parallelTorrents=" + maxParallelTorrents + "]";
+                + ", parallelTorrents=" + maxParallelTorrents
+                + ", proxy=" + proxyMode + (proxyUrl == null ? "" : ("@" + proxyUrl))
+                + ", tlsExtraRoots=" + tlsExtraRootCertificates.size() + "]";
     }
 
     /** Mutable builder; every field left untouched means "SDK default". */
@@ -433,6 +639,8 @@ public final class Options {
         private String userAgent;
         private String clientId;
         private UploadLimits uploadLimits = UploadLimits.unlimited();
+        private boolean uploadLimitsSet;
+        private UploadPolicy uploadPolicy = UploadPolicy.DEFAULT;
         private Integer metadataVerification;
         private String metadataBaseUrl;
         private Integer metadataTimeoutSeconds;
@@ -443,12 +651,24 @@ public final class Options {
         private Integer webSeedStallLimit;
         private Integer stallTimeoutSeconds;
         private Integer maxParallelTorrents;
+        private String proxyMode;
+        private String proxyUrl;
+        private String proxyNoProxy;
+        private final List<String> tlsExtraRootCertificates = new ArrayList<>();
 
         private Builder() {
         }
 
         public Builder manifestTtlSeconds(int seconds) {
-            this.manifestTtlSeconds = requireNonNegative(seconds, "manifestTtlSeconds");
+            // Negative TTLs are accepted by the C ABI options schema (and by
+            // the .NET binding) to disable automatic manifest refresh; keep
+            // that available to Java callers as well while still rejecting
+            // other negative values.
+            if (seconds < -1) {
+                throw new IllegalArgumentException(
+                        "manifestTtlSeconds must be >= 0 or -1 (disable refresh)");
+            }
+            this.manifestTtlSeconds = seconds;
             return this;
         }
 
@@ -539,6 +759,13 @@ public final class Options {
          */
         public Builder uploadLimits(UploadLimits limits) {
             this.uploadLimits = limits == null ? UploadLimits.unlimited() : limits;
+            this.uploadLimitsSet = true;
+            return this;
+        }
+
+        /** The upload behaviour policy; null means {@link UploadPolicy#DEFAULT}. */
+        public Builder uploadPolicy(UploadPolicy policy) {
+            this.uploadPolicy = policy == null ? UploadPolicy.DEFAULT : policy;
             return this;
         }
 
@@ -614,14 +841,47 @@ public final class Options {
             return this;
         }
 
+        /**
+         * Selects the proxy mode. {@code explicit} requires an {@code http},
+         * {@code https}, {@code socks5} or {@code socks5h} URL;
+         * {@code auto} and {@code disabled} reject a URL and exemptions.
+         */
+        public Builder proxy(String mode, String url, String noProxy) {
+            if (!"auto".equals(mode) && !"disabled".equals(mode) && !"explicit".equals(mode)) {
+                throw new IllegalArgumentException("proxy mode must be auto, disabled or explicit");
+            }
+            if ("explicit".equals(mode)) {
+                if (url == null || url.isEmpty()) {
+                    throw new IllegalArgumentException("explicit proxy requires a URL");
+                }
+            } else if (url != null || noProxy != null) {
+                throw new IllegalArgumentException("proxy URL and no_proxy require explicit mode");
+            }
+            this.proxyMode = mode;
+            this.proxyUrl = url;
+            this.proxyNoProxy = noProxy;
+            return this;
+        }
+
+        /** Additional PEM root certificate files; null or empty means the native trust store only. */
+        public Builder tlsExtraRootCertificates(List<String> paths) {
+            this.tlsExtraRootCertificates.clear();
+            if (paths != null) {
+                for (String path : paths) {
+                    this.tlsExtraRootCertificates.add(Objects.requireNonNull(path, "certificate path"));
+                }
+            }
+            return this;
+        }
+
         public Options build() {
             return new Options(this);
         }
 
         private static int requireNonNegative(int value, String field) {
             if (value < 0) {
-                // 0 already means "default"; a negative value has no meaning to
-                // the C struct and would be silently dropped.
+                // 0 already means "default"; negative values are invalid here
+                // and would otherwise be dropped or coerced by the JSON layer.
                 throw new IllegalArgumentException(field + " must be >= 0 (0 means default)");
             }
             return value;

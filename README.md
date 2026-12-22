@@ -1,119 +1,111 @@
-# Nodestone 客户端 SDK
+# NodeStone SDK
 
-**Nodestone 指南针协议（NCP）v0.11** 的客户端实现，面向 Minecraft：Java 版启动器。你交给它 Mojang 的**原始** URL，它按一份已签名的清单决定每个文件落在哪个 BitTorrent v2 种子里，只通过该种子的 HTTP Web 种子（源站加打包者声明的镜像）取回你要的分片，并按种子的 Merkle 树逐字节校验。
+NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下载工具链，提供稳定的 C ABI、Java 绑定与 .NET 绑定，供启动器与桌面客户端集成。
 
-C++17 库，带稳定的 C ABI，另有 Java（JNI）与 .NET（P/Invoke）绑定。除下载外，它也能把磁盘上已有的载荷校验后作为 BT v2 种子对外做种，让客户端成为「下载即做种」的分发节点。
+## 能力概览
 
-## 能力
+- **清单分发**：解析签名的 NCP 清单，按命名空间聚合多个清单源，校验 Ed25519 签名并在源不可用时按顺序回退。
+- **直链与种子下载**：通过 libtorrent 2.x 下载磁力链接、`.torrent` 种子与 web seed，支持断点续传、本地缓存和完整性校验。
+- **上传与做种**：按网络计费状态、上传速率与每日配额限制上传，支持种子计划、版本目录就地做种与恢复。
+- **多语言接入**：C ABI 0 动态库 `nodestone`，Java JNI 绑定 `nodestone_jni`，.NET 绑定 `Nodestone.Sdk`。
 
-- 用 Mojang 原始 URL 取任意文件，落点、镜像与校验由 SDK 决定；批量解析与下载：先映射几百条 URL，只下缺的那部分。
-- 清单签名验证、防回滚、多源回退；多个 Provider（命名空间）可共存于一个客户端。
-- 做种：`seedTorrent` 加入并校验，`serviceSeed` 循环推进，可暂停/恢复/停止；上传带宽与每日额度由 SDK 执行（`UploadLimits`）。
-- TLS 信任锚只取操作系统信任库，发行包里没有 CA 证书。
+## 仓库结构
 
-## 快速开始（C++）
+| 路径 | 说明 |
+| --- | --- |
+| `crates/nodestone-core/` | 协议、HTTP、存储、下载编排、做种策略与客户端状态（Rust） |
+| `crates/nodestone-engine/` | 封装 libtorrent 的本机引擎垫片绑定（Rust `cc` 构建） |
+| `crates/nodestone-capi/` | 公开 C ABI 0，导出 `nodestone_*` 符号与 JSON 接口 |
+| `native/engine/` | 引擎垫片源码，提供私有、无回调的本机边界 |
+| `c/` | C 语言冒烟测试 `c/tests/smoke.c` |
+| `bindings/java/` | Java JNI 绑定与 `SmokeTest`、`SeedingSmokeTest` |
+| `bindings/dotnet/` | .NET 绑定 `Nodestone.Sdk` 与冒烟测试工程 |
+| `bindings/test-fixtures/` | 绑定测试使用的离线夹具 |
+| `include/nodestone/nodestone.h` | 公开 C ABI 头文件 |
+| `cmake/` | libtorrent 锁定信息与补丁目录 `fork-pending/` |
+| `scripts/` | 拉取 libtorrent、打包发布产物与文档检查脚本 |
 
-```cpp
-#include <nodestone/client.h>
-#include <filesystem>
+## C ABI 0
 
-using namespace nodestone;
+公开 ABI 的头文件是 `include/nodestone/nodestone.h`，库名为 `nodestone`。SDK 当前稳定版本为 0.5.0，ABI 版本为 0：
 
-int main() {
-    auto client = Client::create(Provider::minecraft(),
-                                 "/path/to/cache",    // 缓存，<cache>/.nodestone/
-                                 "/path/to/game");    // 文件落点
-    try {
-        // 一次清单刷新；查找未命中时 SDK 也会按需刷新。
-        client->refreshManifest();
-
-        // 先取清单本身；这个固定地址是真实的。
-        client->getFile("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json");
-
-        // 其余地址由启动器从清单解析：版本 json 是 versions[i].url，资源索引是
-        // 版本 json 的 assetIndex.url，形如 /v1/packages/<sha1>/<id>.json
-        std::string version_json_url = "https://piston-meta.mojang.com/v1/packages/<sha1>/1.21.4.json";
-        std::string asset_index_url = "https://piston-meta.mojang.com/v1/packages/<sha1>/<asset_index_id>.json";
-        std::string client_jar_url = "https://piston-meta.mojang.com/v1/packages/<sha1>/client.jar";
-
-        // 必须先请求这两个，才会展开该版本的种子。
-        client->getFile(version_json_url);
-        client->getFile(asset_index_url);
-
-        // 直接交给 fetchFiles：SDK 会按清单、哈希与元数据校验缺失或损坏的文件。
-        BatchResult got = client->fetchFiles({version_json_url, client_jar_url});
-        client->shutdown();
-    } catch (Error const& e) {
-        // e.code() 用来分支，e.message() 只写日志。
-        return static_cast<int>(e.code());
-    }
-}
-```
-
-## 快速开始（C）
-
-```c
-#include <nodestone/c_api.h>
-
-NodestoneProvider provider = {
-    .namespace_id  = "minecraft",
-    .urls          = (const char*[]){ "https://compass.nodest.one" },
-    .url_count     = 1,
-    .minisign_keys = (const char*[]){ "RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk" },
-    .key_count     = 1,
-};
-
-NodestoneOptions options;
-nodestone_options_init(&options);
-
-NodestoneError error;
-NodestoneClient* client = nodestone_client_create(&provider, "/path/to/cache",
-                                                  "/path/to/game", &options, &error);
-if (!client) { /* 看 error.code 与 error.message */ }
-```
-
-每个入口点返回 `0` 或一个 `NS_ERROR_*` 码，失败时填充 `NodestoneError`；返回的字符串用 `nodestone_string_free()` 释放。
-
-## 语言绑定
-
-| 绑定 | 产物 | 入口 |
+| 平台 | 共享库 | 说明 |
 | --- | --- | --- |
-| Java | `nodestone_jni` 原生库 + `nodestone-sdk.jar` | [`bindings/java/README.md`](bindings/java/README.md) |
-| .NET | `Nodestone.Sdk.dll`（netstandard2.0） | [`bindings/dotnet/README.md`](bindings/dotnet/README.md) |
+| Windows | `nodestone.dll` | 导入库 `libnodestone.dll.a` |
+| Linux | `libnodestone.so.0` | SONAME 为 `libnodestone.so.0`，附带 `libnodestone.so` 符号链接 |
+| macOS | `libnodestone.0.dylib` | install name 为 `@rpath/libnodestone.0.dylib`，附带 `libnodestone.dylib` 符号链接 |
+
+`nodestone_abi_version()` 返回 `NODESTONE_ABI_VERSION`（值为 `0`）。ABI 0 内的符号与 JSON 模式保持稳定；任何不兼容变更都必须提升 ABI 版本。调用约定见 [docs/c-api-v0.md](docs/c-api-v0.md)。
+
+## 构建
+
+环境要求：Rust 1.89 及以上、CMake 3.20 及以上、C 编译器（Windows 使用 MSYS2 UCRT64 的 GCC，Linux 使用 GCC/Clang），Java 绑定需要 JDK 17，.NET 绑定需要 .NET SDK 8 及以上。libtorrent 2.x、Boost 与 OpenSSL 需预先准备，或使用仓库脚本拉取锁定版本的 libtorrent。
+
+拉取固定提交的 libtorrent 源码并按 `cmake/fork-pending/` 应用补丁：
+
+```bash
+scripts/fetch-libtorrent.sh /path/to/libtorrent-src
+```
+
+### Rust 工作区
+
+`crates/nodestone-engine` 的构建脚本通过环境变量定位本机依赖：Windows 默认读取开发工具链目录 `_toolchain`，也可显式设置 `NODESTONE_TOOLCHAIN_ROOT`；Linux 与 macOS 设置 `NODESTONE_LIBTORRENT_PREFIX`，必要时再设置 `NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`。
+
+```bash
+cargo build --workspace
+cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+### C 冒烟测试
+
+构建工作区后，用普通 C 编译器编译 `c/tests/smoke.c` 并链接 `nodestone`：
+
+```bash
+cc -std=c11 -Wall -Wextra -Werror c/tests/smoke.c -Iinclude -Ltarget/debug -lnodestone -o c-smoke
+./c-smoke /tmp/nodestone-smoke-root
+```
+
+### Java 与 .NET 绑定
+
+Java 绑定通过 CMake 构建 JNI 库并运行 `ctest`。CMake 会自动在 `target/debug`、`target/release` 中查找 `nodestone` 动态库，非标准路径可用 `-DNODESTONE_LIBRARY=<路径>` 指定；运行时还需让 `nodestone` 及其依赖库位于加载器搜索路径中：
+
+```bash
+cargo build --workspace
+cmake -S bindings/java -B build/java -G Ninja
+cmake --build build/java --target nodestone_jni nodestone_java_classes nodestone_java_test_classes
+ctest --test-dir build/java --output-on-failure
+```
+
+.NET 绑定构建 `Nodestone.Sdk` 及冒烟测试工程，版本号通过 `-p:NodestoneSdkVersion` 传入：
+
+```bash
+dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.0
+dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.0
+dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke --no-build
+dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bindings/test-fixtures/seeding
+```
+
+在 Windows 上运行冒烟测试时设置 `NODESTONE_NATIVE_DIR=target/debug`，构建过程会把 `nodestone.dll` 复制到输出目录。
+
+## 打包与发布
+
+`scripts/package-050.sh` 负责把已经构建好的产物整理为发布包，不执行编译。用法为 `scripts/package-050.sh <native|java|dotnet> <版本> [输出目录]`。native 包包含共享库、导入库（Windows）与头文件 `include/nodestone/nodestone.h`；java 包包含 JNI 库与 JAR；dotnet 包包含托管程序集与原生库。
+
+持续集成由 `.github/workflows/ci.yml` 执行，覆盖 Linux x64、Linux arm64、Windows x64、Windows arm64、macOS arm64 与 macOS x64：运行 Rust 格式检查、Clippy、工作区测试、C 冒烟测试，并在全部平台运行 Java 与 .NET 测试。推送 `native-v*` 标签会触发 `.github/workflows/native-release.yml`，构建并测试六个平台的产物，调用打包脚本、校验归档后发布 GitHub Release。
 
 ## 文档
 
-| 文档 | 读者 |
-| --- | --- |
-| [`docs/README.md`](docs/README.md) | 全部文档的索引，按角色选入口 |
-| [`docs/launcher-integration.md`](docs/launcher-integration.md) | 启动器开发者：从常量到首次下载 |
-| [`docs/c-api.md`](docs/c-api.md) | C ABI 参考与错误码全表 |
-| [`docs/seeding.md`](docs/seeding.md) | 做种契约与 `content_path` 语义 |
-| [`docs/building.md`](docs/building.md) | 从源码构建、跑测试 |
-| [`docs/design/`](docs/design/) | 维护者：清单、Web 种子、HTTP 栈等设计细节 |
+完整索引与编写约定见 [docs/README.md](docs/README.md)。常用入口按主题分组：
 
-## 平台
-
-| 平台 | 预编译原生包 | 说明 |
-| --- | --- | --- |
-| Windows x64 | `nodestone-native-windows-x64.zip` | MSYS2 UCRT64（GCC），自包含 `nodestone.dll` |
-| Windows arm64 | `nodestone-native-windows-arm64.zip` | MSYS2 CLANGARM64（Clang），自包含 `nodestone.dll` |
-| Linux x64 | `nodestone-native-linux-x64.tar.gz` | glibc 2.35 基线（`ubuntu-22.04`），`libnodestone.so` |
-| Linux arm64 | `nodestone-native-linux-arm64.tar.gz` | glibc 2.35 基线（`ubuntu-22.04`），`libnodestone.so` |
-| macOS universal2 | `nodestone-native-macos-universal2.tar.gz` | x86_64 + arm64 单文件 `libnodestone.dylib`，最低 macOS 11.0；仅 ad-hoc 签名，不使用 Developer ID、未公证 |
-
-原生包由 `native-v*` tag 触发的 `native-release.yml` 一体构建；源码构建在 macOS 上同样可行，步骤见 [`docs/building.md`](docs/building.md)。
-
-## 构建与测试
-
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-ctest --test-dir build --output-on-failure
-```
-
-依赖、libtorrent fork 的取用与各平台注意事项见 [`docs/building.md`](docs/building.md)。
+- 接入与使用：[客户端指南](docs/client-guide.md)、[启动器集成](docs/launcher-integration.md)、[做种与上传控制](docs/seeding.md)
+- 构建与维护：[构建指南](docs/building.md)、[测试说明](docs/testing.md)、[发布流程](docs/release-playbook.md)、[可复现构建](docs/reproducible-build.md)、[维护路线](docs/roadmap.md)
+- 架构与协议：[架构说明](docs/architecture.md)、[C ABI 0 参考](docs/c-api-v0.md)、[协议映射](docs/design/protocol-mapping.md)、[libtorrent 补丁](docs/libtorrent-patch.md)
 
 ## 许可证
 
-见 [`LICENSE`](LICENSE)。
+本项目基于 Apache License 2.0 发布，详见 [LICENSE](LICENSE)。
+
+适用 SDK 0.5.0 · 最后核对 2026-12-22
