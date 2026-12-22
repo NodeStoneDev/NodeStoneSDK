@@ -15,11 +15,6 @@ namespace Nodestone
         /// <summary>Expected C ABI version.</summary>
         internal const uint CompatibleAbiVersion = 0;
 
-        static NodestoneSdk()
-        {
-            EnsureCompatibleAbi();
-        }
-
         internal static void EnsureCompatibleAbi()
         {
             uint abi = NativeMethods.nodestone_abi_version();
@@ -54,6 +49,7 @@ namespace Nodestone
         /// <summary>Computes the NSFID for an HTTP(S) origin URL.</summary>
         public static string NsfidForUrl(string url)
         {
+            EnsureCompatibleAbi();
             IntPtr urlPtr = Utf8Helper.AllocString(url);
             IntPtr nsfid = IntPtr.Zero;
             IntPtr error = IntPtr.Zero;
