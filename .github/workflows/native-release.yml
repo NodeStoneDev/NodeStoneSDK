@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to stamp into artifacts (e.g. 0.5.0)"
+        description: "Version to stamp into artifacts (e.g. 0.5.1-pre.1)"
         required: true
-        default: "0.5.0"
+        default: "0.5.1-pre.1"
 
 permissions:
   contents: read
@@ -29,17 +29,9 @@ env:
   NODESTONE_TRIM_LEVEL: "1"
 
 jobs:
-  linux:
-    name: linux-${{ matrix.arch }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+  linux-x64:
+    name: linux-x64
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -168,7 +160,143 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-linux-${{ matrix.arch }}
+          name: release-linux-x64
+          path: dist/*
+          if-no-files-found: error
+
+  linux-arm64:
+    name: linux-arm64
+    if: ${{ !((github.ref_type == 'tag' && contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && contains(inputs.version || '', '-'))) }}
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Resolve release version
+        id: version
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#native-v}"
+          else
+            version="${{ inputs.version }}"
+          fi
+          test -n "$version"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build git pkg-config \
+            patchelf zip libboost-dev libssl-dev libsqlite3-dev zlib1g-dev
+
+      - name: Build pinned libtorrent (shared)
+        run: |
+          set -euo pipefail
+          LT_SRC="$RUNNER_TEMP/libtorrent-ns"
+          LT_BUILD="$RUNNER_TEMP/libtorrent-build"
+          LT_PREFIX="$RUNNER_TEMP/lt-install"
+          scripts/fetch-libtorrent.sh "$LT_SRC"
+          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-1}"))
+          cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_INSTALL_PREFIX="$LT_PREFIX" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=ON \
+            -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF \
+            -Dbuild_tools=OFF -Dpython-bindings=OFF ${LT_TRIM_CMAKE[@]}
+          cmake --build "$LT_BUILD"
+          cmake --install "$LT_BUILD"
+          scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${NODESTONE_TRIM_LEVEL:-1}"
+          echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX" >> "$GITHUB_ENV"
+          echo "NODESTONE_LIBTORRENT_PIN=$LT_SRC/.pin.json" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=$LT_PREFIX/lib -C link-arg=-Wl,-rpath,$LT_PREFIX/lib" >> "$GITHUB_ENV"
+
+      - name: Rust release build and tests
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo build --workspace --release --locked
+          cargo test --workspace --release --locked
+
+      - name: C ABI smoke (release)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/smoke-root"
+          gcc -std=c11 -Wall -Wextra -Werror c/tests/smoke.c -Iinclude \
+            -Ltarget/release -lnodestone -Wl,-rpath,"$PWD/target/release" \
+            -o "$RUNNER_TEMP/c-smoke"
+          LD_LIBRARY_PATH="$PWD/target/release:${NODESTONE_LIBTORRENT_PREFIX}/lib" \
+            "$RUNNER_TEMP/c-smoke" "$RUNNER_TEMP/smoke-root"
+
+      - name: C ABI export check (release)
+        run: bash scripts/check-exports.sh target/release/libnodestone.so
+
+      - name: Java binding build, test and jar
+        run: |
+          set -euo pipefail
+          JAVA_BUILD="$PWD/build-java-release"
+          cmake -S bindings/java -B "$JAVA_BUILD" -G Ninja \
+            -DNODESTONE_LIBRARY="$PWD/target/release/libnodestone.so"
+          cmake --build "$JAVA_BUILD" --target \
+            nodestone_jni nodestone_java_classes nodestone_java_test_classes jar
+          LD_LIBRARY_PATH="$PWD/target/release:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            ctest --test-dir "$JAVA_BUILD" --output-on-failure
+
+      - name: .NET binding build and smoke
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          SDK="bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj"
+          SMOKE="bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj"
+          SEED="bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj"
+          OFFLINE="bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj"
+          FIXTURE="bindings/test-fixtures/seeding"
+          dotnet build "$SDK" -c Release -p:NodestoneSdkVersion="$VERSION"
+          dotnet build "$SMOKE" -c Release -p:NodestoneSdkVersion="$VERSION"
+          LD_LIBRARY_PATH="$PWD/target/release:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            dotnet run --project "$SMOKE" -c Release --no-build
+          dotnet build "$SEED" -c Release -p:NodestoneSdkVersion="$VERSION"
+          LD_LIBRARY_PATH="$PWD/target/release:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            dotnet run --project "$SEED" -c Release --no-build -- "$FIXTURE"
+          dotnet build "$OFFLINE" -c Release -p:NodestoneSdkVersion="$VERSION"
+          LD_LIBRARY_PATH="$PWD/target/release:${NODESTONE_LIBTORRENT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            dotnet run --project "$OFFLINE" -c Release --no-build
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Package artifacts
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
+          bash scripts/package-050.sh native "$VERSION" "$PWD/dist"
+          JAVA_JNI_LIB="$PWD/build-java-release/libnodestone_jni.so" \
+            JAVA_JAR="$PWD/build-java-release/nodestone-sdk.jar" \
+            bash scripts/package-050.sh java "$VERSION" "$PWD/dist"
+          DOTNET_DLL="$PWD/bindings/dotnet/Nodestone.Sdk/bin/Release/netstandard2.0/Nodestone.Sdk.dll" \
+            bash scripts/package-050.sh dotnet "$VERSION" "$PWD/dist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-arm64
           path: dist/*
           if-no-files-found: error
 
@@ -330,6 +458,7 @@ jobs:
 
   windows-arm64:
     name: windows-arm64
+    if: ${{ !((github.ref_type == 'tag' && contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && contains(inputs.version || '', '-'))) }}
     runs-on: windows-11-arm
     env:
       CC: clang
@@ -493,6 +622,7 @@ jobs:
 
   macos:
     name: macos-${{ matrix.arch }}
+    if: ${{ !((github.ref_type == 'tag' && contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && contains(inputs.version || '', '-'))) }}
     strategy:
       fail-fast: false
       matrix:
@@ -643,39 +773,42 @@ jobs:
           if-no-files-found: error
 
   verify:
-    name: verify-${{ matrix.platform }}
-    needs: [linux, windows, windows-arm64, macos]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux-x64
-            artifact: release-linux-x64
-          - platform: linux-arm64
-            artifact: release-linux-arm64
-          - platform: windows-x64
-            artifact: release-windows-x64
-          - platform: windows-arm64
-            artifact: release-windows-arm64
-          - platform: macos-arm64
-            artifact: release-macos-arm64
-          - platform: macos-x64
-            artifact: release-macos-x64
+    name: verify-packages
+    needs: [linux-x64, linux-arm64, windows, windows-arm64, macos]
+    if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
           path: dist
+          merge-multiple: true
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Verify package
-        run: bash scripts/verify-package.sh dist
+      - name: Verify packages and expected platforms
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == *-* ]] ||
+             [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${VERSION_INPUT}" == *-* ]]; then
+            platforms="linux-x64 windows-x64"
+          else
+            platforms="linux-x64 linux-arm64 windows-x64 windows-arm64 macos-arm64 macos-x64"
+          fi
+          for platform in $platforms; do
+            os="${platform%-*}"
+            arch="${platform#*-}"
+            for kind in native java dotnet; do
+              ls dist/nodestone-sdk-"$kind"-*-"$os"-"$arch".* >/dev/null 2>&1 ||
+                { echo "ERROR: missing $kind package for $platform"; exit 1; }
+            done
+          done
+          bash scripts/verify-package.sh dist
 
   publish:
     name: publish-github-release
@@ -698,7 +831,28 @@ jobs:
           set -euo pipefail
           VERSION="${TAG#native-v}"
           NOTES="$(mktemp)"
-          cat > "$NOTES" <<EOF
+          if [[ "$VERSION" == *-* ]]; then
+            cat > "$NOTES" <<EOF
+          此为 NodeStoneClient 预构建的原生层（预发布）
+
+          本预发布仅提供 Linux x64 与 Windows x64 平台包：
+          - Windows x64：nodestone.dll、导入库 libnodestone.dll.a 与头文件 include/nodestone/nodestone.h
+          - Linux x64：libnodestone.so.0（SONAME libnodestone.so.0）及符号链接 libnodestone.so，与头文件 include/nodestone/nodestone.h
+          - Java 绑定：nodestone-sdk-${VERSION}.jar、libnodestone_jni 与 nodestone 原生库及其运行时依赖
+          - .NET 绑定：Nodestone.Sdk.dll 与 nodestone 原生库及其运行时依赖
+
+          每个包都包含：
+          - README.md
+          - LICENSE
+          - 对应平台的原生库、JNI 库或 .NET 程序集
+          - 原生库所需的运行时依赖
+          - sbom.cdx.json（CycloneDX 1.5 软件物料清单）
+          - THIRD-PARTY-NOTICES.txt 与 licenses/（第三方组件声明与许可证文本）
+          - native.json（SDK 版本/提交、libtorrent 固定信息、工具链与文件 SHA-256 清单）
+          - sha256sums.txt（包内全部文件校验和）
+          EOF
+          else
+            cat > "$NOTES" <<EOF
           此为 NodeStoneClient 预构建的原生层
 
           - Windows x64：nodestone.dll、导入库 libnodestone.dll.a 与头文件 include/nodestone/nodestone.h
@@ -718,6 +872,7 @@ jobs:
           - native.json（SDK 版本/提交、libtorrent 固定信息、工具链与文件 SHA-256 清单）
           - sha256sums.txt（包内全部文件校验和）
           EOF
+          fi
           args=()
           case "$VERSION" in *-*) args+=(--prerelease);; esac
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then

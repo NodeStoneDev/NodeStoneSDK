@@ -1615,6 +1615,15 @@ fn retryable_status(status: u16) -> bool {
 }
 
 fn retryable_transport(detail: &str) -> bool {
+    if detail.starts_with("TLS handshake failed permanently") {
+        return false;
+    }
+    // A TLS handshake interrupted by the network (EOF, reset, timeout) is
+    // transient. Certificate and protocol failures are classified as
+    // permanent by `describe_send_error` and never reach this branch.
+    if detail.starts_with("TLS handshake failed") {
+        return true;
+    }
     const PREFIXES: [&str; 5] = [
         "resolving ",
         "connecting to ",
@@ -1712,8 +1721,13 @@ fn describe_send_error(error: &reqwest::Error) -> String {
             "reading the response header timed out".to_string()
         }
     } else if is_tls_error(error) {
-        // TLS handshake failures are deterministic and not retryable.
-        format!("TLS handshake failed: {error}")
+        if tls_error_is_permanent(error) {
+            // Certificate and protocol failures cannot improve by retrying.
+            format!("TLS handshake failed permanently: {error}")
+        } else {
+            // Transport-level handshake interruptions can recover.
+            format!("TLS handshake failed: {error}")
+        }
     } else if error.is_connect() {
         format!("connecting to the host: {error}")
     } else if error.is_builder() {
@@ -1738,6 +1752,36 @@ fn is_tls_error(error: &reqwest::Error) -> bool {
         "peer sent no certificates",
         "received fatal alert",
         "invalid server name",
+    ];
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        let display = current.to_string().to_ascii_lowercase();
+        let debug = format!("{current:?}").to_ascii_lowercase();
+        if MARKERS
+            .iter()
+            .any(|marker| display.contains(marker) || debug.contains(marker))
+        {
+            return true;
+        }
+        source = current.source();
+    }
+    false
+}
+
+fn tls_error_is_permanent(error: &reqwest::Error) -> bool {
+    const MARKERS: [&str; 12] = [
+        "certificate",
+        "unknownissuer",
+        "invalidcertificate",
+        "nocertificatespresented",
+        "peer sent no certificates",
+        "invalid server name",
+        "received fatal alert",
+        "alertreceived",
+        "invalidmessage",
+        "corrupt message",
+        "invalidcontenttype",
+        "bad certificate",
     ];
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = source {
@@ -3328,6 +3372,21 @@ mod tests {
         assert_eq!(parse_retry_after(&headers), Some(0));
         headers.insert(RETRY_AFTER, "not-a-date".parse().unwrap());
         assert_eq!(parse_retry_after(&headers), None);
+    }
+
+    #[test]
+    fn transient_tls_handshake_errors_are_retryable_but_permanent_ones_are_not() {
+        assert!(retryable_transport(
+            "TLS handshake failed: error sending request for url (https://example.invalid/)"
+        ));
+        assert!(!retryable_transport(
+            "TLS handshake failed permanently: invalid peer certificate: UnknownIssuer"
+        ));
+        assert!(!retryable_transport(
+            "TLS handshake failed permanently: received fatal alert: HandshakeFailure"
+        ));
+        assert!(retryable_transport("receiving the response body"));
+        assert!(!retryable_transport("the request could not be built"));
     }
 
     #[test]

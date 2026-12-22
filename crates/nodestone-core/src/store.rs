@@ -32,6 +32,73 @@ fn io_error(context: &str, error: std::io::Error) -> Error {
     storage_error(context, error)
 }
 
+/// Upgrades the pre-source `nsci_cache` table in place. The old table keyed
+/// mappings only by NSFID and could not distinguish the manifest entry index
+/// from torrent expansion rows. The new table keeps one row per
+/// `(nsfid, torrenthash)` pair plus a `source` column, and resets expansion
+/// markers so every cached torrent can rebuild its rows once.
+fn migrate_nsci_cache(conn: &mut Connection) -> Result<()> {
+    let mut has_source = false;
+    let mut nsfid_pk = 0;
+    let mut torrenthash_pk = 0;
+    {
+        let mut statement = conn
+            .prepare("PRAGMA table_info(nsci_cache)")
+            .map_err(|error| storage_error("cannot inspect the nsci cache schema", error))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
+            })
+            .map_err(|error| storage_error("cannot inspect the nsci cache schema", error))?;
+        for row in rows {
+            let (name, pk) =
+                row.map_err(|error| storage_error("cannot inspect the nsci cache schema", error))?;
+            match name.as_str() {
+                "source" => has_source = true,
+                "nsfid" => nsfid_pk = pk,
+                "torrenthash" => torrenthash_pk = pk,
+                _ => {}
+            }
+        }
+    }
+    if has_source && nsfid_pk == 1 && torrenthash_pk == 2 {
+        return Ok(());
+    }
+
+    let source_expr = if has_source { "source" } else { "'manifest'" };
+    let tx = conn
+        .transaction()
+        .map_err(|error| storage_error("cannot start the nsci cache migration", error))?;
+    tx.execute_batch(
+        "ALTER TABLE nsci_cache RENAME TO nsci_cache_legacy;
+         CREATE TABLE nsci_cache (
+             nsfid       TEXT NOT NULL,
+             torrenthash TEXT NOT NULL,
+             rel_path    TEXT,
+             orig_url    TEXT,
+             source      TEXT NOT NULL DEFAULT 'manifest'
+                         CHECK(source IN ('manifest', 'expansion')),
+             PRIMARY KEY (nsfid, torrenthash)
+         );",
+    )
+    .map_err(|error| storage_error("cannot rebuild the nsci cache table", error))?;
+    let copy = format!(
+        "INSERT INTO nsci_cache(nsfid, torrenthash, rel_path, orig_url, source) \
+         SELECT nsfid, torrenthash, rel_path, orig_url, {source_expr} FROM nsci_cache_legacy"
+    );
+    tx.execute_batch(&copy)
+        .map_err(|error| storage_error("cannot copy cached nsci rows", error))?;
+    tx.execute_batch(
+        "DROP TABLE nsci_cache_legacy;
+         CREATE INDEX IF NOT EXISTS idx_nsci_torrenthash ON nsci_cache(torrenthash);
+         UPDATE torrents_state SET is_expanded = 0;",
+    )
+    .map_err(|error| storage_error("cannot finish the nsci cache migration", error))?;
+    tx.commit()
+        .map_err(|error| storage_error("cannot commit the nsci cache migration", error))?;
+    Ok(())
+}
+
 /// One NSFID mapping row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NsciRow {
@@ -59,6 +126,53 @@ pub struct Store {
 /// Name of the directory the client creates under `cache_dir` for its state.
 pub const STATE_DIR_NAME: &str = ".nodestone";
 
+/// Makes the manifest-sourced NSFID rows match `kv`. Rows produced by torrent
+/// expansion are deliberately untouched: only `apply_manifest`'s torrent sweep
+/// may remove them when a torrent is revoked.
+fn sync_manifest_nsci_tx(tx: &Transaction<'_>, kv: &BTreeMap<String, String>) -> Result<()> {
+    let mut stale = Vec::new();
+    {
+        let mut statement = tx
+            .prepare("SELECT nsfid, torrenthash FROM nsci_cache WHERE source = 'manifest'")
+            .map_err(|error| storage_error("cannot query manifest nsci state", error))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| storage_error("cannot query manifest nsci state", error))?;
+        for row in rows {
+            let (nsfid, hash) =
+                row.map_err(|error| storage_error("cannot read manifest nsci state", error))?;
+            if kv.get(&nsfid).map(String::as_str) != Some(hash.as_str()) {
+                stale.push((nsfid, hash));
+            }
+        }
+    }
+    for (nsfid, hash) in stale {
+        tx.execute(
+            "DELETE FROM nsci_cache \
+             WHERE nsfid = ?1 AND torrenthash = ?2 AND source = 'manifest'",
+            params![nsfid, hash],
+        )
+        .map_err(|error| storage_error("cannot delete stale manifest nsci rows", error))?;
+    }
+    {
+        let mut statement = tx
+            .prepare(
+                "INSERT INTO nsci_cache(nsfid, torrenthash, rel_path, orig_url, source) \
+                 VALUES(?1, ?2, NULL, NULL, 'manifest') \
+                 ON CONFLICT(nsfid, torrenthash) DO NOTHING",
+            )
+            .map_err(|error| storage_error("cannot prepare the nsci upsert", error))?;
+        for (nsfid, hash) in kv {
+            statement
+                .execute(params![nsfid, hash])
+                .map_err(|error| storage_error("cannot update the nsci cache", error))?;
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     /// Opens (creating if needed) `<root>/cache/nsci.db`.
     pub fn open(root: impl AsRef<Path>) -> Result<Store> {
@@ -70,7 +184,7 @@ impl Store {
             .map_err(|error| io_error("cannot create the torrent cache directory", error))?;
 
         let db_path = cache_dir.join("nsci.db");
-        let conn = Connection::open(sqlite_path(&db_path)).map_err(|error| {
+        let mut conn = Connection::open(sqlite_path(&db_path)).map_err(|error| {
             storage_error(
                 &format!("cannot open the cache database at {}", db_path.display()),
                 error,
@@ -100,10 +214,13 @@ impl Store {
                 updated_at  INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS nsci_cache (
-                nsfid       TEXT PRIMARY KEY,
+                nsfid       TEXT NOT NULL,
                 torrenthash TEXT NOT NULL,
                 rel_path    TEXT,
-                orig_url    TEXT
+                orig_url    TEXT,
+                source      TEXT NOT NULL DEFAULT 'manifest'
+                            CHECK(source IN ('manifest', 'expansion')),
+                PRIMARY KEY (nsfid, torrenthash)
             );
             CREATE INDEX IF NOT EXISTS idx_nsci_torrenthash ON nsci_cache(torrenthash);
             CREATE TABLE IF NOT EXISTS entry_index_documents (
@@ -119,6 +236,7 @@ impl Store {
             "#,
         )
         .map_err(|error| storage_error("cannot create the cache schema", error))?;
+        migrate_nsci_cache(&mut conn)?;
 
         Ok(Store {
             conn: Mutex::new(conn),
@@ -298,7 +416,10 @@ impl Store {
     pub fn lookup(&self, nsfid: &str) -> Result<Option<NsciRow>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT nsfid, torrenthash, rel_path, orig_url FROM nsci_cache WHERE nsfid = ?1",
+            "SELECT nsfid, torrenthash, rel_path, orig_url FROM nsci_cache \
+             WHERE nsfid = ?1 \
+             ORDER BY CASE source WHEN 'manifest' THEN 0 ELSE 1 END, torrenthash \
+             LIMIT 1",
             params![nsfid],
             |row| {
                 Ok(NsciRow {
@@ -313,46 +434,12 @@ impl Store {
         .map_err(|error| storage_error("cannot read the nsci cache", error))
     }
 
-    /// Replaces the NSFID map with the authoritative v0.11 entry index,
-    /// preserving rel_path/orig_url discovered for rows that survive.
+    /// Replaces the manifest-sourced NSFID map with the authoritative v0.11
+    /// entry index. Torrent expansion rows (`source = 'expansion'`) are left
+    /// alone; they are swept by [`Store::apply_manifest`] when their torrent is
+    /// no longer published.
     pub fn replace_nsci(&self, kv: &BTreeMap<String, String>) -> Result<()> {
-        self.transaction(|tx| {
-            let mut stale = Vec::new();
-            {
-                let mut statement = tx
-                    .prepare("SELECT nsfid FROM nsci_cache")
-                    .map_err(|error| storage_error("cannot query nsci state", error))?;
-                let rows = statement
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(|error| storage_error("cannot query nsci state", error))?;
-                for row in rows {
-                    let nsfid =
-                        row.map_err(|error| storage_error("cannot read nsci state", error))?;
-                    if !kv.contains_key(&nsfid) {
-                        stale.push(nsfid);
-                    }
-                }
-            }
-            for nsfid in stale {
-                tx.execute("DELETE FROM nsci_cache WHERE nsfid = ?1", params![nsfid])
-                    .map_err(|error| storage_error("cannot delete stale nsci rows", error))?;
-            }
-            {
-                let mut statement = tx
-                    .prepare(
-                        "INSERT INTO nsci_cache(nsfid, torrenthash, rel_path, orig_url) \
-                         VALUES(?1, ?2, NULL, NULL) \
-                         ON CONFLICT(nsfid) DO UPDATE SET torrenthash = excluded.torrenthash",
-                    )
-                    .map_err(|error| storage_error("cannot prepare the nsci upsert", error))?;
-                for (nsfid, hash) in kv {
-                    statement
-                        .execute(params![nsfid, hash])
-                        .map_err(|error| storage_error("cannot update the nsci cache", error))?;
-                }
-            }
-            Ok(())
-        })
+        self.transaction(|tx| sync_manifest_nsci_tx(tx, kv))
     }
 
     /// Records torrent metadata expansion (NSFID -> content path) and marks
@@ -362,12 +449,12 @@ impl Store {
             {
                 let mut statement = tx
                     .prepare(
-                        "INSERT INTO nsci_cache(nsfid, torrenthash, rel_path, orig_url) \
-                         VALUES(?1, ?2, ?3, ?4) \
-                         ON CONFLICT(nsfid) DO UPDATE SET \
-                           torrenthash = excluded.torrenthash, \
+                        "INSERT INTO nsci_cache(nsfid, torrenthash, rel_path, orig_url, source) \
+                         VALUES(?1, ?2, ?3, ?4, 'expansion') \
+                         ON CONFLICT(nsfid, torrenthash) DO UPDATE SET \
                            rel_path = excluded.rel_path, \
-                           orig_url = excluded.orig_url",
+                           orig_url = excluded.orig_url, \
+                           source = 'expansion'",
                     )
                     .map_err(|error| storage_error("cannot prepare the nsci upsert", error))?;
                 for row in rows {
@@ -558,18 +645,7 @@ impl Store {
             }
 
             {
-                let mut statement = tx
-                    .prepare(
-                        "INSERT INTO nsci_cache(nsfid, torrenthash, rel_path, orig_url) \
-                         VALUES(?1, ?2, NULL, NULL) \
-                         ON CONFLICT(nsfid) DO UPDATE SET torrenthash = excluded.torrenthash",
-                    )
-                    .map_err(|error| storage_error("cannot prepare the nsci upsert", error))?;
-                for (nsfid, hash) in &manifest.raw_kv {
-                    statement
-                        .execute(params![nsfid, hash])
-                        .map_err(|error| storage_error("cannot update the nsci cache", error))?;
-                }
+                sync_manifest_nsci_tx(tx, &manifest.raw_kv)?;
             }
 
             {
@@ -809,6 +885,159 @@ mod tests {
         assert_eq!(pruned, vec!["e".repeat(64)]);
         assert!(store.direct_file_state(&"e".repeat(64)).unwrap().is_none());
         assert!(store.direct_file_state(&"f".repeat(64)).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nsci_source_column_preserves_expansion_rows_and_drops_revoked_torrents() {
+        let root = temp_root();
+        let store = Store::open(&root).unwrap();
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let row = |nsfid: &str, rel: &str| NsciRow {
+            nsfid: nsfid.into(),
+            torrenthash: String::new(),
+            rel_path: Some(rel.into()),
+            orig_url: None,
+        };
+        store
+            .record_expansion(&a, &[row("file-1", "foo.bin"), row("shared", "a.bin")])
+            .unwrap();
+        store
+            .record_expansion(&b, &[row("shared", "b.bin")])
+            .unwrap();
+        assert!(store.is_expanded(&a).unwrap());
+        assert!(store.is_expanded(&b).unwrap());
+
+        store
+            .replace_nsci(&BTreeMap::from([
+                ("file-1".to_string(), a.clone()),
+                ("file-2".to_string(), a.clone()),
+                ("shared".to_string(), a.clone()),
+            ]))
+            .unwrap();
+        assert!(store.is_expanded(&a).unwrap());
+        assert_eq!(
+            store.lookup("file-1").unwrap().unwrap().rel_path.as_deref(),
+            Some("foo.bin")
+        );
+        assert_eq!(
+            store.lookup("shared").unwrap().unwrap().rel_path.as_deref(),
+            Some("a.bin")
+        );
+
+        let mut manifest = Manifest {
+            revision: 1,
+            namespace_id: "minecraft".into(),
+            source_url: "https://example.invalid/latest.json".into(),
+            generate_date: "2026-12-18".into(),
+            ..Manifest::default()
+        };
+        manifest.torrents.insert(
+            a.clone(),
+            TorrentEntry {
+                torrenthash: a.clone(),
+                delivery: delivery(),
+            },
+        );
+        manifest.raw_kv.insert("file-1".into(), a.clone());
+        manifest.raw_kv.insert("file-2".into(), a.clone());
+        manifest.raw_kv.insert("shared".into(), a.clone());
+        manifest.raw_kv.insert("hash-a".into(), a.clone());
+        let dropped = store.apply_manifest(&manifest).unwrap();
+        assert_eq!(dropped, vec![b.clone()]);
+        assert!(store.is_expanded(&a).unwrap());
+        assert!(!store.is_expanded(&b).unwrap());
+        assert_eq!(
+            store.lookup("shared").unwrap().unwrap().rel_path.as_deref(),
+            Some("a.bin")
+        );
+        {
+            let conn = store.lock().unwrap();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM nsci_cache WHERE torrenthash = ?1",
+                    params![b],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0, "revoked torrent rows must be swept");
+        }
+
+        manifest.revision = 2;
+        manifest.torrents.clear();
+        manifest.raw_kv.clear();
+        let dropped = store.apply_manifest(&manifest).unwrap();
+        assert_eq!(dropped, vec![a.clone()]);
+        assert!(store.lookup("file-1").unwrap().is_none());
+        assert!(!store.is_expanded(&a).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrates_legacy_nsci_cache_and_resets_expansion() {
+        let root = temp_root();
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        {
+            let conn = Connection::open(sqlite_path(&cache.join("nsci.db"))).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE torrents_state (
+                     torrenthash TEXT PRIMARY KEY,
+                     is_expanded INTEGER NOT NULL DEFAULT 0,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE nsci_cache (
+                     nsfid TEXT PRIMARY KEY,
+                     torrenthash TEXT NOT NULL,
+                     rel_path TEXT,
+                     orig_url TEXT
+                 );
+                 CREATE INDEX idx_nsci_torrenthash ON nsci_cache(torrenthash);
+                 INSERT INTO torrents_state(torrenthash, is_expanded, updated_at)
+                     VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 1);
+                 INSERT INTO nsci_cache(nsfid, torrenthash, rel_path, orig_url) VALUES
+                     ('hash-a', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', NULL, NULL),
+                     ('file-1', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'foo.bin', 'https://example.invalid/foo');",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&root).unwrap();
+        let a = "a".repeat(64);
+        assert_eq!(store.lookup("hash-a").unwrap().unwrap().torrenthash, a);
+        let file = store.lookup("file-1").unwrap().unwrap();
+        assert_eq!(file.rel_path.as_deref(), Some("foo.bin"));
+        assert_eq!(
+            file.orig_url.as_deref(),
+            Some("https://example.invalid/foo")
+        );
+        assert!(
+            !store.is_expanded(&a).unwrap(),
+            "migration must force a one-time re-expansion"
+        );
+        {
+            let conn = store.lock().unwrap();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM nsci_cache WHERE source = 'manifest'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 2);
+        }
+        drop(store);
+        let reopened = Store::open(&root).unwrap();
+        assert_eq!(
+            reopened
+                .lookup("file-1")
+                .unwrap()
+                .unwrap()
+                .rel_path
+                .as_deref(),
+            Some("foo.bin")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
