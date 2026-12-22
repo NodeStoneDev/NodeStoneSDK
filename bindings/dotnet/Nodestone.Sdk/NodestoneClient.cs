@@ -32,6 +32,11 @@ namespace Nodestone
         private static readonly NativeMethods.ProgressCallbackNative s_progressThunk = ProgressThunk;
         private static readonly NativeMethods.LogCallbackNative s_logThunk = PersistentLogThunk;
 
+        static NodestoneClient()
+        {
+            NodestoneSdk.EnsureCompatibleAbi();
+        }
+
         [ThreadStatic]
         private static CallbackState? t_activeCall;
 

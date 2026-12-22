@@ -5,7 +5,7 @@
 ## 1. 原生库与加载
 
 * native 库：`nodestone.dll`（Windows）、`libnodestone.so`（Linux）、`libnodestone.dylib`（macOS），由 `crates/nodestone-capi` 构建。
-* 托管代码按裸名 P/Invoke（`[DllImport("nodestone")]`），由运行时套用各平台前缀/后缀；`NodestoneSdk.AbiVersion` 应返回 `0`。
+* 托管代码按裸名 P/Invoke（`[DllImport("nodestone")]`），由运行时套用各平台前缀/后缀；`NodestoneSdk.AbiVersion` 应返回 `0`。首次访问 `NodestoneSdk` 或创建 `NodestoneClient` 时会校验 `nodestone_abi_version() == 0`，不匹配抛出 `NodestoneException`（`ErrorCode.Internal`）。
 * OS 必须能找到 native 库及其依赖（libtorrent 等）。构建或测试时设置 `NODESTONE_NATIVE_DIR` 可让 smoke 的 csproj 把 `nodestone.dll` 复制到输出目录；也可使用 `NATIVE_DLL_SEARCH_DIRECTORIES` 或 `PATH` / `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`。找不到库抛 `DllNotFoundException`，缺符号抛 `EntryPointNotFoundException`。
 
 ## 2. 构建

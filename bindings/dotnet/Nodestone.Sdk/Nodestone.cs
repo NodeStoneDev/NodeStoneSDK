@@ -12,6 +12,23 @@ namespace Nodestone
     /// <summary>Process-wide static Nodestone SDK information.</summary>
     public static class NodestoneSdk
     {
+        /// <summary>Expected C ABI version.</summary>
+        internal const uint CompatibleAbiVersion = 0;
+
+        static NodestoneSdk()
+        {
+            EnsureCompatibleAbi();
+        }
+
+        internal static void EnsureCompatibleAbi()
+        {
+            uint abi = NativeMethods.nodestone_abi_version();
+            if (abi != CompatibleAbiVersion)
+                throw new NodestoneException(
+                    ErrorCode.Internal,
+                    $"nodestone ABI {abi} is not supported (expected {CompatibleAbiVersion}).");
+        }
+
         /// <summary>The C ABI version implemented by the loaded nodestone library (expected: 0).</summary>
         public static uint AbiVersion => NativeMethods.nodestone_abi_version();
 
