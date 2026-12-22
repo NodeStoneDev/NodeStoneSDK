@@ -465,6 +465,57 @@ def test_metadata_and_checksums(tmp):
     assert failed.returncode != 0, "tampered payload was not detected"
 
 
+def test_duplicate_license_texts(tmp):
+    """Identical license files are stored once and still attributed to each component."""
+    src = tmp / "src"
+    shared = src / "alpha" / "LICENSE"
+    write_file(shared, "MIT License\n\nCopyright (c) 2026 Example\n")
+    same = src / "beta" / "LICENSE"
+    write_file(same, "MIT License\n\nCopyright (c) 2026 Example\n")
+    other = src / "gamma" / "LICENSE"
+    write_file(other, "Apache License, Version 2.0\n")
+    sbom = tmp / "sbom.cdx.json"
+    write_file(
+        sbom,
+        json.dumps({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.5",
+            "version": 1,
+            "metadata": {"component": {"name": "nodestone-sdk", "version": SDK_VERSION}},
+            "components": [
+                {"type": "library", "name": "alpha", "version": "1.0.0", "bom-ref": "cargo:alpha@1.0.0",
+                 "licenses": [{"expression": "MIT"}]},
+                {"type": "library", "name": "beta", "version": "2.0.0", "bom-ref": "cargo:beta@2.0.0",
+                 "licenses": [{"expression": "MIT"}]},
+                {"type": "library", "name": "gamma", "version": "3.0.0", "bom-ref": "cargo:gamma@3.0.0",
+                 "licenses": [{"expression": "Apache-2.0"}]},
+            ],
+        }) + "\n",
+    )
+    notices = tmp / "THIRD-PARTY-NOTICES.txt"
+    licenses = tmp / "licenses"
+    run([
+        PYTHON, SCRIPTS / "gen-third-party-notices.py",
+        "--sbom", sbom,
+        "--out", notices,
+        "--licenses-dir", licenses,
+        "--license-file", "alpha=%s" % shared,
+        "--license-file", "beta=%s" % same,
+        "--license-file", "gamma=%s" % other,
+        "--product", "NodeStone SDK",
+        "--version", SDK_VERSION,
+        "--source-date-epoch", str(EPOCH),
+    ])
+    files = sorted(path.name for path in licenses.iterdir())
+    assert files == ["alpha-LICENSE.txt", "gamma-LICENSE.txt"], files
+    text = notices.read_text(encoding="utf-8")
+    referenced = set(re.findall(r"licenses/[A-Za-z0-9._+-]+", text))
+    assert referenced == {"licenses/alpha-LICENSE.txt", "licenses/gamma-LICENSE.txt"}, referenced
+    assert "- `alpha` 1.0.0" in text and "- `beta` 2.0.0" in text, "component attribution lost"
+    assert "licenses/alpha-LICENSE.txt" in text
+    assert text.count("licenses/alpha-LICENSE.txt") >= 3, "shared text not mapped to both components"
+
+
 def test_libtorrent_version_fallback(tmp):
     """A lock-only pin can take version fields from the build prefix."""
     stage, repo, registry = make_fixture(tmp / "src")
@@ -723,6 +774,7 @@ def test_symlinks_and_rejections(tmp):
 def main():
     tests = [
         ("metadata and checksums", test_metadata_and_checksums),
+        ("duplicate license texts", test_duplicate_license_texts),
         ("libtorrent version fallback", test_libtorrent_version_fallback),
         ("deterministic archives", test_deterministic_archives),
         ("symlinks and rejections", test_symlinks_and_rejections),
