@@ -2272,13 +2272,44 @@ impl Client {
         cancel: Option<CancelHandle>,
         version_metadata_ids: &[String],
     ) -> Result<BatchOutcome> {
+        self.download_files_with_callbacks(requests, progress, None, cancel, version_metadata_ids)
+    }
+
+    /// Like [`Client::download_files`], with a separate callback for the
+    /// preparation phase. Preparation resolves every input and computes the
+    /// total byte count before the first payload byte can be requested; the
+    /// normal `progress` stream deliberately stays file/batch oriented.
+    pub fn download_files_with_prepare_progress(
+        &self,
+        requests: &[FileRequest],
+        progress: Option<&mut dyn FnMut(Progress)>,
+        prepare: Option<&mut dyn FnMut(Progress)>,
+        cancel: Option<CancelHandle>,
+    ) -> Result<BatchOutcome> {
+        self.download_files_with_callbacks(requests, progress, prepare, cancel, &[])
+    }
+
+    fn download_files_with_callbacks(
+        &self,
+        requests: &[FileRequest],
+        progress: Option<&mut dyn FnMut(Progress)>,
+        prepare: Option<&mut dyn FnMut(Progress)>,
+        cancel: Option<CancelHandle>,
+        version_metadata_ids: &[String],
+    ) -> Result<BatchOutcome> {
         let _operation = self.begin_operation();
         self.require_running()?;
         let cancel = self.with_shutdown_cancel(&cancel.unwrap_or_default());
         let mut capture = ProgressCapture::new(progress);
         let result = {
             let mut emit = |frame: Progress| capture.emit(frame);
-            self.run_download_files(requests, Some(&mut emit), cancel, version_metadata_ids)
+            self.run_download_files(
+                requests,
+                Some(&mut emit),
+                prepare,
+                cancel,
+                version_metadata_ids,
+            )
         };
         if result.is_err() {
             // Guarantee a final progress frame even when a batch failed or was
@@ -2306,6 +2337,7 @@ impl Client {
         &self,
         requests: &[FileRequest],
         mut progress: Option<&mut dyn FnMut(Progress)>,
+        mut prepare: Option<&mut dyn FnMut(Progress)>,
         cancel: CancelHandle,
         version_metadata_ids: &[String],
     ) -> Result<BatchOutcome> {
@@ -2341,7 +2373,7 @@ impl Client {
         };
         let mut last_prep_emit = Instant::now();
         if !requests.is_empty() {
-            if let Some(callback) = progress.as_deref_mut() {
+            if let Some(callback) = prepare.as_deref_mut() {
                 callback(self.progress_frame(&prep_tracker, None, ProgressScope::Batch, false));
             }
         }
@@ -2357,7 +2389,7 @@ impl Client {
             if last_prep_emit.elapsed() >= Duration::from_millis(200) {
                 prep_tracker.bytes_total = bytes_total;
                 prep_tracker.files_done = finished_count as i32;
-                if let Some(callback) = progress.as_deref_mut() {
+                if let Some(callback) = prepare.as_deref_mut() {
                     callback(self.progress_frame(&prep_tracker, None, ProgressScope::Batch, false));
                 }
                 last_prep_emit = Instant::now();
@@ -2426,7 +2458,7 @@ impl Client {
         prep_tracker.bytes_total = bytes_total;
         prep_tracker.files_done = finished_count as i32;
         if !requests.is_empty() {
-            if let Some(callback) = progress.as_deref_mut() {
+            if let Some(callback) = prepare.as_deref_mut() {
                 callback(self.progress_frame(&prep_tracker, None, ProgressScope::Batch, false));
             }
         }
@@ -3569,6 +3601,24 @@ impl Client {
             })
             .collect();
         self.download_files_with_ids(&requests, progress, cancel, version_metadata_ids)
+    }
+
+    /// Like [`Client::fetch_files`], with a separate preparation callback.
+    pub fn fetch_files_with_prepare_progress(
+        &self,
+        urls: &[String],
+        progress: Option<&mut dyn FnMut(Progress)>,
+        prepare: Option<&mut dyn FnMut(Progress)>,
+        cancel: Option<CancelHandle>,
+    ) -> Result<BatchOutcome> {
+        let requests: Vec<FileRequest> = urls
+            .iter()
+            .map(|url| FileRequest {
+                nsfid_or_url: url.clone(),
+                target_path: None,
+            })
+            .collect();
+        self.download_files_with_prepare_progress(&requests, progress, prepare, cancel)
     }
 
     /// Resolves where one file lives without fetching its bytes.
