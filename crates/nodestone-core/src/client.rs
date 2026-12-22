@@ -2373,7 +2373,7 @@ impl Client {
         };
         let mut last_prep_emit = Instant::now();
         if !requests.is_empty() {
-            if let Some(callback) = prepare.as_deref_mut() {
+            if let Some(callback) = prepare.as_mut() {
                 callback(self.progress_frame(&prep_tracker, None, ProgressScope::Batch, false));
             }
         }
@@ -2389,7 +2389,7 @@ impl Client {
             if last_prep_emit.elapsed() >= Duration::from_millis(200) {
                 prep_tracker.bytes_total = bytes_total;
                 prep_tracker.files_done = finished_count as i32;
-                if let Some(callback) = prepare.as_deref_mut() {
+                if let Some(callback) = prepare.as_mut() {
                     callback(self.progress_frame(&prep_tracker, None, ProgressScope::Batch, false));
                 }
                 last_prep_emit = Instant::now();
@@ -2458,7 +2458,7 @@ impl Client {
         prep_tracker.bytes_total = bytes_total;
         prep_tracker.files_done = finished_count as i32;
         if !requests.is_empty() {
-            if let Some(callback) = prepare.as_deref_mut() {
+            if let Some(callback) = prepare.as_mut() {
                 callback(self.progress_frame(&prep_tracker, None, ProgressScope::Batch, false));
             }
         }
