@@ -47,13 +47,13 @@ CI 使用同一组开关：`MinSizeRel` 构建类型、共享库、关闭 webtor
 
 ### 分级裁剪与布局自检
 
-0.5 提供三级 libtorrent 功能裁剪，由 `scripts/libtorrent-trim.sh` 统一生成 CMake 开关与 C++ 宏：
+0.5 提供三级 libtorrent 功能裁剪，由 `scripts/libtorrent-trim.sh` 统一生成 CMake 开关与预处理器宏：
 
 | 级别 | 含义 | 主要差异 |
 | --- | --- | --- |
 | 0 | 不裁剪（本地旧工具链兼容） | 不追加裁剪开关，libtorrent 前缀不要求 stamp |
 | 1 | 保守裁剪（发布默认） | 关闭 streaming、super-seeding、share-mode |
-| 2 | 0.4 全集（显式 opt-in） | 在 1 基础上关闭 logging、mutable-torrents、I2P、mmap 磁盘读写 |
+| 2 | 完整裁剪集（显式 opt-in） | 在 1 基础上关闭 logging、mutable-torrents、I2P、mmap 磁盘读写 |
 
 构建 SDK 时设置 `NODESTONE_TRIM_LEVEL`（0/1/2，未设置时为 0）。级别 1 与 2 要求 libtorrent 前缀存在 `share/nodestone/libtorrent-trim.txt` stamp，且级别与 `NODESTONE_TRIM_LEVEL` 一致；`crates/nodestone-engine/build.rs` 会编译并运行布局探针，把 libtorrent 结构布局与裁剪开关指纹写入生成的 `nse_layout.h`。`nse_session_create` 会再次计算指纹，不一致时返回 `NSE_ERR_ABI_MISMATCH`。修改裁剪级别后必须同时重建 libtorrent 与 SDK。CI 和发布工作流默认使用级别 1，并额外用 `trim-matrix` 在 Linux x64 上测试级别 0、1、2；`native.json` 的 `libtorrent_trim` 字段记录级别、标签与宏列表。
 

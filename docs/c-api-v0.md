@@ -33,6 +33,8 @@ SDK 当前稳定版本为 0.5.0，ABI 版本为 0：宏 `NODESTONE_ABI_VERSION` 
 
 ## 导出函数
 
+同步接口如下；异步任务接口（`nodestone_job_submit`、`nodestone_job_wait`、`nodestone_job_is_done`、`nodestone_job_cancel`、`nodestone_job_free`）属于同一 ABI 0，见 [async-api.md](async-api.md)。
+
 ```c
 uint32_t nodestone_abi_version(void);
 const char *nodestone_version(void);
@@ -181,7 +183,7 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 | `fail_fast` | `false` | 批量操作中单个文件失败时是否中止整批并返回顶层错误；关闭（默认）时失败写入逐项结果 |
 | `resume` | `true` | 直链下载是否从稳定的 `.part` 与 `.part.meta` 续传（Range/If-Range）；`NODESTONE_RESUME=off` 可强制关闭 |
 | `nat_traversal` | `"auto"` | 内置端口映射：`"off"`、`"auto"`、`"upnp"` 或 `"natpmp"`。`auto` 同时尝试 UPnP 与 NAT-PMP；`NODESTONE_NAT=off` 可强制关闭 |
-| `listen_port_start` | `6881` | 监听起始端口；0 由系统分配（与 0.4 一致） |
+| `listen_port_start` | `6881` | 监听起始端口；0 由系统分配 |
 | `listen_port_end` | `6891` | 监听结束端口；小于起始端口时只用起始端口；起始端口为 0 时不启用端口范围 |
 | `extra_trackers` | 空 | 额外 tracker 列表 |
 | `user_agent` | 核心默认 | HTTP 用户代理 |

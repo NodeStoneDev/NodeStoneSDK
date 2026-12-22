@@ -6,7 +6,7 @@
 
 - **Rust 核心**：`crates/nodestone-core` 提供清单解析与签名校验、URL 与 NSFID、种子解析、HTTP 客户端、SQLite 存储、多提供方注册表、下载编排、做种策略、上传额度与客户端状态，并对接私有引擎边界。
 - **引擎与固定依赖**：`crates/nodestone-engine` 与 `native/engine` 封装 libtorrent 2.x 会话，采用无回调的私有接口；libtorrent 源码通过锁定文件与拉取脚本固定在 fork 提交，机制见 [libtorrent-patch.md](libtorrent-patch.md)。
-- **分级裁剪与布局自检**：`scripts/libtorrent-trim.sh` 提供三级裁剪（0 不裁剪、1 发布默认、2 与 0.4 对齐），`build.rs` 生成布局指纹并在 `nse_session_create` 校验，不一致返回 `NSE_ERR_ABI_MISMATCH`；`native.json` 记录 `libtorrent_trim`。
+- **分级裁剪与布局自检**：`scripts/libtorrent-trim.sh` 提供三级裁剪（0 不裁剪、1 发布默认、2 完整裁剪集），`build.rs` 生成布局指纹并在 `nse_session_create` 校验，不一致返回 `NSE_ERR_ABI_MISMATCH`；`native.json` 记录 `libtorrent_trim`。
 - **C ABI 0**：`include/nodestone/nodestone.h` 与 `crates/nodestone-capi` 导出 `nodestone_*` 符号，以 JSON 信封传递请求与结果；句柄、取消、同步回调、进度终态帧与错误映射已有自动化测试，C 冒烟测试可在三平台独立编译运行。
 - **语言绑定**：Java JNI 绑定与 .NET `Nodestone.Sdk` 绑定均已构建，并提供跨调用持久日志监听、做种控制面、冒烟、离线一致性、压力与做种冒烟测试工程。
 - **离线测试与基线**：`crates/nodestone-core/tests/` 下的离线矩阵、恢复、HTTP 编解码、清单生命周期、代理路径、做种回取与传输失败测试覆盖多提供方、缓存、修订回滚、代理、限速、计费、批量并发、取消、重启恢复与磁盘空间预检；`crates/nodestone-capi/tests/` 与 `scripts/benchmark.sh` 提供 C ABI 集成测试和回环性能基线。
