@@ -810,7 +810,7 @@ struct ResolvedDirect {
 
 struct ResolvedTorrent {
     row: NsciRow,
-    meta: TorrentMeta,
+    meta: Arc<TorrentMeta>,
     file_index: u32,
     relative: String,
     expected_size: i64,
@@ -2084,25 +2084,37 @@ impl Client {
         })
     }
 
-    fn resolve_torrent(&self, row: &NsciRow, cancel: &CancelHandle) -> Result<ResolvedTorrent> {
+    fn resolve_torrent(
+        &self,
+        row: &NsciRow,
+        meta_cache: &mut HashMap<String, Arc<TorrentMeta>>,
+        cancel: &CancelHandle,
+    ) -> Result<ResolvedTorrent> {
         check_cancel(cancel)?;
         let orig_url = row
             .orig_url
             .clone()
             .or_else(|| orig_url_from_url_nsfid(&row.nsfid));
-        let delivery = self.get_torrent_internal(&row.torrenthash, "", Some(row), cancel)?;
+        let meta = match meta_cache.get(&row.torrenthash) {
+            Some(meta) => Arc::clone(meta),
+            None => {
+                let delivery =
+                    self.get_torrent_internal(&row.torrenthash, "", Some(row), cancel)?;
+                let meta = Arc::new(delivery.meta);
+                meta_cache.insert(row.torrenthash.clone(), Arc::clone(&meta));
+                meta
+            }
+        };
         let file = row
             .rel_path
             .as_deref()
             .and_then(|relative| {
-                delivery
-                    .meta
-                    .files
+                meta.files
                     .iter()
                     .find(|file| !file.pad_file && file.rel_path == relative)
             })
             .or_else(|| {
-                delivery.meta.files.iter().find(|file| {
+                meta.files.iter().find(|file| {
                     !file.pad_file && file.nsfid.as_deref() == Some(row.nsfid.as_str())
                 })
             })
@@ -2127,7 +2139,7 @@ impl Client {
         let expected_size = file.size.max(0);
         Ok(ResolvedTorrent {
             row: row.clone(),
-            meta: delivery.meta,
+            meta,
             file_index,
             relative,
             expected_size,
@@ -2319,6 +2331,21 @@ impl Client {
         let mut prepared: Vec<Option<PreparedFile>> = Vec::with_capacity(requests.len());
         let mut failures_at: Vec<Option<FileFailure>> = vec![None; requests.len()];
         let mut bytes_total = 0i64;
+        let prep_started = Instant::now();
+        let mut prep_tracker = BatchTracker {
+            files_total: requests.len() as i32,
+            files_done: 0,
+            bytes_total: 0,
+            bytes_done: 0,
+            started: prep_started,
+        };
+        let mut last_prep_emit = Instant::now();
+        if !requests.is_empty() {
+            if let Some(callback) = progress.as_deref_mut() {
+                callback(self.progress_frame(&prep_tracker, None, ProgressScope::Batch, false));
+            }
+        }
+        let mut meta_cache: HashMap<String, Arc<TorrentMeta>> = HashMap::new();
         let ensure_error = if requests.is_empty() {
             None
         } else {
@@ -2327,6 +2354,14 @@ impl Client {
         };
 
         for (index, request) in requests.iter().enumerate() {
+            if last_prep_emit.elapsed() >= Duration::from_millis(200) {
+                prep_tracker.bytes_total = bytes_total;
+                prep_tracker.files_done = finished_count as i32;
+                if let Some(callback) = progress.as_deref_mut() {
+                    callback(self.progress_frame(&prep_tracker, None, ProgressScope::Batch, false));
+                }
+                last_prep_emit = Instant::now();
+            }
             check_cancel(&cancel)?;
             total_count += 1;
             let input = request.nsfid_or_url.trim();
@@ -2361,7 +2396,7 @@ impl Client {
                 }
                 Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
                 Err(error) if error.code == ErrorCode::TorrentUnavailable => {
-                    match self.resolve_torrent(&row, &cancel) {
+                    match self.resolve_torrent(&row, &mut meta_cache, &cancel) {
                         Ok(resolved) => {
                             bytes_total = bytes_total.saturating_add(resolved.expected_size);
                             prepared.push(Some(PreparedFile::Torrent(resolved)));
@@ -2388,12 +2423,20 @@ impl Client {
             }
         }
 
+        prep_tracker.bytes_total = bytes_total;
+        prep_tracker.files_done = finished_count as i32;
+        if !requests.is_empty() {
+            if let Some(callback) = progress.as_deref_mut() {
+                callback(self.progress_frame(&prep_tracker, None, ProgressScope::Batch, false));
+            }
+        }
+        drop(meta_cache);
         let mut tracker = BatchTracker {
             files_total: total_count as i32,
             files_done: finished_count as i32,
             bytes_total,
             bytes_done: 0,
-            started: Instant::now(),
+            started: prep_started,
         };
         // Torrent-backed files are downloaded in engine-aligned groups of at
         // most `max_parallel_torrents` so a batch keeps several torrents active
@@ -2867,7 +2910,9 @@ impl Client {
                 tracker.advance(base_bytes.saturating_add(size as i64));
             }
             ManifestDeliveryKind::Magnetic => {
-                let resolved_torrent = self.resolve_torrent(&resolved.row, cancel)?;
+                let mut meta_cache = HashMap::new();
+                let resolved_torrent =
+                    self.resolve_torrent(&resolved.row, &mut meta_cache, cancel)?;
                 return self.download_torrent_file(
                     request,
                     resolved_torrent,
@@ -3569,13 +3614,14 @@ impl Client {
                 torrenthash: Some(target_row.torrenthash),
             });
         }
-        let resolved = self.resolve_torrent(&target_row, cancel)?;
+        let mut meta_cache = HashMap::new();
+        let resolved = self.resolve_torrent(&target_row, &mut meta_cache, cancel)?;
         let path = self.torrent_target_path(&target_row, &resolved.relative, target)?;
         Ok(FileOutcome {
             nsfid: target_row.nsfid,
             local_path: path.to_string_lossy().into_owned(),
             orig_url: resolved.orig_url.or(orig_url),
-            torrenthash: Some(resolved.meta.torrenthash),
+            torrenthash: Some(resolved.meta.torrenthash.clone()),
         })
     }
 
