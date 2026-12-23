@@ -339,7 +339,7 @@ pub struct SessionConfig {
     /// Web seed source filter: 0 = origin and mirrors, 1 = mirrors only,
     /// 2 = origin only.
     pub source_filter: i32,
-    /// Maximum concurrent web seed connections; 0 uses the default (32).
+    /// Maximum concurrent web seed connections; 0 uses the default (64).
     pub max_web_seed_connections: i32,
     /// Seconds without payload progress before a web seed is demoted;
     /// 0 disables the stall check.

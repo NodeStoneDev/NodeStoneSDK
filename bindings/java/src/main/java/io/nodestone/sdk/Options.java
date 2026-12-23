@@ -246,7 +246,7 @@ public final class Options {
 
     /**
      * How many HTTP web-seed connections one torrent may open at a time;
-     * 0 = default (32).
+     * 0 = default (64).
      *
      * <p>Nodestone torrents are pure-HTTP and expose many URL seeds, so this is
      * the main lever on download throughput: raising it trades bandwidth and
@@ -728,7 +728,7 @@ public final class Options {
             return this;
         }
 
-        /** 0 keeps the SDK default (32). */
+        /** 0 keeps the SDK default (64). */
         public Builder maxWebSeedConnections(int count) {
             this.maxWebSeedConnections = requireNonNegative(count, "maxWebSeedConnections");
             return this;

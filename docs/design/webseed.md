@@ -29,13 +29,13 @@
 | SDK 选项 | 默认值 | libtorrent 设置 | 边界与语义 |
 | --- | --- | --- | --- |
 | `source_filter` | `both` | `ns_source_filter` | 仅 0、1、2；运行期可更新 |
-| `max_web_seed_connections` | 32 | `max_web_seed_connections` | 非负；核心把小于等于 0 归一化为 32；引擎拒绝负数 |
+| `max_web_seed_connections` | 64 | `max_web_seed_connections` | 非负；核心把小于等于 0 归一化为 64；引擎拒绝负数 |
 | `web_seed_stall_timeout_seconds` | 15 | `ns_web_seed_stall_timeout` | 非负；0 关闭停滞判定；引擎拒绝负数 |
 | `web_seed_stall_rate_bytes` | 1 | `ns_web_seed_stall_rate` | 非负；停滞窗口内要求的最低载荷进展；0 为最低阈值；引擎拒绝负数 |
 | `web_seed_dwell_seconds` | 8 | `ns_web_seed_dwell` | 非负；被降级 web seed 的驻留秒数；引擎拒绝负数 |
 | `web_seed_stall_limit` | 24 | `ns_web_seed_stall_limit` | 非负；最大停滞切换次数，0 表示不限；引擎拒绝负数 |
 
-`ns_web_seed_stall_timeout`、`ns_web_seed_stall_rate`、`ns_web_seed_dwell`、`ns_web_seed_stall_limit` 均在会话创建与运行期设置中下发。`max_web_seed_connections` 为 0 或负数时，核心在生成引擎配置前就替换为 32；诊断 JSON 与 `options_json` 反映归一化后的连接上限。`web_seed_stall_limit` 只限制停滞导致的切换次数，不是连接数上限；`max_web_seed_connections` 才是并发连接上限。
+`ns_web_seed_stall_timeout`、`ns_web_seed_stall_rate`、`ns_web_seed_dwell`、`ns_web_seed_stall_limit` 均在会话创建与运行期设置中下发。`max_web_seed_connections` 为 0 或负数时，核心在生成引擎配置前就替换为 64；诊断 JSON 与 `options_json` 反映归一化后的连接上限。`web_seed_stall_limit` 只限制停滞导致的切换次数，不是连接数上限；`max_web_seed_connections` 才是并发连接上限。
 
 ## 代理豁免与作用范围
 

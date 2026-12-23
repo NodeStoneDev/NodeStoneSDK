@@ -817,6 +817,14 @@ struct ResolvedTorrent {
     orig_url: Option<String>,
 }
 
+/// Lookup tables for one torrent's files, built once per hash so preparing a
+/// large batch does not scan the file list once per requested file.
+struct TorrentIndex {
+    meta: Arc<TorrentMeta>,
+    by_rel_path: HashMap<String, usize>,
+    by_nsfid: HashMap<String, usize>,
+}
+
 enum PreparedFile {
     Direct(ResolvedDirect),
     Torrent(ResolvedTorrent),
@@ -2087,7 +2095,7 @@ impl Client {
     fn resolve_torrent(
         &self,
         row: &NsciRow,
-        meta_cache: &mut HashMap<String, Arc<TorrentMeta>>,
+        meta_cache: &mut HashMap<String, Arc<TorrentIndex>>,
         cancel: &CancelHandle,
     ) -> Result<ResolvedTorrent> {
         check_cancel(cancel)?;
@@ -2095,29 +2103,38 @@ impl Client {
             .orig_url
             .clone()
             .or_else(|| orig_url_from_url_nsfid(&row.nsfid));
-        let meta = match meta_cache.get(&row.torrenthash) {
-            Some(meta) => Arc::clone(meta),
+        let index = match meta_cache.get(&row.torrenthash) {
+            Some(index) => Arc::clone(index),
             None => {
                 let delivery =
                     self.get_torrent_internal(&row.torrenthash, "", Some(row), cancel)?;
                 let meta = Arc::new(delivery.meta);
-                meta_cache.insert(row.torrenthash.clone(), Arc::clone(&meta));
-                meta
+                let mut by_rel_path = HashMap::new();
+                let mut by_nsfid = HashMap::new();
+                for (position, file) in meta.files.iter().enumerate() {
+                    if file.pad_file {
+                        continue;
+                    }
+                    by_rel_path.entry(file.rel_path.clone()).or_insert(position);
+                    if let Some(nsfid) = &file.nsfid {
+                        by_nsfid.entry(nsfid.clone()).or_insert(position);
+                    }
+                }
+                let index = Arc::new(TorrentIndex {
+                    meta,
+                    by_rel_path,
+                    by_nsfid,
+                });
+                meta_cache.insert(row.torrenthash.clone(), Arc::clone(&index));
+                index
             }
         };
         let file = row
             .rel_path
             .as_deref()
-            .and_then(|relative| {
-                meta.files
-                    .iter()
-                    .find(|file| !file.pad_file && file.rel_path == relative)
-            })
-            .or_else(|| {
-                meta.files.iter().find(|file| {
-                    !file.pad_file && file.nsfid.as_deref() == Some(row.nsfid.as_str())
-                })
-            })
+            .and_then(|relative| index.by_rel_path.get(relative))
+            .or_else(|| index.by_nsfid.get(row.nsfid.as_str()))
+            .and_then(|position| index.meta.files.get(*position))
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::TorrentUnavailable,
@@ -2139,7 +2156,7 @@ impl Client {
         let expected_size = file.size.max(0);
         Ok(ResolvedTorrent {
             row: row.clone(),
-            meta,
+            meta: Arc::clone(&index.meta),
             file_index,
             relative,
             expected_size,
@@ -2377,7 +2394,7 @@ impl Client {
                 callback(self.progress_frame(&prep_tracker, None, ProgressScope::Batch, false));
             }
         }
-        let mut meta_cache: HashMap<String, Arc<TorrentMeta>> = HashMap::new();
+        let mut meta_cache: HashMap<String, Arc<TorrentIndex>> = HashMap::new();
         let ensure_error = if requests.is_empty() {
             None
         } else {
@@ -6545,9 +6562,8 @@ mod runtime_settings_tests {
     #[test]
     fn runtime_settings_match_the_legacy_connection_limit_formula() {
         let default = runtime_settings_for(&Options::default());
-        // 32 web seeds x the effective default 8 torrents + 128 = 384,
-        // clamped to the legacy floor of 512.
-        assert_eq!(default.connections_limit, 512);
+        // 64 web seeds x the effective default 8 torrents + 128 = 640.
+        assert_eq!(default.connections_limit, 640);
         assert_eq!(default.web_seed_stall_timeout_seconds, 15);
 
         let explicit = runtime_settings_for(&Options {

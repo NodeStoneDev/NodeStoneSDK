@@ -255,7 +255,7 @@ pub struct Options {
     /// Optional client id string forwarded to the SDK.
     pub client_id: Option<String>,
     /// Max concurrent HTTP web-seed connections per torrent. Values <= 0 select
-    /// the documented default of 32.
+    /// the documented default of 64.
     pub max_web_seed_connections: i32,
     /// Which delivery paths torrents may use.
     pub source_filter: SourceFilter,
@@ -322,7 +322,7 @@ impl Default for Options {
             user_agent: None,
             session_state_path: None,
             client_id: None,
-            max_web_seed_connections: 32,
+            max_web_seed_connections: 64,
             source_filter: SourceFilter::Both,
             nat_traversal: NatTraversal::Auto,
             stall_timeout_seconds: 30,
@@ -414,10 +414,10 @@ impl Options {
             .unwrap_or_else(default_user_agent)
     }
 
-    /// Effective web-seed connection limit (values <= 0 select the 32 default).
+    /// Effective web-seed connection limit (values <= 0 select the 64 default).
     pub fn effective_max_web_seed_connections(&self) -> i32 {
         if self.max_web_seed_connections <= 0 {
-            32
+            64
         } else {
             self.max_web_seed_connections
         }

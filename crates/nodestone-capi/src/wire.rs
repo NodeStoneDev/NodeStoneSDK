@@ -487,7 +487,7 @@ impl OptionsWire {
         // core treats non-positive values as disabled/unlimited. Normalize
         // before handing options to core; negative values keep their meaning.
         if options.max_web_seed_connections == 0 {
-            options.max_web_seed_connections = 32;
+            options.max_web_seed_connections = 64;
         }
         if options.stall_timeout_seconds == 0 {
             options.stall_timeout_seconds = 30;
