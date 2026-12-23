@@ -853,22 +853,30 @@ fn download_files_reports_ordered_results_and_terminal_progress() {
     assert_eq!(results[1]["code_name"], json!("InvalidArgument"));
     assert_ne!(results[0]["message"], results[1]["message"]);
 
-    assert_eq!(collector.events.len(), 3);
+    // Two preparation frames precede the per-file and terminal batch frames.
+    assert_eq!(collector.events.len(), 5);
     for event in &collector.events {
         progress_keys_present(event);
     }
-    assert_eq!(collector.events[0]["scope"], json!("file"));
-    assert_eq!(collector.events[0]["item_index"], json!(0));
-    assert_eq!(collector.events[0]["terminal"], json!(false));
-    assert_eq!(collector.events[1]["scope"], json!("file"));
-    assert_eq!(collector.events[1]["item_index"], json!(1));
-    assert_eq!(collector.events[1]["terminal"], json!(false));
-    assert_eq!(collector.events[2]["scope"], json!("batch"));
-    assert_eq!(collector.events[2]["item_index"], Value::Null);
-    assert_eq!(collector.events[2]["current_nsfid"], Value::Null);
-    assert_eq!(collector.events[2]["terminal"], json!(true));
-    assert_eq!(collector.events[2]["files_done"], json!(2));
-    assert_eq!(collector.events[2]["files_total"], json!(2));
+    for event in &collector.events[..2] {
+        assert_eq!(event["scope"], json!("batch"));
+        assert_eq!(event["item_index"], Value::Null);
+        assert_eq!(event["terminal"], json!(false));
+    }
+    assert_eq!(collector.events[0]["files_done"], json!(0));
+    assert_eq!(collector.events[1]["files_done"], json!(2));
+    assert_eq!(collector.events[2]["scope"], json!("file"));
+    assert_eq!(collector.events[2]["item_index"], json!(0));
+    assert_eq!(collector.events[2]["terminal"], json!(false));
+    assert_eq!(collector.events[3]["scope"], json!("file"));
+    assert_eq!(collector.events[3]["item_index"], json!(1));
+    assert_eq!(collector.events[3]["terminal"], json!(false));
+    assert_eq!(collector.events[4]["scope"], json!("batch"));
+    assert_eq!(collector.events[4]["item_index"], Value::Null);
+    assert_eq!(collector.events[4]["current_nsfid"], Value::Null);
+    assert_eq!(collector.events[4]["terminal"], json!(true));
+    assert_eq!(collector.events[4]["files_done"], json!(2));
+    assert_eq!(collector.events[4]["files_total"], json!(2));
     let terminals = collector
         .events
         .iter()

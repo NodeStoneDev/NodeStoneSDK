@@ -6,7 +6,7 @@
 
 `HttpClient` 是共享的阻塞门面，内部持有固定 2 个工作线程的 Tokio 运行时和一个 Reqwest 客户端缓存。每次调用在当前线程阻塞等待；取消、重试等待和响应体读取都通过 `CancelHandle` 轮询（约 50 毫秒间隔）。客户端在 `Client::open` 创建普通与元数据两个实例，并在打开时重载全部设置；代理与 TLS 配置不在运行中热更新。
 
-底层使用 Reqwest 0.12，启用 `rustls-tls-native-roots`、`socks`、`json`、`system-proxy`，未启用 gzip、brotli、deflate 等自动解压特性。请求仅支持 `GET`。实现主动禁用 Reqwest 自动重定向（`Policy::none()`），在核心内逐跳处理。
+底层使用 Reqwest 0.12，启用 `native-tls`、`socks`、`json`、`system-proxy`，未启用 gzip、brotli、deflate 等自动解压特性。TLS 握手由平台后端完成：Windows 使用 Schannel，macOS 使用 Security.framework，Linux 使用 OpenSSL。请求仅支持 `GET`。实现主动禁用 Reqwest 自动重定向（`Policy::none()`），在核心内逐跳处理。
 
 | 设置 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -25,7 +25,7 @@
 - `get_response` 把非 2xx 状态原样作为 `HttpResponse` 返回（响应体为空），供协议层区分错误；`get` 则要求状态码为 200，否则返回 `SourceUnreachable`，消息为 `HTTP <status> from <url>`。
 - 可重试传输错误包括解析、连接、发送、读取响应头、读取响应体前缀的失败，可重试状态码为 429、502、503、504。每个调用最多重试 2 次（共 3 次尝试）。无 `Retry-After` 时按 500 毫秒起指数退避；有秒数或 HTTP 日期形式的 `Retry-After` 时等待其值，服务端给出的上限为 3600 秒，实际等待封顶 10 秒，并同时受剩余总预算与取消约束。
 - 301、302、303、307、308 由核心手动跟随：按当前 URL 解析相对 `Location`，只接受 `http`/`https`；空 `Location` 视为当前 URL；无效或超限分别返回传输错误或 `SourceUnreachable`。每跳重新选择代理，最多 8 次重定向。文件下载的每次重试都会重置重定向计数与临时文件。
-- TLS 握手与证书校验错误由错误链中的 Rustls、握手、证书、UnknownIssuer 等标记识别为确定性失败，不参与重试。
+- TLS 握手错误由错误链中的平台 TLS 标记（`native-tls`、Schannel、OpenSSL、Rustls）、握手或 Schannel 负 `SEC_E` 错误码等识别；可重试的握手中断按传输错误重试，证书、协议等永久性失败（含 Schannel 证书与 `SEC_E` 错误码）不参与重试。
 
 ## 超时、取消与响应体限制
 
@@ -52,7 +52,7 @@
 
 ## TLS 与额外根证书
 
-默认信任 Rustls 加载的系统本机根证书，并叠加 `tls.extra_root_certificates` 指定的 PEM 文件。每个额外文件必须可读、为 UTF-8 文本、至少包含一个格式正确的 `CERTIFICATE` PEM 块、Base64 有效且可解析为证书；否则 `Client::open` 返回 `InvalidArgument`。额外根证书只在打开客户端时加载，不能替代系统根证书，也未提供关闭证书校验、客户端证书、自定义密码套件或按主机名固定证书的选项。
+默认信任系统本机根证书（通过 `rustls-native-certs` 读取后显式加入平台 TLS 后端），并叠加 `tls.extra_root_certificates` 指定的 PEM 文件。每个额外文件必须可读、为 UTF-8 文本、至少包含一个格式正确的 `CERTIFICATE` PEM 块、Base64 有效且可解析为证书；否则 `Client::open` 返回 `InvalidArgument`。额外根证书只在打开客户端时加载，不能替代系统根证书，也未提供关闭证书校验、客户端证书、自定义密码套件或按主机名固定证书的选项。
 
 为兼容旧版 OpenSSL 栈，打开客户端时还会按顺序增量加载以下可选 CA 来源：`NODESTONE_CA_BUNDLE` 指定的 PEM 文件、Windows 上 SDK 模块同目录的 `nodestone-ca.pem`、`SSL_CERT_FILE` 指定的 PEM 文件。每个文件可包含多个证书块，能解析出的证书全部追加到系统根证书与显式 `tls.extra_root_certificates` 之后；文件缺失、不可读或无法解析时该来源贡献零个证书，不会导致打开失败。空环境变量视为未设置。
 

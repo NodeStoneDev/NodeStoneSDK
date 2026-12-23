@@ -14,7 +14,7 @@ themselves, so generation is ordered as:
 payload -> sbom -> notices/licenses -> native.json -> sha256sums.txt.
 
 Only the Python 3 standard library is used and JSON output is byte-stable
-(sorted keys, two-space indent, trailing newline, fixed epoch-based time).
+(sorted keys, compact JSON, trailing newline, fixed epoch-based time).
 """
 
 import argparse
@@ -468,8 +468,8 @@ def main(argv=None):
         "files": files,
     }
 
-    payload = json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False,
-                         separators=(",", ": ")) + "\n"
+    payload = json.dumps(doc, sort_keys=True, ensure_ascii=False,
+                         separators=(",", ":")) + "\n"
     with open(out_path, "wb") as fh:
         fh.write(payload.encode("utf-8"))
 

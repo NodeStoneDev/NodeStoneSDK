@@ -821,7 +821,8 @@ def main(argv=None):
     out = Path(args.out)
     if out.parent and not out.parent.exists():
         out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    out.write_text(json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n",
+                   encoding="utf-8", newline="\n")
     print("sbom: %s (%d components)" % (out, len(components)))
     return 0
 
