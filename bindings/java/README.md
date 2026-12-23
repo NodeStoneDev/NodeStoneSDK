@@ -188,7 +188,7 @@ Options options = Options.builder()
         .sessionStatePath("./state")
         .userAgent("MyClient/1.0")
         .clientId("my-client")
-        .maxWebSeedConnections(32)                     // 0 = 默认（32）
+        .maxWebSeedConnections(64)                     // 0 = 默认（64）
         .sourceFilter(SourceFilter.ALL)                // ALL / MIRRORS_ONLY / ORIGIN_ONLY
         .stallTimeoutSeconds(45)                       // 0 = 默认（30），<0 = 关闭
         .maxParallelTorrents(4)                        // 0 = 默认（8），<0 = 不限

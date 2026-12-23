@@ -19,7 +19,7 @@ fn defaults_match_the_documented_0_4_values() {
     assert_eq!(options.metadata_timeout_seconds, 15);
     assert_eq!(options.metadata_base_url, "");
     assert_eq!(options.stall_timeout_seconds, 30);
-    assert_eq!(options.max_web_seed_connections, 32);
+    assert_eq!(options.max_web_seed_connections, 64);
     assert_eq!(options.max_parallel_torrents, 8);
 }
 
@@ -31,10 +31,10 @@ fn zero_values_disable_or_remove_the_limit() {
         max_parallel_torrents: 0,
         ..Options::default()
     };
-    // 0 disables the stall check; 0 web seeds selects the 32 default; 0
+    // 0 disables the stall check; 0 web seeds selects the 64 default; 0
     // parallel torrents means no limit.
     assert_eq!(options.effective_stall_timeout_seconds(), 0);
-    assert_eq!(options.effective_max_web_seed_connections(), 32);
+    assert_eq!(options.effective_max_web_seed_connections(), 64);
     assert_eq!(options.effective_max_parallel_torrents(), None);
     assert_eq!(options.fail_fast, None);
     assert!(!options.fail_fast_enabled());
@@ -52,7 +52,7 @@ fn negative_values_preserve_disable_and_unlimited_mapping() {
         ..Options::default()
     };
     assert_eq!(options.effective_stall_timeout_seconds(), -1);
-    assert_eq!(options.effective_max_web_seed_connections(), 32);
+    assert_eq!(options.effective_max_web_seed_connections(), 64);
     assert_eq!(options.effective_max_parallel_torrents(), None);
     assert!(!options.fail_fast_enabled());
 }

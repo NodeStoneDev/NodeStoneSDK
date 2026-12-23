@@ -371,7 +371,7 @@ fn diagnostics_reports_options_providers_and_manifest_fields() {
     assert!(diagnostics["libtorrent_version"].is_string());
     assert_eq!(diagnostics["proxy_mode"], "auto");
     assert_eq!(diagnostics["source_filter"], "both");
-    assert_eq!(diagnostics["max_web_seed_connections"], 32);
+    assert_eq!(diagnostics["max_web_seed_connections"], 64);
     assert_eq!(diagnostics["stall_timeout_seconds"], 30);
     assert_eq!(diagnostics["max_parallel_torrents"], 8);
     assert!(diagnostics["seed_on_metered"].is_boolean());
@@ -520,7 +520,7 @@ fn open_basic_operations_and_structured_errors() {
     assert_eq!(value["options"]["enable_dht"], json!(true));
     assert_eq!(value["options"]["source_filter"], json!(1));
     assert_eq!(value["options"]["metadata_verification"], json!(4));
-    assert_eq!(value["options"]["max_web_seed_connections"], json!(32));
+    assert_eq!(value["options"]["max_web_seed_connections"], json!(64));
     assert!(value["options"]["user_agent"]
         .as_str()
         .is_some_and(|agent| agent.starts_with("NodestoneSDK/")));
@@ -581,7 +581,7 @@ fn open_basic_operations_and_structured_errors() {
         )
     };
     assert_eq!(rc, 0, "options_json failed: {value}");
-    assert_eq!(value["options"]["max_web_seed_connections"], json!(32));
+    assert_eq!(value["options"]["max_web_seed_connections"], json!(64));
     assert_eq!(value["options"]["stall_timeout_seconds"], json!(30));
     assert_eq!(value["options"]["max_parallel_torrents"], json!(8));
     assert_eq!(value["options"]["enable_dht"], json!(false));

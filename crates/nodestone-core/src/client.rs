@@ -6562,9 +6562,8 @@ mod runtime_settings_tests {
     #[test]
     fn runtime_settings_match_the_legacy_connection_limit_formula() {
         let default = runtime_settings_for(&Options::default());
-        // 32 web seeds x the effective default 8 torrents + 128 = 384,
-        // clamped to the legacy floor of 512.
-        assert_eq!(default.connections_limit, 512);
+        // 64 web seeds x the effective default 8 torrents + 128 = 640.
+        assert_eq!(default.connections_limit, 640);
         assert_eq!(default.web_seed_stall_timeout_seconds, 15);
 
         let explicit = runtime_settings_for(&Options {
