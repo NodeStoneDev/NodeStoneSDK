@@ -36,6 +36,8 @@ def run(cmd, cwd=None, env=None, expect=0):
     # These offline tests synthesize a default (untrimmed) bundle; keep the
     # caller's CI trim profile from leaking into the expected metadata.
     full_env.pop("NODESTONE_TRIM_LEVEL", None)
+    full_env.pop("NODESTONE_OPENSSL_STATIC", None)
+    full_env.pop("NODESTONE_OPENSSL_VERSION", None)
     if env:
         full_env.update(env)
     proc = subprocess.run(
@@ -143,8 +145,9 @@ def make_fixture(base):
     return stage, repo, registry
 
 
-def run_pipeline(stage, repo, registry):
+def run_pipeline(stage, repo, registry, env=None):
     tz = {"TZ": "Pacific/Kiritimati"}
+    tz.update(env or {})
     sbom = stage / "sbom.cdx.json"
     run(
         [
@@ -215,6 +218,29 @@ def run_pipeline(stage, repo, registry):
         env=tz,
     )
     return sbom, notices, native, sums
+
+
+def test_static_openssl_metadata(tmp):
+    stage, repo, registry = make_fixture(tmp)
+    run_pipeline(stage, repo, registry, env={
+        "NODESTONE_OPENSSL_STATIC": "1",
+        "NODESTONE_OPENSSL_VERSION": "3.6.2",
+    })
+    sbom = read_json(stage / "sbom.cdx.json")
+    by_ref = {item["bom-ref"]: item for item in sbom["components"]}
+    component = by_ref.get("static:openssl")
+    assert component is not None, "static OpenSSL component is missing"
+    assert component["name"] == "openssl"
+    assert component["version"] == "3.6.2"
+    assert component["licenses"] == [{"expression": "Apache-2.0"}]
+    props = {p["name"]: p["value"] for p in component["properties"]}
+    assert props["nodestone:kind"] == "static-build-input"
+    assert props["nodestone:linkage"] == "static"
+    assert props["nodestone:note"] == "minimal static build linked into libtorrent"
+    assert not any(
+        item["name"] == "openssl" and item["bom-ref"].startswith("obj:")
+        for item in sbom["components"]
+    ), "a static OpenSSL bundle must not report a shipped OpenSSL DLL"
 
 
 def check_metadata_tree(root, pin_version="2.0.12",
@@ -774,6 +800,7 @@ def test_symlinks_and_rejections(tmp):
 def main():
     tests = [
         ("metadata and checksums", test_metadata_and_checksums),
+        ("static OpenSSL metadata", test_static_openssl_metadata),
         ("duplicate license texts", test_duplicate_license_texts),
         ("libtorrent version fallback", test_libtorrent_version_fallback),
         ("deterministic archives", test_deterministic_archives),

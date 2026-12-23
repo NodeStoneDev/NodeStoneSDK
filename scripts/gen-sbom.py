@@ -5,7 +5,10 @@ The document always contains the SDK itself, every registry package recorded in
 Cargo.lock, the pinned libtorrent fork, every runtime library that is actually
 shipped inside the bundle, and build-time linked third-party components that
 are compiled into the native libraries (Boost and nlohmann/json, plus SQLite
-when the bundled rusqlite build is part of Cargo.lock).
+when the bundled rusqlite build is part of Cargo.lock). Windows x64 release
+builds also statically link a minimal OpenSSL into libtorrent; when
+NODESTONE_OPENSSL_STATIC is enabled that build input is recorded as a static
+component instead of a shipped DLL.
 
 Only the Python standard library is required.  Sort order, the serial number
 and the timestamp are derived from stable inputs (no wall clock, no filesystem
@@ -720,6 +723,14 @@ def main(argv=None):
 
     # 4. Statically compiled third-party build inputs.
     static_candidates = list(STATIC_COMPONENTS)
+    if os.environ.get("NODESTONE_OPENSSL_STATIC", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    ):
+        static_candidates.append((
+            "openssl", os.environ.get("NODESTONE_OPENSSL_VERSION") or "3.6.2",
+            "Apache-2.0", "https://www.openssl.org/",
+            "minimal static build linked into libtorrent",
+        ))
     if any(p["name"] == "libsqlite3-sys" for p in rust_pkgs):
         static_candidates.append((
             "sqlite", "bundled", "blessing", "https://www.sqlite.org/",

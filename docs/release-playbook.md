@@ -14,8 +14,9 @@
 
 1. **触发与并发。** 工作流由 `native-v*` 标签推送或 `workflow_dispatch` 触发；仓库默认权限为只读，只有 `publish` 任务申请 `contents: write`。工作流使用 `native-release-${{ github.ref }}` 并发组并关闭自动取消，避免同一标签的发布任务互相打断。
 2. **版本解析。** 每个平台任务先运行版本解析步骤：标签触发时从 `github.ref_name` 去掉 `native-v`，手动触发时取 `inputs.version`，结果作为该任务的 `version` 输出，后续打包、Java 与 .NET 构建以及发布说明都使用它。
-3. **六平台构建、测试与打包。** `linux`（x64 与 arm64）、`windows`（x64）、`windows-arm64`、`macos`（arm64 与 x64）六个平台任务并行执行，步骤顺序一致（Windows arm64 只运行 Rust 构建与测试，不运行 Clippy）：
-  - 拉取锁定的 libtorrent 提交，按 [building.md](building.md) 的级别 1 开关构建并安装共享库，执行 `scripts/libtorrent-trim.sh stamp`，设置 `NODESTONE_LIBTORRENT_PREFIX` 与 `NODESTONE_TRIM_LEVEL=1`；
+3. **六平台构建、测试与打包。** `linux`（x64 与 arm64）、`windows`（x64）、`windows-arm64`、`macos`（arm64 与 x64）六个平台任务并行执行，步骤顺序基本一致（Windows x64 在构建 libtorrent 前额外构建最小静态 OpenSSL；Windows arm64 只运行 Rust 构建与测试，不运行 Clippy）：
+  - 拉取锁定的 libtorrent 提交，按 [building.md](building.md) 的级别 2 开关构建并安装共享库，执行 `scripts/libtorrent-trim.sh stamp`，设置 `NODESTONE_LIBTORRENT_PREFIX` 与 `NODESTONE_TRIM_LEVEL=2`；
+  - Windows x64 从锁定的 OpenSSL 3.6.2 源码构建最小静态 OpenSSL，设置 `NODESTONE_OPENSSL_PREFIX` 与 `NODESTONE_OPENSSL_STATIC=1`，并以 `OPENSSL_ROOT_DIR`、`OPENSSL_USE_STATIC_LIBS=ON` 构建 libtorrent；其余平台继续使用系统 OpenSSL；
    - 安装稳定版 Rust，执行 Clippy 检查、Release 工作区构建和测试，并编译、运行 Release 版 C 冒烟测试；
    - 构建 Java JNI 库、Java 类、测试类与 `nodestone-sdk-<version>.jar`，运行 `ctest`；构建 .NET Release 程序集与两个冒烟项目并运行；
    - 调用 [package-050.sh](../scripts/package-050.sh) 分别生成 `native`、`java`、`dotnet` 三种包，把归档与校验文件放入 `dist`，上传为 `release-linux-x64`、`release-linux-arm64`、`release-windows-x64`、`release-windows-arm64`、`release-macos-arm64`、`release-macos-x64`。上传步骤设置 `if-no-files-found: error`，缺少产物即失败。打包任务设置 `GITHUB_SHA`，在打包前导出 `SOURCE_DATE_EPOCH`（默认取当前提交时间），并通过 `NODESTONE_LIBTORRENT_PIN` 指向拉取脚本写出的 `.pin.json`；Linux 与 macOS 任务由 `actions/setup-python` 提供 Python 3，Windows 任务使用 MSYS2 的 Python。
@@ -30,7 +31,7 @@
 
 包名统一为 `nodestone-sdk-<kind>-<version>-<os>-<arch>.<ext>`，其中 `kind` 为 `native`、`java` 或 `dotnet`，`os` 为 `linux`、`windows` 或 `macos`，`arch` 为 `x64` 或 `arm64`。Windows 归档为 `.zip`，Linux 与 macOS 归档为 `.tar.gz`；每个归档旁都有同名 `.sha256` 文件。归档由 `pack.py` 生成：条目按路径排序，mtime 取自 `SOURCE_DATE_EPOCH`，tar 的属主为 `0`、gzip 头不写文件名且 mtime 为 `0`，zip 使用固定时间戳，权限统一归一化并保留可执行位与符号链接。当前工作流产生 `linux-x64`、`linux-arm64`、`windows-x64`、`windows-arm64`、`macos-arm64` 与 `macos-x64` 六组目标。Linux 归档在 Ubuntu 24.04 上构建，运行时需要 glibc 2.39 或更新版本。
 
-三种包的根目录还会包含同一组发布元数据与校验文件：`sbom.cdx.json`（CycloneDX 1.5，列出 SDK、`Cargo.lock` 中的 Rust 依赖、锁定的 libtorrent 提交、随包共享库及各自许可证与 SHA-256）、`THIRD-PARTY-NOTICES.txt`（逐组件声明，并引用 `licenses/` 中的许可证文本）、`licenses/`（实际随包第三方组件的许可证文本）、`native.json`（SDK 与 ABI/NCP 版本、提交与标签、构建工具链、libtorrent `.pin.json`、`libtorrent_trim` 字段、随包文件清单及 SBOM/NOTICES 摘要）与 `sha256sums.txt`（包内全部文件除自身外的 SHA-256 清单）。`native.json` 的 `files` 不包含自身与 `sha256sums.txt` 以避免循环；`sha256sums.txt` 覆盖载荷、SBOM、NOTICES、`licenses/`、`native.json` 与 `README.md`。解包后可用 `sha256sum -c sha256sums.txt`（macOS 用 `shasum -a 256 -c sha256sums.txt`）核对包内文件。
+三种包的根目录还会包含同一组发布元数据与校验文件：`sbom.cdx.json`（CycloneDX 1.5，列出 SDK、`Cargo.lock` 中的 Rust 依赖、锁定的 libtorrent 提交、随包共享库及各自许可证与 SHA-256；Windows x64 还把静态链接的 OpenSSL 记录为 `static:openssl` 构建输入，不把它误报为随包 DLL）、`THIRD-PARTY-NOTICES.txt`（逐组件声明，并引用 `licenses/` 中的许可证文本）、`licenses/`（实际随包第三方组件的许可证文本，Windows x64 含 `openssl-LICENSE.txt`）、`native.json`（SDK 与 ABI/NCP 版本、提交与标签、构建工具链、libtorrent `.pin.json`、`libtorrent_trim` 字段、随包文件清单及 SBOM/NOTICES 摘要）与 `sha256sums.txt`（包内全部文件除自身外的 SHA-256 清单）。`native.json` 的 `files` 不包含自身与 `sha256sums.txt` 以避免循环；`sha256sums.txt` 覆盖载荷、SBOM、NOTICES、`licenses/`、`native.json` 与 `README.md`。解包后可用 `sha256sum -c sha256sums.txt`（macOS 用 `shasum -a 256 -c sha256sums.txt`）核对包内文件。
 
 `native` 包布局如下（只包含当前平台对应的库文件；`README.md`、`LICENSE` 与头文件在三个平台都提供）：
 
@@ -94,7 +95,8 @@ sha256sum -c *.sha256
 ## 发布前检查清单
 
 - [ ] 根 `Cargo.toml` 的工作区版本已经确定，且与计划使用的 `native-v<SDK 版本>` 标签后缀一致；`Cargo.lock` 已随依赖变化提交。
-- [ ] `NODESTONE_TRIM_LEVEL=1` 与 libtorrent 前缀的 `share/nodestone/libtorrent-trim.txt` stamp 一致，`native.json` 的 `libtorrent_trim.level` 为 1。
+- [ ] `NODESTONE_TRIM_LEVEL=2` 与 libtorrent 前缀的 `share/nodestone/libtorrent-trim.txt` stamp 一致，`native.json` 的 `libtorrent_trim.level` 为 2。
+- [ ] Windows x64 包使用最小静态 OpenSSL：`NODESTONE_OPENSSL_STATIC=1`，`sbom.cdx.json` 含 `static:openssl`（3.6.2）且 `bin/` 中没有 `libssl-*`/`libcrypto-*` DLL，`licenses/` 含 OpenSSL 许可证文本。
 - [ ] 目标提交上的 `ci.yml` 已通过六个平台的 Rust、C、Java、.NET 检查；分支上的 `native-release` 手动试运行已通过，六个平台 artifact 均已生成且 `verify` 任务全部通过。
 - [ ] `cmake/libtorrent-ns.lock` 的提交、分支与子模块是本次预期的输入；`cmake/fork-pending/` 中的补丁集合已确认，`scripts/fetch-libtorrent.sh` 运行后生成的 `.pin.json` 与预期一致。
 - [ ] 工作区干净，标签指向已通过检查的同一提交；没有未提交的打包脚本、工作流或绑定改动。
