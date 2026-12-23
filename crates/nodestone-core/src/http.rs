@@ -1738,7 +1738,7 @@ fn describe_send_error(error: &reqwest::Error) -> String {
 }
 
 fn is_tls_error(error: &reqwest::Error) -> bool {
-    const MARKERS: [&str; 20] = [
+    const MARKERS: &[&str] = &[
         "os error -214689",
         "os error -214676",
         "code: -214689",
@@ -1759,6 +1759,18 @@ fn is_tls_error(error: &reqwest::Error) -> bool {
         "peer sent no certificates",
         "received fatal alert",
         "invalid server name",
+        "wrong version number",
+        "ssl routines",
+        "ssl error",
+        "tlsv1 alert",
+        "tls alert",
+        "handshake failed",
+        "handshake failure",
+        "verify failed",
+        "no peer certificate",
+        "bad record mac",
+        "record layer failure",
+        "decryption failed",
     ];
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = source {
