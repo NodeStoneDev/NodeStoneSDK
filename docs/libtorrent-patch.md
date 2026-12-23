@@ -10,10 +10,10 @@
 | --- | --- |
 | 仓库 | `https://github.com/NodeStoneDev/libtorrent-ns` |
 | 分支 | `NS` |
-| 固定提交 | `fc9e4963cd60d3cdc67d9aef35bfbe71ff695536` |
+| 固定提交 | `2d5120b26e566b855c105245f1409099adefc62c` |
 | 子模块 `deps/try_signal` 提交 | `105cce59972f925a33aa6b1c3109e4cd3caf583d` |
 
-选择固定 fork 与固定提交，是因为 SDK 依赖 fork 在 `NS` 分支提供的设置项，而不是跟随分支顶端。锁文件注释说明，提交 `fc9e4963c` 引入了 SDK 需要的 `ns_web_seed_stall_*` 设置，早于该提交的头文件无法通过构建；当前引擎垫片还会无条件引用 `ns_source_filter` 与 `ns_no_proxy`（见下文清单）。拉取脚本只把 `deps/try_signal` 作为必需子模块初始化，因为构建关闭了 webtorrent 并改用 OpenSSL。该子模块的 gitlink 由固定提交的源码树决定，锁文件中的对应记录用于审核；若两者不一致，脚本打印警告并以源码树内的 gitlink 为准。
+选择固定 fork 与固定提交，是因为 SDK 依赖 fork 在 `NS` 分支提供的设置项，而不是跟随分支顶端。锁文件注释说明，提交 `fc9e4963c` 引入了 SDK 需要的 `ns_web_seed_stall_*` 设置，早于该提交的头文件无法通过构建；当前固定提交 `2d5120b26` 在此基础上增加了 NS HTTP web seed 调度器（动态 lane、速率感知在途上限与组级停滞处理，见 [design/download-scheduler.md](design/download-scheduler.md)）。当前引擎垫片还会无条件引用 `ns_source_filter` 与 `ns_no_proxy`（见下文清单）。拉取脚本只把 `deps/try_signal` 作为必需子模块初始化，因为构建关闭了 webtorrent 并改用 OpenSSL。该子模块的 gitlink 由固定提交的源码树决定，锁文件中的对应记录用于审核；若两者不一致，脚本打印警告并以源码树内的 gitlink 为准。
 
 ## 拉取与校验流程
 
@@ -37,7 +37,7 @@
 - 应用顺序固定为文件名字节序，结果与运行机器区域设置无关；补丁与固定提交必须匹配，升级固定提交时需同步重做或删除补丁。
 - 已有补丁进入 fork 的 `NS` 分支后，应删除对应文件并移动固定提交，避免锁文件与补丁文件形成两份事实来源。
 
-当前事实：固定提交为 `fc9e4963cd60d3cdc67d9aef35bfbe71ff695536`，`cmake/fork-pending/` 中没有 `*.patch` 文件，因此拉取结果应为 `fork_pending_patches_count=0`，`.pin.json` 中的 `fork_pending_patches` 为空数组。
+当前事实：固定提交为 `2d5120b26e566b855c105245f1409099adefc62c`，`cmake/fork-pending/` 中没有 `*.patch` 文件，因此拉取结果应为 `fork_pending_patches_count=0`，`.pin.json` 中的 `fork_pending_patches` 为空数组。
 
 ## 当前 SDK 依赖的 fork 能力
 
@@ -51,6 +51,8 @@
 | `ns_web_seed_dwell` | 会话创建与运行期设置；被降级 web seed 的驻留秒数，SDK 默认 8 |
 | `ns_web_seed_stall_limit` | 会话创建与运行期设置；最大降级次数，SDK 默认 24，0 表示不限 |
 | `ns_no_proxy` | 显式代理配置；向 web seed 传递逐条代理豁免列表，取自代理选项的 `no_proxy` |
+
+此外，固定提交包含仅对 Nodestone 元数据种子启用的 HTTP web seed 调度器。它不增加 SDK 设置项，但会按连接速率限制在途请求、为同一来源增加最多 8 条 HTTP lane，并按来源组聚合停滞检测。普通 BitTorrent peer 与非 NS web seed 不受影响；实现说明与模拟器结果见 [design/download-scheduler.md](design/download-scheduler.md)。
 
 可核实范围：本仓库不包含 fork 的源码树，本次文档核对也没有联网检查 fork 内部提交差异，因此本文不对 fork 的内部逐文件改动作断言，也不复述未经当前锁文件与代码核实的行为细节。当前可核实的事实是锁文件记录、拉取脚本行为、补丁目录为空、垫片引用的上述设置项，以及持续集成与发布工作流都从该固定提交构建。
 
