@@ -355,8 +355,8 @@ jobs:
       - name: Build minimal static OpenSSL
         run: |
           set -euo pipefail
-          OPENSSL_SRC="$RUNNER_TEMP/openssl-src"
-          OPENSSL_BUILD="$RUNNER_TEMP/openssl-build"
+          OPENSSL_SRC="$(cygpath -u "$RUNNER_TEMP")/openssl-src"
+          OPENSSL_BUILD="$(cygpath -u "$RUNNER_TEMP")/openssl-build"
           OPENSSL_PREFIX_WIN="$(cygpath -m "$RUNNER_TEMP")/openssl-min"
           scripts/fetch-openssl.sh "$OPENSSL_SRC"
           bash scripts/build-openssl-minimal.sh \

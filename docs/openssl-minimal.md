@@ -5,8 +5,8 @@ Windows x64 的 CI 与发布构建不使用系统 OpenSSL DLL，而是从锁定�
 在 MSYS2 UCRT64 中，先准备源码与静态前缀，再用该前缀构建 libtorrent 和 SDK：
 
 ```bash
-OPENSSL_SRC="$RUNNER_TEMP/openssl-src"
-OPENSSL_BUILD="$RUNNER_TEMP/openssl-build"
+OPENSSL_SRC="$(cygpath -u "$RUNNER_TEMP")/openssl-src"
+OPENSSL_BUILD="$(cygpath -u "$RUNNER_TEMP")/openssl-build"
 OPENSSL_PREFIX_WIN="$(cygpath -m "$RUNNER_TEMP")/openssl-min"
 scripts/fetch-openssl.sh "$OPENSSL_SRC"
 bash scripts/build-openssl-minimal.sh "$OPENSSL_SRC" "$OPENSSL_BUILD" "$OPENSSL_PREFIX_WIN"

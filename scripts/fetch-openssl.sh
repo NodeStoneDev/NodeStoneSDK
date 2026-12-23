@@ -23,6 +23,14 @@ note() { printf 'fetch-openssl: %s\n' "$*" >&2; }
 [[ $# -eq 1 ]] || die "usage: $0 <destination-dir>"
 DEST="$1"
 
+# MSYS2 callers commonly pass Windows paths (D:\a\_temp\...). Convert them to
+# POSIX form so mkdir and tar do not mistake the drive letter for a remote host.
+if command -v cygpath >/dev/null 2>&1; then
+    case "$DEST" in
+        [A-Za-z]:*) DEST="$(cygpath -u "$DEST")" ;;
+    esac
+fi
+
 OPENSSL_VERSION="3.6.2"
 OPENSSL_SHA256="aaf51a1fe064384f811daeaeb4ec4dce7340ec8bd893027eee676af31e83a04f"
 OPENSSL_URL="https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
@@ -50,8 +58,13 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ -n "${OPENSSL_TARBALL:-}" ]]; then
-    [[ -f "$OPENSSL_TARBALL" ]] || die "OPENSSL_TARBALL is not a file: $OPENSSL_TARBALL"
     tarball="$OPENSSL_TARBALL"
+    if command -v cygpath >/dev/null 2>&1; then
+        case "$tarball" in
+            [A-Za-z]:*) tarball="$(cygpath -u "$tarball")" ;;
+        esac
+    fi
+    [[ -f "$tarball" ]] || die "OPENSSL_TARBALL is not a file: $tarball"
     note "using local tarball $tarball"
 else
     tarball="$(mktemp "${TMPDIR:-/tmp}/openssl-${OPENSSL_VERSION}.XXXXXX.tar.gz")"

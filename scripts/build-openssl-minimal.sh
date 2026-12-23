@@ -27,17 +27,24 @@ die() { printf 'build-openssl-minimal: %s\n' "$*" >&2; exit 1; }
 note() { printf 'build-openssl-minimal: %s\n' "$*" >&2; }
 
 [[ $# -eq 3 ]] || die "usage: $0 <source-dir> <build-dir> <install-prefix>"
-SRC="$1"
-BUILD="$2"
-PREFIX="$3"
 
 # OpenSSL's generated Makefiles and MSYS2 compilers are happiest with
-# Windows-style paths; accept POSIX paths from callers and convert them.
-if command -v cygpath >/dev/null 2>&1; then
-    [[ "$SRC" = /* ]] && SRC="$(cygpath -m "$SRC")"
-    [[ "$BUILD" = /* ]] && BUILD="$(cygpath -m "$BUILD")"
-    [[ "$PREFIX" = /* ]] && PREFIX="$(cygpath -m "$PREFIX")"
-fi
+# Windows-style forward-slash paths; accept either POSIX or drive-letter paths
+# from callers and normalize them.
+native_path() {
+    if command -v cygpath >/dev/null 2>&1; then
+        case "$1" in
+            [A-Za-z]:*|/*) cygpath -m "$1" ;;
+            *) printf '%s\n' "$1" ;;
+        esac
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+SRC="$(native_path "$1")"
+BUILD="$(native_path "$2")"
+PREFIX="$(native_path "$3")"
 
 [[ -f "$SRC/Configure" ]] || die "OpenSSL Configure not found under $SRC"
 
