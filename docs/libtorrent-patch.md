@@ -10,10 +10,10 @@
 | --- | --- |
 | 仓库 | `https://github.com/NodeStoneDev/libtorrent-ns` |
 | 分支 | `NS` |
-| 固定提交 | `543c71a21c3781aa28ba8b51f66eba70a1cfaab0` |
+| 固定提交 | `85b343ec33718d384654f7fd7be4ce3ad372fcbb` |
 | 子模块 `deps/try_signal` 提交 | `105cce59972f925a33aa6b1c3109e4cd3caf583d` |
 
-选择固定 fork 与固定提交，是因为 SDK 依赖 fork 在 `NS` 分支提供的设置项，而不是跟随分支顶端。锁文件注释说明，提交 `fc9e4963c` 引入了 SDK 需要的 `ns_web_seed_stall_*` 设置，早于该提交的头文件无法通过构建；当前固定提交 `543c71a21` 在此基础上增加了 NS HTTP web seed 调度器（动态 lane、速率感知在途上限与组级停滞处理，见 [design/download-scheduler.md](design/download-scheduler.md)）。当前引擎垫片还会无条件引用 `ns_source_filter` 与 `ns_no_proxy`（见下文清单）。拉取脚本只把 `deps/try_signal` 作为必需子模块初始化，因为构建关闭了 webtorrent 并改用 OpenSSL。该子模块的 gitlink 由固定提交的源码树决定，锁文件中的对应记录用于审核；若两者不一致，脚本打印警告并以源码树内的 gitlink 为准。
+选择固定 fork 与固定提交，是因为 SDK 依赖 fork 在 `NS` 分支提供的设置项，而不是跟随分支顶端。锁文件注释说明，提交 `fc9e4963c` 引入了 SDK 需要的 `ns_web_seed_stall_*` 设置，早于该提交的头文件无法通过构建；当前固定提交 `85b343ec3` 在此基础上增加了 NS HTTP web seed 调度器（动态 lane、速率感知在途上限与组级停滞处理，见 [design/download-scheduler.md](design/download-scheduler.md)）。当前引擎垫片还会无条件引用 `ns_source_filter` 与 `ns_no_proxy`（见下文清单）。拉取脚本只把 `deps/try_signal` 作为必需子模块初始化，因为构建关闭了 webtorrent 并改用 OpenSSL。该子模块的 gitlink 由固定提交的源码树决定，锁文件中的对应记录用于审核；若两者不一致，脚本打印警告并以源码树内的 gitlink 为准。
 
 ## 拉取与校验流程
 
@@ -37,7 +37,7 @@
 - 应用顺序固定为文件名字节序，结果与运行机器区域设置无关；补丁与固定提交必须匹配，升级固定提交时需同步重做或删除补丁。
 - 已有补丁进入 fork 的 `NS` 分支后，应删除对应文件并移动固定提交，避免锁文件与补丁文件形成两份事实来源。
 
-当前事实：固定提交为 `543c71a21c3781aa28ba8b51f66eba70a1cfaab0`，`cmake/fork-pending/` 中没有 `*.patch` 文件，因此拉取结果应为 `fork_pending_patches_count=0`，`.pin.json` 中的 `fork_pending_patches` 为空数组。
+当前事实：固定提交为 `85b343ec33718d384654f7fd7be4ce3ad372fcbb`，`cmake/fork-pending/` 中没有 `*.patch` 文件，因此拉取结果应为 `fork_pending_patches_count=0`，`.pin.json` 中的 `fork_pending_patches` 为空数组。
 
 ## 当前 SDK 依赖的 fork 能力
 

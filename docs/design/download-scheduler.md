@@ -49,7 +49,7 @@ fork 已有的 `check_web_seed_stalls()` 在调度器接入后对 `ns_lane_group
 
 ## libtorrent 集成点
 
-本次 fork 变更位于 `NodeStoneDev/libtorrent-ns` 分支 `feat/ns-download-scheduler`，提交 `543c71a21c3781aa28ba8b51f66eba70a1cfaab0`（PR #1）。主要改动：
+本次 fork 变更位于 `NodeStoneDev/libtorrent-ns` 分支 `feat/ns-download-scheduler`，提交 `85b343ec33718d384654f7fd7be4ce3ad372fcbb`（PR #1）。主要改动：
 
 | 文件 | 改动 |
 | --- | --- |
