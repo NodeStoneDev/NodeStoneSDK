@@ -1737,6 +1737,16 @@ fn describe_send_error(error: &reqwest::Error) -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn secure_transport_status(text: &str) -> Option<i32> {
+    // Security.framework reports SecureTransport failures as OSStatus values in
+    // the -9800..=-9851 range, either as a readable message or in the Debug form
+    // `Error { code: -98xx, ... }`.
+    text.split(|c: char| !(c.is_ascii_digit() || c == '-'))
+        .filter_map(|token| token.parse::<i32>().ok())
+        .find(|code| (-9851..=-9800).contains(code))
+}
+
 fn is_tls_error(error: &reqwest::Error) -> bool {
     const MARKERS: &[&str] = &[
         "os error -214689",
@@ -1779,6 +1789,11 @@ fn is_tls_error(error: &reqwest::Error) -> bool {
         if MARKERS
             .iter()
             .any(|marker| display.contains(marker) || debug.contains(marker))
+        {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if secure_transport_status(&display).is_some() || secure_transport_status(&debug).is_some()
         {
             return true;
         }
@@ -1849,6 +1864,19 @@ fn tls_error_is_permanent(error: &reqwest::Error) -> bool {
             .any(|marker| display.contains(marker) || debug.contains(marker))
         {
             return true;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(code) =
+            secure_transport_status(&display).or_else(|| secure_transport_status(&debug))
+        {
+            // These are closed/refused or informational SecureTransport
+            // statuses; protocol and certificate failures are permanent.
+            if !matches!(
+                code,
+                -9803 | -9805 | -9806 | -9816 | -9841 | -9842 | -9844 | -9851
+            ) {
+                return true;
+            }
         }
         // Schannel exposes certificate and protocol failures as SEC_E_* / CERT_E_*
         // HRESULTs with localized messages that may not contain the markers above.
