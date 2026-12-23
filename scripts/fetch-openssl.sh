@@ -24,7 +24,7 @@ note() { printf 'fetch-openssl: %s\n' "$*" >&2; }
 DEST="$1"
 
 OPENSSL_VERSION="3.6.2"
-OPENSSL_SHA256="bc7dc809d1842e4a9c190765d83fb6a88084c75c8b04b4c3c304a929d33a5108"
+OPENSSL_SHA256="aaf51a1fe064384f811daeaeb4ec4dce7340ec8bd893027eee676af31e83a04f"
 OPENSSL_URL="https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
 
 tar_sha256() {
