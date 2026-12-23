@@ -9,8 +9,8 @@
 #
 # Levels:
 #   0  upstream defaults (local developer toolchain compatibility)
-#   1  conservative release default: streaming / super-seeding / share-mode off
-#   2  explicit full trim (the 0.4 set): level 1 plus logging, mutable torrents,
+#   1  conservative trim: streaming / super-seeding / share-mode off
+#   2  full trim (release default): level 1 plus logging, mutable torrents,
 #      I2P, mmap disk I/O and map_view_of_file
 #
 # Usage:

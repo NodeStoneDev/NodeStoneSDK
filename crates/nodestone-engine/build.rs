@@ -7,6 +7,12 @@
 //! `<target>/<profile>` and `<target>/<profile>/deps`, which is where cargo
 //! puts this crate's test binaries and the workspace test binaries.
 //!
+//! When libtorrent was built against a static OpenSSL (for example the minimal
+//! Windows x64 prefix produced by `scripts/build-openssl-minimal.sh`), set
+//! `NODESTONE_OPENSSL_STATIC=1`. The shim still compiles against the OpenSSL
+//! headers, but the SDK no longer links the `ssl`/`crypto` import libraries or
+//! stages their DLLs; OpenSSL is already inside libtorrent.
+//!
 //! Toolchain discovery: `NODESTONE_TOOLCHAIN_ROOT` (default
 //! `C:/Users/Redstix/Code/NodeStone/Client/_toolchain`) must contain
 //! `libtorrent-856-install`, `libtorrent-856` (for deps headers), `boost/ucrt64`
@@ -35,6 +41,8 @@
 //!   * `NODESTONE_LIBTORRENT_PREFIX` — libtorrent include + library prefix.
 //!   * `NODESTONE_BOOST_PREFIX` — Boost include prefix.
 //!   * `NODESTONE_OPENSSL_PREFIX` — OpenSSL include + library prefix.
+//!   * `NODESTONE_OPENSSL_STATIC` — `1`/`true` when libtorrent statically
+//!     links OpenSSL (currently used by the Windows x64 release build).
 
 use std::env;
 use std::fs;
@@ -70,6 +78,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NODESTONE_LIBTORRENT_PREFIX");
     println!("cargo:rerun-if-env-changed=NODESTONE_BOOST_PREFIX");
     println!("cargo:rerun-if-env-changed=NODESTONE_OPENSSL_PREFIX");
+    println!("cargo:rerun-if-env-changed=NODESTONE_OPENSSL_STATIC");
     println!("cargo:rerun-if-env-changed=NODESTONE_TRIM_LEVEL");
     println!("cargo:rerun-if-env-changed=CXX");
     println!("cargo:rerun-if-env-changed=PATH");
@@ -86,6 +95,7 @@ fn main() {
         );
     }
     let trim_level = trim_level();
+    let openssl_static = env_flag("NODESTONE_OPENSSL_STATIC");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     // crates/nodestone-engine -> workspace root -> native/engine
@@ -239,10 +249,17 @@ fn main() {
         link_dirs.push(boost_prefix.join("lib"));
     }
     if is_windows {
-        if let Some(openssl_prefix) = &openssl_prefix {
-            // The DLLs live in `bin`, not `lib`; these search paths also put the
-            // DLL directories on the test process's library search path.
-            link_dirs.push(openssl_prefix.join("bin"));
+        if !openssl_static {
+            for lib in ["ssl", "crypto"] {
+                println!("cargo:rustc-link-lib=dylib={lib}");
+            }
+        }
+        if !openssl_static {
+            if let Some(openssl_prefix) = &openssl_prefix {
+                // The DLLs live in `bin`, not `lib`; these search paths also put the
+                // DLL directories on the test process's library search path.
+                link_dirs.push(openssl_prefix.join("bin"));
+            }
         }
         link_dirs.push(lt_prefix.join("bin"));
     }
@@ -251,9 +268,6 @@ fn main() {
     }
     println!("cargo:rustc-link-lib=dylib=torrent-rasterbar");
     if is_windows {
-        for lib in ["ssl", "crypto"] {
-            println!("cargo:rustc-link-lib=dylib={lib}");
-        }
         // Win32 import libraries the linked object files reference. (sqlite3 and z
         // are statically linked into libtorrent-rasterbar.dll and have no import
         // library in this toolchain layout.)
@@ -268,8 +282,6 @@ fn main() {
     if !is_windows {
         return;
     }
-
-    let openssl_prefix = openssl_prefix.expect("windows targets always have an OpenSSL prefix");
 
     // --- stage runtime DLLs beside the test binaries ----------------------
     // OUT_DIR = <target>/<profile>/build/<pkg>-<hash>/out
@@ -299,16 +311,21 @@ fn main() {
     // OpenSSL runtime. Distros differ in the ABI major in the DLL name
     // (MSYS2 UCRT64 currently ships OpenSSL 4 while local toolchains may be
     // OpenSSL 3), so discover whatever `libssl-*` / `libcrypto-*` the prefix
-    // was built against instead of hardcoding the major.
-    for prefix in ["libssl-", "libcrypto-"] {
-        let found = dlls_matching(&openssl_prefix.join("bin"), prefix);
-        if found.is_empty() {
-            panic!(
-                "nodestone-engine: no {prefix}*.dll under {}",
-                openssl_prefix.join("bin").display()
-            );
+    // was built against instead of hardcoding the major. A static OpenSSL is
+    // linked into libtorrent, so there is nothing to stage.
+    if !openssl_static {
+        let openssl_prefix =
+            openssl_prefix.expect("windows targets with shared OpenSSL require an OpenSSL prefix");
+        for prefix in ["libssl-", "libcrypto-"] {
+            let found = dlls_matching(&openssl_prefix.join("bin"), prefix);
+            if found.is_empty() {
+                panic!(
+                    "nodestone-engine: no {prefix}*.dll under {}",
+                    openssl_prefix.join("bin").display()
+                );
+            }
+            dlls.extend(found);
         }
-        dlls.extend(found);
     }
     // C++ runtime matching the compiler cc actually used: MinGW's g++ runtime
     // for *-windows-gnu, or clang's libc++/libunwind for *-windows-gnullvm.
@@ -402,6 +419,20 @@ fn main() {
     }
 }
 
+fn env_flag(name: &str) -> bool {
+    match env::var(name) {
+        Err(_) => false,
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "false" | "no" | "off" => false,
+            "1" | "true" | "yes" | "on" => true,
+            other => panic!(
+                "nodestone-engine: {name} must be 0 or 1 (got `{other}`); \
+                 set it to 1 only when libtorrent was built with static OpenSSL"
+            ),
+        },
+    }
+}
+
 fn trim_level() -> u32 {
     let raw = env::var("NODESTONE_TRIM_LEVEL").unwrap_or_default();
     match raw.trim() {
@@ -415,8 +446,8 @@ fn trim_level() -> u32 {
     }
 }
 
-/// Trim macros shared with scripts/libtorrent-trim.sh. Level 1 is the
-/// conservative release profile; level 2 adds the rest of the 0.4 set.
+/// Trim macros shared with scripts/libtorrent-trim.sh. Level 2 is the release
+/// default; level 1 is the conservative subset.
 fn trim_defines(level: u32) -> Vec<(&'static str, Option<&'static str>)> {
     let mut out = Vec::new();
     if level >= 1 {

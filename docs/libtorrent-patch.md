@@ -75,7 +75,7 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-macOS 需通过 `CMAKE_PREFIX_PATH` 传入 OpenSSL 3 与 Boost 前缀，并设置 `NODESTONE_BOOST_PREFIX`、`NODESTONE_OPENSSL_PREFIX`；Windows 的 MSYS2 UCRT64 环境还需提供 Boost 与 OpenSSL 前缀，也可按 [测试说明](testing.md) 与 [架构说明](architecture.md) 使用已有工具链目录。完整测试分层、C 冒烟与绑定验证命令见 [testing.md](testing.md)。
+macOS 需通过 `CMAKE_PREFIX_PATH` 传入 OpenSSL 3 与 Boost 前缀，并设置 `NODESTONE_BOOST_PREFIX`、`NODESTONE_OPENSSL_PREFIX`；Windows 的 MSYS2 UCRT64 环境还需提供 Boost 与 OpenSSL 前缀，也可按 [测试说明](testing.md) 与 [架构说明](architecture.md) 使用已有工具链目录。Windows x64 的 CI 与发布构建改用锁定源码构建的最小静态 OpenSSL，具体步骤见 [最小静态 OpenSSL](openssl-minimal.md)。完整测试分层、C 冒烟与绑定验证命令见 [testing.md](testing.md)。
 
 ## 升级固定提交
 

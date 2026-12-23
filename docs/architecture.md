@@ -56,7 +56,7 @@ nodestone_jni   Nodestone.Sdk         |
 | `protocol::torrent` | `.torrent` 元数据解析、信息哈希与文件树展开 |
 | `protocol::version` | 启动器版本 JSON 与资源索引解析 |
 | `registry` | 多提供方清单聚合、修订号与缓存 TTL 管理 |
-| `http` | 基于 `reqwest` 与 `rustls` 的 HTTP 客户端，支持代理、超时与重试 |
+| `http` | 基于 `reqwest` 与平台 TLS 后端（Windows Schannel、macOS Security.framework、Linux OpenSSL）的 HTTP 客户端，支持代理、超时与重试 |
 | `store` | SQLite 状态库与缓存种子文件管理 |
 | `metadata` | 文件元数据校验，按配置对接 Mojang 与 BMCLAPI 镜像 |
 | `client` | 对外操作编排：刷新清单、下载、查询、种子与上传控制 |

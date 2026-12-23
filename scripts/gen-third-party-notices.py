@@ -237,10 +237,13 @@ def main(argv=None):
     libtorrent_version = prop(root_meta, "nodestone:libtorrent_version", "")
     libtorrent_revision = prop(root_meta, "nodestone:libtorrent_version_revision", "")
 
-    # Built-in standard texts are shared by filename; local files keep the
-    # component name in their filename so attribution is never ambiguous.
+    # Built-in standard texts are shared by token. Local license files with
+    # identical content are also written once; each component row in
+    # THIRD-PARTY-NOTICES.txt still names the file that carries its license,
+    # so attribution stays unambiguous.
     builtin_files = {}  # token -> filename
     written_files = {}  # filename -> {"sha256":..., "tokens": [...], "builtin": bool}
+    files_by_digest = {}  # sha256 -> filename (content-addressed dedupe)
     components_by_key = {}
     missing = []
     builtin_used = set()
@@ -293,18 +296,22 @@ def main(argv=None):
                 except OSError as exc:
                     die("cannot read license file %s: %s" % (path, exc))
                 digest = hashlib.sha256(data).hexdigest()
-                base = sanitize(path.name)
-                if not base.lower().endswith((".txt", ".md", ".rst")):
-                    base += ".txt"
-                filename = sanitize(name) + "-" + base
-                if filename in written_files and written_files[filename]["sha256"] != digest:
-                    filename = filename[:-4] + "-" + digest[:8] + ".txt"
-                if filename not in written_files:
-                    (licenses_dir / filename).write_bytes(data)
-                    written_files[filename] = {
-                        "sha256": digest, "builtin": False,
-                        "tokens": license_tokens(expr),
-                    }
+                if digest in files_by_digest:
+                    filename = files_by_digest[digest]
+                else:
+                    base = sanitize(path.name)
+                    if not base.lower().endswith((".txt", ".md", ".rst")):
+                        base += ".txt"
+                    filename = sanitize(name) + "-" + base
+                    if filename in written_files and written_files[filename]["sha256"] != digest:
+                        filename = filename[:-4] + "-" + digest[:8] + ".txt"
+                    if filename not in written_files:
+                        (licenses_dir / filename).write_bytes(data)
+                        written_files[filename] = {
+                            "sha256": digest, "builtin": False,
+                            "tokens": license_tokens(expr),
+                        }
+                    files_by_digest[digest] = filename
                 if filename not in comp_files:
                     comp_files.append(filename)
                     row["sources"].add("local")

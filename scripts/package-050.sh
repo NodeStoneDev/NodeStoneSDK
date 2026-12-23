@@ -642,7 +642,7 @@ generate_metadata() {
     license_args=()
     for spec in "libtorrent:libtorrent-LICENSE.txt" "boost:boost-LICENSE.txt" \
         "zlib:zlib-LICENSE.txt" "sqlite:sqlite-LICENSE.txt" \
-        "nlohmann-json:nlohmann-json-LICENSE.txt"; do
+        "nlohmann-json:nlohmann-json-LICENSE.txt" "openssl:openssl-LICENSE.txt"; do
         name="${spec%%:*}"
         file="$root/third_party/licenses/${spec#*:}"
         if [ -f "$file" ]; then

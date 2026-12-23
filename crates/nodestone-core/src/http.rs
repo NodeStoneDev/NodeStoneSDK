@@ -152,7 +152,7 @@ pub struct HttpClient {
 }
 
 impl HttpClient {
-    /// Builds a client with rustls + native roots and default settings.
+    /// Builds a client with the platform TLS backend + native roots and default settings.
     pub fn new(user_agent: Option<&str>, read_timeout: Option<Duration>) -> Result<Self> {
         Self::with_config(
             user_agent,
@@ -1737,9 +1737,26 @@ fn describe_send_error(error: &reqwest::Error) -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn secure_transport_status(text: &str) -> Option<i32> {
+    // Security.framework reports SecureTransport failures as OSStatus values in
+    // the -9800..=-9851 range, either as a readable message or in the Debug form
+    // `Error { code: -98xx, ... }`.
+    text.split(|c: char| !(c.is_ascii_digit() || c == '-'))
+        .filter_map(|token| token.parse::<i32>().ok())
+        .find(|code| (-9851..=-9800).contains(code))
+}
+
 fn is_tls_error(error: &reqwest::Error) -> bool {
-    const MARKERS: [&str; 13] = [
+    const MARKERS: &[&str] = &[
+        "os error -214689",
+        "os error -214676",
+        "code: -214689",
+        "code: -214676",
         "rustls",
+        "native-tls",
+        "schannel",
+        "openssl",
         "handshake",
         "certificate",
         "invalidmessage",
@@ -1752,6 +1769,18 @@ fn is_tls_error(error: &reqwest::Error) -> bool {
         "peer sent no certificates",
         "received fatal alert",
         "invalid server name",
+        "wrong version number",
+        "ssl routines",
+        "ssl error",
+        "tlsv1 alert",
+        "tls alert",
+        "handshake failed",
+        "handshake failure",
+        "verify failed",
+        "no peer certificate",
+        "bad record mac",
+        "record layer failure",
+        "decryption failed",
     ];
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = source {
@@ -1763,13 +1792,35 @@ fn is_tls_error(error: &reqwest::Error) -> bool {
         {
             return true;
         }
+        #[cfg(target_os = "macos")]
+        if secure_transport_status(&display).is_some() || secure_transport_status(&debug).is_some()
+        {
+            return true;
+        }
+        // Windows Schannel reports handshake failures as SEC_E_* HRESULTs
+        // whose localized text does not mention TLS or certificates.
+        #[cfg(windows)]
+        if let Some(io) = current.downcast_ref::<std::io::Error>() {
+            if let Some(code) = io.raw_os_error() {
+                let code = code as u32;
+                if (0x8009_0300..=0x8009_03ff).contains(&code)
+                    || (0x800b_0000..=0x800b_ffff).contains(&code)
+                {
+                    return true;
+                }
+            }
+        }
         source = current.source();
     }
     false
 }
 
 fn tls_error_is_permanent(error: &reqwest::Error) -> bool {
-    const MARKERS: [&str; 12] = [
+    // native-tls on Windows wraps Schannel's io::Error and hides it from
+    // downcasting, so permanent SEC_E_* HRESULTs are matched as text. These are
+    // certificate and protocol failures; transient handshake interruptions
+    // (including SEC_E_INCOMPLETE_MESSAGE) remain retryable.
+    const MARKERS: &[&str] = &[
         "certificate",
         "unknownissuer",
         "invalidcertificate",
@@ -1782,6 +1833,27 @@ fn tls_error_is_permanent(error: &reqwest::Error) -> bool {
         "corrupt message",
         "invalidcontenttype",
         "bad certificate",
+        "unknown ca",
+        "hostname mismatch",
+        "wrong version number",
+        "unsupported protocol",
+        "invalid token",
+        "illegal message",
+        "wrong principal",
+        "certificate expired",
+        "os error -2146893048", // SEC_E_INVALID_TOKEN
+        "os error -2146893041", // SEC_E_MESSAGE_ALTERED
+        "os error -2146893040", // SEC_E_OUT_OF_SEQUENCE
+        "os error -2146893022", // SEC_E_WRONG_PRINCIPAL
+        "os error -2146893020", // SEC_E_TIME_SKEW
+        "os error -2146893019", // SEC_E_UNTRUSTED_ROOT
+        "os error -2146893018", // SEC_E_ILLEGAL_MESSAGE
+        "os error -2146893017", // SEC_E_CERT_UNKNOWN
+        "os error -2146893016", // SEC_E_CERT_EXPIRED
+        "os error -2146893007", // SEC_E_ALGORITHM_MISMATCH
+        "os error -2146892976", // SEC_E_DOWNGRADE_DETECTED
+        "os error -2146892953", // SEC_E_APPLICATION_PROTOCOL_MISMATCH
+        "os error -214676",     // CERT_E_* certificate errors
     ];
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = source {
@@ -1792,6 +1864,46 @@ fn tls_error_is_permanent(error: &reqwest::Error) -> bool {
             .any(|marker| display.contains(marker) || debug.contains(marker))
         {
             return true;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(code) =
+            secure_transport_status(&display).or_else(|| secure_transport_status(&debug))
+        {
+            // These are closed/refused or informational SecureTransport
+            // statuses; protocol and certificate failures are permanent.
+            if !matches!(
+                code,
+                -9803 | -9805 | -9806 | -9816 | -9841 | -9842 | -9844 | -9851
+            ) {
+                return true;
+            }
+        }
+        // Schannel exposes certificate and protocol failures as SEC_E_* / CERT_E_*
+        // HRESULTs with localized messages that may not contain the markers above.
+        #[cfg(windows)]
+        if let Some(io) = current.downcast_ref::<std::io::Error>() {
+            if let Some(code) = io.raw_os_error() {
+                let code = code as u32;
+                if (0x800b_0000..=0x800b_ffff).contains(&code)
+                    || matches!(
+                        code,
+                        0x8009_0308 // SEC_E_INVALID_TOKEN
+                            | 0x8009_030f // SEC_E_MESSAGE_ALTERED
+                            | 0x8009_0310 // SEC_E_OUT_OF_SEQUENCE
+                            | 0x8009_0322 // SEC_E_WRONG_PRINCIPAL
+                            | 0x8009_0324 // SEC_E_TIME_SKEW
+                            | 0x8009_0325 // SEC_E_UNTRUSTED_ROOT
+                            | 0x8009_0326 // SEC_E_ILLEGAL_MESSAGE
+                            | 0x8009_0327 // SEC_E_CERT_UNKNOWN
+                            | 0x8009_0328 // SEC_E_CERT_EXPIRED
+                            | 0x8009_0331 // SEC_E_ALGORITHM_MISMATCH
+                            | 0x8009_0350 // SEC_E_DOWNGRADE_DETECTED
+                            | 0x8009_0367 // SEC_E_APPLICATION_PROTOCOL_MISMATCH
+                    )
+                {
+                    return true;
+                }
+            }
         }
         source = current.source();
     }
@@ -2418,9 +2530,9 @@ fn windows_module_directory() -> Option<PathBuf> {
     path.parent().map(Path::to_path_buf)
 }
 
-/// Checks that a file contains well-formed PEM certificate blocks. reqwest's
-/// rustls backend only parses the blocks when the client is built and would
-/// silently accept a file with no certificate blocks, so validate up front.
+/// Checks that a file contains well-formed PEM certificate blocks. The TLS
+/// backends only parse the blocks when the client is built and would silently
+/// accept a file with no certificate blocks, so validate up front.
 fn validate_certificate_pem(bytes: &[u8]) -> std::result::Result<(), String> {
     use base64::Engine as _;
 

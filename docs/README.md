@@ -22,6 +22,7 @@
 | [real-network-acceptance.md](real-network-acceptance.md) | 发布前真实网络、干净安装、长时做种与性能人工验收清单 |
 | [release-playbook.md](release-playbook.md) | 版本发布、六平台打包、产物布局与失败处理 |
 | [reproducible-build.md](reproducible-build.md) | 可复现构建范围、验证流程与已知不确定因素 |
+| [openssl-minimal.md](openssl-minimal.md) | Windows x64 最小静态 OpenSSL 的固定源码、裁剪范围与构建接线 |
 | [roadmap.md](roadmap.md) | 已完成能力、平台覆盖现状与后续待办 |
 | [libtorrent-patch.md](libtorrent-patch.md) | libtorrent 固定提交来源、补丁目录与升级流程 |
 | [../cmake/fork-pending/README.md](../cmake/fork-pending/README.md) | 补丁应用与解锁流程 |

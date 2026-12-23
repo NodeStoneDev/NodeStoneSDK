@@ -5,7 +5,10 @@ The document always contains the SDK itself, every registry package recorded in
 Cargo.lock, the pinned libtorrent fork, every runtime library that is actually
 shipped inside the bundle, and build-time linked third-party components that
 are compiled into the native libraries (Boost and nlohmann/json, plus SQLite
-when the bundled rusqlite build is part of Cargo.lock).
+when the bundled rusqlite build is part of Cargo.lock). Windows x64 release
+builds also statically link a minimal OpenSSL into libtorrent; when
+NODESTONE_OPENSSL_STATIC is enabled that build input is recorded as a static
+component instead of a shipped DLL.
 
 Only the Python standard library is required.  Sort order, the serial number
 and the timestamp are derived from stable inputs (no wall clock, no filesystem
@@ -70,13 +73,17 @@ CARGO_LICENSES = {
     'ed25519@3.0.0': 'Apache-2.0 OR MIT',
     'ed25519-dalek@2.2.0': 'BSD-3-Clause',
     'ed25519-dalek@3.0.0': 'BSD-3-Clause',
+    'errno@0.3.15': 'MIT OR Apache-2.0',
     'fallible-iterator@0.3.0': 'MIT/Apache-2.0',
     'fallible-streaming-iterator@0.1.9': 'MIT/Apache-2.0',
+    'fastrand@2.5.0': 'Apache-2.0 OR MIT',
     'fiat-crypto@0.2.9': 'MIT OR Apache-2.0 OR BSD-1-Clause',
     'fiat-crypto@0.3.0': 'MIT OR Apache-2.0 OR BSD-1-Clause',
     'find-msvc-tools@0.1.18': 'MIT OR Apache-2.0',
     'flate2@1.1.11': 'MIT OR Apache-2.0',
     'foldhash@0.2.0': 'Zlib',
+    'foreign-types@0.3.2': 'MIT/Apache-2.0',
+    'foreign-types-shared@0.1.1': 'MIT/Apache-2.0',
     'form_urlencoded@1.2.3': 'MIT OR Apache-2.0',
     'futures-channel@0.3.34': 'MIT OR Apache-2.0',
     'futures-core@0.3.34': 'MIT OR Apache-2.0',
@@ -96,6 +103,7 @@ CARGO_LICENSES = {
     'hybrid-array@0.4.16': 'MIT OR Apache-2.0',
     'hyper@1.13.1': 'MIT',
     'hyper-rustls@0.27.11': 'Apache-2.0 OR ISC OR MIT',
+    'hyper-tls@0.6.0': 'MIT/Apache-2.0',
     'hyper-util@0.1.22': 'MIT',
     'icu_collections@2.4.0': 'Unicode-3.0',
     'icu_locale_core@2.4.0': 'Unicode-3.0',
@@ -112,14 +120,19 @@ CARGO_LICENSES = {
     'libc@0.2.191': 'MIT OR Apache-2.0',
     'libsqlite3-sys@0.30.1': 'MIT',
     'libsqlite3-sys@0.39.1': 'MIT',
+    'linux-raw-sys@0.12.1': 'Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT',
     'litemap@0.8.3': 'Unicode-3.0',
     'log@0.4.35': 'MIT OR Apache-2.0',
     'lru-slab@0.1.3': 'MIT OR Apache-2.0 OR Zlib',
     'memchr@2.8.4': 'Unlicense OR MIT',
     'miniz_oxide@0.9.1': 'MIT OR Zlib OR Apache-2.0',
     'mio@1.2.6': 'MIT',
+    'native-tls@0.2.18': 'MIT OR Apache-2.0',
     'once_cell@1.21.4': 'MIT OR Apache-2.0',
+    'openssl@0.10.83': 'Apache-2.0',
+    'openssl-macros@0.1.2': 'MIT OR Apache-2.0',
     'openssl-probe@0.2.2': 'MIT OR Apache-2.0',
+    'openssl-sys@0.9.119': 'MIT',
     'percent-encoding@2.3.2': 'MIT OR Apache-2.0',
     'pin-project-lite@0.2.19': 'Apache-2.0 OR MIT',
     'pkcs8@0.10.2': 'Apache-2.0 OR MIT',
@@ -142,6 +155,7 @@ CARGO_LICENSES = {
     'rusqlite@0.41.1': 'MIT',
     'rustc-hash@2.1.5': 'Apache-2.0 OR MIT',
     'rustc_version@0.4.1': 'MIT OR Apache-2.0',
+    'rustix@1.1.6': 'Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT',
     'rustls@0.23.49': 'Apache-2.0 OR ISC OR MIT',
     'rustls-native-certs@0.8.5': 'Apache-2.0 OR ISC OR MIT',
     'rustls-pki-types@1.16.0': 'MIT OR Apache-2.0',
@@ -176,12 +190,14 @@ CARGO_LICENSES = {
     'synstructure@0.14.0': 'MIT',
     'system-configuration@0.8.0': 'MIT OR Apache-2.0',
     'system-configuration-sys@0.6.0': 'MIT OR Apache-2.0',
+    'tempfile@3.27.0': 'MIT OR Apache-2.0',
     'thiserror@2.0.21': 'MIT OR Apache-2.0',
     'thiserror-impl@2.0.21': 'MIT OR Apache-2.0',
     'tinystr@0.8.5': 'Unicode-3.0',
     'tinyvec@1.13.3': 'Zlib OR Apache-2.0 OR MIT',
     'tokio@1.54.2': 'MIT',
     'tokio-macros@2.7.2': 'MIT',
+    'tokio-native-tls@0.3.1': 'MIT',
     'tokio-rustls@0.26.6': 'MIT OR Apache-2.0',
     'tower@0.5.3': 'MIT',
     'tower-http@0.6.11': 'MIT',
@@ -720,6 +736,14 @@ def main(argv=None):
 
     # 4. Statically compiled third-party build inputs.
     static_candidates = list(STATIC_COMPONENTS)
+    if os.environ.get("NODESTONE_OPENSSL_STATIC", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    ):
+        static_candidates.append((
+            "openssl", os.environ.get("NODESTONE_OPENSSL_VERSION") or "3.6.2",
+            "Apache-2.0", "https://www.openssl.org/",
+            "minimal static build linked into libtorrent",
+        ))
     if any(p["name"] == "libsqlite3-sys" for p in rust_pkgs):
         static_candidates.append((
             "sqlite", "bundled", "blessing", "https://www.sqlite.org/",
@@ -821,7 +845,8 @@ def main(argv=None):
     out = Path(args.out)
     if out.parent and not out.parent.exists():
         out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    out.write_text(json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n",
+                   encoding="utf-8", newline="\n")
     print("sbom: %s (%d components)" % (out, len(components)))
     return 0
 

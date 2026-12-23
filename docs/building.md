@@ -17,7 +17,7 @@
 | .NET SDK | 8.0.x（CI 验证版本） | 构建与运行 .NET 绑定和冒烟项目 |
 | 其他工具 | Git、Python 3.8+；Linux 打包时另需 `patchelf` | 拉取脚本写 `.pin.json`；打包脚本生成 SBOM、NOTICES、`native.json` 与归档 |
 
-Linux CI 的完整依赖集合为 `build-essential cmake ninja-build git pkg-config libboost-dev libssl-dev libsqlite3-dev zlib1g-dev`；macOS CI 使用 Homebrew 的 `cmake`、`ninja`、`boost`、`openssl@3`；Windows x64 CI 在 MSYS2 UCRT64 中安装 GCC、CMake、Ninja、OpenSSL、SQLite、zlib、Boost、Python 与 Git；Windows arm64 CI 在 MSYS2 CLANGARM64 中安装 clang、lld、CMake、Ninja、OpenSSL、SQLite、zlib、Boost、Python 与 Git。Rust 使用 `stable` 工具链并安装 `rustfmt`、`clippy` 组件；Windows x64 使用 `stable-x86_64-pc-windows-gnu`，Windows arm64 使用 `stable` 并安装 `aarch64-pc-windows-gnullvm` 目标。
+Linux CI 的完整依赖集合为 `build-essential cmake ninja-build git pkg-config libboost-dev libssl-dev libsqlite3-dev zlib1g-dev`；macOS CI 使用 Homebrew 的 `cmake`、`ninja`、`boost`、`openssl@3`；Windows x64 CI 在 MSYS2 UCRT64 中安装 GCC、CMake、Ninja、make、Perl、SQLite、zlib、Boost、Python 与 Git，并从锁定源码构建最小静态 OpenSSL；Windows arm64 CI 在 MSYS2 CLANGARM64 中安装 clang、lld、CMake、Ninja、OpenSSL、SQLite、zlib、Boost、Python 与 Git。Rust 使用 `stable` 工具链并安装 `rustfmt`、`clippy` 组件；Windows x64 使用 `stable-x86_64-pc-windows-gnu`，Windows arm64 使用 `stable` 并安装 `aarch64-pc-windows-gnullvm` 目标。
 
 ## 拉取与构建固定提交的 libtorrent
 
@@ -30,7 +30,7 @@ LT_SRC="$HOME/src/libtorrent-ns"
 LT_BUILD="$HOME/src/libtorrent-build"
 LT_PREFIX="$HOME/.local/lt-install"
 scripts/fetch-libtorrent.sh "$LT_SRC"
-LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args 1))
+LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args 2))
 cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
   -DCMAKE_BUILD_TYPE=MinSizeRel \
   -DCMAKE_INSTALL_PREFIX="$LT_PREFIX" \
@@ -40,10 +40,10 @@ cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
   -Dbuild_tools=OFF -Dpython-bindings=OFF ${LT_TRIM_CMAKE[@]}
 cmake --build "$LT_BUILD"
 cmake --install "$LT_BUILD"
-scripts/libtorrent-trim.sh stamp "$LT_PREFIX" 1
+scripts/libtorrent-trim.sh stamp "$LT_PREFIX" 2
 ```
 
-CI 使用同一组开关：`MinSizeRel` 构建类型、共享库、关闭 webtorrent、测试、示例、工具和 Python 绑定，并安装到独立前缀。Boost 或 OpenSSL 位于非默认位置时，再向 CMake 传 `-DCMAKE_PREFIX_PATH="<boost>;<openssl>"`，并在下一步设置对应的环境变量。Windows 上在 MSYS2 中可用 `cygpath -m` 把路径转成 Windows 形式，避免 CMake 把 `/c/...` 误认为相对路径。
+CI 使用同一组开关：`MinSizeRel` 构建类型、共享库、关闭 webtorrent、测试、示例、工具和 Python 绑定，并安装到独立前缀。Boost 或 OpenSSL 位于非默认位置时，再向 CMake 传 `-DCMAKE_PREFIX_PATH="<boost>;<openssl>"`，并在下一步设置对应的环境变量。Windows 上在 MSYS2 中可用 `cygpath -m` 把路径转成 Windows 形式，避免 CMake 把 `/c/...` 误认为相对路径。Windows x64 的 CI 与发布构建使用最小静态 OpenSSL，见 [openssl-minimal.md](openssl-minimal.md)。
 
 ### 分级裁剪与布局自检
 
@@ -52,10 +52,10 @@ CI 使用同一组开关：`MinSizeRel` 构建类型、共享库、关闭 webtor
 | 级别 | 含义 | 主要差异 |
 | --- | --- | --- |
 | 0 | 不裁剪（本地旧工具链兼容） | 不追加裁剪开关，libtorrent 前缀不要求 stamp |
-| 1 | 保守裁剪（发布默认） | 关闭 streaming、super-seeding、share-mode |
-| 2 | 完整裁剪集（显式 opt-in） | 在 1 基础上关闭 logging、mutable-torrents、I2P、mmap 磁盘读写 |
+| 1 | 保守裁剪 | 关闭 streaming、super-seeding、share-mode |
+| 2 | 完整裁剪集（发布默认） | 在 1 基础上关闭 logging、mutable-torrents、I2P、mmap 磁盘读写 |
 
-构建 SDK 时设置 `NODESTONE_TRIM_LEVEL`（0/1/2，未设置时为 0）。级别 1 与 2 要求 libtorrent 前缀存在 `share/nodestone/libtorrent-trim.txt` stamp，且级别与 `NODESTONE_TRIM_LEVEL` 一致；`crates/nodestone-engine/build.rs` 会编译并运行布局探针，把 libtorrent 结构布局与裁剪开关指纹写入生成的 `nse_layout.h`。`nse_session_create` 会再次计算指纹，不一致时返回 `NSE_ERR_ABI_MISMATCH`。修改裁剪级别后必须同时重建 libtorrent 与 SDK。CI 和发布工作流默认使用级别 1，并额外用 `trim-matrix` 在 Linux x64 上测试级别 0、1、2；`native.json` 的 `libtorrent_trim` 字段记录级别、标签与宏列表。
+构建 SDK 时设置 `NODESTONE_TRIM_LEVEL`（0/1/2，未设置时为 0）。级别 1 与 2 要求 libtorrent 前缀存在 `share/nodestone/libtorrent-trim.txt` stamp，且级别与 `NODESTONE_TRIM_LEVEL` 一致；`crates/nodestone-engine/build.rs` 会编译并运行布局探针，把 libtorrent 结构布局与裁剪开关指纹写入生成的 `nse_layout.h`。`nse_session_create` 会再次计算指纹，不一致时返回 `NSE_ERR_ABI_MISMATCH`。修改裁剪级别后必须同时重建 libtorrent 与 SDK。CI 和发布工作流默认使用级别 2，并额外用 `trim-matrix` 在 Linux x64 上测试级别 0、1、2；`native.json` 的 `libtorrent_trim` 字段记录级别、标签与宏列表。发布默认关闭 logging、mutable-torrents、I2P 与 mmap 磁盘 I/O；依赖这些能力的下游需要显式使用级别 1 构建。
 
 ## 指定依赖前缀
 
@@ -66,7 +66,7 @@ CI 使用同一组开关：`MinSizeRel` 构建类型、共享库、关闭 webtor
 | `NODESTONE_TOOLCHAIN_ROOT` | Windows GNU | 开发工具链根目录。未设置时回退到当前开发目录 `C:/Users/Redstix/Code/NodeStone/Client/_toolchain`（简称 `_toolchain`）；换机器或换路径时必须显式设置 |
 | `NODESTONE_LIBTORRENT_PREFIX` | 全部 | libtorrent 前缀，包含 `include/libtorrent/session.hpp`；库位于 `lib` 或 `lib64`，Windows 的 DLL 位于 `bin`。Linux 与 macOS 必填 |
 | `NODESTONE_BOOST_PREFIX` | 全部 | Boost 前缀，头文件位于 `include/boost`。Linux/macOS 仅当编译器默认搜索路径找不到时设置；Windows 默认取根目录下 `boost/ucrt64` |
-| `NODESTONE_OPENSSL_PREFIX` | 全部 | OpenSSL 前缀，提供 `include/openssl`、库与 Windows DLL。Linux/macOS 可选；Windows 默认取根目录下 `openssl-3.6.2/ucrt64` |
+| `NODESTONE_OPENSSL_PREFIX` | 全部 | OpenSSL 前缀，提供 `include/openssl`；动态链接时还提供库与 Windows DLL，静态模式只需头文件（静态库由 libtorrent 链接）。Linux/macOS 可选；Windows 默认取根目录下 `openssl-3.6.2/ucrt64` |
 | `CXX` | 全部 | 覆盖引擎垫片使用的编译器，默认 `g++`。Windows 还从该编译器所在目录收集 MinGW/GCC 运行库 DLL，因此该目录必须包含编译器所需的运行库 |
 
 Windows 默认根目录的布局是：`libtorrent-856-install/`（libtorrent 安装前缀）、`libtorrent-856/deps`（其依赖头文件，仅在 libtorrent 使用默认前缀时加入包含路径）、`boost/ucrt64/`、`openssl-3.6.2/ucrt64/`。如果本机目录结构不同，应分别设置 `NODESTONE_LIBTORRENT_PREFIX`、`NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`，不要假定默认路径存在。
@@ -80,7 +80,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Linux 与 macOS 上，Rust 测试可执行文件还需要在运行时找到 `libtorrent`；上面用 `RUSTFLAGS` 把 libtorrent 前缀写入 rpath，与 CI 的做法一致。也可以不设 `RUSTFLAGS`，改为在运行时设置加载器搜索路径；代价是每次调用 `cargo` 都要带上环境变量。Windows 不需要 rpath，构建脚本会把 libtorrent、OpenSSL 和编译器运行库 DLL 复制到 `target/<profile>`、`target/<profile>/deps` 及构建输出目录。
+Linux 与 macOS 上，Rust 测试可执行文件还需要在运行时找到 `libtorrent`；上面用 `RUSTFLAGS` 把 libtorrent 前缀写入 rpath，与 CI 的做法一致。也可以不设 `RUSTFLAGS`，改为在运行时设置加载器搜索路径；代价是每次调用 `cargo` 都要带上环境变量。Windows 不需要 rpath，构建脚本会把 libtorrent 和编译器运行库 DLL 复制到 `target/<profile>`、`target/<profile>/deps` 及构建输出目录；动态链接 OpenSSL 时还会复制 OpenSSL DLL，使用 `NODESTONE_OPENSSL_STATIC=1` 时不会。
 
 ## C 冒烟测试
 
@@ -136,7 +136,7 @@ bash scripts/verify-package.sh dist
 
 - **Windows 目标选择。** 支持 `*-windows-gnu` 与 `*-windows-gnullvm`：x64 使用 MSYS2 UCRT64 与 Rust 的 `x86_64-pc-windows-gnu` 标准库，arm64 使用 MSYS2 CLANGARM64、clang 与 Rust 的 `aarch64-pc-windows-gnullvm` 标准库；`gnullvm` 必须显式设置三个依赖前缀。MSVC 目标会在构建脚本中被拒绝。CMake 也使用 Ninja，UCRT64 与 CLANGARM64 环境分别加入 `/ucrt64/bin` 与 `/clangarm64/bin`。
 - **默认工具链路径不存在。** 如果构建脚本报告缺少 libtorrent 头文件、Boost 头文件或 OpenSSL 头文件，先检查 `NODESTONE_TOOLCHAIN_ROOT`。未设置时它会读取开发机的绝对路径；请指向包含前述四个子目录的根目录，或改用三个独立前缀变量。
-- **找不到动态库。** Rust 测试、C 冒烟测试、Java `ctest` 与 .NET 冒烟项目各有自己的加载时机：Linux 用 `LD_LIBRARY_PATH`，macOS 用 `DYLD_LIBRARY_PATH`，Windows 用 `PATH`。把 `target/debug`（发布构建用 `target/release`）、libtorrent 的库目录以及 OpenSSL 等依赖目录一起列出，或按上文为 Rust 构建添加 rpath。
+- **找不到动态库。** Rust 测试、C 冒烟测试、Java `ctest` 与 .NET 冒烟项目各有自己的加载时机：Linux 用 `LD_LIBRARY_PATH`，macOS 用 `DYLD_LIBRARY_PATH`，Windows 用 `PATH`。把 `target/debug`（发布构建用 `target/release`）、libtorrent 的库目录以及动态链接时的 OpenSSL 等依赖目录一起列出，或按上文为 Rust 构建添加 rpath。
 - **CMake 找不到 JNI 或 `nodestone`。** 设置 `JAVA_HOME` 并确认其中有 `include/jni.h`、`javac` 与 `jar`；若 CMake 已找到 JNI 但没有 `javac`，只会构建 `nodestone_jni`，Java 类与测试目标被跳过。找不到 `nodestone` 时先构建工作区，再传 `-DNODESTONE_LIBRARY=<路径>`，Windows 通常指向 `target/debug/libnodestone.dll.a`。
 - **工具组件缺失。** `cargo fmt` 或 `cargo clippy` 报错时，用 `rustup component add rustfmt clippy` 安装组件；格式化、Clippy 与测试命令应与 CI 保持一致。
 - **拉取脚本失败。** 先检查网络能否访问锁文件中的仓库与提交，以及目标目录是否可写；脚本会删除并重建目标目录，并用 Python 3 生成 `.pin.json`。补丁无法干净应用时会立即中止，按 [fork-pending/README.md](../cmake/fork-pending/README.md) 处理补丁，不要跳过脚本自行改写源码。

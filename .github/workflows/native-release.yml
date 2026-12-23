@@ -26,7 +26,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
-  NODESTONE_TRIM_LEVEL: "1"
+  NODESTONE_TRIM_LEVEL: "2"
 
 jobs:
   linux-x64:
@@ -73,7 +73,7 @@ jobs:
           LT_BUILD="$RUNNER_TEMP/libtorrent-build"
           LT_PREFIX="$RUNNER_TEMP/lt-install"
           scripts/fetch-libtorrent.sh "$LT_SRC"
-          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-1}"))
+          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-2}"))
           cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
             -DCMAKE_BUILD_TYPE=MinSizeRel \
             -DCMAKE_INSTALL_PREFIX="$LT_PREFIX" \
@@ -83,7 +83,7 @@ jobs:
             -Dbuild_tools=OFF -Dpython-bindings=OFF ${LT_TRIM_CMAKE[@]}
           cmake --build "$LT_BUILD"
           cmake --install "$LT_BUILD"
-          scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${NODESTONE_TRIM_LEVEL:-1}"
+          scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${NODESTONE_TRIM_LEVEL:-2}"
           echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX" >> "$GITHUB_ENV"
           echo "NODESTONE_LIBTORRENT_PIN=$LT_SRC/.pin.json" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-L native=$LT_PREFIX/lib -C link-arg=-Wl,-rpath,$LT_PREFIX/lib" >> "$GITHUB_ENV"
@@ -209,7 +209,7 @@ jobs:
           LT_BUILD="$RUNNER_TEMP/libtorrent-build"
           LT_PREFIX="$RUNNER_TEMP/lt-install"
           scripts/fetch-libtorrent.sh "$LT_SRC"
-          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-1}"))
+          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-2}"))
           cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
             -DCMAKE_BUILD_TYPE=MinSizeRel \
             -DCMAKE_INSTALL_PREFIX="$LT_PREFIX" \
@@ -219,7 +219,7 @@ jobs:
             -Dbuild_tools=OFF -Dpython-bindings=OFF ${LT_TRIM_CMAKE[@]}
           cmake --build "$LT_BUILD"
           cmake --install "$LT_BUILD"
-          scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${NODESTONE_TRIM_LEVEL:-1}"
+          scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${NODESTONE_TRIM_LEVEL:-2}"
           echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX" >> "$GITHUB_ENV"
           echo "NODESTONE_LIBTORRENT_PIN=$LT_SRC/.pin.json" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-L native=$LT_PREFIX/lib -C link-arg=-Wl,-rpath,$LT_PREFIX/lib" >> "$GITHUB_ENV"
@@ -326,12 +326,13 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-openssl
             mingw-w64-ucrt-x86_64-sqlite3
             mingw-w64-ucrt-x86_64-zlib
             mingw-w64-ucrt-x86_64-boost
             python
             git
+            make
+            perl
             zip
 
       - uses: dtolnay/rust-toolchain@stable
@@ -351,6 +352,18 @@ jobs:
           test -n "$version"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
+      - name: Build minimal static OpenSSL
+        run: |
+          set -euo pipefail
+          OPENSSL_SRC="$(cygpath -u "$RUNNER_TEMP")/openssl-src"
+          OPENSSL_BUILD="$(cygpath -u "$RUNNER_TEMP")/openssl-build"
+          OPENSSL_PREFIX_WIN="$(cygpath -m "$RUNNER_TEMP")/openssl-min"
+          scripts/fetch-openssl.sh "$OPENSSL_SRC"
+          bash scripts/build-openssl-minimal.sh \
+            "$OPENSSL_SRC" "$OPENSSL_BUILD" "$OPENSSL_PREFIX_WIN"
+          echo "NODESTONE_OPENSSL_PREFIX=$OPENSSL_PREFIX_WIN" >> "$GITHUB_ENV"
+          echo "NODESTONE_OPENSSL_STATIC=1" >> "$GITHUB_ENV"
+
       - name: Build pinned libtorrent (shared)
         run: |
           set -euo pipefail
@@ -359,22 +372,24 @@ jobs:
           LT_BUILD="$RUNNER_TEMP/libtorrent-build"
           LT_PREFIX_WIN="$(cygpath -m "$RUNNER_TEMP")/lt-install"
           scripts/fetch-libtorrent.sh "$LT_SRC"
-          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-1}"))
+          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-2}"))
           cmake -S "$(cygpath -m "$LT_SRC")" -B "$(cygpath -m "$LT_BUILD")" -G Ninja \
             -DCMAKE_BUILD_TYPE=MinSizeRel \
             -DCMAKE_CXX_FLAGS="-fno-declone-ctor-dtor" \
             -DCMAKE_INSTALL_PREFIX="$LT_PREFIX_WIN" \
             -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_PREFIX_PATH="$NODESTONE_OPENSSL_PREFIX;$(cygpath -m "$MINGW_PREFIX")" \
+            -DOPENSSL_ROOT_DIR="$NODESTONE_OPENSSL_PREFIX" \
+            -DOPENSSL_USE_STATIC_LIBS=ON \
             -DBUILD_SHARED_LIBS=ON \
             -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF \
             -Dbuild_tools=OFF -Dpython-bindings=OFF ${LT_TRIM_CMAKE[@]}
           cmake --build "$(cygpath -m "$LT_BUILD")"
           cmake --install "$(cygpath -m "$LT_BUILD")"
-          scripts/libtorrent-trim.sh stamp "$LT_PREFIX_WIN" "${NODESTONE_TRIM_LEVEL:-1}"
+          scripts/libtorrent-trim.sh stamp "$LT_PREFIX_WIN" "${NODESTONE_TRIM_LEVEL:-2}"
           echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
           echo "NODESTONE_LIBTORRENT_PIN=$(cygpath -m "$LT_SRC")/.pin.json" >> "$GITHUB_ENV"
           echo "NODESTONE_BOOST_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
-          echo "NODESTONE_OPENSSL_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
           echo "LT_PREFIX_WIN=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
 
       - name: Rust release build and tests
@@ -522,7 +537,7 @@ jobs:
           LT_BUILD="$RUNNER_TEMP/libtorrent-build"
           LT_PREFIX_WIN="$(cygpath -m "$RUNNER_TEMP")/lt-install"
           scripts/fetch-libtorrent.sh "$LT_SRC"
-          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-1}"))
+          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-2}"))
           cmake -S "$(cygpath -m "$LT_SRC")" -B "$(cygpath -m "$LT_BUILD")" -G Ninja \
             -DCMAKE_BUILD_TYPE=MinSizeRel \
             -DCMAKE_C_COMPILER=clang \
@@ -534,7 +549,7 @@ jobs:
             -Dbuild_tools=OFF -Dpython-bindings=OFF ${LT_TRIM_CMAKE[@]}
           cmake --build "$(cygpath -m "$LT_BUILD")"
           cmake --install "$(cygpath -m "$LT_BUILD")"
-          scripts/libtorrent-trim.sh stamp "$LT_PREFIX_WIN" "${NODESTONE_TRIM_LEVEL:-1}"
+          scripts/libtorrent-trim.sh stamp "$LT_PREFIX_WIN" "${NODESTONE_TRIM_LEVEL:-2}"
           echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
           echo "NODESTONE_LIBTORRENT_PIN=$(cygpath -m "$LT_SRC")/.pin.json" >> "$GITHUB_ENV"
           echo "NODESTONE_BOOST_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
@@ -676,7 +691,7 @@ jobs:
           BOOST_PREFIX="$(brew --prefix boost)"
           OPENSSL_PREFIX="$(brew --prefix openssl@3)"
           scripts/fetch-libtorrent.sh "$LT_SRC"
-          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-1}"))
+          LT_TRIM_CMAKE=($(scripts/libtorrent-trim.sh cmake-args "${NODESTONE_TRIM_LEVEL:-2}"))
           cmake -S "$LT_SRC" -B "$LT_BUILD" -G Ninja \
             -DCMAKE_BUILD_TYPE=MinSizeRel \
             -DCMAKE_INSTALL_PREFIX="$LT_PREFIX" \
@@ -687,7 +702,7 @@ jobs:
             -DCMAKE_PREFIX_PATH="$OPENSSL_PREFIX;$BOOST_PREFIX"
           cmake --build "$LT_BUILD"
           cmake --install "$LT_BUILD"
-          scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${NODESTONE_TRIM_LEVEL:-1}"
+          scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${NODESTONE_TRIM_LEVEL:-2}"
           echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX" >> "$GITHUB_ENV"
           echo "NODESTONE_LIBTORRENT_PIN=$LT_SRC/.pin.json" >> "$GITHUB_ENV"
           echo "NODESTONE_BOOST_PREFIX=$BOOST_PREFIX" >> "$GITHUB_ENV"
