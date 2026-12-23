@@ -36,6 +36,7 @@
 | [design/multi-provider.md](design/multi-provider.md) | 多提供方注册、清单并集、回退与优先级 |
 | [design/resolution.md](design/resolution.md) | NSFID、URL 规范化、条目解析与路径决策 |
 | [design/webseed.md](design/webseed.md) | web seed、HTTP 来源、校验与失败处理 |
+| [design/download-scheduler.md](design/download-scheduler.md) | HTTP web seed 速率感知调度器、多 lane 与模拟器 |
 | [design/http-stack.md](design/http-stack.md) | HTTP 客户端、代理、超时、重定向与取消 |
 
 ## 术语约定
