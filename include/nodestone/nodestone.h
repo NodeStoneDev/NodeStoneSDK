@@ -145,7 +145,7 @@
  *   "user_agent": "string",
  *   "session_state_path": "/path",
  *   "client_id": "string",
- *   "max_web_seed_connections": 0,       // i32 >= 0, 0 and omitted = default 32
+ *   "max_web_seed_connections": 0,       // i32 >= 0, 0 and omitted = default 64
  *   "source_filter": "both" | "mirror" | "origin", // default "both"
  *   "stall_timeout_seconds": 0,          // i32, 0 and omitted = default 30; negative disables
  *   "max_parallel_torrents": 0,          // i32, 0 and omitted = default 8; negative = unlimited

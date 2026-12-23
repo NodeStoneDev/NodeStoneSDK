@@ -177,7 +177,7 @@ fn options_defaults_and_user_agent_fallback() {
     assert_eq!(options.listen_port_start, 6881);
     assert_eq!(options.listen_port_end, 6891);
     assert_eq!(options.stall_timeout_seconds, 30);
-    assert_eq!(options.effective_max_web_seed_connections(), 32);
+    assert_eq!(options.effective_max_web_seed_connections(), 64);
     assert_eq!(options.effective_max_parallel_torrents(), Some(8));
     assert_eq!(options.manifest_ttl_seconds, 60);
     assert_eq!(options.connect_timeout_seconds, 10);
@@ -227,7 +227,7 @@ fn options_defaults_and_user_agent_fallback() {
             ..Options::default()
         }
         .effective_max_web_seed_connections(),
-        32
+        64
     );
 
     let client = open_client(&temp, options);

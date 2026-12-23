@@ -189,7 +189,7 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 | `user_agent` | 核心默认 | HTTP 用户代理 |
 | `session_state_path` | 核心默认 | 会话恢复数据目录 |
 | `client_id` | 核心默认 | 客户端标识 |
-| `max_web_seed_connections` | `32` | web seed 连接上限，非负；0 视为默认值 |
+| `max_web_seed_connections` | `64` | web seed 连接上限，非负；0 视为默认值 |
 | `source_filter` | `"both"` | `"both"`、`"mirror"` 或 `"origin"`；兼容整数 1/2/3 |
 | `stall_timeout_seconds` | `30` | 停滞判定秒数，0 视为默认值，负数禁用 |
 | `max_parallel_torrents` | `8` | 并行种子数上限，0 视为默认值，负数不限 |

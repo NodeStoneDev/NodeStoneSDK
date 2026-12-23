@@ -172,7 +172,7 @@ typedef struct nse_session_config
     /* Web seed source filter: 0 = origin and mirrors, 1 = mirrors only,
      * 2 = origin only. */
     int32_t source_filter;
-    /* Maximum concurrent web seed connections; 0 uses the SDK default (32). */
+    /* Maximum concurrent web seed connections; 0 uses the SDK default (64). */
     int32_t max_web_seed_connections;
     /* Web-seed switch cost: seconds without payload progress before a seed is
      * demoted; 0 disables the stall check. */
