@@ -11,11 +11,12 @@ use crate::config::Provider;
 use crate::error::{Error, ErrorCode, ErrorPhase, Result};
 use crate::http::HttpClient;
 use crate::protocol::manifest::{
-    parse_manifest, parse_nsci_document, DeliveryKind, DirectFileEntry, Manifest,
+    parse_manifest, parse_nsci_document, signature_url, unverified_revision, DeliveryKind,
+    DirectFileEntry, Manifest,
 };
 use crate::protocol::nsci::{digest_from_reference, parse_verified_nsci};
 use crate::protocol::sign::{
-    decode_minisign_public_key, parse_minisign_signature, verify_minisign, verify_minisign_v011,
+    decode_minisign_public_key, parse_minisign_signature, verify_minisign_v012,
 };
 use crate::store::Store;
 use crate::util::to_hex;
@@ -56,7 +57,7 @@ fn meta_key(namespace: &str, suffix: &str) -> String {
 /// The manifest endpoint below a provider base URL.
 pub fn manifest_url(base: &str, namespace: &str) -> String {
     format!(
-        "{}/v011/{}/latest.json",
+        "{}/v012/{}/latest.json",
         base.trim_end_matches('/'),
         namespace
     )
@@ -88,7 +89,7 @@ fn verify_manifest(
             continue;
         }
         key_matched = true;
-        if verify_minisign_v011(
+        if verify_minisign_v012(
             body,
             &signature,
             &public_key,
@@ -96,20 +97,10 @@ fn verify_manifest(
             &provider.namespace,
         )
         .is_ok()
-            || verify_minisign(body, &signature, &public_key)
         {
-            if !signature.trusted_comment.contains(&provider.namespace) {
-                return Err((
-                    ErrorCode::ManifestRejected,
-                    format!(
-                        "trusted comment does not mention namespace '{}'",
-                        provider.namespace
-                    ),
-                ));
-            }
             return Ok(());
         }
-        if let Err(reason) = verify_minisign_v011(
+        if let Err(reason) = verify_minisign_v012(
             body,
             &signature,
             &public_key,
@@ -158,7 +149,7 @@ pub fn install_nsci(
     allow_network: bool,
     cancel: &CancelHandle,
 ) -> Result<()> {
-    if !manifest.v011 {
+    if !manifest.v012 {
         return Ok(());
     }
     let digest = digest_from_reference(&manifest.nsci)?.to_string();
@@ -290,7 +281,15 @@ pub fn load_cached(store: &Store, http: &HttpClient, state: &mut ProviderState) 
     {
         manifest.source_url = source;
     }
-    if manifest.v011 {
+    if manifest.v012 {
+        let suffix = format!("/v012/{namespace}/latest.json");
+        let provider_root = manifest
+            .source_url
+            .strip_suffix(&suffix)
+            .map(str::to_string)
+            .or_else(|| state.provider.urls.first().cloned())
+            .unwrap_or_default();
+        manifest.expand_delivery_urls(&provider_root);
         let cancel = CancelHandle::new();
         match install_nsci(http, store, &mut manifest, MANIFEST_LIMIT, false, &cancel) {
             Ok(()) => {}
@@ -352,12 +351,29 @@ pub fn fetch_provider(
                 continue;
             }
         };
-        let signature_text = match http.get(&format!("{url}.minisig"), max_manifest_bytes, cancel) {
+        let text = match std::str::from_utf8(&body) {
+            Ok(text) => text,
+            Err(_) => {
+                last_code = ErrorCode::ManifestRejected;
+                last_message = "manifest is not UTF-8".to_string();
+                continue;
+            }
+        };
+        let revision = match unverified_revision(text) {
+            Ok(revision) => revision,
+            Err(error) => {
+                last_code = error.code;
+                last_message = error.message;
+                continue;
+            }
+        };
+        let signature_endpoint = signature_url(&url, revision);
+        let signature_text = match http.get(&signature_endpoint, max_manifest_bytes, cancel) {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(text) => text,
                 Err(_) => {
                     last_code = ErrorCode::SignatureFailure;
-                    last_message = format!("manifest signature is not UTF-8: {url}.minisig");
+                    last_message = format!("manifest signature is not UTF-8: {signature_endpoint}");
                     continue;
                 }
             },
@@ -365,7 +381,7 @@ pub fn fetch_provider(
             Err(error) => {
                 last_code = ErrorCode::SignatureFailure;
                 last_message = format!(
-                    "manifest signature unavailable for {url}: {}",
+                    "manifest signature unavailable at {signature_endpoint}: {}",
                     error.message
                 );
                 continue;
@@ -377,14 +393,6 @@ pub fn fetch_provider(
             last_message = message;
             continue;
         }
-        let text = match std::str::from_utf8(&body) {
-            Ok(text) => text,
-            Err(_) => {
-                last_code = ErrorCode::ManifestRejected;
-                last_message = "signed manifest is not UTF-8".to_string();
-                continue;
-            }
-        };
         let mut manifest = match parse_manifest(text) {
             Ok(manifest) => manifest,
             Err(error) => {
@@ -393,6 +401,12 @@ pub fn fetch_provider(
                 continue;
             }
         };
+        if manifest.revision != revision {
+            last_code = ErrorCode::ManifestRejected;
+            last_message =
+                "revision changed between signature lookup and manifest parsing".to_string();
+            continue;
+        }
         if manifest.namespace_id != provider.namespace {
             last_code = ErrorCode::ManifestRejected;
             last_message = format!(
@@ -409,6 +423,9 @@ pub fn fetch_provider(
             );
             saw_rollback = true;
             continue;
+        }
+        if manifest.v012 {
+            manifest.expand_delivery_urls(base);
         }
         match install_nsci(http, store, &mut manifest, max_manifest_bytes, true, cancel) {
             Ok(()) => {}
@@ -446,9 +463,12 @@ pub fn union_manifest(states: &[ProviderState]) -> Option<Manifest> {
             merged.generated_by = manifest.generated_by.clone();
             merged.generate_date = manifest.generate_date.clone();
             merged.source_url = manifest.source_url.clone();
-            merged.v011 = manifest.v011;
+            merged.v012 = manifest.v012;
             have_identity = true;
         }
+        merged
+            .web_seed_mirrors
+            .merge_first_wins(&manifest.web_seed_mirrors);
         merged.revision = merged.revision.max(manifest.revision);
         for (key, value) in &manifest.raw_kv {
             merged

@@ -1945,6 +1945,22 @@ fn part_meta_path(part: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Removes any partial file and resume metadata for `destination` so a
+/// download that cannot be hash-verified never resumes bytes from an earlier
+/// URL or request. Missing files are ignored.
+pub(crate) fn discard_partial_download(destination: &Path) -> Result<()> {
+    let part = part_path(destination)?;
+    let meta = part_meta_path(&part);
+    for path in [meta, part] {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(&path, error)),
+        }
+    }
+    Ok(())
+}
+
 /// Sidecar metadata describing a stable partial download.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ResumeMeta {

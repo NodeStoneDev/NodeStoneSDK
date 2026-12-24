@@ -1,13 +1,14 @@
-//! `latest.json` (NSCL) and entry-index parsing for NCP v0.11.
+//! `latest.json` (NSCL) and entry-index parsing for NCP v0.12.
 
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
 use crate::error::{Error, ErrorCode, ErrorPhase, Result};
+use crate::protocol::mirrors::{expand_url_template, valid_delivery_url, UrlVars, WebSeedMirrors};
 use crate::util::base64_decode;
 
-const FILETYPE_V011: &str = "nscl/v0.11";
+const FILETYPE_V012: &str = "nscl/v0.12";
 const FILETYPE_LEGACY: &str = "nscl";
 
 fn reject(why: impl Into<String>) -> Error {
@@ -97,19 +98,21 @@ pub struct Manifest {
     pub revision: i64,
     pub generated_by: String,
     pub generate_date: String,
-    /// True for NCP v0.11 (split containers and an `nsci` reference).
-    pub v011: bool,
-    /// `sha256:<digest>` for v0.11; empty for a legacy manifest.
+    /// True for NCP v0.12 (split containers and an `nsci` reference).
+    pub v012: bool,
+    /// `sha256:<digest>` for v0.12; empty for a legacy manifest.
     pub nsci: String,
-    /// Legacy inline NSFID mapping; empty for v0.11 until the entry-index
+    /// Legacy inline NSFID mapping; empty for v0.12 until the entry-index
     /// document is fetched and verified separately.
     pub raw_kv: BTreeMap<String, String>,
     pub torrents: BTreeMap<String, TorrentEntry>,
     pub direct_files: BTreeMap<String, DirectFileEntry>,
+    /// Parsed top-level `web_seed_mirrors` table (empty when absent).
+    pub web_seed_mirrors: WebSeedMirrors,
     pub source_url: String,
 }
 
-/// The entry-index document a v0.11 `nsci` names.
+/// The entry-index document a v0.12 `nsci` names.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NsciDocument {
     /// Left empty by the parser; the caller fills it after verifying bytes.
@@ -345,14 +348,12 @@ fn parse_direct_file_container(node: &Value, manifest: &mut Manifest) -> Result<
             )));
         };
         let mut size = -1;
-        if let Some(value) = read_integer(entry, "size", &format!("assets.direct_file['{hash}']"))?
-        {
-            if value < 0 {
-                return Err(reject(format!(
-                    "assets.direct_file['{hash}'].size is negative"
-                )));
+        // §2: an omitted or invalid `size` is treated as unknown. It is a
+        // display hint only and never participates in integrity checks.
+        if let Some(value) = entry.get("size").and_then(Value::as_i64) {
+            if value >= 0 {
+                size = value;
             }
-            size = value;
         }
         let Some(delivery) = entry.get("delivery") else {
             return Err(reject(format!(
@@ -385,15 +386,14 @@ fn reject_ambiguous_hashes(manifest: &Manifest) -> Result<()> {
 fn parse_nsci_reference(doc: &Map<String, Value>) -> Result<String> {
     let Some(value) = doc.get("nsci") else {
         return Err(reject(
-            "the v0.11 manifest is missing the string field 'nsci'",
+            "the v0.12 manifest is missing the string field 'nsci'",
         ));
     };
     let Some(value) = value.as_str() else {
         return Err(reject(
-            "the v0.11 manifest field 'nsci' is not a string (expected 'sha256:<64 hex>')",
+            "the v0.12 manifest field 'nsci' is not a string (expected 'sha256:<64 hex>')",
         ));
     };
-    let value = value.trim();
     if !value.starts_with("sha256:") {
         return Err(reject(format!(
             "nsci is '{value}', expected the prefix 'sha256:'"
@@ -408,18 +408,21 @@ fn parse_nsci_reference(doc: &Map<String, Value>) -> Result<String> {
     Ok(value.to_string())
 }
 
-fn parse_v011_assets(doc: &Map<String, Value>, manifest: &mut Manifest) -> Result<()> {
+fn parse_v012_assets(doc: &Map<String, Value>, manifest: &mut Manifest) -> Result<()> {
     let Some(assets) = doc.get("assets").and_then(Value::as_object) else {
         return Err(reject(
-            "the v0.11 manifest is missing the object field 'assets'",
+            "the v0.12 manifest is missing the object field 'assets'",
         ));
     };
-    if let Some(torrents) = assets.get("torrents") {
-        parse_torrents_container(torrents, manifest)?;
-    }
+    let Some(torrents) = assets.get("torrents") else {
+        return Err(reject(
+            "the v0.12 manifest is missing the object field 'assets.torrents' (publish {} when it carries no torrents)",
+        ));
+    };
+    parse_torrents_container(torrents, manifest)?;
     let Some(direct) = assets.get("direct_file") else {
         return Err(reject(
-            "the v0.11 manifest is missing the object field 'assets.direct_file' (publish {} when it carries no raw files)",
+            "the v0.12 manifest is missing the object field 'assets.direct_file' (publish {} when it carries no raw files)",
         ));
     };
     parse_direct_file_container(direct, manifest)?;
@@ -468,8 +471,228 @@ fn parse_legacy_assets(doc: &Map<String, Value>, manifest: &mut Manifest) -> Res
     Ok(())
 }
 
+impl Manifest {
+    /// Expands `delivery.url` templates after the manifest has been verified.
+    ///
+    /// `provider_url` must be the original configured provider root, not a
+    /// redirect target. A URL with an unknown/invalid placeholder or an
+    /// expansion that is not an absolute `http(s)` URL without userinfo is
+    /// dropped; the rest of the delivery is kept.
+    pub fn expand_delivery_urls(&mut self, provider_url: &str) {
+        let vars = UrlVars::new(provider_url, self.namespace_id.clone(), self.revision);
+        for entry in self.torrents.values_mut() {
+            expand_delivery(&mut entry.delivery, &vars);
+        }
+        for entry in self.direct_files.values_mut() {
+            expand_delivery(&mut entry.delivery, &vars);
+        }
+    }
+}
+
+fn expand_delivery(delivery: &mut Delivery, vars: &UrlVars) {
+    delivery.urls.retain_mut(|raw| {
+        let Some(expanded) = expand_url_template(raw, vars) else {
+            return false;
+        };
+        if !valid_delivery_url(&expanded) {
+            return false;
+        }
+        *raw = expanded;
+        true
+    });
+}
+
+/// The v0.12 signature URL for a manifest: `<manifest_url>.<revision>.minisig`.
+pub fn signature_url(manifest_url: &str, revision: i64) -> String {
+    format!("{manifest_url}.{revision}.minisig")
+}
+
+fn skip_ws(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\n' | b'\r' | b'\t') {
+        index += 1;
+    }
+    index
+}
+
+/// Scans one JSON string token starting at `start` and returns its decoded
+/// value and the index just past the closing quote.
+fn scan_json_string(text: &str, start: usize) -> Result<(String, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return Err(reject("the manifest is not valid JSON"));
+    }
+    let mut index = start + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => {
+                index += 2;
+            }
+            b'"' => {
+                let raw = &text[start..=index];
+                let decoded: String = serde_json::from_str(raw)
+                    .map_err(|error| reject(format!("the manifest is not valid JSON ({error})")))?;
+                return Ok((decoded, index + 1));
+            }
+            _ => {
+                index += 1;
+            }
+        }
+    }
+    Err(reject(
+        "the manifest is not valid JSON (unterminated string)",
+    ))
+}
+
+/// Skips one complete JSON value and returns the index just past it.
+fn scan_json_value(text: &str, start: usize) -> Result<usize> {
+    let bytes = text.as_bytes();
+    let index = skip_ws(bytes, start);
+    match bytes.get(index) {
+        Some(b'"') => Ok(scan_json_string(text, index)?.1),
+        Some(b'{') => {
+            let mut index = skip_ws(bytes, index + 1);
+            if bytes.get(index) == Some(&b'}') {
+                return Ok(index + 1);
+            }
+            loop {
+                index = skip_ws(bytes, index);
+                let (_, next) = scan_json_string(text, index)?;
+                index = skip_ws(bytes, next);
+                if bytes.get(index) != Some(&b':') {
+                    return Err(reject("the manifest is not valid JSON"));
+                }
+                index = skip_ws(bytes, scan_json_value(text, index + 1)?);
+                match bytes.get(index) {
+                    Some(b',') => {
+                        index += 1;
+                    }
+                    Some(b'}') => return Ok(index + 1),
+                    _ => return Err(reject("the manifest is not valid JSON")),
+                }
+            }
+        }
+        Some(b'[') => {
+            let mut index = skip_ws(bytes, index + 1);
+            if bytes.get(index) == Some(&b']') {
+                return Ok(index + 1);
+            }
+            loop {
+                index = skip_ws(bytes, scan_json_value(text, index)?);
+                match bytes.get(index) {
+                    Some(b',') => {
+                        index += 1;
+                    }
+                    Some(b']') => return Ok(index + 1),
+                    _ => return Err(reject("the manifest is not valid JSON")),
+                }
+            }
+        }
+        Some(_) => {
+            let value_start = index;
+            let mut end = index;
+            while end < bytes.len()
+                && !matches!(
+                    bytes[end],
+                    b' ' | b'\n' | b'\r' | b'\t' | b',' | b'}' | b']'
+                )
+            {
+                end += 1;
+            }
+            if end == value_start {
+                return Err(reject("the manifest is not valid JSON"));
+            }
+            Ok(end)
+        }
+        None => Err(reject("the manifest is not valid JSON")),
+    }
+}
+
+/// Scans the top-level `revision` token, enforcing the v0.12 JSON integer
+/// lexical form (non-negative, shortest decimal, no fraction/exponent).
+fn scan_revision(text: &str, start: usize) -> Result<(i64, usize)> {
+    let bytes = text.as_bytes();
+    let index = skip_ws(bytes, start);
+    match bytes.get(index) {
+        Some(b'-') => {
+            return Err(reject(
+                "the manifest top-level 'revision' must be a non-negative JSON integer",
+            ));
+        }
+        Some(byte) if byte.is_ascii_digit() => {}
+        _ => {
+            return Err(reject(
+                "the manifest top-level 'revision' must be a JSON integer (no quotes, fraction or exponent)",
+            ));
+        }
+    }
+    let mut end = index;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end > index + 1 && bytes[index] == b'0' {
+        return Err(reject(
+            "the manifest top-level 'revision' must use the shortest decimal form (no leading zeros)",
+        ));
+    }
+    if matches!(bytes.get(end), Some(b'.') | Some(b'e') | Some(b'E')) {
+        return Err(reject(
+            "the manifest top-level 'revision' must be a JSON integer (no fraction or exponent)",
+        ));
+    }
+    let value: i64 = text[index..end]
+        .parse()
+        .map_err(|_| reject("the manifest top-level 'revision' is out of range"))?;
+    Ok((value, end))
+}
+
+/// Reads the top-level `revision` from unverified manifest bytes without
+/// trusting or fully parsing the document.
+///
+/// This is what lets a v0.12 client locate `latest.json.<revision>.minisig`
+/// before signature verification. Missing, negative, quoted, fractional,
+/// exponent or leading-zero revisions are rejected.
+pub fn unverified_revision(json_text: &str) -> Result<i64> {
+    let bytes = json_text.as_bytes();
+    let mut index = skip_ws(bytes, 0);
+    if bytes.get(index) != Some(&b'{') {
+        return Err(reject("the manifest top level is not an object"));
+    }
+    index += 1;
+    let mut revision = None;
+    loop {
+        index = skip_ws(bytes, index);
+        match bytes.get(index) {
+            Some(b'}') => break,
+            Some(b'"') => {
+                let (key, next) = scan_json_string(json_text, index)?;
+                index = skip_ws(bytes, next);
+                if bytes.get(index) != Some(&b':') {
+                    return Err(reject("the manifest is not valid JSON"));
+                }
+                index += 1;
+                if key == "revision" {
+                    let (value, next) = scan_revision(json_text, index)?;
+                    revision = Some(value);
+                    index = next;
+                } else {
+                    index = scan_json_value(json_text, index)?;
+                }
+            }
+            _ => return Err(reject("the manifest is not valid JSON")),
+        }
+        index = skip_ws(bytes, index);
+        match bytes.get(index) {
+            Some(b',') => index += 1,
+            Some(b'}') => break,
+            _ => return Err(reject("the manifest is not valid JSON")),
+        }
+    }
+    revision.ok_or_else(|| reject("the manifest is missing the integer field 'revision'"))
+}
+
 /// Parses and validates a `latest.json` document.
 pub fn parse_manifest(json_text: &str) -> Result<Manifest> {
+    let lexical_revision = unverified_revision(json_text)?;
     let value = parse_json(json_text, "the manifest")?;
     let Some(doc) = value.as_object() else {
         return Err(reject("the top level is not an object"));
@@ -479,11 +702,11 @@ pub fn parse_manifest(json_text: &str) -> Result<Manifest> {
     manifest.filetype = require_string(doc, "filetype", "the manifest")?;
     manifest.filetype = manifest.filetype.trim().to_string();
     match manifest.filetype.as_str() {
-        FILETYPE_V011 => manifest.v011 = true,
-        FILETYPE_LEGACY => manifest.v011 = false,
+        FILETYPE_V012 => manifest.v012 = true,
+        FILETYPE_LEGACY => manifest.v012 = false,
         other => {
             return Err(reject(format!(
-                "filetype is '{other}', expected '{FILETYPE_V011}' or the legacy '{FILETYPE_LEGACY}'"
+                "filetype is '{other}', expected '{FILETYPE_V012}' or the legacy '{FILETYPE_LEGACY}'"
             )));
         }
     }
@@ -498,14 +721,17 @@ pub fn parse_manifest(json_text: &str) -> Result<Manifest> {
 
     let revision = read_integer(doc, "revision", "the manifest")?
         .ok_or_else(|| reject("the manifest is missing the integer field 'revision'"))?;
-    if revision < 0 {
-        return Err(reject("revision is negative"));
+    if revision != lexical_revision {
+        return Err(reject(
+            "the manifest top-level 'revision' is inconsistent with its JSON value",
+        ));
     }
     manifest.revision = revision;
+    manifest.web_seed_mirrors = WebSeedMirrors::parse(doc.get("web_seed_mirrors"));
 
-    if manifest.v011 {
+    if manifest.v012 {
         manifest.nsci = parse_nsci_reference(doc)?;
-        parse_v011_assets(doc, &mut manifest)?;
+        parse_v012_assets(doc, &mut manifest)?;
     } else {
         parse_legacy_assets(doc, &mut manifest)?;
     }
@@ -564,7 +790,7 @@ mod tests {
         let index = fixture_hash('b');
         format!(
             r#"{{
-  "filetype": "nscl/v0.11",
+  "filetype": "nscl/v0.12",
   "namespace": "minecraft",
   "revision": 7,
   "generatedBy": "nodestone-test",
@@ -578,10 +804,10 @@ mod tests {
         )
     }
 
-    fn v011_manifest(nsci: &str, torrents: &str, direct: &str) -> String {
+    fn v012_manifest(nsci: &str, torrents: &str, direct: &str) -> String {
         format!(
             r#"{{
-  "filetype": "nscl/v0.11",
+  "filetype": "nscl/v0.12",
   "namespace": "minecraft",
   "revision": 7,
   "generatedBy": "nodestone-test",
@@ -595,8 +821,8 @@ mod tests {
     #[test]
     fn parses_a_well_formed_document() {
         let manifest = parse_manifest(&sample_manifest()).unwrap();
-        assert_eq!(manifest.filetype, "nscl/v0.11");
-        assert!(manifest.v011);
+        assert_eq!(manifest.filetype, "nscl/v0.12");
+        assert!(manifest.v012);
         assert_eq!(manifest.namespace_id, "minecraft");
         assert_eq!(manifest.revision, 7);
         assert!(manifest.raw_kv.is_empty());
@@ -614,11 +840,11 @@ mod tests {
 
     #[test]
     fn rejects_an_unknown_filetype_tag() {
-        let text = sample_manifest().replace("nscl/v0.11", "nscl/v0.10");
+        let text = sample_manifest().replace("nscl/v0.12", "nscl/v0.10");
         let error = parse_manifest(&text).unwrap_err();
         assert!(error
             .message
-            .contains("expected 'nscl/v0.11' or the legacy 'nscl'"));
+            .contains("expected 'nscl/v0.12' or the legacy 'nscl'"));
     }
 
     #[test]
@@ -633,7 +859,7 @@ mod tests {
 }}"#
         );
         let manifest = parse_manifest(&text).unwrap();
-        assert!(!manifest.v011);
+        assert!(!manifest.v012);
         assert_eq!(manifest.filetype, "nscl");
         assert!(manifest.nsci.is_empty());
         assert_eq!(manifest.raw_kv.len(), 1);
@@ -650,7 +876,7 @@ mod tests {
     #[test]
     fn rejects_a_delivery_with_no_variant() {
         let hash = fixture_hash('c');
-        let text = v011_manifest(
+        let text = v012_manifest(
             &fixture_hash('b'),
             &format!(r#"{{ "{hash}": {{ "delivery": {{}} }} }}"#),
             "{}",
@@ -662,7 +888,7 @@ mod tests {
     #[test]
     fn rejects_an_integrated_delivery_combined_with_a_url() {
         let hash = fixture_hash('c');
-        let text = v011_manifest(
+        let text = v012_manifest(
             &fixture_hash('b'),
             &format!(
                 r#"{{ "{hash}": {{ "delivery": {{ "integrated": {{ "payload": "AAAA" }}, "url": ["https://example.com/a.torrent"] }} }} }}"#
@@ -676,7 +902,7 @@ mod tests {
     #[test]
     fn rejects_an_integrated_type_that_disagrees_with_its_container() {
         let hash = fixture_hash('c');
-        let text = v011_manifest(
+        let text = v012_manifest(
             &fixture_hash('b'),
             "{}",
             &format!(
@@ -692,7 +918,7 @@ mod tests {
     #[test]
     fn prefers_url_over_magnetic_when_both_are_published() {
         let hash = fixture_hash('e');
-        let text = v011_manifest(
+        let text = v012_manifest(
             &fixture_hash('b'),
             &format!(
                 r#"{{ "{hash}": {{ "delivery": {{ "url": ["https://example.com/a.torrent"], "magnetic": "magnet:?xt=urn:btmh:1220aa" }} }} }}"#
@@ -710,7 +936,7 @@ mod tests {
     fn rejects_a_missing_direct_file_container() {
         let text = format!(
             r#"{{
-  "filetype": "nscl/v0.11", "namespace": "minecraft", "revision": 1,
+  "filetype": "nscl/v0.12", "namespace": "minecraft", "revision": 1,
   "generatedBy": "x", "generateDate": "2026-01-01T00:00:00Z",
   "nsci": "sha256:{}", "assets": {{ "torrents": {{}} }}
 }}"#,
@@ -723,7 +949,7 @@ mod tests {
     #[test]
     fn rejects_a_hash_published_in_both_containers() {
         let hash = fixture_hash('f');
-        let text = v011_manifest(
+        let text = v012_manifest(
             &fixture_hash('b'),
             &format!(
                 r#"{{ "{hash}": {{ "delivery": {{ "integrated": {{ "payload": "AAAA" }} }} }} }}"#
@@ -738,7 +964,7 @@ mod tests {
 
     #[test]
     fn rejects_an_nsci_without_the_algorithm_prefix() {
-        let text = v011_manifest(&fixture_hash('b'), "{}", "{}").replace("sha256:", "");
+        let text = v012_manifest(&fixture_hash('b'), "{}", "{}").replace("sha256:", "");
         let error = parse_manifest(&text).unwrap_err();
         assert!(error.message.contains("expected the prefix 'sha256:'"));
     }
@@ -768,7 +994,7 @@ mod tests {
         assert_eq!(document.revision, -1);
 
         let text = format!(
-            r#"{{ "filetype": "nscl/v0.11", "revision": 9, "raw_kv": {{ "sha256:{target}": "{target}" }} }}"#
+            r#"{{ "filetype": "nscl/v0.12", "revision": 9, "raw_kv": {{ "sha256:{target}": "{target}" }} }}"#
         );
         let document = parse_nsci_document(&text).unwrap();
         assert_eq!(document.revision, 9);
@@ -776,5 +1002,147 @@ mod tests {
         assert!(error.message.contains("missing the object field 'raw_kv'"));
         let error = parse_nsci_document(r#"{ "raw_kv": [] }"#).unwrap_err();
         assert!(error.message.contains("raw_kv is not an object"));
+    }
+
+    #[test]
+    fn unverified_revision_enforces_the_integer_lexical_form() {
+        assert_eq!(unverified_revision(r#"{"revision":0}"#).unwrap(), 0);
+        assert_eq!(
+            unverified_revision(r#"{ "x": {"revision": "nested"}, "revision" : 7 }"#).unwrap(),
+            7
+        );
+        assert_eq!(
+            unverified_revision(r#"{"revision": 1, "revision": 2}"#).unwrap(),
+            2
+        );
+        for text in [
+            r#"{"revision": -1}"#,
+            r#"{"revision": 1.0}"#,
+            r#"{"revision": 1e2}"#,
+            r#"{"revision": 1E2}"#,
+            r#"{"revision": "1"}"#,
+            r#"{"revision": 01}"#,
+            r#"{"revision": true}"#,
+            r#"{"revision": null}"#,
+            r#"{"revision": 18446744073709551616}"#,
+            r#"{"x": 1}"#,
+            r#"[]"#,
+            r#"not json"#,
+        ] {
+            assert!(unverified_revision(text).is_err(), "{text}");
+            assert!(parse_manifest(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn rejects_the_old_v011_filetype() {
+        let text = sample_manifest().replace("nscl/v0.12", "nscl/v0.11");
+        let error = parse_manifest(&text).unwrap_err();
+        assert!(error.message.contains("expected 'nscl/v0.12'"));
+    }
+
+    #[test]
+    fn requires_the_torrents_container_in_v012() {
+        let index = fixture_hash('b');
+        let text = format!(
+            r#"{{
+  "filetype": "nscl/v0.12", "namespace": "minecraft", "revision": 1,
+  "generatedBy": "x", "generateDate": "2026-01-01T00:00:00Z",
+  "nsci": "sha256:{index}", "assets": {{ "direct_file": {{}} }}
+}}"#
+        );
+        let error = parse_manifest(&text).unwrap_err();
+        assert!(error.message.contains("assets.torrents"));
+    }
+
+    #[test]
+    fn ignores_invalid_direct_file_sizes() {
+        for (bad, expected) in [
+            ("-3", -1),
+            ("\"3\"", -1),
+            ("3.5", -1),
+            ("null", -1),
+            ("true", -1),
+            ("0", 0),
+        ] {
+            let text = sample_manifest().replace("\"size\": 3", &format!("\"size\": {bad}"));
+            let manifest = parse_manifest(&text).unwrap();
+            assert_eq!(
+                manifest.direct_files.values().next().unwrap().size,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn parses_top_level_web_seed_mirrors() {
+        let text = sample_manifest().replace(
+            r#""assets": {"#,
+            r#""web_seed_mirrors": {
+    "libraries.minecraft.net": [{ "from": "com/", "to": ["https://mirror.example/maven"] }]
+  },
+  "assets": {"#,
+        );
+        let manifest = parse_manifest(&text).unwrap();
+        let mounts = manifest
+            .web_seed_mirrors
+            .mounts("libraries.minecraft.net")
+            .unwrap();
+        assert_eq!(mounts[0].from, "com/");
+        assert_eq!(mounts[0].to, vec!["https://mirror.example/maven"]);
+
+        let text =
+            sample_manifest().replace(r#""assets": {"#, r#""web_seed_mirrors": [], "assets": {"#);
+        let manifest = parse_manifest(&text).unwrap();
+        assert!(manifest.web_seed_mirrors.is_empty());
+    }
+
+    #[test]
+    fn expands_delivery_urls_and_drops_unusable_entries() {
+        let index = fixture_hash('b');
+        let text = format!(
+            r#"{{
+  "filetype": "nscl/v0.12", "namespace": "minecraft", "revision": 7,
+  "generatedBy": "x", "generateDate": "2026-01-01T00:00:00Z",
+  "nsci": "sha256:{index}",
+  "assets": {{
+    "torrents": {{}},
+    "direct_file": {{
+      "{index}": {{
+        "delivery": {{
+          "url": [
+            "${{PROVIDER_URL}}/t/${{NAMESPACE}}/${{REVISION}}",
+            "${{MANIFEST_URL}}/m",
+            "https://example.com/s?x=${{NAMESPACE}}&y=1",
+            "https://example.com/${{NOPE}}",
+            "https://example.com/${{lower}}",
+            "https://example.com/$${{LITERAL}}",
+            "https://user@example.com/x"
+          ]
+        }}
+      }}
+    }}
+  }}
+}}"#
+        );
+        let mut manifest = parse_manifest(&text).unwrap();
+        manifest.expand_delivery_urls("https://compass.example/");
+        let entry = manifest.direct_files.get(&index).unwrap();
+        assert_eq!(
+            entry.delivery.urls,
+            vec![
+                "https://compass.example/t/minecraft/7",
+                "https://compass.example/v012/minecraft/m",
+                "https://example.com/s?x=minecraft&y=1"
+            ]
+        );
+    }
+
+    #[test]
+    fn derives_the_revision_signature_url() {
+        assert_eq!(
+            signature_url("https://compass.example/v012/minecraft/latest.json", 7),
+            "https://compass.example/v012/minecraft/latest.json.7.minisig"
+        );
     }
 }

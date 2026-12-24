@@ -434,7 +434,7 @@ impl Store {
         .map_err(|error| storage_error("cannot read the nsci cache", error))
     }
 
-    /// Replaces the manifest-sourced NSFID map with the authoritative v0.11
+    /// Replaces the manifest-sourced NSFID map with the authoritative v0.12
     /// entry index. Torrent expansion rows (`source = 'expansion'`) are left
     /// alone; they are swept by [`Store::apply_manifest`] when their torrent is
     /// no longer published.

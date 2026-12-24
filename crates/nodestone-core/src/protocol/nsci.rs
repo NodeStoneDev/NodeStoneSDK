@@ -7,7 +7,7 @@
 use crate::error::{Error, ErrorCode, ErrorPhase, Result};
 use crate::protocol::manifest::{parse_nsci_document, NsciDocument};
 
-/// Converts the `sha256:<64 hex>` prefix used by a v0.11 manifest into the
+/// Converts the `sha256:<64 hex>` prefix used by a v0.12 manifest into the
 /// bare digest used as a `direct_file` key.
 pub fn digest_from_reference(reference: &str) -> Result<&str> {
     let digest = reference.strip_prefix("sha256:").ok_or_else(|| {

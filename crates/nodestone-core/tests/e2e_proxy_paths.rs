@@ -644,9 +644,9 @@ fn socks5_proxy_authenticates_and_carries_client_traffic() {
         }),
     )]);
     let (manifest, signature, public_key) = manifest_document("socks5", &[(&nsfid, &hash)], direct);
-    origin.route("/v011/socks5/latest.json", 200, manifest);
+    origin.route("/v012/socks5/latest.json", 200, manifest);
     origin.route(
-        "/v011/socks5/latest.json.minisig",
+        "/v012/socks5/latest.json.1.minisig",
         200,
         signature.into_bytes(),
     );
@@ -798,9 +798,9 @@ fn socks5_auth_failures_surface_as_source_unreachable() {
     let temp = TempRoot::new("socks5-client-fail");
     let (manifest, signature, public_key) =
         manifest_document("socksfail", &[], direct_entries(vec![]));
-    origin.route("/v011/socksfail/latest.json", 200, manifest);
+    origin.route("/v012/socksfail/latest.json", 200, manifest);
     origin.route(
-        "/v011/socksfail/latest.json.minisig",
+        "/v012/socksfail/latest.json.1.minisig",
         200,
         signature.into_bytes(),
     );
@@ -931,9 +931,9 @@ fn unicode_cache_and_download_paths_round_trip() {
         }),
     )]);
     let (manifest, signature, public_key) = manifest_document("unicode", &[], direct);
-    origin.route("/v011/unicode/latest.json", 200, manifest);
+    origin.route("/v012/unicode/latest.json", 200, manifest);
     origin.route(
-        "/v011/unicode/latest.json.minisig",
+        "/v012/unicode/latest.json.1.minisig",
         200,
         signature.into_bytes(),
     );
@@ -1093,9 +1093,9 @@ fn windows_long_paths_round_trip_unicode_download_and_cache_state() {
     ]);
     let (manifest, signature, public_key) =
         manifest_document("longpath", &[(&nsfid, &url_hash)], direct);
-    origin.route("/v011/longpath/latest.json", 200, manifest);
+    origin.route("/v012/longpath/latest.json", 200, manifest);
     origin.route(
-        "/v011/longpath/latest.json.minisig",
+        "/v012/longpath/latest.json.1.minisig",
         200,
         signature.into_bytes(),
     );

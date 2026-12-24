@@ -369,9 +369,13 @@ fn serve_manifest(
 ) -> (String, String) {
     let body = manifest_body(namespace, revision, raw_kv, torrents, direct_file);
     let (signature, public_key) = sign_manifest(&body, namespace);
-    let path = format!("/v011/{namespace}/latest.json");
+    let path = format!("/v012/{namespace}/latest.json");
     server.normal(&path, 200, body);
-    server.normal(&format!("{path}.minisig"), 200, signature.into_bytes());
+    server.normal(
+        &format!("{path}.{revision}.minisig"),
+        200,
+        signature.into_bytes(),
+    );
     (path, public_key)
 }
 
@@ -411,7 +415,7 @@ fn url_entry(hash: &str, size: usize, urls: Vec<String>) -> (String, Value) {
 }
 
 fn manifest_hits(server: &TestServer, namespace: &str) -> usize {
-    let path = format!("/v011/{namespace}/latest.json");
+    let path = format!("/v012/{namespace}/latest.json");
     server.hits().iter().filter(|hit| **hit == path).count()
 }
 
@@ -563,8 +567,8 @@ fn multi_provider_manifest_merges_and_falls_back_when_one_provider_fails() {
         json!({}),
         direct_entries(vec![(alpha4_hash.clone(), alpha4_entry)]),
     );
-    server.normal("/v011/beta/latest.json", 404, b"gone".to_vec());
-    server.normal("/v011/beta/latest.json.minisig", 404, b"gone".to_vec());
+    server.normal("/v012/beta/latest.json", 404, b"gone".to_vec());
+    server.normal("/v012/beta/latest.json.5.minisig", 404, b"gone".to_vec());
 
     assert_eq!(client.refresh_manifest().unwrap(), 5);
     assert_eq!(client.provider_revision("alpha").unwrap(), 4);
@@ -600,8 +604,8 @@ fn multi_provider_manifest_merges_and_falls_back_when_one_provider_fails() {
     // When every provider fails but a usable cached manifest exists, the
     // refresh keeps serving the cache and returns the highest provider
     // revision (0.4 contract); provider revisions stay untouched.
-    server.normal("/v011/alpha/latest.json", 404, b"gone".to_vec());
-    server.normal("/v011/alpha/latest.json.minisig", 404, b"gone".to_vec());
+    server.normal("/v012/alpha/latest.json", 404, b"gone".to_vec());
+    server.normal("/v012/alpha/latest.json.4.minisig", 404, b"gone".to_vec());
     assert_eq!(client.refresh_manifest().unwrap(), 5);
     assert_eq!(client.local_revision(), 4);
     assert_eq!(client.provider_revision("alpha").unwrap(), 4);
@@ -852,8 +856,8 @@ fn short_manifest_ttl_expires_and_refreshes_cached_metadata() {
 
     // Refresh failures while stale are swallowed for a populated cache: the
     // cached manifest keeps serving downloads and the revision stays put.
-    server.normal("/v011/ttl/latest.json", 500, b"broken".to_vec());
-    server.normal("/v011/ttl/latest.json.minisig", 500, b"broken".to_vec());
+    server.normal("/v012/ttl/latest.json", 500, b"broken".to_vec());
+    server.normal("/v012/ttl/latest.json.2.minisig", 500, b"broken".to_vec());
     thread::sleep(Duration::from_millis(3_200));
     assert!(client.list_torrents().unwrap().is_empty());
     assert!(
@@ -898,8 +902,8 @@ fn explicit_proxy_carries_manifest_and_file_traffic_and_no_proxy_bypasses_it() {
     let direct = direct_entries(vec![url_entry(&hash, body.len(), vec![file_url.clone()])]);
     let manifest = manifest_body("proxy", 1, raw_kv(&[(&nsfid, &hash)]), json!({}), direct);
     let (signature, key) = sign_manifest(&manifest, "proxy");
-    let manifest_path = "/v011/proxy/latest.json";
-    let sig_path = "/v011/proxy/latest.json.minisig";
+    let manifest_path = "/v012/proxy/latest.json";
+    let sig_path = "/v012/proxy/latest.json.1.minisig";
     let file_path = "/files/proxied.bin";
 
     // The origin is alive with valid routes; only the proxy receives traffic
@@ -1022,7 +1026,7 @@ fn request_timeout_and_low_speed_sources_fall_back_without_public_network() {
     // expires and the second URL answers.
     let hung = TestServer::start();
     let healthy = TestServer::start();
-    hung.route("/v011/timeoutns/latest.json", Route::Hung);
+    hung.route("/v012/timeoutns/latest.json", Route::Hung);
     let (_, key) = serve_manifest(&healthy, "timeoutns", 1, json!({}), json!({}), json!({}));
     let temp = TempRoot::new("timeout");
     let mut options = test_options();

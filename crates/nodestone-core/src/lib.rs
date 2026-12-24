@@ -37,7 +37,7 @@ pub use types::{
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// NCP revision implemented by this core.
-pub const NCP_VERSION: &str = "v0.11";
+pub const NCP_VERSION: &str = "v0.12";
 
 /// SDK crate version.
 pub fn sdk_version() -> &'static str {

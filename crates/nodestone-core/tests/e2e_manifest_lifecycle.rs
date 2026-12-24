@@ -27,7 +27,9 @@ use sha2::Sha256;
 
 use nodestone_core::config::{Config, Options, Provider, ProxyConfig, ProxyMode};
 use nodestone_core::error::ErrorCode;
-use nodestone_core::protocol::manifest::{Delivery, DeliveryKind, Manifest, TorrentEntry};
+use nodestone_core::protocol::manifest::{
+    unverified_revision, Delivery, DeliveryKind, Manifest, TorrentEntry,
+};
 use nodestone_core::protocol::url::nsfid_from_url;
 use nodestone_core::store::{DirectFileState, Store};
 use nodestone_core::types::BatchItem;
@@ -242,9 +244,10 @@ fn manifest_body(
 }
 
 fn install_signed_manifest(server: &TestServer, path: &str, body: &[u8], signature: &str) {
+    let revision = unverified_revision(std::str::from_utf8(body).unwrap()).unwrap();
     server.route(path, 200, body.to_vec());
     server.route(
-        &format!("{path}.minisig"),
+        &format!("{path}.{revision}.minisig"),
         200,
         signature.as_bytes().to_vec(),
     );
@@ -296,7 +299,7 @@ fn install_torrent_manifest(server: &TestServer, namespace: &str) -> String {
     });
     let body = manifest_body(namespace, 1, raw, torrents, json!({}));
     let (signature, public_key) = sign_manifest(&body, namespace);
-    let path = format!("/v011/{namespace}/latest.json");
+    let path = format!("/v012/{namespace}/latest.json");
     install_signed_manifest(server, &path, &body, &signature);
     public_key
 }
@@ -329,7 +332,7 @@ fn rejects_a_manifest_tampered_after_signing() {
     let original = String::from_utf8(body.clone()).unwrap();
     let tampered = original.replace("nodestone-test", "attacker-test!");
     assert_ne!(tampered, original);
-    let path = format!("/v011/{namespace}/latest.json");
+    let path = format!("/v012/{namespace}/latest.json");
     install_signed_manifest(&server, &path, tampered.as_bytes(), &signature);
 
     let temp = TempRoot::new("tampered");
@@ -374,7 +377,7 @@ fn rejects_a_signature_over_another_namespace() {
     // A perfectly valid signature over the manifest body, but the trusted
     // comment names a different namespace, so it must not be usable here.
     let (signature, public_key) = sign_manifest(&body, "someoneelse");
-    let path = format!("/v011/{namespace}/latest.json");
+    let path = format!("/v012/{namespace}/latest.json");
     install_signed_manifest(&server, &path, &body, &signature);
 
     let temp = TempRoot::new("namespace");
@@ -572,7 +575,7 @@ fn seed_unexpanded_torrent(temp: &TempRoot, namespace: &str, base: &str) {
     let mut manifest = Manifest {
         revision: 1,
         namespace_id: namespace.to_string(),
-        source_url: format!("{base}/v011/{namespace}/latest.json"),
+        source_url: format!("{base}/v012/{namespace}/latest.json"),
         ..Manifest::default()
     };
     manifest.torrents.insert(
@@ -645,7 +648,7 @@ fn recovers_unexpanded_torrents_before_a_batch_freshness_decision() {
     });
     let body = manifest_body(namespace, 1, json!({}), torrents, json!({}));
     let (signature, public_key) = sign_manifest(&body, namespace);
-    let manifest_path = format!("/v011/{namespace}/latest.json");
+    let manifest_path = format!("/v012/{namespace}/latest.json");
     install_signed_manifest(&server, &manifest_path, &body, &signature);
     let temp = TempRoot::new("unexpanded-batch");
     seed_unexpanded_torrent(&temp, namespace, &base);
@@ -682,7 +685,7 @@ fn refreshing_a_manifest_sweeps_dropped_state_and_keeps_published_direct_files()
     let drop_hash = sha256_hex(b"dropped payload");
     let old_torrent = "ab".repeat(32);
     let torrent_url = format!("{base}/fixtures/seeding-fixture.torrent");
-    let manifest_path = format!("/v011/{namespace}/latest.json");
+    let manifest_path = format!("/v012/{namespace}/latest.json");
 
     let torrents1 = json!({
         TORRENT_HASH: { "delivery": { "url": [torrent_url] } },
