@@ -42,7 +42,7 @@
 | `web_seed_mirrors` | `Manifest.web_seed_mirrors`（`protocol::mirrors::WebSeedMirrors`） | 无（Rust API 供引擎集成使用） | 主机到挂载项列表；非法主机列表不回退 legacy，顶层非对象按缺省处理 |
 | `nsci.raw_kv`（兼容格式） | `Manifest.raw_kv` | `entries` 计数与解析结果 | 键只能是 `url:` 或 `sha256:` 前缀标识，值为 64 位小写十六进制哈希，目标必须由资产容器描述 |
 | `assets.torrents.<hash>` | `Manifest.torrents` | `TorrentListing`、`Delivery.meta` | 键为 64 位小写十六进制哈希；每个条目带 `delivery` |
-| `assets.direct_file.<hash>` | `Manifest.direct_files`、`DirectFileEntry.size` | 直链交付与 `files` 元数据 | 键为 64 位小写十六进制 SHA-256；`size` 可省略，省略或缺失时为 -1，不允许负数 |
+| `assets.direct_file.<hash>` | `Manifest.direct_files`、`DirectFileEntry.size` | 直链交付与 `files` 元数据 | 键为 64 位小写十六进制 SHA-256；`size` 可省略，省略、类型不符或为负数时客户端忽略该字段并按未知（-1）处理 |
 | `delivery.integrated` | `DeliveryKind::Integrated` 与载荷字节 | 缓存种子文件或直链内容 | `payload` 必须是非空合法 Base64；声明的 `type` 必须与容器推导的类型一致 |
 | `delivery.url` | `DeliveryKind::Url` 与 URL 列表 | 候选来源，参与下载与元数据获取 | 字符串或非空字符串数组；数组中出现空项即拒绝 |
 | `delivery.magnetic` | `DeliveryKind::Magnetic` 与 `magnet` | `TorrentListing.magnet`、种子元数据来源 | 必须以 `magnet:?` 开头；`assets.direct_file` 中不允许磁力交付 |

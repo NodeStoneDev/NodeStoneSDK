@@ -389,54 +389,58 @@ fn valid_variable_name(name: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-/// Validates a mirror base: absolute `http(s)`, no userinfo, Query, Fragment,
-/// and no trailing `/`.
-pub fn valid_mirror_base(url: &str) -> bool {
-    !url.ends_with('/') && normalize_url(url).is_ok()
+/// Parses a generic absolute `http(s)` URL: scheme `http`/`https`, a host
+/// present, and no userinfo. This deliberately uses a real URL parser rather
+/// than NCP-URL normalization, so IPv6 literals, IDNA hosts and percent-
+/// encoded path bytes are accepted. Query and Fragment are left to callers.
+fn parsed_http_url(url: &str) -> Option<reqwest::Url> {
+    let lowercase = url.to_ascii_lowercase();
+    let after_scheme = lowercase
+        .strip_prefix("https://")
+        .or_else(|| lowercase.strip_prefix("http://"))?;
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    // `Url` exposes an empty username for `http://@host`, so also check that
+    // the raw authority exists and contains no userinfo delimiter.
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(parsed)
 }
 
-/// Checks for an absolute `http(s)` URL with a non-empty authority. The
-/// check allows Query, Fragment and userinfo; callers that must reject them
-/// use [`normalize_url`] or [`valid_mirror_base`].
-pub fn is_absolute_http_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    let rest = if let Some(rest) = lower.strip_prefix("https://") {
-        rest
-    } else if let Some(rest) = lower.strip_prefix("http://") {
-        rest
-    } else {
+/// Validates a mirror base: absolute `http(s)`, a host, no userinfo, Query or
+/// Fragment, and no trailing `/`.
+pub fn valid_mirror_base(url: &str) -> bool {
+    if url.ends_with('/') {
+        return false;
+    }
+    let Some(parsed) = parsed_http_url(url) else {
         return false;
     };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.is_empty() || authority.bytes().any(|byte| byte <= 0x20 || byte == 0x7f) {
-        return false;
-    }
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    if host_port.is_empty() {
-        return false;
-    }
-    if let Some(rest) = host_port.strip_prefix('[') {
-        return rest
-            .split_once(']')
-            .is_some_and(|(_, tail)| tail.is_empty());
-    }
-    !host_port.split(':').next().unwrap_or("").is_empty()
+    parsed.query().is_none() && parsed.fragment().is_none()
+}
+
+/// Checks for an absolute `http(s)` URL with a host and no userinfo. Query
+/// and Fragment are allowed; callers that must reject them use
+/// [`valid_mirror_base`] or check the parsed URL directly.
+pub fn is_absolute_http_url(url: &str) -> bool {
+    parsed_http_url(url).is_some()
 }
 
 /// Validates a `delivery.url` after variable expansion: absolute `http(s)`
 /// without userinfo. Query and Fragment are allowed for signed direct links.
 pub fn valid_delivery_url(url: &str) -> bool {
-    if !is_absolute_http_url(url) {
-        return false;
-    }
-    let lowercase = url.to_ascii_lowercase();
-    let rest = lowercase
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or("");
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    !rest[..authority_end].contains('@')
+    parsed_http_url(url).is_some()
 }
 
 struct WebSeedTarget {
@@ -795,11 +799,67 @@ mod tests {
     fn mirror_base_validation_is_strict() {
         assert!(valid_mirror_base("https://m.example/maven"));
         assert!(valid_mirror_base("http://m.example:8080"));
+        assert!(valid_mirror_base("https://[2001:db8::1]/maven"));
+        assert!(valid_mirror_base("https://[2001:db8::1]:8443/maven"));
+        assert!(valid_mirror_base("https://cdn.例子.test/mirror"));
+        assert!(valid_mirror_base("https://m.example/a%2Fb/%2e%2e/c"));
         assert!(!valid_mirror_base("https://m.example/maven/"));
         assert!(!valid_mirror_base("https://user@m.example/maven"));
+        assert!(!valid_mirror_base("https://user:pass@m.example/maven"));
+        assert!(!valid_mirror_base("https://@m.example/maven"));
         assert!(!valid_mirror_base("https://m.example/maven?x=1"));
         assert!(!valid_mirror_base("https://m.example/maven#x"));
         assert!(!valid_mirror_base("ftp://m.example/maven"));
         assert!(!valid_mirror_base("maven"));
+        assert!(!valid_mirror_base("https:///maven"));
+    }
+
+    #[test]
+    fn generic_http_url_accepts_ipv6_and_idn_but_rejects_userinfo() {
+        assert!(is_absolute_http_url("https://[2001:db8::1]:8443/x"));
+        assert!(is_absolute_http_url("https://cdn.例子.test/x"));
+        assert!(is_absolute_http_url("https://m.example/x?q=1#frag"));
+        assert!(valid_delivery_url("https://[2001:db8::1]:8443/x"));
+        assert!(valid_delivery_url("https://m.example/x?q=1#frag"));
+        assert!(valid_delivery_url("https://m.example/a%2Fb"));
+        assert!(!valid_delivery_url("https://user@m.example/x"));
+        assert!(!valid_delivery_url("https://@m.example/x"));
+        assert!(!is_absolute_http_url("http:///x"));
+        assert!(!is_absolute_http_url("//m.example/x"));
+    }
+
+    #[test]
+    fn mirror_candidates_keep_spec_valid_ipv6_idn_and_encoded_bases() {
+        let table = WebSeedMirrors::parse(Some(&serde_json::json!({
+            "libraries.minecraft.net": [{
+                "to": [
+                    "https://[2001:db8::1]/maven",
+                    "https://[2001:db8::1]:8443/maven",
+                    "https://cdn.例子.test/mirror",
+                    "https://mirror.example/a%2Fb/%2e%2e/c",
+                    "https://user@mirror.example/drop",
+                    "https://mirror.example/drop/"
+                ]
+            }]
+        })));
+        let vars = UrlVars::new("https://provider.example", "ns", 1);
+        let original = "https://libraries.minecraft.net/com/mojang/a.jar";
+        assert_eq!(
+            table.mirror_urls(original, None, &vars),
+            vec![
+                "https://[2001:db8::1]/maven/com/mojang/a.jar",
+                "https://[2001:db8::1]:8443/maven/com/mojang/a.jar",
+                "https://cdn.例子.test/mirror/com/mojang/a.jar",
+                "https://mirror.example/a%2Fb/%2e%2e/c/com/mojang/a.jar",
+            ]
+        );
+
+        let legacy = LegacyMirrors::parse(Some(&serde_json::json!({
+            "other.example": ["https://[2001:db8::1]:8443/legacy"]
+        })));
+        assert_eq!(
+            table.mirror_urls("https://other.example/a.jar", Some(&legacy), &vars),
+            vec!["https://[2001:db8::1]:8443/legacy/a.jar"]
+        );
     }
 }
