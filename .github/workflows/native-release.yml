@@ -827,10 +827,11 @@ jobs:
 
   publish:
     name: publish-github-release
-    # Tag pushes created through the API have `github.ref` empty in this
-    # repository, even though `ref_type`/`ref_name` are populated. Match those
-    # fields (and the event) so release tags actually publish.
-    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'native-v') }}
+    # The workflow triggers only for `native-v*` tag pushes and
+    # workflow_dispatch. Gate publishing on the event alone; relying on
+    # github.ref/ref_type/ref_name in a job-level conditional has been observed
+    # to skip publishing for tags created through the GitHub API.
+    if: ${{ github.event_name == 'push' }}
     needs: [verify]
     runs-on: ubuntu-latest
     permissions:
