@@ -17,6 +17,8 @@
 3. 否则返回 `NotFound`。直接交付优先：`download_files` 先调用 `resolve_direct`，仅在得到 `TorrentUnavailable` 时回退到 `resolve_torrent`。`get_file` 与 `get_files` 只解析路径，不下载字节。
 4. 种子解析调用 `get_torrent_internal`：必要时按需刷新清单、从内嵌、URL、磁力或已发布种子缓存取得种子并展开索引；随后按 `rel_path` 或 NSFID 匹配非填充文件。索引为负返回 `TorrentInvalid`；种子存在但未发布目标文件返回 `TorrentUnavailable`。
 
+`fetch_files`（以及 `download_files` 中带 `orig_url` 的条目）在解析不到清单或 NSCL 条目、或按需刷新因清单不可用而失败时，会尝试把输入当作任意 HTTP(S) URL 走层级 2 直接下载：不查询声明哈希、不写入 NSCL 直链状态、不做哈希校验，目标路径取显式 `target_path` 或 `download_dir` 下的 URL 文件名。解析成功且清单声明了哈希或种子的条目保持在层级 1，后续下载失败不会降级为不校验的层级 2；`get_file`/`get_files`/`get_torrent_for_url` 的解析语义不变。
+
 ## 目标路径与安全
 
 - 显式目标路径（`target_path` 或 `target`）非空时：绝对路径原样使用，相对路径拼接在 `download_dir` 之下；实现不对显式目标做 `safe_join` 或 `..` 清理，路径安全由调用方负责。

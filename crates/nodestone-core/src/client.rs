@@ -30,6 +30,7 @@ use crate::metadata::{MetadataState, VerifyVerdict};
 use crate::protocol::manifest::{
     Delivery as ManifestDelivery, DeliveryKind as ManifestDeliveryKind, Manifest,
 };
+use crate::protocol::mirrors::{UrlVars, WebSeedMirrorSource};
 use crate::protocol::sign::decode_minisign_public_key;
 use crate::protocol::torrent::parse_torrent as parse_torrent_v2;
 use crate::protocol::torrent::ParsedTorrent;
@@ -48,7 +49,7 @@ use crate::types::{
     SeedFilePlan, SeedPlan, SeedState, SeedStatus, SeedVersionOptions, SeedVersionResult,
     TorrentFile, TorrentListing, TorrentMeta,
 };
-use crate::util::{base64_decode, to_hex};
+use crate::util::{base64_decode, base64_encode, to_hex};
 
 fn now_secs() -> i64 {
     SystemTime::now()
@@ -664,6 +665,29 @@ fn nsfid_from_input(input: &str) -> Result<String> {
     nsfid_from_url(trimmed)
 }
 
+/// NCP v0.12 tier-2 fetch: any absolute `http(s)` URL. A raw URL may carry a
+/// query or fragment, so it need not have an NCP-URL identifier form. A
+/// `url:` NSFID is decoded and accepted under the same rule; other identifiers
+/// are not arbitrary URLs.
+fn arbitrary_url_from_input(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if let Some(encoded) = trimmed.strip_prefix("url:") {
+        let bytes = base64_decode(encoded)?;
+        let url = String::from_utf8(bytes).ok()?;
+        return http_url(url.trim());
+    }
+    http_url(trimmed)
+}
+
+fn http_url(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
 fn failure_from_error(input: &str, nsfid_or_url: &str, error: &Error) -> FileFailure {
     FileFailure {
         input: input.to_string(),
@@ -808,6 +832,14 @@ struct ResolvedDirect {
     orig_url: Option<String>,
 }
 
+/// A tier-2 URL that is not described by any manifest or NSCL row. It has no
+/// declared hash or size, so it is downloaded without verification.
+struct ArbitraryDownload {
+    url: String,
+    nsfid: String,
+    destination: PathBuf,
+}
+
 struct ResolvedTorrent {
     row: NsciRow,
     meta: Arc<TorrentMeta>,
@@ -828,6 +860,7 @@ struct TorrentIndex {
 enum PreparedFile {
     Direct(ResolvedDirect),
     Torrent(ResolvedTorrent),
+    Arbitrary(ArbitraryDownload),
 }
 
 struct RegistryState {
@@ -1362,6 +1395,60 @@ impl Client {
             .first()
             .map(|state| state.revision)
             .unwrap_or(-1)
+    }
+
+    /// Mirror tables from verified provider manifests, in provider order.
+    ///
+    /// This is the Rust handoff for engine integration: for each source,
+    /// expand `to` bases with `source.vars` and derive candidates for a
+    /// WebSeed URL with `source.mirrors` (or `source.candidates`).
+    pub fn web_seed_mirror_sources(&self) -> Vec<WebSeedMirrorSource> {
+        let registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry
+            .providers
+            .iter()
+            .filter_map(|state| {
+                let manifest = state.manifest.as_ref()?;
+                if manifest.web_seed_mirrors.is_empty() {
+                    return None;
+                }
+                let suffix = format!("/v012/{}/latest.json", manifest.namespace_id);
+                let provider_root = manifest
+                    .source_url
+                    .strip_suffix(&suffix)
+                    .map(str::to_string)
+                    .or_else(|| state.provider.urls.first().cloned())
+                    .unwrap_or_default();
+                Some(WebSeedMirrorSource {
+                    namespace: manifest.namespace_id.clone(),
+                    vars: UrlVars::new(
+                        provider_root,
+                        manifest.namespace_id.clone(),
+                        manifest.revision,
+                    ),
+                    mirrors: manifest.web_seed_mirrors.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Ordered WebSeed candidates for `original_url`: the official URL first,
+    /// then mirrors from every verified provider manifest, de-duplicated
+    /// across tables. Legacy `info["ns-mirrors"]` prefixes are not consulted
+    /// here; engine integration can pass them to `source.candidates`.
+    pub fn web_seed_candidates(&self, original_url: &str) -> Vec<String> {
+        let mut urls = vec![original_url.to_string()];
+        for source in self.web_seed_mirror_sources() {
+            for url in source.candidates(original_url, None) {
+                if !urls.iter().any(|existing| existing == &url) {
+                    urls.push(url);
+                }
+            }
+        }
+        urls
     }
 
     pub fn set_upload_limits(&self, limits: UploadLimits) -> Result<()> {
@@ -2092,6 +2179,29 @@ impl Client {
         })
     }
 
+    /// Builds a tier-2 download for a URL input, or `None` when the input is
+    /// not an absolute `http(s)` URL (an identifier or malformed text).
+    fn prepare_arbitrary(
+        &self,
+        input: &str,
+        nsfid_hint: Option<&str>,
+        target_path: Option<&str>,
+    ) -> Result<Option<ArbitraryDownload>> {
+        let Some(url) = arbitrary_url_from_input(input) else {
+            return Ok(None);
+        };
+        let destination = self.arbitrary_target_path(&url, target_path)?;
+        let nsfid = nsfid_hint
+            .filter(|nsfid| nsfid.starts_with("url:"))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("url:{}", base64_encode(url.as_bytes())));
+        Ok(Some(ArbitraryDownload {
+            url,
+            nsfid,
+            destination,
+        }))
+    }
+
     fn resolve_torrent(
         &self,
         row: &NsciRow,
@@ -2196,6 +2306,21 @@ impl Client {
             .map(url_file_name)
             .unwrap_or_else(|| format!("{}.bin", row.torrenthash));
         Ok(base.join(name))
+    }
+
+    /// Destination for a tier-2 URL: an explicit request target, otherwise the
+    /// URL's final path segment in the download directory.
+    fn arbitrary_target_path(&self, url: &str, explicit: Option<&str>) -> Result<PathBuf> {
+        let base = &self.config.download_dir;
+        if let Some(target) = explicit.filter(|value| !value.trim().is_empty()) {
+            let path = Path::new(target);
+            return Ok(if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                base.join(path)
+            });
+        }
+        Ok(base.join(url_file_name(url)))
     }
 
     fn torrent_target_path(
@@ -2417,6 +2542,20 @@ impl Client {
             let nsfid = match nsfid_from_url_or_id(input) {
                 Ok(value) => value,
                 Err(error) => {
+                    if error.code != ErrorCode::Cancelled {
+                        if let Some(item) =
+                            self.prepare_arbitrary(input, None, request.target_path.as_deref())?
+                        {
+                            self.emit_log(
+                                1,
+                                format!(
+                                    "{input} has no manifest entry; downloading it without hash verification"
+                                ),
+                            );
+                            prepared.push(Some(PreparedFile::Arbitrary(item)));
+                            continue;
+                        }
+                    }
                     failures_at[index] = Some(failure_from_error(input, input, &error));
                     finished_count += 1;
                     prepared.push(None);
@@ -2429,6 +2568,29 @@ impl Client {
             let row = match self.resolve_batch(&nsfid, ensure_error.as_ref()) {
                 Ok(row) => row,
                 Err(error) => {
+                    let manifest_unavailable = ensure_error.as_ref().is_some_and(|refresh| {
+                        refresh.code == error.code
+                            && refresh.message == error.message
+                            && refresh.phase == error.phase
+                    });
+                    if error.code != ErrorCode::Cancelled
+                        && (error.code == ErrorCode::NotFound || manifest_unavailable)
+                    {
+                        if let Some(item) = self.prepare_arbitrary(
+                            input,
+                            Some(&nsfid),
+                            request.target_path.as_deref(),
+                        )? {
+                            self.emit_log(
+                                1,
+                                format!(
+                                    "{input} has no declared manifest file; downloading it without hash verification"
+                                ),
+                            );
+                            prepared.push(Some(PreparedFile::Arbitrary(item)));
+                            continue;
+                        }
+                    }
                     failures_at[index] = Some(failure_from_error(input, &nsfid, &error));
                     finished_count += 1;
                     prepared.push(None);
@@ -2592,12 +2754,20 @@ impl Client {
                         &mut progress,
                         &cancel,
                     ),
+                    PreparedFile::Arbitrary(item) => {
+                        self.download_arbitrary(item, index, &mut tracker, &mut progress, &cancel)
+                    }
                 }
             };
             match downloaded {
                 Ok(outcome) => {
                     tracker.files_done += 1;
-                    if check_bytes && verified_nsfids.insert(outcome.nsfid.clone()) {
+                    // Tier-2 arbitrary URLs have no declared hash and are
+                    // never candidates for extra metadata verification.
+                    if check_bytes
+                        && outcome.torrenthash.is_some()
+                        && verified_nsfids.insert(outcome.nsfid.clone())
+                    {
                         let orig_url = outcome
                             .orig_url
                             .clone()
@@ -2978,6 +3148,58 @@ impl Client {
             local_path: destination.to_string_lossy().into_owned(),
             orig_url: resolved.orig_url,
             torrenthash: Some(hash),
+        })
+    }
+
+    /// Downloads one tier-2 URL with no declared hash or size. No `.part`
+    /// resume state is reused, so the bytes come from this exact URL; the
+    /// completed destination is replaced only after the transfer succeeds.
+    fn download_arbitrary(
+        &self,
+        item: ArbitraryDownload,
+        index: usize,
+        tracker: &mut BatchTracker,
+        progress: &mut Option<&mut dyn FnMut(Progress)>,
+        cancel: &CancelHandle,
+    ) -> Result<FileOutcome> {
+        check_cancel(cancel)?;
+        self.service_upload_budget();
+        let base_bytes = tracker.bytes_done;
+        crate::http::discard_partial_download(&item.destination)?;
+        let http = self.http_client();
+        let spec = DownloadSpec {
+            max_bytes: None,
+            exact_size: None,
+            sha256: None,
+        };
+        let mut callback = progress.as_deref_mut();
+        let result = http.download_to_file(
+            &item.url,
+            &item.destination,
+            &spec,
+            cancel,
+            |done, _total| {
+                tracker.advance(base_bytes.saturating_add(done as i64));
+                self.service_upload_budget();
+                if let Some(callback) = callback.as_deref_mut() {
+                    callback(self.progress_frame(tracker, Some(index), ProgressScope::File, false));
+                }
+            },
+        );
+        let size = match result {
+            Ok(size) => size,
+            Err(error) => {
+                return Err(error
+                    .with_nsfid(item.nsfid.clone())
+                    .with_url(item.url.clone()));
+            }
+        };
+        tracker.advance(base_bytes.saturating_add(size as i64));
+        Ok(FileOutcome {
+            nsfid: item.nsfid,
+            local_path: item.destination.to_string_lossy().into_owned(),
+            orig_url: Some(item.url),
+            torrenthash: None,
         })
     }
 

@@ -8,7 +8,9 @@
 
 种子文件树的每个文件路径以首段作为主机名（转小写并修剪 ASCII 空白），其余段作为路径段进行百分号编码。核心按已选方案逐项合成 `http://` 或 `https://` 源站 URL，并为每个 URL 计算 `nsfid_from_url`；同一文件的多个方案 URL 与 NSFID 以平行数组保存，供清单映射、直链与哈希解析使用。路径段仍须通过可移植文件名校验，否则整个种子以 `TorrentInvalid` 拒绝。
 
-核心**不解析 `ns-mirrors`**：仓库源码中只有测试夹具出现该键，没有读取或消费它的 Rust 代码。镜像前缀与源站的竞争由固定提交的 libtorrent fork 处理；本仓库只能核实 SDK 传给引擎的 `ns_source_filter`、`ns_no_proxy` 与停滞相关设置，不能核实 fork 内部如何枚举镜像。
+核心**不在生产路径解析 `info["ns-mirrors"]`**：`protocol::mirrors::LegacyMirrors` 提供了严格按字符串前缀形态解析的辅助函数，供引擎集成在镜像表缺少主机键时选择性回退，但当前核心自身不读取该键。镜像前缀与源站的竞争由固定提交的 libtorrent fork 处理；本仓库只能核实 SDK 传给引擎的 `ns_source_filter`、`ns_no_proxy` 与停滞相关设置，不能核实 fork 内部如何枚举镜像。
+
+NCP v0.12 起，核心在清单模型中解析顶层 `web_seed_mirrors`（`Manifest.web_seed_mirrors`），并按协议 §3.5 提供纯 Rust API：`WebSeedMirrors::parse` 做严格类型解析（非法主机列表保留为“存在但无效”，以阻止 legacy 回退；顶层非对象按缺省处理），`mirror_urls` 对给定官方 WebSeed URL 返回按最长 `from` 前缀匹配、展开 `${VAR}` 并校验后的有序镜像 URL，`webseed_urls` 返回去重后的官方 URL 加镜像 URL 列表，`expand_url_template` 实现 §2.1 变量展开。核心还通过 `Client::web_seed_mirror_sources` 暴露各已加载清单的镜像表与 `UrlVars`（供引擎集成按提供方分别取候选 URL），并通过 `Client::web_seed_candidates` 返回聚合后的官方加镜像候选列表。该交接仅属 Rust API，不改变 C ABI，也不在核心中发起 WebSeed 下载。
 
 ## `source_filter` 三种模式
 
@@ -41,10 +43,10 @@
 
 当代理模式为 `explicit` 时，`proxy.no_proxy` 同时保存在核心的 Rust HTTP 客户端配置中并经 `ns_no_proxy` 传给引擎会话，供 web seed 请求逐条判断代理豁免；`auto` 与 `disabled` 模式拒绝配置级的 `no_proxy`。引擎自身解析源站、镜像、tracker 与 web seed 连接，因此 Rust HTTP 客户端的连接超时、请求超时与 TLS 额外根证书不覆盖 libtorrent 内部 web seed 请求；这些选项只影响 SDK 自身的 HTTP 调用。
 
-当前没有独立的 web seed 查询、列出或强制切换操作；来源选择与停滞切换完全由引擎按上述设置执行。源站与镜像的真实 URL 集合由种子元数据和引擎 fork 决定，SDK 只通过 `ns-schemes`、`ns_source_filter` 与 `ns_no_proxy` 约束它们。上述驻留与停滞参数是否生效取决于所链接的固定 fork；本仓库不包含该 fork 源码，故不对其内部切换算法作超出设置项的断言。
+当前没有独立的 web seed 查询、列出或强制切换操作；来源选择与停滞切换完全由引擎按上述设置执行。源站与镜像候选集合由种子元数据、清单 `web_seed_mirrors` 表（经上述 Rust API 交给引擎集成）与引擎 fork 决定，SDK 通过 `ns-schemes`、`ns_source_filter` 与 `ns_no_proxy` 约束它们。上述驻留与停滞参数是否生效取决于所链接的固定 fork；本仓库不包含该 fork 源码，故不对其内部切换算法作超出设置项的断言。
 
 ## HTTP web seed 调度器
 
 固定 fork 在 `ns_web_seed_stall_*` 之外还提供试验性的 NS web seed 调度器：按连接速率限制在途队列、为同一来源动态增加 HTTP lane，并按来源组聚合停滞检测。它只对 Nodestone 元数据种子启用，普通 peer 与普通 web seed 不受影响。算法、fork 集成点、模拟器结果和已知限制见 [download-scheduler.md](download-scheduler.md)。
 
-适用 SDK 0.5.0 · 最后核对 2026-12-22
+适用 SDK 0.5.0 · 最后核对 2026-12-24

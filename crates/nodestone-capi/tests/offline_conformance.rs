@@ -562,8 +562,8 @@ fn offline_consistency_matrix_matches_bindings() {
             (
                 "fetch_files_unknown_url",
                 json!({"op":"fetch_files","args":{"urls":[URL_A]}}).to_string(),
-                20,
-                "NotFound",
+                10,
+                "SourceUnreachable",
                 None,
             ),
             (
@@ -586,8 +586,8 @@ fn offline_consistency_matrix_matches_bindings() {
                 "download_files_unknown_request",
                 json!({"op":"download_files","args":{"requests":[{"nsfid_or_url":URL_A}]}})
                     .to_string(),
-                20,
-                "NotFound",
+                10,
+                "SourceUnreachable",
                 None,
             ),
             (

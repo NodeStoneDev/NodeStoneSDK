@@ -507,9 +507,13 @@ fn serve_manifest(
 ) -> (String, String) {
     let body = manifest_body(namespace, revision, raw_kv, torrents, direct_file);
     let (signature, public_key) = sign_manifest(&body, namespace);
-    let path = format!("/v011/{namespace}/latest.json");
+    let path = format!("/v012/{namespace}/latest.json");
     server.normal(&path, 200, body);
-    server.normal(&format!("{path}.minisig"), 200, signature.into_bytes());
+    server.normal(
+        &format!("{path}.{revision}.minisig"),
+        200,
+        signature.into_bytes(),
+    );
     (path, public_key)
 }
 
@@ -817,8 +821,8 @@ fn seeds_bytes_to_a_second_client_over_a_tracker() {
 
     // The bytes were served by the seeder, not by the origin.
     let origin_allowed = |hit: &str| {
-        hit == "/v011/p2pns/latest.json"
-            || hit == "/v011/p2pns/latest.json.minisig"
+        hit == "/v012/p2pns/latest.json"
+            || hit == "/v012/p2pns/latest.json.1.minisig"
             || hit == "/fixtures/seeding-fixture.torrent"
     };
     let hits = server.hits();

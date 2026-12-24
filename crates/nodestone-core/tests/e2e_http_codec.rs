@@ -484,8 +484,8 @@ fn install_manifest(
     encoding: Option<&str>,
 ) -> ManifestFixture {
     let fixture = manifest_fixture(base, namespace);
-    let manifest_path = format!("/v011/{namespace}/latest.json");
-    let signature_path = format!("/v011/{namespace}/latest.json.minisig");
+    let manifest_path = format!("/v012/{namespace}/latest.json");
+    let signature_path = format!("/v012/{namespace}/latest.json.1.minisig");
     let encoded_body = match encoding {
         Some("gzip") => gzip_stored(&fixture.body),
         Some("deflate-zlib") => zlib_stored(&fixture.body),
@@ -884,7 +884,7 @@ fn gzip_encoded_manifest_torrent_and_direct_file_are_decoded_and_verified() {
     assert!(
         requests
             .iter()
-            .any(|request| request.path == format!("/v011/{namespace}/latest.json")),
+            .any(|request| request.path == format!("/v012/{namespace}/latest.json")),
         "manifest request missing: {:?}",
         requests.iter().map(|r| &r.path).collect::<Vec<_>>()
     );
@@ -991,13 +991,13 @@ fn truncated_and_corrupt_compressed_manifest_bodies_fail_without_cached_state() 
     let mut truncated = gzip_stored(&fixture.body);
     truncated.truncate(truncated.len() - 6);
     server.route_with_headers(
-        &format!("/v011/{namespace}/latest.json"),
+        &format!("/v012/{namespace}/latest.json"),
         200,
         &[("Content-Encoding", "gzip")],
         truncated,
     );
     server.route(
-        &format!("/v011/{namespace}/latest.json.minisig"),
+        &format!("/v012/{namespace}/latest.json.1.minisig"),
         200,
         signature.clone().into_bytes(),
     );
@@ -1020,7 +1020,7 @@ fn truncated_and_corrupt_compressed_manifest_bodies_fail_without_cached_state() 
     let crc_at = corrupt.len() - 8;
     corrupt[crc_at] ^= 0xff;
     server.route_with_headers(
-        &format!("/v011/{namespace}/latest.json"),
+        &format!("/v012/{namespace}/latest.json"),
         200,
         &[("Content-Encoding", "gzip")],
         corrupt,
@@ -1034,7 +1034,7 @@ fn truncated_and_corrupt_compressed_manifest_bodies_fail_without_cached_state() 
     let mut truncated_zlib = zlib_stored(&fixture.body);
     truncated_zlib.truncate(truncated_zlib.len() - 4);
     server.route_with_headers(
-        &format!("/v011/{namespace}/latest.json"),
+        &format!("/v012/{namespace}/latest.json"),
         200,
         &[("Content-Encoding", "deflate")],
         truncated_zlib,
@@ -1096,9 +1096,9 @@ fn corrupt_compressed_torrent_and_direct_file_fail_without_leaving_artifacts() {
     });
     let body = serde_json::to_vec(&manifest).unwrap();
     let (signature, public_key) = sign_manifest(&body, namespace);
-    server.route(&format!("/v011/{namespace}/latest.json"), 200, body);
+    server.route(&format!("/v012/{namespace}/latest.json"), 200, body);
     server.route(
-        &format!("/v011/{namespace}/latest.json.minisig"),
+        &format!("/v012/{namespace}/latest.json.1.minisig"),
         200,
         signature.into_bytes(),
     );
@@ -1253,13 +1253,13 @@ fn unknown_content_encodings_are_rejected() {
     let namespace = "brsandbox";
     let fixture = manifest_fixture(&base, namespace);
     server.route_with_headers(
-        &format!("/v011/{namespace}/latest.json"),
+        &format!("/v012/{namespace}/latest.json"),
         200,
         &[("Content-Encoding", "br")],
         gzip_stored(&fixture.body),
     );
     server.route(
-        &format!("/v011/{namespace}/latest.json.minisig"),
+        &format!("/v012/{namespace}/latest.json.1.minisig"),
         200,
         fixture.signature.clone().into_bytes(),
     );

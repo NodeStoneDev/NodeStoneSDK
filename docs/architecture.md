@@ -97,7 +97,7 @@ nodestone_jni   Nodestone.Sdk         |
 
 ### 清单与解析
 
-提供方清单由 `registry` 拉取并校验：每个提供方包含命名空间、一个或多个清单 URL 与 Base64 公钥。清单格式标识为 `nscl/v0.11`（兼容 `nscl`），签名由 Ed25519 校验，同一命名空间内多个提供方的条目合并后应用缓存 TTL。`refresh_manifest` 强制刷新全部提供方；其余操作在缓存过期或本地缺失时按需刷新。
+提供方清单由 `registry` 拉取并校验：每个提供方包含命名空间、一个或多个清单 URL 与 Base64 公钥。清单从 `/v012/<namespace>/latest.json` 获取，格式标识为 `nscl/v0.12`（兼容 `nscl`），签名由 Ed25519 校验且签名文件按未验签修订号定位为 `latest.json.<revision>.minisig`，同一命名空间内多个提供方的条目与 `web_seed_mirrors` 镜像表合并后应用缓存 TTL。`refresh_manifest` 强制刷新全部提供方；其余操作在缓存过期或本地缺失时按需刷新。
 
 输入可以是完整 URL、NSFID（`url:` 前缀加规范化 URL 的 Base64）或版本元数据引用。URL 规范化统一小写协议与主机、移除默认端口、拒绝危险路径段与控制字符；NSFID 由规范化后的 URL 计算，因此等价 URL 得到同一标识。
 
@@ -106,7 +106,7 @@ nodestone_jni   Nodestone.Sdk         |
 1. 解析输入并定位交付条目：直链文件、`integrated` 种子、`url` 种子或 `magnetic` 种子。
 2. 直链文件按清单记录的大小与摘要下载并校验，落盘到 `download_dir` 或调用方指定的 `target_path`。
 3. 种子优先使用 `<cache_dir>/.nodestone/torrents/` 中的缓存 `.torrent`，缺失时通过 HTTP 或磁力元数据获取；随后交给引擎垫片添加并轮询状态。
-4. 下载过程按文件与批次发出进度帧；启用元数据校验时，`download_files` 与 `fetch_files` 的结果附带已校验与无法校验的文件数量。
+4. 下载过程按文件与批次发出进度帧；启用元数据校验时，`download_files` 与 `fetch_files` 的结果附带已校验与无法校验的文件数量。`fetch_files` 对清单/NSCL 中声明哈希的文件默认按声明校验，对没有声明哈希的任意 HTTP(S) URL 直接下载且不做哈希校验；`download_files` 的未知请求同样在无法解析时按任意 URL 直接下载。
 5. `get_file`、`get_files`、`get_torrent` 与 `get_torrent_for_url` 只解析路径或交付元数据，不主动下载文件负载。
 
 ### 做种与上传

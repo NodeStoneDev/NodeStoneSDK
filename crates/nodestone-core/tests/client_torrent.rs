@@ -200,13 +200,13 @@ fn get_torrent_and_engine_download_rechecks_an_existing_file() {
     let namespace = "sandbox";
     let manifest = torrent_manifest(&base, namespace);
     server.route(
-        &format!("/v011/{namespace}/latest.json"),
+        &format!("/v012/{namespace}/latest.json"),
         200,
         manifest.clone(),
     );
     let (signature, public_key) = sign_manifest(&manifest, namespace);
     server.route(
-        &format!("/v011/{namespace}/latest.json.minisig"),
+        &format!("/v012/{namespace}/latest.json.1.minisig"),
         200,
         signature.into_bytes(),
     );
@@ -294,13 +294,13 @@ fn seed_version_setup(temp: &TempRoot, server: &TestServer) -> (Client, PathBuf,
     let base = server.base();
     let manifest = torrent_manifest(&base, namespace);
     server.route(
-        &format!("/v011/{namespace}/latest.json"),
+        &format!("/v012/{namespace}/latest.json"),
         200,
         manifest.clone(),
     );
     let (signature, public_key) = sign_manifest(&manifest, namespace);
     server.route(
-        &format!("/v011/{namespace}/latest.json.minisig"),
+        &format!("/v012/{namespace}/latest.json.1.minisig"),
         200,
         signature.into_bytes(),
     );
