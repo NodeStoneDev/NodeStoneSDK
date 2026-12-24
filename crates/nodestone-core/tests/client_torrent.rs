@@ -12,7 +12,7 @@ use blake2::Blake2b512;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;
 
-use nodestone_core::config::{Config, Options, Provider};
+use nodestone_core::config::{Config, Options, Provider, SourceFilter};
 use nodestone_core::protocol::url::nsfid_from_url;
 use nodestone_core::types::{BatchItem, FileRequest, Progress, ProgressScope};
 use nodestone_core::util::base64_encode;
@@ -30,6 +30,7 @@ type RouteMap = HashMap<String, (u16, Vec<u8>)>;
 struct TestServer {
     addr: SocketAddr,
     routes: Arc<Mutex<RouteMap>>,
+    requests: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -39,8 +40,10 @@ impl TestServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let routes: Arc<Mutex<RouteMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let server_routes = Arc::clone(&routes);
+        let server_requests = Arc::clone(&requests);
         let server_stop = Arc::clone(&stop);
         let thread = thread::spawn(move || {
             for stream in listener.incoming() {
@@ -51,23 +54,47 @@ impl TestServer {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut buffer = [0u8; 8192];
                 let mut request = Vec::new();
-                let _ = stream.read(&mut buffer);
-                request.extend_from_slice(&buffer[..]);
-                let path = String::from_utf8_lossy(&request)
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            request.extend_from_slice(&buffer[..read]);
+                            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let request_text = String::from_utf8_lossy(&request).into_owned();
+                let path = request_text
                     .lines()
                     .next()
                     .and_then(|line| line.split_whitespace().nth(1))
                     .unwrap_or("/")
                     .to_string();
-                let (status, body) = server_routes
+                server_requests.lock().unwrap().push(path.clone());
+                let route = server_routes
                     .lock()
                     .unwrap()
                     .get(&path)
                     .cloned()
                     .unwrap_or_else(|| (404, b"not found".to_vec()));
-                let reason = if status == 200 { "OK" } else { "Not Found" };
+                let (mut status, mut body) = route;
+                let mut reason = if status == 200 { "OK" } else { "Not Found" };
+                let mut extra_headers = String::new();
+                if status == 200 {
+                    let full_len = body.len();
+                    if let Some((start, end)) = parse_range_header(&request_text, full_len) {
+                        body = body[start..=end].to_vec();
+                        status = 206;
+                        reason = "Partial Content";
+                        extra_headers =
+                            format!("Content-Range: bytes {start}-{end}/{full_len}\r\n");
+                    }
+                }
                 let header = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n\r\n",
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n{extra_headers}Connection: close\r\nContent-Type: application/octet-stream\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(header.as_bytes());
@@ -78,6 +105,7 @@ impl TestServer {
         TestServer {
             addr,
             routes,
+            requests,
             stop,
             thread: Some(thread),
         }
@@ -93,6 +121,29 @@ impl TestServer {
             .unwrap()
             .insert(path.to_string(), (status, body));
     }
+
+    fn recorded_paths(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+fn parse_range_header(request: &str, len: usize) -> Option<(usize, usize)> {
+    let value = request.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("range").then(|| value.trim())
+    })?;
+    let spec = value.strip_prefix("bytes=")?;
+    let (start, end) = spec.split_once('-')?;
+    let start: usize = start.parse().ok()?;
+    if start >= len {
+        return None;
+    }
+    let end = if end.is_empty() {
+        len - 1
+    } else {
+        end.parse::<usize>().ok()?.min(len - 1)
+    };
+    (start <= end).then_some((start, end))
 }
 
 impl Drop for TestServer {
@@ -171,10 +222,18 @@ fn sign_manifest(body: &[u8], namespace: &str) -> (String, String) {
 }
 
 fn torrent_manifest(base: &str, namespace: &str) -> Vec<u8> {
+    torrent_manifest_with_mirrors(base, namespace, None)
+}
+
+fn torrent_manifest_with_mirrors(
+    base: &str,
+    namespace: &str,
+    web_seed_mirrors: Option<serde_json::Value>,
+) -> Vec<u8> {
     let alpha_nsfid = nsfid_from_url(ALPHA_URL).unwrap();
     let beta_nsfid = nsfid_from_url(BETA_URL).unwrap();
     let torrent_url = format!("{base}/fixtures/seeding-fixture.torrent");
-    let manifest = json!({
+    let mut manifest = json!({
         "filetype": "nscl",
         "namespace": namespace,
         "revision": 1,
@@ -190,6 +249,9 @@ fn torrent_manifest(base: &str, namespace: &str) -> Vec<u8> {
             "direct_file": {}
         }
     });
+    if let Some(mirrors) = web_seed_mirrors {
+        manifest["web_seed_mirrors"] = mirrors;
+    }
     serde_json::to_vec(&manifest).unwrap()
 }
 
@@ -280,6 +342,90 @@ fn get_torrent_and_engine_download_rechecks_an_existing_file() {
     assert!(last.terminal);
     assert_eq!(last.files_done, 1);
     assert_eq!(last.bytes_done, 33);
+}
+
+#[test]
+fn manifest_web_seed_mirrors_are_used_for_engine_downloads() {
+    let server = TestServer::start();
+    let base = server.base();
+    let namespace = "mirror-download";
+    // `from = "fixture/"` strips the mount prefix, so the mirror base gets
+    // only the tail below the mount point.
+    server.route("/mirror-alpha/alpha.txt", 200, ALPHA_BODY.to_vec());
+    let manifest = torrent_manifest_with_mirrors(
+        &base,
+        namespace,
+        Some(json!({
+            "libraries.minecraft.net": [{
+                "from": "fixture/",
+                "to": ["${PROVIDER_URL}/mirror-alpha"]
+            }]
+        })),
+    );
+    server.route(
+        &format!("/v012/{namespace}/latest.json"),
+        200,
+        manifest.clone(),
+    );
+    let (signature, public_key) = sign_manifest(&manifest, namespace);
+    server.route(
+        &format!("/v012/{namespace}/latest.json.1.minisig"),
+        200,
+        signature.into_bytes(),
+    );
+    server.route("/fixtures/seeding-fixture.torrent", 200, TORRENT.to_vec());
+
+    let temp = TempRoot::new("mirror-download");
+    let provider = Provider {
+        namespace: namespace.to_string(),
+        urls: vec![base],
+        keys: vec![public_key],
+        allow_legacy_signatures: false,
+    };
+    let client = Client::open(Config {
+        providers: vec![provider],
+        cache_dir: temp.cache(),
+        download_dir: temp.downloads(),
+        options: Options {
+            source_filter: SourceFilter::MirrorOnly,
+            ..Options::default()
+        },
+    })
+    .unwrap();
+    assert_eq!(client.refresh_manifest().unwrap(), 1);
+    assert_eq!(client.web_seed_mirror_sources().len(), 1);
+
+    let requests = vec![FileRequest {
+        nsfid_or_url: ALPHA_URL.to_string(),
+        target_path: None,
+    }];
+    let outcome = client
+        .download_files(&requests, None, Some(CancelHandle::new()))
+        .unwrap();
+    assert_eq!(outcome.results.len(), 1, "{outcome:?}");
+    let BatchItem::File(file) = &outcome.results[0] else {
+        panic!("expected a downloaded file, got {:?}", outcome.results[0]);
+    };
+    assert_eq!(file.nsfid, nsfid_from_url(ALPHA_URL).unwrap());
+    assert_eq!(file.torrenthash.as_deref(), Some(TORRENT_HASH));
+    assert_eq!(
+        PathBuf::from(&file.local_path),
+        temp.downloads()
+            .join("libraries.minecraft.net")
+            .join("fixture")
+            .join("alpha.txt")
+    );
+    assert_eq!(std::fs::read(&file.local_path).unwrap(), ALPHA_BODY);
+
+    let paths = server.recorded_paths();
+    assert!(
+        paths.iter().any(|path| path == "/mirror-alpha/alpha.txt"),
+        "the manifest mirror must serve the selected file: {paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|path| path == "/fixture/alpha.txt"),
+        "mirror-only mode must not contact the origin web seed: {paths:?}"
+    );
 }
 
 #[test]

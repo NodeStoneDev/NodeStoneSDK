@@ -10,7 +10,20 @@
 
 核心**不在生产路径解析 `info["ns-mirrors"]`**：`protocol::mirrors::LegacyMirrors` 提供了严格按字符串前缀形态解析的辅助函数，供引擎集成在镜像表缺少主机键时选择性回退，但当前核心自身不读取该键。镜像前缀与源站的竞争由固定提交的 libtorrent fork 处理；本仓库只能核实 SDK 传给引擎的 `ns_source_filter`、`ns_no_proxy` 与停滞相关设置，不能核实 fork 内部如何枚举镜像。
 
-NCP v0.12 起，核心在清单模型中解析顶层 `web_seed_mirrors`（`Manifest.web_seed_mirrors`），并按协议 §3.5 提供纯 Rust API：`WebSeedMirrors::parse` 做严格类型解析（非法主机列表保留为“存在但无效”，以阻止 legacy 回退；顶层非对象按缺省处理），`mirror_urls` 对给定官方 WebSeed URL 返回按最长 `from` 前缀匹配、展开 `${VAR}` 并校验后的有序镜像 URL，`webseed_urls` 返回去重后的官方 URL 加镜像 URL 列表，`expand_url_template` 实现 §2.1 变量展开。核心还通过 `Client::web_seed_mirror_sources` 暴露各已加载清单的镜像表与 `UrlVars`（供引擎集成按提供方分别取候选 URL），并通过 `Client::web_seed_candidates` 返回聚合后的官方加镜像候选列表。该交接仅属 Rust API，不改变 C ABI，也不在核心中发起 WebSeed 下载。
+NCP v0.12 起，核心在清单模型中解析顶层 `web_seed_mirrors`（`Manifest.web_seed_mirrors`），并按协议 §3.5 提供纯 Rust API：`WebSeedMirrors::parse` 做严格类型解析（非法主机列表保留为“存在但无效”，以阻止 legacy 回退；顶层非对象按缺省处理），`mirror_urls` 对给定官方 WebSeed URL 返回按最长 `from` 前缀匹配、展开 `${VAR}` 并校验后的有序镜像 URL，`webseed_urls` 返回去重后的官方 URL 加镜像 URL 列表，`expand_url_template` 实现 §2.1 变量展开。核心还通过 `Client::web_seed_mirror_sources` 暴露各已加载清单的镜像表与 `UrlVars`，并通过 `Client::web_seed_candidates` 返回聚合后的官方加镜像候选列表。
+
+## 引擎镜像表交接
+
+核心把已验证清单的 `web_seed_mirrors` 整理成引擎可用的主机挂载表，通过 Rust 引擎 API 的 `AddTorrentOptions.web_seed_mirrors` 在 `add_torrent` 时交给 fork；该交接不改变 C ABI，核心仍不直接发起 WebSeed 下载。当前所有从清单内容添加种子的下载路径、显式做种路径与版本做种路径都会在添加种子时读取当前已验证清单并带上该表；通过磁力链接添加种子不带表。表由添加种子时的清单快照生成，之后的清单刷新不会改写已经添加的种子，新的添加或重新添加才使用新快照。
+
+表的构造规则：
+
+- 按提供方顺序遍历各 `web_seed_mirror_sources()`；每个提供方清单中出现的每个主机键都生成一个主机项，包括“存在但无效”的键与空挂载列表（这两类生成的主机项挂载列表为空）。
+- 不同提供方出现同一主机时，先出现的提供方获胜（包括先出现的是无效项）；后续提供方的同名主机被忽略。
+- 对有效挂载，`from` 原样保留，`to` 模板使用拥有该主机的提供方的 `UrlVars` 展开；未知变量或未通过 `valid_mirror_base` 的基地址逐条丢弃，同一挂载内重复的展开结果按出现顺序去重。即使挂载的 `to` 全部被丢弃，仍保留该挂载。
+- 清单没有 `web_seed_mirrors` 或其表为空时不贡献主机项。整理结果为空时引擎选项保持空表（引擎按“无外部表”处理，可回退 legacy）。
+
+存在的主机键对引擎是权威的：主机项存在时（即使挂载列表为空）该主机不再回退 `info["ns-mirrors"]`，官方源站 URL 仍保留，由 `source_filter` 决定是否联系。`from` 匹配、模板展开与基地址校验的具体规则见 [manifest.md](manifest.md)。
 
 ## `source_filter` 三种模式
 
@@ -43,7 +56,7 @@ NCP v0.12 起，核心在清单模型中解析顶层 `web_seed_mirrors`（`Manif
 
 当代理模式为 `explicit` 时，`proxy.no_proxy` 同时保存在核心的 Rust HTTP 客户端配置中并经 `ns_no_proxy` 传给引擎会话，供 web seed 请求逐条判断代理豁免；`auto` 与 `disabled` 模式拒绝配置级的 `no_proxy`。引擎自身解析源站、镜像、tracker 与 web seed 连接，因此 Rust HTTP 客户端的连接超时、请求超时与 TLS 额外根证书不覆盖 libtorrent 内部 web seed 请求；这些选项只影响 SDK 自身的 HTTP 调用。
 
-当前没有独立的 web seed 查询、列出或强制切换操作；来源选择与停滞切换完全由引擎按上述设置执行。源站与镜像候选集合由种子元数据、清单 `web_seed_mirrors` 表（经上述 Rust API 交给引擎集成）与引擎 fork 决定，SDK 通过 `ns-schemes`、`ns_source_filter` 与 `ns_no_proxy` 约束它们。上述驻留与停滞参数是否生效取决于所链接的固定 fork；本仓库不包含该 fork 源码，故不对其内部切换算法作超出设置项的断言。
+当前没有独立的 web seed 查询、列出或强制切换操作；来源选择与停滞切换完全由引擎按上述设置执行。源站与镜像候选集合由种子元数据、清单 `web_seed_mirrors` 表（核心按上文“引擎镜像表交接”生成引擎镜像表并随 `add_torrent` 传入）与引擎 fork 决定，SDK 通过 `ns-schemes`、`ns_source_filter` 与 `ns_no_proxy` 约束它们。上述驻留与停滞参数是否生效取决于所链接的固定 fork；本仓库不包含该 fork 源码，故不对其内部切换算法作超出设置项的断言。
 
 ## HTTP web seed 调度器
 
