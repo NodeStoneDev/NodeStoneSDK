@@ -45,4 +45,8 @@ NCP v0.12 起，核心在清单模型中解析顶层 `web_seed_mirrors`（`Manif
 
 当前没有独立的 web seed 查询、列出或强制切换操作；来源选择与停滞切换完全由引擎按上述设置执行。源站与镜像候选集合由种子元数据、清单 `web_seed_mirrors` 表（经上述 Rust API 交给引擎集成）与引擎 fork 决定，SDK 通过 `ns-schemes`、`ns_source_filter` 与 `ns_no_proxy` 约束它们。上述驻留与停滞参数是否生效取决于所链接的固定 fork；本仓库不包含该 fork 源码，故不对其内部切换算法作超出设置项的断言。
 
+## HTTP web seed 调度器
+
+固定 fork 在 `ns_web_seed_stall_*` 之外还提供试验性的 NS web seed 调度器：按连接速率限制在途队列、为同一来源动态增加 HTTP lane，并按来源组聚合停滞检测。它只对 Nodestone 元数据种子启用，普通 peer 与普通 web seed 不受影响。算法、fork 集成点、模拟器结果和已知限制见 [download-scheduler.md](download-scheduler.md)。
+
 适用 SDK 0.5.0 · 最后核对 2026-12-24
