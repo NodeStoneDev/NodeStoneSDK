@@ -21,7 +21,7 @@ NS_LIBTORRENT_BRANCH=NS
 # rate-aware in-flight caps and group-level stall handling); 7766a92b8 scales
 # lanes to max_lanes_per_group and makes web seeds yield to healthy peers.
 # Older libtorrent headers fail the engine shim's build.
-NS_LIBTORRENT_COMMIT=7766a92b8c812ab561c87d4ed7fa21db493b54d6
+NS_LIBTORRENT_COMMIT=5f9c874bb7aded3955dae6b1225e052d06f5927b
 
 # Only deps/try_signal is initialised (webtorrent is off, and OpenSSL is used
 # instead of GnuTLS). The gitlink recorded by the pinned commit above governs
