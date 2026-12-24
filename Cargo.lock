@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "nodestone-capi"
-version = "0.5.1-pre.2"
+version = "0.5.1-pre.3"
 dependencies = [
  "nodestone-core",
  "serde",
@@ -708,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "nodestone-core"
-version = "0.5.1-pre.2"
+version = "0.5.1-pre.3"
 dependencies = [
  "base64 0.22.1",
  "blake2",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "nodestone-engine"
-version = "0.5.1-pre.2"
+version = "0.5.1-pre.3"
 dependencies = [
  "cc",
 ]
