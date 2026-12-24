@@ -1163,9 +1163,14 @@ impl Drop for OperationGuard<'_> {
 impl Client {
     /// Opens a client, creating the cache directories and replaying cached
     /// manifests. Cached state is used without network access during open.
-    pub fn open(config: Config) -> Result<Client> {
+    pub fn open(mut config: Config) -> Result<Client> {
         validate_config(&config)?;
         validate_options(&config.options)?;
+        // Resolve both directories once. The engine joins `save_path` with
+        // rename targets; handing it relative paths makes those two relative
+        // bases compound (for example `work/files/work/files/...`).
+        config.cache_dir = absolute_path(&config.cache_dir)?;
+        config.download_dir = absolute_path(&config.download_dir)?;
         let store = Store::open(config.cache_dir.join(crate::store::STATE_DIR_NAME))?;
         // 0.4 created the download directory while opening the client; keep
         // that guarantee so callers never observe a missing directory.
@@ -7053,5 +7058,32 @@ mod runtime_settings_tests {
             .message
             .contains("timed out waiting for torrent metadata"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn relative_directories_are_resolved_once_at_open() {
+        let cwd = std::env::current_dir().unwrap();
+        let name = format!(
+            ".nodestone-relative-path-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let cache = Path::new(&name).join("cache");
+        let downloads = Path::new(&name).join("downloads");
+        let client = Client::open(Config {
+            providers: vec![Provider::minecraft()],
+            cache_dir: cache.clone(),
+            download_dir: downloads.clone(),
+            options: Options::default(),
+        })
+        .unwrap();
+
+        assert_eq!(client.download_dir(), cwd.join(&downloads));
+        assert!(client.download_dir().is_absolute());
+        drop(client);
+        let _ = fs::remove_dir_all(cwd.join(&name));
     }
 }
