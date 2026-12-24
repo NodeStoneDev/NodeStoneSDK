@@ -280,15 +280,18 @@ fn raw_kv(entries: &[(&str, &str)]) -> Value {
 
 fn install_manifest(routes: &RouteMap, namespace: &str, body: &[u8]) -> String {
     let (signature, public_key) = sign_manifest(body, namespace);
+    let revision =
+        nodestone_core::protocol::manifest::unverified_revision(std::str::from_utf8(body).unwrap())
+            .unwrap();
     route_add(
         routes,
-        &format!("/v011/{namespace}/latest.json"),
+        &format!("/v012/{namespace}/latest.json"),
         200,
         body.to_vec(),
     );
     route_add(
         routes,
-        &format!("/v011/{namespace}/latest.json.minisig"),
+        &format!("/v012/{namespace}/latest.json.{revision}.minisig"),
         200,
         signature.into_bytes(),
     );

@@ -454,7 +454,7 @@ const char *nodestone_libtorrent_version(void);
  * "Unknown" for values not known to this build. Static string; do not free. */
 const char *nodestone_error_code_name(int32_t code);
 
-/* Returns the implemented NCP revision (for example "v0.11") as a static
+/* Returns the implemented NCP revision (for example "v0.12") as a static
  * NUL-terminated string; do not free. */
 const char *nodestone_ncp_version(void);
 

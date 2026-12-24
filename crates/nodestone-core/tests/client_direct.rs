@@ -221,9 +221,9 @@ fn downloads_direct_url_and_integrated_files_with_caller_callbacks() {
     let (body, file_url, url_hash, integrated_hash) = manifest_fixture(&base, namespace);
     server.route("/files/world.bin", 200, b"world!".to_vec());
     let (signature, public_key) = sign_manifest(&body, namespace);
-    server.route(&format!("/v011/{namespace}/latest.json"), 200, body.clone());
+    server.route(&format!("/v012/{namespace}/latest.json"), 200, body.clone());
     server.route(
-        &format!("/v011/{namespace}/latest.json.minisig"),
+        &format!("/v012/{namespace}/latest.json.1.minisig"),
         200,
         signature.into_bytes(),
     );
@@ -377,4 +377,222 @@ fn downloads_direct_url_and_integrated_files_with_caller_callbacks() {
         .fetch_files(&["not a url".to_string()], None, None)
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidArgument);
+}
+
+#[test]
+fn v012_manifest_resolves_nsci_files_and_exposes_mirror_tables() {
+    let server = TestServer::start();
+    let base = server.base();
+    let namespace = "v012";
+    let file_url = format!("{base}/files/world-v012.bin");
+    let file_bytes = b"v012 world";
+    let file_hash = sha256_hex(file_bytes);
+    let nsfid = nsfid_from_url(&file_url).unwrap();
+    server.route("/files/world-v012.bin", 200, file_bytes.to_vec());
+
+    let index_body = serde_json::to_vec(&json!({
+        "revision": 1,
+        "raw_kv": { nsfid.clone(): file_hash.clone() }
+    }))
+    .unwrap();
+    let index_hash = sha256_hex(&index_body);
+    let manifest = json!({
+        "filetype": "nscl/v0.12",
+        "namespace": namespace,
+        "revision": 1,
+        "generatedBy": "nodestone-test",
+        "generateDate": "2026-01-01T00:00:00Z",
+        "nsci": format!("sha256:{index_hash}"),
+        "web_seed_mirrors": {
+            "seed.example": [{
+                "from": "files/",
+                "to": ["https://cdn.example/${NAMESPACE}/${REVISION}"],
+                "note": "primary cdn"
+            }]
+        },
+        "assets": {
+            "torrents": {},
+            "direct_file": {
+                index_hash.clone(): {
+                    "size": index_body.len(),
+                    "delivery": { "integrated": { "payload": base64_encode(&index_body) } }
+                },
+                file_hash.clone(): {
+                    "size": file_bytes.len(),
+                    "delivery": { "url": ["${PROVIDER_URL}/files/world-v012.bin"] }
+                }
+            }
+        }
+    });
+    let body = serde_json::to_vec(&manifest).unwrap();
+    let (signature, public_key) = sign_manifest(&body, namespace);
+    server.route(&format!("/v012/{namespace}/latest.json"), 200, body);
+    server.route(
+        &format!("/v012/{namespace}/latest.json.1.minisig"),
+        200,
+        signature.into_bytes(),
+    );
+
+    let temp = TempRoot::new("v012-integration");
+    let config = Config {
+        providers: vec![Provider {
+            namespace: namespace.to_string(),
+            urls: vec![base.clone()],
+            keys: vec![public_key],
+            allow_legacy_signatures: false,
+        }],
+        cache_dir: temp.cache(),
+        download_dir: temp.downloads(),
+        options: Options {
+            fail_fast: Some(false),
+            ..Options::default()
+        },
+    };
+    let client = Client::open(config).unwrap();
+    assert_eq!(client.refresh_manifest().unwrap(), 1);
+
+    let outcome = client
+        .fetch_files(std::slice::from_ref(&file_url), None, None)
+        .unwrap();
+    let BatchItem::File(file) = &outcome.results[0] else {
+        panic!("v012 file did not download: {:?}", outcome.results[0]);
+    };
+    assert_eq!(file.torrenthash.as_deref(), Some(file_hash.as_str()));
+    assert_eq!(
+        PathBuf::from(&file.local_path),
+        temp.downloads().join("world-v012.bin")
+    );
+    assert_eq!(std::fs::read(&file.local_path).unwrap(), file_bytes);
+
+    let sources = client.web_seed_mirror_sources();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].namespace, namespace);
+    assert_eq!(sources[0].vars.provider_url(), base);
+    assert_eq!(sources[0].vars.namespace(), namespace);
+    assert_eq!(sources[0].vars.revision(), 1);
+    let mounts = sources[0].mirrors.mounts("seed.example").unwrap();
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(mounts[0].from, "files/");
+    assert_eq!(mounts[0].note.as_deref(), Some("primary cdn"));
+
+    let original = "https://seed.example/files/a/b.jar";
+    let expected = format!("https://cdn.example/{namespace}/1/a/b.jar");
+    assert_eq!(
+        sources[0].candidates(original, None),
+        vec![original.to_string(), expected.clone()]
+    );
+    assert_eq!(
+        client.web_seed_candidates(original),
+        vec![original.to_string(), expected]
+    );
+}
+
+#[test]
+fn fetch_files_tier2_downloads_arbitrary_urls_without_manifest_hashes() {
+    let server = TestServer::start();
+    let base = server.base();
+    server.route("/open/plain.bin", 200, b"plain tier two".to_vec());
+    server.route(
+        "/open/signed.txt?token=abc",
+        200,
+        b"query tier two".to_vec(),
+    );
+    let (_sig, public_key) = sign_manifest(b"unused", "tier2");
+
+    let temp = TempRoot::new("tier2");
+    let config = Config {
+        providers: vec![Provider {
+            namespace: "tier2".to_string(),
+            urls: vec![format!("{base}/missing-provider")],
+            keys: vec![public_key],
+            allow_legacy_signatures: false,
+        }],
+        cache_dir: temp.cache(),
+        download_dir: temp.downloads(),
+        options: Options {
+            fail_fast: Some(false),
+            ..Options::default()
+        },
+    };
+    let client = Client::open(config).unwrap();
+    let plain_url = format!("{base}/open/plain.bin");
+    let query_url = format!("{base}/open/signed.txt?token=abc");
+
+    let outcome = client
+        .fetch_files(&[plain_url.clone(), query_url.clone()], None, None)
+        .unwrap();
+    assert_eq!(outcome.ok_count(), 2);
+    assert_eq!(outcome.failure_count(), 0);
+    assert_eq!(outcome.files_verified, 0);
+    assert_eq!(outcome.files_unverifiable, 0);
+
+    let BatchItem::File(plain) = &outcome.results[0] else {
+        panic!("plain URL did not download: {:?}", outcome.results[0]);
+    };
+    assert_eq!(plain.torrenthash, None);
+    assert_eq!(plain.orig_url.as_deref(), Some(plain_url.as_str()));
+    assert!(plain.nsfid.starts_with("url:"));
+    assert_eq!(
+        PathBuf::from(&plain.local_path),
+        temp.downloads().join("plain.bin")
+    );
+    assert_eq!(std::fs::read(&plain.local_path).unwrap(), b"plain tier two");
+
+    let BatchItem::File(query) = &outcome.results[1] else {
+        panic!("query URL did not download: {:?}", outcome.results[1]);
+    };
+    assert_eq!(query.torrenthash, None);
+    assert_eq!(query.orig_url.as_deref(), Some(query_url.as_str()));
+    assert_eq!(
+        PathBuf::from(&query.local_path),
+        temp.downloads().join("signed.txt")
+    );
+    assert_eq!(std::fs::read(&query.local_path).unwrap(), b"query tier two");
+
+    // Explicit destinations work for tier-2 URLs too.
+    let targeted = client
+        .download_files(
+            &[FileRequest {
+                nsfid_or_url: plain_url.clone(),
+                target_path: Some("custom/out.dat".to_string()),
+            }],
+            None,
+            None,
+        )
+        .unwrap();
+    let BatchItem::File(targeted_file) = &targeted.results[0] else {
+        panic!("targeted URL did not download: {:?}", targeted.results[0]);
+    };
+    assert_eq!(
+        PathBuf::from(&targeted_file.local_path),
+        temp.downloads().join("custom").join("out.dat")
+    );
+    assert_eq!(
+        std::fs::read(&targeted_file.local_path).unwrap(),
+        b"plain tier two"
+    );
+
+    // Tier 2 never trusts a previous destination: a changed body replaces it.
+    server.route("/open/plain.bin", 200, b"updated tier two".to_vec());
+    let updated = client
+        .fetch_files(std::slice::from_ref(&plain_url), None, None)
+        .unwrap();
+    assert_eq!(updated.ok_count(), 1);
+    let BatchItem::File(plain_again) = &updated.results[0] else {
+        panic!("updated URL did not download: {:?}", updated.results[0]);
+    };
+    assert_eq!(
+        std::fs::read(&plain_again.local_path).unwrap(),
+        b"updated tier two"
+    );
+
+    // Invalid non-URL input stays an invalid argument, never a network fetch.
+    let invalid = client
+        .fetch_files(&["not a url".to_string()], None, None)
+        .unwrap();
+    assert_eq!(invalid.failure_count(), 1);
+    let BatchItem::Failure(failure) = &invalid.results[0] else {
+        panic!("invalid input unexpectedly succeeded");
+    };
+    assert_eq!(failure.code, ErrorCode::InvalidArgument as i32);
 }

@@ -75,7 +75,7 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 - `nodestone_version()`：返回产品版本字符串的静态指针，不得释放。
 - `nodestone_libtorrent_version()`：返回所链接 libtorrent 的版本字符串；未链接或无法获取时返回 `"unknown"`，不得释放。
 - `nodestone_error_code_name(code)`：返回错误码的符号名，未知数值返回 `"Unknown"`，不得释放。
-- `nodestone_ncp_version()`：返回实现的 NCP 修订（例如 `v0.11`），不得释放。
+- `nodestone_ncp_version()`：返回实现的 NCP 修订（当前为 `v0.12`），不得释放。
 - `nodestone_default_compass_url()` 与 `nodestone_default_metadata_base_url()`：返回内置清单源与 Mojang 元数据镜像地址，不得释放。
 - `nodestone_nsfid_for_url()`：计算输入 URL 的 NSFID（`url:` 加规范化 HTTP(S) URL 的 Base64），忽略首尾空白。成功时向 `out_nsfid` 写入由 `nodestone_string_free` 释放的字符串，将非空的 `error_json` 置为 `NULL` 并返回 0；失败时将 `out_nsfid` 置为 `NULL`，在非空的 `error_json` 中写入错误对象并返回错误码。`out_nsfid` 必须是有效非空指针，`error_json` 可为 `NULL`。
 - `nodestone_string_free()`：释放通过 `char **` 输出或由 `nodestone_nsfid_for_url` 返回的字符串；传入 `NULL` 无操作。不得用于释放静态字符串，也不得重复释放。
@@ -270,6 +270,7 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 补充说明：
 
 - `download_files` 与 `fetch_files` 是带进度的批量操作，进度先以 `scope: "file"` 逐项上报，再以 `scope: "batch"` 结束。单次调用的 `version_metadata_ids` 追加到客户端选项列表并去重，仅对本次调用生效。批量调用在核心产生批量结果时返回 0，即使个别条目失败；此时失败项以 `BatchItem` 失败对象表示。仅当整个操作失败时返回非零错误码。
+- `fetch_files` 接受任意 HTTP(S) URL：URL 若映射到清单/NSCL 中声明了哈希的直链或种子文件（层级 1），默认按声明的哈希或种子元数据校验；若无法在清单中找到声明哈希的条目（层级 2），则直接下载并在存在同名目标时覆盖写入，不做哈希校验，成功项的 `torrenthash` 为 `null`、`orig_url` 为请求的 URL、`nsfid` 为 `url:` 标识。`download_files` 的输入若是合法 HTTP(S) URL 但解析不到清单条目，也按此层级 2 处理；非法非 URL 输入仍返回 `InvalidArgument`。层级 2 不写入直链清单状态，也不参与元数据哈希校验的 `files_verified`/`files_unverifiable` 计数；暂不支持断点续传。
 - `get_file` 与 `get_files` 只解析本地路径，不下载文件负载；`get_torrent` 对种子交付只物化元数据并返回文件树，对直链交付则会下载并校验文件后返回 `local_path`。`get_files` 的单项失败放在 `BatchItem` 中，取消则以顶层 `Cancelled` 返回。
 - `get_torrent` 的 `target_path` 只对直链文件有效，对种子被忽略；非 64 位十六进制哈希会被拒绝。`get_torrent_for_url` 通过清单将原始 URL 映射到交付对象，直链交付同样会下载并校验文件。
 - `seed_torrent` 对新哈希要求提供 `save_path` 或 `content_path`，已在当前会话做种的哈希会直接返回而不再检查路径。`seed_version` 通过已发布 URL 与 NSFID 把已安装版本文件匹配到缓存种子，只选择大小匹配的普通文件，缺失文件保持不动；默认 `seed_dir` 为 `version_json` 所在目录，`assets_dir` 与 `libraries_dir` 默认位于其下的常规目录，`fetch_missing_metadata` 默认 `true`。该操作受做种准入控制，返回 `UploadDisabled`（43）时不检查也不上传，且不产生进度帧。

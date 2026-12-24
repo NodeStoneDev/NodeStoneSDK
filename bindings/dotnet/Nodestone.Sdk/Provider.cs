@@ -66,7 +66,7 @@ namespace Nodestone
 
         /// <summary>
         /// Ordered list of manifest base URLs. The SDK requests
-        /// <c>&lt;base&gt;/v011/&lt;namespace&gt;/latest.json</c> from each in turn
+        /// <c>&lt;base&gt;/v012/&lt;namespace&gt;/latest.json</c> from each in turn
         /// until one verifies.
         /// </summary>
         public IReadOnlyList<string> Urls { get; }

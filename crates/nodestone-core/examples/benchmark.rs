@@ -778,10 +778,14 @@ fn bench_client_loopback(args: &Args, root: &Path) -> Result<Vec<Value>, String>
         MANIFEST_ENTRIES,
     )?;
     let (signature_text, public_key) = sign_manifest(&manifest_body, namespace);
-    let manifest_path = format!("/v011/{namespace}/latest.json");
+    let manifest_path = format!("/v012/{namespace}/latest.json");
+    let manifest_text = std::str::from_utf8(&manifest_body)
+        .map_err(|error| format!("manifest is not UTF-8: {error}"))?;
+    let revision = nodestone_core::protocol::manifest::unverified_revision(manifest_text)
+        .map_err(|error| format!("manifest revision: {error}"))?;
     server.route(&manifest_path, 200, Arc::new(manifest_body));
     server.route(
-        &format!("{manifest_path}.minisig"),
+        &format!("{manifest_path}.{revision}.minisig"),
         200,
         Arc::new(signature_text.into_bytes()),
     );

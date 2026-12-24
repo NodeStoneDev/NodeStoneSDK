@@ -338,9 +338,13 @@ fn manifest_body(
 fn serve_manifest(server: &MiniServer, revision: i64, raw_kv: Value, direct_file: Value) -> String {
     let body = manifest_body(NAMESPACE, revision, raw_kv, json!({}), direct_file);
     let (signature, public_key) = sign_manifest(&body, NAMESPACE);
-    let path = format!("/v011/{NAMESPACE}/latest.json");
+    let path = format!("/v012/{NAMESPACE}/latest.json");
     server.normal(&path, 200, body);
-    server.normal(&format!("{path}.minisig"), 200, signature.into_bytes());
+    server.normal(
+        &format!("{path}.{revision}.minisig"),
+        200,
+        signature.into_bytes(),
+    );
     public_key
 }
 

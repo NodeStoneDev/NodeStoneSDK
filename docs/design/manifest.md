@@ -4,14 +4,14 @@
 
 ## 获取路径与格式标识
 
-每个提供方按 `namespace` 请求 `<base>/v011/<namespace>/latest.json`，并在同一路径追加 `.minisig` 获取分离签名。`base` 是提供方注册时配置的来源 URL，去掉末尾斜杠后使用；来源按配置顺序尝试，最多尝试 `max_sources_to_try` 个（默认 4，非正数按 4 处理）。清单与签名响应都受 `max_manifest_bytes` 限制，默认 32 MiB，非正数按 32 MiB 处理；缓存恢复阶段为条目索引的网络获取设置 16 MiB 上限。
+每个提供方按 `namespace` 请求 `<base>/v012/<namespace>/latest.json`，再从 `<base>/v012/<namespace>/latest.json.<revision>.minisig` 获取分离签名，其中 `<revision>` 只从未验签的清单字节中按最短十进制 JSON 整数读取（无负号、小数点、指数或引号，否则清单无效且不得改写后再定位）。`base` 是提供方注册时配置的来源 URL，去掉末尾斜杠后使用；来源按配置顺序尝试，最多尝试 `max_sources_to_try` 个（默认 4，非正数按 4 处理）。清单与签名响应都受 `max_manifest_bytes` 限制，默认 32 MiB，非正数按 32 MiB 处理；缓存恢复阶段为条目索引的网络获取设置 16 MiB 上限。
 
 `filetype` 只接受两个值：
 
-- `nscl/v0.11`：当前结构，顶层 `nsci` 为 `sha256:<64 位小写十六进制>` 引用，交付条目索引放在 `assets` 中。
+- `nscl/v0.12`：当前结构，顶层 `nsci` 为 `sha256:<64 位小写十六进制>` 引用，交付条目索引放在 `assets` 中。
 - `nscl`：兼容结构，顶层 `nsci` 是对象，`nsci.raw_kv` 内联 NSFID 到哈希的映射；`assets` 可省略，出现时与当前结构一样解析 `torrents` 与 `direct_file` 容器。
 
-顶层公共字段：`filetype`、`namespace`、`revision`、`generatedBy`、`generateDate`。`namespace` 去除首尾空白后不能为空，且必须等于提供方配置的命名空间；`revision` 必须是非负整数；`generatedBy` 与 `generateDate` 必须是字符串。`nscl/v0.11` 还必须有 `nsci` 字符串与 `assets` 对象；`assets.direct_file` 必须存在，发布空对象也合法，`assets.torrents` 可省略。
+顶层公共字段：`filetype`、`namespace`、`revision`、`generatedBy`、`generateDate`。`namespace` 去除首尾空白后不能为空，且必须等于提供方配置的命名空间；`revision` 必须是非负整数；`generatedBy` 与 `generateDate` 必须是字符串。`nscl/v0.12` 还必须有 `nsci` 字符串与 `assets` 对象；`assets.torrents` 与 `assets.direct_file` 都必须存在，发布空对象也合法。可选的顶层 `web_seed_mirrors` 按 §3.5 镜像挂载规则解析，顶层值不是对象时等价于缺省。
 
 ## 交付条目与资产引用
 
@@ -25,11 +25,13 @@
 
 `delivery` 不能为空，也不能同时出现 `integrated` 与 `url` 或 `magnetic`。`url` 与 `magnetic` 同时存在时保留 `url` 作为交付类型，同时记录磁力链接。清单解析不按扩展名猜测载荷类型。
 
-`raw_kv` 的键只能是 `url:` 或 `sha256:` 前缀标识，值必须是 64 位小写十六进制哈希，且每个目标都必须出现在资产容器中。`nscl/v0.11` 的条目索引必须指向 `assets.direct_file` 中由 `nsci` 摘要标识的条目：优先复用状态库中摘要匹配的缓存索引，否则从内嵌载荷或 URL 交付获取；索引交付不允许使用磁力，获取到的字节必须与 `nsci` 的 SHA-256 一致后才解析并缓存 `raw_kv`。索引文档的 `raw_kv` 键值与清单相同，可带可选 `filetype` 与 `revision`。
+`raw_kv` 的键只能是 `url:` 或 `sha256:` 前缀标识，值必须是 64 位小写十六进制哈希，且每个目标都必须出现在资产容器中。`nscl/v0.12` 的条目索引必须指向 `assets.direct_file` 中由 `nsci` 摘要标识的条目：优先复用状态库中摘要匹配的缓存索引，否则从内嵌载荷或 URL 交付获取；索引交付不允许使用磁力，获取到的字节必须与 `nsci` 的 SHA-256 一致后才解析并缓存 `raw_kv`。索引文档的 `raw_kv` 键值与清单同一格式，可带可选 `filetype` 与 `revision`。清单验签通过后，解析得到的顶层 `revision` 必须与定位签名文件时读取的修订号一致。
 
 ## 签名校验与提供方配置
 
-分离签名按行解析：首行以 `untrusted comment:` 开头，第二行是 Base64 签名块，长度固定为 `2 + 8 + 64` 字节，包含算法标识、8 字节 key id 与 64 字节签名；可选第三行 `trusted comment:` 与第四行 64 字节全局签名。支持算法 `ED`（对清单字节的 BLAKE2b-512 摘要签名）与 `Ed`；`Ed` 仅在提供方 `allow_legacy_signatures` 为真时接受。`nscl/v0.11` 校验要求可信注释非空、全局签名存在，且可信注释包含提供方命名空间；缺失全局签名或注释不匹配都会失败。
+分离签名按行解析：首行以 `untrusted comment:` 开头，第二行是 Base64 签名块，长度固定为 `2 + 8 + 64` 字节，包含算法标识、8 字节 key id 与 64 字节签名；可选第三行 `trusted comment:` 与第四行 64 字节全局签名。支持算法 `ED`（对清单字节的 BLAKE2b-512 摘要签名）与 `Ed`；`Ed` 仅在提供方 `allow_legacy_signatures` 为真时接受。校验要求可信注释非空、全局签名存在且可信注释包含提供方命名空间，并核对全局签名；缺失全局签名、可信注释不匹配或签名文件名与实际修订号不一致都会失败。
+
+`web_seed_mirrors` 把官方源主机（含非默认端口时带 `:port`）映射到挂载项 `{from?, to, note?}` 列表。同一主机的 `from` 不得重复，任何类型不符、缺少 `to` 或列表无效都会使该主机的挂载列表无效且不回退 legacy；`from` 以 `/` 开头、含空段或 `.`/`..` 段时视为永不匹配。路径按最长匹配的 `from` 唯一选取，展开各 `to` 模板后校验为无 userinfo、Query、Fragment 且末尾无 `/` 的绝对 `http(s)` 基地址，再以 `基地址 + "/" + tail` 拼接（`tail` 为空时只取基地址）；无匹配、`to` 为空或全部基地址无效时不产生镜像 URL。官方 URL 与镜像 URL 去重且官方 URL 始终保留。Rust API 见 `nodestone_core::protocol::mirrors`（`WebSeedMirrors::parse`、`mirror_urls`、`webseed_urls`、`LegacyMirrors`），并可通过 `Client::web_seed_mirror_sources` 与 `Client::web_seed_candidates` 交给引擎集成。
 
 提供方配置包含 `namespace`、`urls`、`keys` 与 `allow_legacy_signatures`（默认 false）。`urls` 至少一项，每项必须是 `http` 或 `https` 绝对 URL 且不重复；`keys` 至少一项，每项必须是可解码为 8 字节 key id 和 32 字节公钥的 Base64 minisign 公钥且不重复；`namespace` 不能为空或带首尾空白。内置 `minecraft` 提供方使用 `https://compass.nodest.one` 与随版本发布的一把公钥，不启用兼容签名。
 
@@ -51,4 +53,4 @@
 
 按需刷新由 `manifest_ttl_seconds` 决定（默认 60 秒）：`0` 表示每次检查都刷新，负值关闭按时间过期，聚合清单为空、从未记录刷新时间或距上次刷新达到 TTL 时视为过期。尚无任何已加载清单时，按需刷新失败会直接返回错误；已有清单时刷新失败被忽略并继续在现有清单与缓存中查找，已知缓存标识也会在刷新后复查缓存。单次提供方内，清单、签名、签名校验、解析、命名空间核对与索引安装依次尝试，来源不可达、签名缺失或不可信、格式不符合约定、命名空间不符、修订号回退和索引完整性失败分别转换为对应错误；取消立即终止当前刷新，不会在后续来源上重试。
 
-适用 SDK 0.5.0 · 最后核对 2026-12-22
+适用 SDK 0.5.0 · 最后核对 2026-12-24

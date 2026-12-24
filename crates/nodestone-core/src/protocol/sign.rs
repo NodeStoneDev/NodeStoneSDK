@@ -151,7 +151,7 @@ pub fn decode_minisign_public_key(base64_key: &str) -> Option<(Vec<u8>, Vec<u8>)
 
 /// Verifies a parsed signature over `message` with a raw 32-byte key.
 ///
-/// Unlike [`verify_minisign_v011`], this accepts the legacy `Ed` algorithm and
+/// Unlike [`verify_minisign_v012`], this accepts the legacy `Ed` algorithm and
 /// does not require a trusted comment. A present global signature is always
 /// verified.
 pub fn verify_minisign(message: &[u8], signature: &MinisignSignature, public_key: &[u8]) -> bool {
@@ -173,11 +173,11 @@ pub fn verify_minisign(message: &[u8], signature: &MinisignSignature, public_key
     true
 }
 
-/// NCP v0.11 verification: algorithm, trusted comment, namespace, message and
+/// NCP v0.12 verification: algorithm, trusted comment, namespace, message and
 /// global signatures.
 ///
 /// Returns a one-line reason on failure.
-pub fn verify_minisign_v011(
+pub fn verify_minisign_v012(
     message: &[u8],
     signature: &MinisignSignature,
     public_key: &[u8],
@@ -186,7 +186,7 @@ pub fn verify_minisign_v011(
 ) -> std::result::Result<(), String> {
     if signature.algorithm == "Ed" && !allow_legacy {
         return Err(
-            "manifest is signed with the legacy 'Ed' algorithm, which NCP v0.11 rejects; re-sign with minisign's default 'ED' mode"
+            "manifest is signed with the legacy 'Ed' algorithm, which NCP v0.12 rejects; re-sign with minisign's default 'ED' mode"
                 .to_string(),
         );
     }

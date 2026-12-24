@@ -21,7 +21,7 @@
 | URL 规范化与 NSFID 计算 | `nodestone_nsfid_for_url`，以及接受 URL 的解析与下载操作 | `protocol::url::normalize_url`、`nsfid_from_url` | 纯结构化辅助函数；URL 输入在请求解析阶段换算成 NSFID |
 | 清单交付条目解析 | 隐式发生在查询与下载中 | `protocol::manifest::parse_manifest`、`parse_delivery` | 内嵌、URL 与磁力交付都归入统一条目模型 |
 | 条目索引（`raw_kv`）获取与验证 | 隐式发生在刷新与缓存恢复中 | `registry::install_nsci`、`protocol::nsci::parse_verified_nsci` | 引用的索引文档先按 SHA-256 校验再解析，通常由 `.torrent` 展开补齐条目索引 |
-| 直链文件交付 | `download_files`、`fetch_files`、`get_file` | `Client::download_one`、`resolve_direct` | `get_file` 只计算目标路径，不下载；批量下载会落盘并校验 |
+| 直链文件交付 | `download_files`、`fetch_files`、`get_file` | `Client::download_one`、`resolve_direct`、`Client::download_arbitrary` | `get_file` 只计算目标路径，不下载；批量下载会落盘，清单声明哈希的条目默认校验，任意 URL 走无哈希层级 |
 | 种子元数据交付 | `get_torrent`、`get_torrent_for_url`、`list_torrents` | `Client::get_torrent_internal`、`materialize_torrent` | 内嵌、URL 或缓存种子元数据物化到缓存并返回文件树 |
 | 下载种子内文件 | `download_files`、`fetch_files` | `Client::resolve_torrent`、`download_torrent_file`、`download_torrent_group` | 以清单或条目索引中的 NSFID/URL 定位种子文件，交给引擎下载 |
 | 版本元数据文件校验 | `download_files`、`fetch_files` 的 `version_metadata_ids` 与选项 | `metadata` 模块、`Client::verify_downloaded_files` | 用已发布版本元数据比对下载结果的摘要；结果附带 `files_verified` 与 `files_unverifiable` |
@@ -30,18 +30,19 @@
 
 ## 清单与交付字段映射
 
-`protocol::manifest` 解析两类 `latest.json`：当前格式 `nscl/v0.11` 与兼容的合并式 `nscl`。`nscl/v0.11` 把条目索引引用放在顶层 `nsci`，把交付容器放在 `assets.torrents` 与 `assets.direct_file`；`nscl` 直接携带 `nsci.raw_kv`。解析后的 `Manifest` 统一持有修订号、生成信息、索引映射与两个条目容器。
+`protocol::manifest` 解析两类 `latest.json`：当前格式 `nscl/v0.12` 与兼容的合并式 `nscl`。`nscl/v0.12` 把条目索引引用放在顶层 `nsci`，把交付容器放在 `assets.torrents` 与 `assets.direct_file`；`nscl` 直接携带 `nsci.raw_kv`。解析后的 `Manifest` 统一持有修订号、生成信息、索引映射、两个条目容器与可选的 `web_seed_mirrors` 镜像表。
 
 | 清单字段或结构 | 核心模型 | C ABI 0 可见结果 | 校验要点 |
 | --- | --- | --- | --- |
-| `filetype` | `Manifest.filetype`、`v011` | `diagnostics` 的清单信息 | 只接受 `nscl/v0.11` 与 `nscl`；未知标识拒绝 |
+| `filetype` | `Manifest.filetype`、`v012` | `diagnostics` 的清单信息 | 只接受 `nscl/v0.12` 与 `nscl`；未知标识拒绝 |
 | `namespace` | `Manifest.namespace_id` | 提供方命名空间与条目解析范围 | 非空；拉取过程中必须等于提供方配置的命名空间 |
 | `revision` | `Manifest.revision` | `revision`、`local_revision`、`provider_revision` | 非负整数；低于本地修订号的来源触发 `RevisionRollback` |
 | `generatedBy`、`generateDate` | `Manifest.generated_by`、`generate_date` | `diagnostics.manifest_generated_by`、`manifest_generate_date` | 必填字符串，原样保留 |
-| `nsci`（v0.11） | `Manifest.nsci` 与索引摘要 | `diagnostics.manifest_nsci` | 必须为 `sha256:` 加 64 位小写十六进制摘要 |
+| `nsci`（v0.12） | `Manifest.nsci` 与索引摘要 | `diagnostics.manifest_nsci` | 必须为 `sha256:` 加 64 位小写十六进制摘要，并指向 `assets.direct_file` 中的同摘要条目 |
+| `web_seed_mirrors` | `Manifest.web_seed_mirrors`（`protocol::mirrors::WebSeedMirrors`） | 无（Rust API 供引擎集成使用） | 主机到挂载项列表；非法主机列表不回退 legacy，顶层非对象按缺省处理 |
 | `nsci.raw_kv`（兼容格式） | `Manifest.raw_kv` | `entries` 计数与解析结果 | 键只能是 `url:` 或 `sha256:` 前缀标识，值为 64 位小写十六进制哈希，目标必须由资产容器描述 |
 | `assets.torrents.<hash>` | `Manifest.torrents` | `TorrentListing`、`Delivery.meta` | 键为 64 位小写十六进制哈希；每个条目带 `delivery` |
-| `assets.direct_file.<hash>` | `Manifest.direct_files`、`DirectFileEntry.size` | 直链交付与 `files` 元数据 | 键为 64 位小写十六进制 SHA-256；`size` 可省略，省略或缺失时为 -1，不允许负数 |
+| `assets.direct_file.<hash>` | `Manifest.direct_files`、`DirectFileEntry.size` | 直链交付与 `files` 元数据 | 键为 64 位小写十六进制 SHA-256；`size` 可省略，省略、类型不符或为负数时客户端忽略该字段并按未知（-1）处理 |
 | `delivery.integrated` | `DeliveryKind::Integrated` 与载荷字节 | 缓存种子文件或直链内容 | `payload` 必须是非空合法 Base64；声明的 `type` 必须与容器推导的类型一致 |
 | `delivery.url` | `DeliveryKind::Url` 与 URL 列表 | 候选来源，参与下载与元数据获取 | 字符串或非空字符串数组；数组中出现空项即拒绝 |
 | `delivery.magnetic` | `DeliveryKind::Magnetic` 与 `magnet` | `TorrentListing.magnet`、种子元数据来源 | 必须以 `magnet:?` 开头；`assets.direct_file` 中不允许磁力交付 |
