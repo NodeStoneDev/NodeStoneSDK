@@ -77,6 +77,19 @@ impl WebSeedMirrors {
         matches!(self.hosts.get(host), Some(HostEntry::Invalid))
     }
 
+    /// Iterates every present host key in sorted order.
+    ///
+    /// The value is `Some(mounts)` for a host with a valid list (possibly an
+    /// empty list) and `None` for a present-but-invalid list. Presence is
+    /// preserved either way so engine integration can suppress the legacy
+    /// fallback for the host.
+    pub fn host_entries(&self) -> impl Iterator<Item = (&str, Option<&[MirrorMount]>)> {
+        self.hosts.iter().map(|(host, entry)| match entry {
+            HostEntry::Mounts(mounts) => (host.as_str(), Some(mounts.as_slice())),
+            HostEntry::Invalid => (host.as_str(), None),
+        })
+    }
+
     /// Number of host keys, valid or invalid.
     pub fn len(&self) -> usize {
         self.hosts.len()

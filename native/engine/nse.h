@@ -40,7 +40,7 @@ extern "C" {
 #endif
 
 /* Version of this C ABI. Bumped on incompatible layout or signature changes. */
-#define NSE_ABI_VERSION 0u
+#define NSE_ABI_VERSION 1u
 
 /*
  * Capacity needed to hold any torrent id (64 hex chars + NUL). Torrent ids
@@ -204,6 +204,33 @@ typedef struct nse_file_rename
     const char *target_path;
 } nse_file_rename;
 
+/* One mount entry of a prepared Nodestone web_seed_mirrors host list.
+ *
+ * `from` is the literal prefix matched against the NCP-URL-encoded file
+ * subpath within the host directory (empty matches every subpath). `to` holds
+ * expanded, validated absolute http(s) mirror base URLs without a trailing
+ * slash, userinfo, query or fragment. The SDK core performs variable
+ * expansion and validation. */
+typedef struct nse_web_seed_mirror_mount
+{
+    const char *from;
+    const char *const *to;
+    int32_t to_count;
+} nse_web_seed_mirror_mount;
+
+/* One host entry of the prepared web_seed_mirrors table. The host is the
+ * normalized origin host (`host` or `host:port`) as it appears in the file
+ * tree's first level. A host present in the table with no mounts (or an
+ * invalid host list) yields no mirrors and suppresses the legacy
+ * info["ns-mirrors"] fallback for that host. Hosts absent from the table keep
+ * the legacy fallback when the torrent carries one. */
+typedef struct nse_web_seed_mirror_host
+{
+    const char *host;
+    const nse_web_seed_mirror_mount *mounts;
+    int32_t mount_count;
+} nse_web_seed_mirror_host;
+
 typedef struct nse_add_torrent_params
 {
     /* .torrent bytes; mutually exclusive with magnet_uri. */
@@ -231,6 +258,10 @@ typedef struct nse_add_torrent_params
      * "[addr]:port"); requires no tracker/DHT to connect. */
     const char *const *initial_peers;
     int32_t initial_peer_count;
+    /* Optional prepared web_seed_mirrors table from the signed manifest;
+     * requires torrent_bytes. NULL/0 means the table was absent. */
+    const nse_web_seed_mirror_host *web_seed_mirror_hosts;
+    int32_t web_seed_mirror_host_count;
 } nse_add_torrent_params;
 
 typedef struct nse_file_entry

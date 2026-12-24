@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nodestone_engine::{
     AddTorrentOptions, EngineError, MagnetOptions, RuntimeSettings, Session, SessionConfig,
-    TorrentId, TorrentState, TorrentStatus,
+    TorrentId, TorrentState, TorrentStatus, WebSeedMirrorHost, WebSeedMirrorMount,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -30,7 +30,9 @@ use crate::metadata::{MetadataState, VerifyVerdict};
 use crate::protocol::manifest::{
     Delivery as ManifestDelivery, DeliveryKind as ManifestDeliveryKind, Manifest,
 };
-use crate::protocol::mirrors::{UrlVars, WebSeedMirrorSource};
+use crate::protocol::mirrors::{
+    expand_url_template, valid_mirror_base, UrlVars, WebSeedMirrorSource,
+};
 use crate::protocol::sign::decode_minisign_public_key;
 use crate::protocol::torrent::parse_torrent as parse_torrent_v2;
 use crate::protocol::torrent::ParsedTorrent;
@@ -118,6 +120,190 @@ fn apply_store_state(store: &Store, providers: &[ProviderState]) -> Result<Appli
         ));
     }
     Ok((Some(manifest), logs))
+}
+
+/// Builds the engine-facing mirror table from verified provider manifests.
+///
+/// Hosts are visited in provider order and the first provider naming a host
+/// wins, including a present-but-invalid list (which becomes an entry with no
+/// mounts so the host stops using the legacy fallback). Each mount's `to`
+/// templates are expanded with the vars of the provider that owns the host;
+/// unknown variables and invalid bases drop only that base, and duplicate
+/// expanded bases are removed while keeping order.
+fn build_web_seed_mirror_hosts(sources: &[WebSeedMirrorSource]) -> Vec<WebSeedMirrorHost> {
+    let mut hosts = Vec::new();
+    let mut seen_hosts: HashSet<&str> = HashSet::new();
+    for source in sources {
+        for (host, mounts) in source.mirrors.host_entries() {
+            if !seen_hosts.insert(host) {
+                continue;
+            }
+            let mounts = mounts
+                .map(|mounts| {
+                    mounts
+                        .iter()
+                        .map(|mount| {
+                            let mut to: Vec<String> = Vec::new();
+                            for template in &mount.to {
+                                let Some(base) = expand_url_template(template, &source.vars) else {
+                                    continue;
+                                };
+                                if !valid_mirror_base(&base)
+                                    || to.iter().any(|existing| existing == &base)
+                                {
+                                    continue;
+                                }
+                                to.push(base);
+                            }
+                            WebSeedMirrorMount {
+                                from: mount.from.clone(),
+                                to,
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            hosts.push(WebSeedMirrorHost {
+                host: host.to_string(),
+                mounts,
+            });
+        }
+    }
+    hosts
+}
+
+#[cfg(test)]
+mod web_seed_mirror_host_tests {
+    use super::build_web_seed_mirror_hosts;
+    use crate::protocol::mirrors::{UrlVars, WebSeedMirrorSource, WebSeedMirrors};
+    use nodestone_engine::{WebSeedMirrorHost, WebSeedMirrorMount};
+    use serde_json::{json, Value};
+
+    fn source(
+        provider: &str,
+        namespace: &str,
+        revision: i64,
+        mirrors: Value,
+    ) -> WebSeedMirrorSource {
+        WebSeedMirrorSource {
+            namespace: namespace.to_owned(),
+            vars: UrlVars::new(provider, namespace, revision),
+            mirrors: WebSeedMirrors::parse(Some(&mirrors)),
+        }
+    }
+
+    #[test]
+    fn builds_host_entries_in_provider_order_with_first_provider_winning() {
+        let first = source(
+            "https://one.example/root/",
+            "alpha",
+            3,
+            json!({
+                "shared.example": [{
+                    "from": "fixture/",
+                    "to": ["${PROVIDER_URL}/mirror/${NAMESPACE}/${REVISION}"]
+                }],
+                "a.example": [{ "to": ["https://one.example/a"] }]
+            }),
+        );
+        let second = source(
+            "https://two.example",
+            "beta",
+            9,
+            json!({
+                "shared.example": [{ "to": ["https://two.example/shared"] }],
+                "b.example": [{ "from": "fixture/", "to": [] }]
+            }),
+        );
+
+        assert_eq!(
+            build_web_seed_mirror_hosts(&[first, second]),
+            vec![
+                WebSeedMirrorHost {
+                    host: "a.example".to_owned(),
+                    mounts: vec![WebSeedMirrorMount {
+                        from: String::new(),
+                        to: vec!["https://one.example/a".to_owned()],
+                    }],
+                },
+                WebSeedMirrorHost {
+                    host: "shared.example".to_owned(),
+                    mounts: vec![WebSeedMirrorMount {
+                        from: "fixture/".to_owned(),
+                        to: vec!["https://one.example/root/mirror/alpha/3".to_owned()],
+                    }],
+                },
+                WebSeedMirrorHost {
+                    host: "b.example".to_owned(),
+                    mounts: vec![WebSeedMirrorMount {
+                        from: "fixture/".to_owned(),
+                        to: Vec::new(),
+                    }],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn preserves_present_invalid_hosts_and_drops_bad_bases_individually() {
+        let first = source(
+            "https://m.example",
+            "ns",
+            1,
+            json!({
+                "bad.example": [
+                    { "from": "dup", "to": [] },
+                    { "from": "dup", "to": [] }
+                ],
+                "disabled.example": [],
+                "drop-bases.example": [{
+                    "from": "fixture/",
+                    "to": [
+                        "${UNKNOWN}/m",
+                        "https://m.example/x/",
+                        "https://m.example/ok",
+                        "${PROVIDER_URL}/ok"
+                    ]
+                }]
+            }),
+        );
+        let second = source(
+            "https://m.example",
+            "ns",
+            2,
+            json!({
+                "bad.example": [{ "to": ["https://m.example/later"] }]
+            }),
+        );
+
+        assert_eq!(
+            build_web_seed_mirror_hosts(&[first, second]),
+            vec![
+                WebSeedMirrorHost {
+                    host: "bad.example".to_owned(),
+                    mounts: Vec::new(),
+                },
+                WebSeedMirrorHost {
+                    host: "disabled.example".to_owned(),
+                    mounts: Vec::new(),
+                },
+                WebSeedMirrorHost {
+                    host: "drop-bases.example".to_owned(),
+                    mounts: vec![WebSeedMirrorMount {
+                        from: "fixture/".to_owned(),
+                        to: vec!["https://m.example/ok".to_owned()],
+                    }],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn absent_or_empty_tables_produce_no_host_entries() {
+        assert!(build_web_seed_mirror_hosts(&[]).is_empty());
+        let empty = source("https://m.example", "ns", 1, json!({}));
+        assert!(build_web_seed_mirror_hosts(&[empty]).is_empty());
+    }
 }
 
 thread_local! {
@@ -1449,6 +1635,11 @@ impl Client {
             }
         }
         urls
+    }
+
+    /// The prepared engine mirror table from the current verified manifests.
+    fn prepared_web_seed_mirrors(&self) -> Vec<WebSeedMirrorHost> {
+        build_web_seed_mirror_hosts(&self.web_seed_mirror_sources())
     }
 
     pub fn set_upload_limits(&self, limits: UploadLimits) -> Result<()> {
@@ -3361,6 +3552,7 @@ impl Client {
         }
         let base_all = tracker.bytes_done;
         let session = self.engine()?;
+        let web_seed_mirrors = self.prepared_web_seed_mirrors();
         let current_options = self.current_options();
         let stall_limit = if current_options.stall_timeout_seconds <= 0 {
             None
@@ -3426,6 +3618,7 @@ impl Client {
                 add.selected_files = Some(std::mem::take(&mut bucket.selected));
                 add.force_recheck = true;
                 add.renames = std::mem::take(&mut bucket.renames);
+                add.web_seed_mirrors = web_seed_mirrors.clone();
                 match session.add_torrent(&bytes, &add) {
                     Ok(id) => {
                         bucket.id = Some(id);
@@ -4733,6 +4926,7 @@ impl Client {
         options.renames = renames;
         options.force_recheck = resume.is_none();
         options.resume_data = resume;
+        options.web_seed_mirrors = self.prepared_web_seed_mirrors();
         let id = match session.add_torrent(&bytes, &options) {
             Ok(id) => id,
             Err(EngineError::ResumeInvalid(_)) if options.resume_data.is_some() => {
@@ -5436,6 +5630,7 @@ impl Client {
             add_options.renames = renames;
             add_options.force_recheck = resume.is_none();
             add_options.resume_data = resume;
+            add_options.web_seed_mirrors = self.prepared_web_seed_mirrors();
             let session = match self.engine() {
                 Ok(session) => session,
                 Err(error) => {

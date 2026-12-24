@@ -6,21 +6,28 @@
 //! complete loopback download only needs the loopback interface.
 
 use std::fs;
-use std::io::Write;
-use std::net::Ipv4Addr;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nodestone_engine::{
     engine_abi_version, libtorrent_version, parse_torrent, probe_network_cost, AddTorrentOptions,
     EngineError, MagnetOptions, NatTraversal, NetworkCost, ProxyMode, Session, SessionConfig,
-    TorrentId, TorrentInfo, TorrentState, TorrentStatus,
+    TorrentId, TorrentInfo, TorrentState, TorrentStatus, WebSeedMirrorHost, WebSeedMirrorMount,
 };
 
 const TORRENT: &[u8] = include_bytes!("fixtures/nse-fixture.torrent");
+/// Nodestone (NCP) v2 fixture shared with the format tests: two files under
+/// the `libraries.minecraft.net` and `piston-meta.mojang.com` origin hosts.
+const NS_FIXTURE_TORRENT: &[u8] =
+    include_bytes!("../../nodestone-core/tests/fixtures/seeding-fixture.torrent");
+const NS_ALPHA: &[u8] = b"nodestone seeding fixture: alpha\n";
+const NS_BETA: &[u8] = b"nodestone seeding fixture: beta\n";
 const FIXTURE_NAME: &str = "nse-fixture";
 const FIXTURE_HASH_V1: &str = "6c2a7d4b4887980451d5d7a34e65d191a31dc356";
 const HELLO: &[u8] = b"Hello from the nodestone-engine fixture.\n";
@@ -156,6 +163,156 @@ fn read_content(dir: &Path) {
     );
 }
 
+/// A loopback HTTP server that serves the two NCP fixture files from mirror
+/// routes and honours byte ranges (libtorrent web seeds use ranged requests).
+struct MirrorServer {
+    addr: SocketAddr,
+    requests: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl MirrorServer {
+    fn start() -> MirrorServer {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mirror server");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let addr = listener.local_addr().expect("mirror server address");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_requests = Arc::clone(&requests);
+        let thread_stop = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let requests = Arc::clone(&thread_requests);
+                        thread::spawn(move || handle_mirror_request(stream, &requests));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        MirrorServer {
+            addr,
+            requests,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MirrorServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn handle_mirror_request(mut stream: TcpStream, requests: &Mutex<Vec<String>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 4096];
+    while request.len() < 64 * 1024 {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&request).into_owned();
+    // libtorrent may open and close speculative web-seed lane connections
+    // without sending a request. Those are not HTTP requests and must not be
+    // recorded as a bogus "/" path.
+    let Some(target) = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    requests.lock().unwrap().push(target.clone());
+
+    let body: &[u8] = match target.as_str() {
+        "/mirror-alpha/fixture/alpha.txt" => NS_ALPHA,
+        // Mount `from = "fixture"` strips that prefix from the subpath, so
+        // the mirror URL keeps only the tail below the mount point.
+        "/mirror-beta/beta.txt" => NS_BETA,
+        _ => {
+            let response =
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+            let _ = stream.write_all(response);
+            let _ = stream.flush();
+            return;
+        }
+    };
+
+    let requested_range = text.lines().find_map(|line| {
+        let lower = line.to_ascii_lowercase();
+        let value = lower.trim().strip_prefix("range:")?.trim();
+        let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
+        let start: usize = start.trim().parse().ok()?;
+        let end = if end.trim().is_empty() {
+            body.len().saturating_sub(1)
+        } else {
+            end.trim().parse::<usize>().ok()?
+        };
+        Some((start, end))
+    });
+
+    let response = if let Some((start, end)) = requested_range {
+        if start >= body.len() || start > end {
+            let response = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            return;
+        }
+        let end = end.min(body.len() - 1);
+        let slice = &body[start..=end];
+        let mut response = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n\r\n",
+            body.len(),
+            slice.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(slice);
+        response
+    } else {
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        response
+    };
+    let _ = stream.write_all(&response);
+    let _ = stream.flush();
+}
+
 fn describe(status: &TorrentStatus) -> String {
     format!(
         "state={:?} has_metadata={} seeding={} finished={} paused={} errc={} progress={:.3} total={} done={} wanted={} wanted_done={} peers={} seeds={}",
@@ -182,7 +339,7 @@ fn report_versions_and_static_assertions() {
     assert_send_sync::<TorrentInfo>();
     assert_send_sync::<TorrentId>();
 
-    assert_eq!(engine_abi_version(), 0);
+    assert_eq!(engine_abi_version(), 1);
     let version = libtorrent_version();
     assert!(
         version.starts_with("2.1"),
@@ -904,6 +1061,96 @@ fn remove_with_delete_files_and_resume_rejects_wrong_torrent() {
             .join("hello.txt")
             .exists()),
         "hello.txt was not deleted by remove_torrent(delete_files=true)"
+    );
+    session.shutdown().expect("shutdown");
+}
+
+#[test]
+fn web_seed_mirrors_supply_mirror_urls_for_download() {
+    let server = MirrorServer::start();
+    let temp = TempDir::new("mirrors");
+    let mut config = base_config(temp.path());
+    // Only mirror WebSeeds may be contacted, so a completed download proves
+    // the prepared mount table reached libtorrent's Nodestone seed builder.
+    config.source_filter = 1;
+    let session = Session::new(&config).expect("session");
+    let save = temp.path().join("download");
+    let alpha_base = format!("http://{}/mirror-alpha", server.addr());
+    let beta_base = format!("http://{}/mirror-beta", server.addr());
+    let mut options = AddTorrentOptions::new(&save);
+    options.web_seed_mirrors = vec![
+        WebSeedMirrorHost {
+            host: "libraries.minecraft.net".to_owned(),
+            mounts: vec![WebSeedMirrorMount {
+                from: String::new(),
+                to: vec![alpha_base.clone()],
+            }],
+        },
+        WebSeedMirrorHost {
+            host: "piston-meta.mojang.com".to_owned(),
+            mounts: vec![WebSeedMirrorMount {
+                from: "fixture/".to_owned(),
+                to: vec![beta_base.clone()],
+            }],
+        },
+    ];
+    let id = session
+        .add_torrent(NS_FIXTURE_TORRENT, &options)
+        .expect("add NCP torrent with manifest mirrors");
+    assert_eq!(
+        id.as_str(),
+        "a3a3a729dee92dbe99ad6ea7817c4efbb64c77ea9dae13870bd80e94593edee0"
+    );
+
+    let finished = wait_until(Duration::from_secs(20), || {
+        session
+            .torrent_status(&id)
+            .map(|status| status.is_finished || status.progress > 0.999)
+            .unwrap_or(false)
+    });
+    assert!(
+        finished,
+        "mirror web seed download never finished: {:?}",
+        session.torrent_status(&id).map(|s| describe(&s))
+    );
+
+    let alpha_path = save
+        .join("nodestone-seed-fixture")
+        .join("libraries.minecraft.net")
+        .join("fixture")
+        .join("alpha.txt");
+    let beta_path = save
+        .join("nodestone-seed-fixture")
+        .join("piston-meta.mojang.com")
+        .join("fixture")
+        .join("beta.txt");
+    let materialised = wait_until(Duration::from_secs(10), || {
+        fs::read(&alpha_path)
+            .map(|b| b == NS_ALPHA)
+            .unwrap_or(false)
+            && fs::read(&beta_path).map(|b| b == NS_BETA).unwrap_or(false)
+    });
+    assert!(
+        materialised,
+        "mirror-downloaded files missing or wrong: alpha={:?} beta={:?}",
+        fs::read(&alpha_path).ok(),
+        fs::read(&beta_path).ok()
+    );
+
+    let requests = server.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|path| path == "/mirror-alpha/fixture/alpha.txt"),
+        "alpha mirror URL was not requested: {requests:?}"
+    );
+    assert!(
+        requests.iter().any(|path| path == "/mirror-beta/beta.txt"),
+        "beta mirror URL was not requested: {requests:?}"
+    );
+    assert!(
+        requests.iter().all(|path| path.starts_with("/mirror-")),
+        "unexpected non-mirror requests: {requests:?}"
     );
     session.shutdown().expect("shutdown");
 }

@@ -15,10 +15,12 @@
 NS_LIBTORRENT_REPOSITORY=https://github.com/NodeStoneDev/libtorrent-ns
 NS_LIBTORRENT_BRANCH=NS
 
-# fc9e4963c adds the ns_web_seed_stall_* settings the SDK requires.
+# 519ebaf01 adds add_torrent_params::web_seed_mirrors for the prepared NCP
+# manifest mount table. fc9e4963c provides the ns_web_seed_stall_* settings;
 # d0c3489f0 adds the experimental NS HTTP web-seed scheduler (dynamic lanes,
-# rate-aware in-flight caps and group-level stall handling).
-NS_LIBTORRENT_COMMIT=d0c3489f08f46fa77680e273054c5595592a6806
+# rate-aware in-flight caps and group-level stall handling). Older libtorrent
+# headers fail the engine shim's build.
+NS_LIBTORRENT_COMMIT=519ebaf0179c451fa04fa86abf649c0798ee8977
 
 # Only deps/try_signal is initialised (webtorrent is off, and OpenSSL is used
 # instead of GnuTLS). The gitlink recorded by the pinned commit above governs
