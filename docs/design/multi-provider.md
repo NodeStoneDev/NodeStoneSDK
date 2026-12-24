@@ -26,9 +26,10 @@ Compass 客户端可以同时服务多个提供方。每个提供方由命名空
 
 `union_manifest` 按提供方注册顺序遍历已加载清单，生成一个供查询、路径解析与状态库使用的聚合视图：
 
-- 身份字段 `filetype`、`namespace_id`、`generatedBy`、`generateDate`、`source_url` 与 `v011` 取第一个已加载清单的值。
+- 身份字段 `filetype`、`namespace_id`、`generatedBy`、`generateDate`、`source_url` 与 `v012` 取第一个已加载清单的值。
 - 聚合 `revision` 取所有已加载提供方修订号的最大值。
 - `raw_kv`、`torrents`、`direct_files` 按键合并，重复键保留最先注册提供方的值，不覆盖也不报冲突。
+- `web_seed_mirrors` 按主机键合并，重复主机保留最先注册提供方的挂载列表。
 - 没有任何已加载清单时聚合结果为空，列表查询返回空列表。
 
 因此最先注册的提供方在同名条目上具有优先级，包括同名哈希的交付方式与直链尺寸。提供方内部清单中的哈希歧义仍按单清单规则拒绝，即同一哈希不能在该提供方的 `torrents` 与 `direct_file` 两个容器中同时出现。

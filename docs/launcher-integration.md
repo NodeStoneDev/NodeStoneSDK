@@ -61,7 +61,7 @@
 | 只计算本地应落盘路径 | `get_file`、`get_files` | 解析本地路径，不下载字节，无进度事件 |
 | 查询交付对象与文件树 | `get_torrent`、`get_torrent_for_url` | 种子只解析元数据；直链会下载并校验文件 |
 | 下载一批 URL 或 NSFID | `download_files` | 逐项下载到 `target_path` 或默认目录，带进度与取消 |
-| 下载一组原始直链 | `fetch_files` | 以 URL 列表发起，同样返回批量结果 |
+| 下载一组原始直链 | `fetch_files` | 以 URL 列表发起并返回批量结果；清单声明哈希的 URL 会校验，任意 URL 无哈希校验下载 |
 | 交给引擎做种 | `seed_torrent`、`seed_version` | 见 [seeding.md](seeding.md) |
 
 直链请求会被完整校验大小与摘要后落盘；种子请求由引擎加入会话并优先使用 `<cache_dir>/torrents/` 中缓存的 `.torrent`，缺少时再按清单地址获取或使用磁力链接。`get_file` 即使带 `target_path` 也只解析路径；`get_torrent` 的 `target_path` 仅对直链文件有效，种子交付会忽略它，而直链交付会下载并校验该文件。需要下载一批文件时使用批量接口：
