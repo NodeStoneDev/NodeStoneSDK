@@ -1752,6 +1752,12 @@ int32_t nse_session_add_torrent(nse_session* session, nse_add_torrent_params con
             throw_error(NSE_ERR_INVALID_ARGUMENT, "initial_peer_count must be non-negative");
         if (params->initial_peer_count > 0 && !params->initial_peers)
             throw_error(NSE_ERR_INVALID_ARGUMENT, "initial_peers is null");
+        if (params->web_seed_mirror_host_count < 0)
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "web_seed_mirror_host_count must be non-negative");
+        if (params->web_seed_mirror_host_count > 0 && !params->web_seed_mirror_hosts)
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "web_seed_mirror_hosts is null");
+        if (has_magnet && params->web_seed_mirror_host_count > 0)
+            throw_error(NSE_ERR_INVALID_ARGUMENT, "web_seed_mirrors requires a .torrent");
 
         std::lock_guard<std::mutex> lock(session->mutex);
         nse_session& self = *session;
@@ -1797,6 +1803,55 @@ int32_t nse_session_add_torrent(nse_session* session, nse_add_torrent_params con
                 if (!ensure_parent_directory(rename.target_path, &err)) throw_error(NSE_ERR_IO, err);
                 atp.renamed_files[lt::file_index_t(static_cast<int>(rename.file_index))] = rename.target_path;
             }
+
+            // Nodestone (NCP): prepared external mirror mount table from the
+            // signed manifest. The SDK core has already expanded ${VAR}
+            // variables and validated base URLs; libtorrent consumes the
+            // values as given and validates them defensively.
+            for (int32_t h = 0; h < params->web_seed_mirror_host_count; ++h)
+            {
+                nse_web_seed_mirror_host const& host = params->web_seed_mirror_hosts[h];
+                if (!host.host || !*host.host)
+                    throw_error(NSE_ERR_INVALID_ARGUMENT, "web_seed_mirrors host is empty");
+                if (host.mount_count < 0)
+                    throw_error(NSE_ERR_INVALID_ARGUMENT, "web_seed_mirrors mount_count must be non-negative");
+                if (host.mount_count > 0 && !host.mounts)
+                    throw_error(NSE_ERR_INVALID_ARGUMENT, "web_seed_mirrors mounts is null");
+                std::string const host_key(host.host);
+                if (atp.web_seed_mirrors.count(host_key) != 0)
+                    throw_error(NSE_ERR_INVALID_ARGUMENT,
+                                "duplicate web_seed_mirrors host: " + host_key);
+
+                std::vector<lt::web_seed_mirror_mount> mounts;
+                mounts.reserve(static_cast<std::size_t>(host.mount_count));
+                for (int32_t m = 0; m < host.mount_count; ++m)
+                {
+                    nse_web_seed_mirror_mount const& mount = host.mounts[m];
+                    if (mount.to_count < 0)
+                        throw_error(NSE_ERR_INVALID_ARGUMENT, "web_seed_mirrors to_count must be non-negative");
+                    if (mount.to_count > 0 && !mount.to)
+                        throw_error(NSE_ERR_INVALID_ARGUMENT, "web_seed_mirrors to is null");
+                    lt::web_seed_mirror_mount out;
+                    if (mount.from) out.from = mount.from;
+                    out.to.reserve(static_cast<std::size_t>(mount.to_count));
+                    for (int32_t j = 0; j < mount.to_count; ++j)
+                    {
+                        if (!mount.to[j])
+                            throw_error(NSE_ERR_INVALID_ARGUMENT,
+                                        "web_seed_mirrors to contains a null entry");
+                        out.to.emplace_back(mount.to[j]);
+                    }
+                    mounts.push_back(std::move(out));
+                }
+                atp.web_seed_mirrors.emplace(host_key, std::move(mounts));
+            }
+
+            // Nodestone torrents ignore the top-level url-list; their web
+            // seeds are derived from the file tree and mirror metadata (or
+            // the prepared external table) at add-torrent time. Plain
+            // torrents keep the url-list seeds supplied by the .torrent.
+            if (atp.ti->has_ns_metadata())
+                atp.url_seeds.clear();
         }
         else
         {

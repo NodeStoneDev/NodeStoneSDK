@@ -9,7 +9,7 @@
 use std::os::raw::c_char;
 
 /// Must match `NSE_ABI_VERSION` in `nse.h`.
-pub const NSE_ABI_VERSION: u32 = 0;
+pub const NSE_ABI_VERSION: u32 = 1;
 
 /// Bytes needed for any torrent id (64 hex chars + NUL).
 pub const NSE_MAX_ID_LEN: usize = 65;
@@ -135,6 +135,24 @@ pub struct NseFileRename {
     pub target_path: *const c_char,
 }
 
+/// One mount entry of a prepared `web_seed_mirrors` host list.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NseWebSeedMirrorMount {
+    pub from: *const c_char,
+    pub to: *const *const c_char,
+    pub to_count: i32,
+}
+
+/// One host entry of the prepared `web_seed_mirrors` table.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NseWebSeedMirrorHost {
+    pub host: *const c_char,
+    pub mounts: *const NseWebSeedMirrorMount,
+    pub mount_count: i32,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct NseAddTorrentParams {
@@ -151,6 +169,8 @@ pub struct NseAddTorrentParams {
     pub resume_data_len: i64,
     pub initial_peers: *const *const c_char,
     pub initial_peer_count: i32,
+    pub web_seed_mirror_hosts: *const NseWebSeedMirrorHost,
+    pub web_seed_mirror_host_count: i32,
 }
 
 impl Default for NseAddTorrentParams {
@@ -169,6 +189,8 @@ impl Default for NseAddTorrentParams {
             resume_data_len: 0,
             initial_peers: std::ptr::null(),
             initial_peer_count: 0,
+            web_seed_mirror_hosts: std::ptr::null(),
+            web_seed_mirror_host_count: 0,
         }
     }
 }

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ffi::{
     NseAddTorrentParams, NseFileRename, NseRuntimeSettings, NseSessionConfig, NseSessionTotals,
-    NseTorrentStatus, NseTorrentUpload,
+    NseTorrentStatus, NseTorrentUpload, NseWebSeedMirrorHost, NseWebSeedMirrorMount,
 };
 
 /// Errors reported by the engine.
@@ -724,6 +724,7 @@ impl Session {
             .map(|peer| string_cstring("initial_peers", peer))
             .collect::<Result<Vec<CString>>>()?;
         let peer_ptrs = peers.iter().map(|s| s.as_ptr()).collect::<Vec<_>>();
+        let mirrors = mirror_hosts_ffi(&options.web_seed_mirrors)?;
         let mut flags = 0;
         if options.paused {
             flags |= ffi::NSE_ADD_PAUSED;
@@ -757,8 +758,17 @@ impl Session {
             },
             initial_peer_count: i32::try_from(peer_ptrs.len())
                 .map_err(|_| EngineError::InvalidArgument("too many initial peers".to_owned()))?,
+            web_seed_mirror_hosts: if mirrors.hosts.is_empty() {
+                ptr::null()
+            } else {
+                mirrors.hosts.as_ptr()
+            },
+            web_seed_mirror_host_count: mirrors.hosts.len() as i32,
         };
-        self.add_raw(&raw)
+        let result = self.add_raw(&raw);
+        // keep the mirror buffers (pointed to by raw) alive across the call.
+        drop(mirrors);
+        result
     }
 
     /// Adds a torrent from a magnet URI (metadata is fetched asynchronously
@@ -795,6 +805,8 @@ impl Session {
             },
             initial_peer_count: i32::try_from(peer_ptrs.len())
                 .map_err(|_| EngineError::InvalidArgument("too many initial peers".to_owned()))?,
+            web_seed_mirror_hosts: ptr::null(),
+            web_seed_mirror_host_count: 0,
         };
         self.add_raw(&raw)
     }
@@ -1099,6 +1111,124 @@ impl Drop for Session {
     }
 }
 
+/// One mount entry of a prepared Nodestone (NCP) `web_seed_mirrors` host.
+///
+/// `from` is the literal prefix matched against a file's NCP-URL-encoded
+/// subpath below the host directory; an empty prefix matches every subpath.
+/// `to` contains already expanded and validated absolute `http(s)` mirror
+/// base URLs without a trailing `/`, userinfo, query or fragment. The SDK
+/// core performs `${VAR}` expansion and validation before calling the engine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebSeedMirrorMount {
+    pub from: String,
+    pub to: Vec<String>,
+}
+
+/// One host entry of a prepared Nodestone (NCP) `web_seed_mirrors` table.
+///
+/// The host is the normalized origin host (`host` or `host:port`) as it
+/// appears in the file tree's first level. A host present in
+/// [`AddTorrentOptions::web_seed_mirrors`] is authoritative for that host:
+/// an empty `mounts` list (or an invalid list such as duplicate `from`
+/// values) yields no mirror URLs and suppresses the legacy
+/// `info["ns-mirrors"]` fallback for that host. A host absent from the table
+/// falls back to legacy mirrors when the torrent carries them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebSeedMirrorHost {
+    pub host: String,
+    pub mounts: Vec<WebSeedMirrorMount>,
+}
+
+struct MirrorHostsFfi {
+    hosts: Vec<NseWebSeedMirrorHost>,
+    _host_strings: Vec<CString>,
+    _from_strings: Vec<Vec<CString>>,
+    _to_strings: Vec<Vec<Vec<CString>>>,
+    _to_ptrs: Vec<Vec<Vec<*const c_char>>>,
+    _mounts: Vec<Vec<NseWebSeedMirrorMount>>,
+}
+
+fn mirror_hosts_ffi(table: &[WebSeedMirrorHost]) -> Result<MirrorHostsFfi> {
+    i32::try_from(table.len())
+        .map_err(|_| EngineError::InvalidArgument("too many web_seed_mirrors hosts".to_owned()))?;
+
+    let mut host_strings = Vec::with_capacity(table.len());
+    let mut from_strings: Vec<Vec<CString>> = Vec::with_capacity(table.len());
+    let mut to_strings: Vec<Vec<Vec<CString>>> = Vec::with_capacity(table.len());
+    let mut to_ptrs: Vec<Vec<Vec<*const c_char>>> = Vec::with_capacity(table.len());
+    let mut mounts: Vec<Vec<NseWebSeedMirrorMount>> = Vec::with_capacity(table.len());
+
+    for host in table {
+        if host.host.is_empty() {
+            return Err(EngineError::InvalidArgument(
+                "web_seed_mirrors host must not be empty".to_owned(),
+            ));
+        }
+        i32::try_from(host.mounts.len()).map_err(|_| {
+            EngineError::InvalidArgument("too many web_seed_mirrors mounts".to_owned())
+        })?;
+        host_strings.push(string_cstring("web_seed_mirrors host", &host.host)?);
+
+        let mut host_froms = Vec::with_capacity(host.mounts.len());
+        let mut host_tos = Vec::with_capacity(host.mounts.len());
+        let mut host_to_ptrs = Vec::with_capacity(host.mounts.len());
+        let mut host_mounts = Vec::with_capacity(host.mounts.len());
+        for mount in &host.mounts {
+            let from = string_cstring("web_seed_mirrors from", &mount.from)?;
+            let to = mount
+                .to
+                .iter()
+                .map(|base| string_cstring("web_seed_mirrors to", base))
+                .collect::<Result<Vec<CString>>>()?;
+            let to_count = i32::try_from(to.len()).map_err(|_| {
+                EngineError::InvalidArgument("too many web_seed_mirrors to entries".to_owned())
+            })?;
+            let ptrs = to.iter().map(|s| s.as_ptr()).collect::<Vec<_>>();
+            host_mounts.push(NseWebSeedMirrorMount {
+                from: from.as_ptr(),
+                to: if ptrs.is_empty() {
+                    ptr::null()
+                } else {
+                    ptrs.as_ptr()
+                },
+                to_count,
+            });
+            host_froms.push(from);
+            host_tos.push(to);
+            host_to_ptrs.push(ptrs);
+        }
+        from_strings.push(host_froms);
+        to_strings.push(host_tos);
+        to_ptrs.push(host_to_ptrs);
+        mounts.push(host_mounts);
+    }
+
+    let mut hosts = Vec::with_capacity(table.len());
+    for (index, host) in table.iter().enumerate() {
+        let host_mounts = &mounts[index];
+        hosts.push(NseWebSeedMirrorHost {
+            host: host_strings[index].as_ptr(),
+            mounts: if host_mounts.is_empty() {
+                ptr::null()
+            } else {
+                host_mounts.as_ptr()
+            },
+            mount_count: i32::try_from(host.mounts.len()).map_err(|_| {
+                EngineError::InvalidArgument("too many web_seed_mirrors mounts".to_owned())
+            })?,
+        });
+    }
+
+    Ok(MirrorHostsFfi {
+        hosts,
+        _host_strings: host_strings,
+        _from_strings: from_strings,
+        _to_strings: to_strings,
+        _to_ptrs: to_ptrs,
+        _mounts: mounts,
+    })
+}
+
 /// Options for [`Session::add_torrent`].
 #[derive(Debug, Clone)]
 pub struct AddTorrentOptions {
@@ -1120,6 +1250,11 @@ pub struct AddTorrentOptions {
     /// Previously saved resume data (opaque bytes). Invalid data is rejected
     /// with [`EngineError::ResumeInvalid`].
     pub resume_data: Option<Vec<u8>>,
+    /// Prepared Nodestone (NCP) `web_seed_mirrors` table from the signed
+    /// manifest. Empty means the table was absent and legacy
+    /// `info["ns-mirrors"]` fallback applies normally. Ignored for magnet
+    /// additions (which reject a non-empty table).
+    pub web_seed_mirrors: Vec<WebSeedMirrorHost>,
 }
 
 impl AddTorrentOptions {
@@ -1133,6 +1268,7 @@ impl AddTorrentOptions {
             renames: Vec::new(),
             initial_peers: Vec::new(),
             resume_data: None,
+            web_seed_mirrors: Vec::new(),
         }
     }
 }
