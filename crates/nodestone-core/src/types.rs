@@ -67,54 +67,6 @@ impl TorrentMeta {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn payload_size_excludes_padding_files() {
-        let meta = TorrentMeta {
-            torrenthash: "0".repeat(64),
-            name: "sample".to_string(),
-            torrent_file: String::new(),
-            delivery_kind: DeliveryKind::Url,
-            file_count: 3,
-            real_file_count: 2,
-            total_size: 200,
-            from_cache: false,
-            files: vec![
-                TorrentFile {
-                    index: 0,
-                    size: 100,
-                    pad_file: false,
-                    rel_path: "a.bin".to_string(),
-                    orig_url: None,
-                    nsfid: None,
-                },
-                TorrentFile {
-                    index: 1,
-                    size: 50,
-                    pad_file: true,
-                    rel_path: ".pad/50".to_string(),
-                    orig_url: None,
-                    nsfid: None,
-                },
-                TorrentFile {
-                    index: 2,
-                    size: 50,
-                    pad_file: false,
-                    rel_path: "b.bin".to_string(),
-                    orig_url: None,
-                    nsfid: None,
-                },
-            ],
-        };
-        assert_eq!(meta.total_size, 200);
-        assert_eq!(meta.payload_size(), 150);
-        assert_eq!(meta.real_files().count(), 2);
-    }
-}
-
 /// A resolved delivery: torrent metadata and, when materialized, its path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delivery {
@@ -568,5 +520,53 @@ impl std::fmt::Display for Diagnostics {
             writeln!(f, "state shut down")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_size_excludes_padding_files() {
+        let meta = TorrentMeta {
+            torrenthash: "0".repeat(64),
+            name: "sample".to_string(),
+            torrent_file: String::new(),
+            delivery_kind: DeliveryKind::Url,
+            file_count: 3,
+            real_file_count: 2,
+            total_size: 200,
+            from_cache: false,
+            files: vec![
+                TorrentFile {
+                    index: 0,
+                    size: 100,
+                    pad_file: false,
+                    rel_path: "a.bin".to_string(),
+                    orig_url: None,
+                    nsfid: None,
+                },
+                TorrentFile {
+                    index: 1,
+                    size: 50,
+                    pad_file: true,
+                    rel_path: ".pad/50".to_string(),
+                    orig_url: None,
+                    nsfid: None,
+                },
+                TorrentFile {
+                    index: 2,
+                    size: 50,
+                    pad_file: false,
+                    rel_path: "b.bin".to_string(),
+                    orig_url: None,
+                    nsfid: None,
+                },
+            ],
+        };
+        assert_eq!(meta.total_size, 200);
+        assert_eq!(meta.payload_size(), 150);
+        assert_eq!(meta.real_files().count(), 2);
     }
 }
