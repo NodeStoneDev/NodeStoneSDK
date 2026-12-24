@@ -54,7 +54,7 @@
 
 固定提交 `519ebaf01` 还在 `add_torrent_params` 中加入 `web_seed_mirrors`（归一化源主机到已展开、已校验的 `from` 挂载项列表的映射），供引擎垫片把 manifest 的 WebSeed 镜像表在添加种子时交给 libtorrent。键存在即对该主机生效：空挂载列表或无效挂载会禁止该主机的 legacy `info["ns-mirrors"]` 回退；键缺失的主机保留 legacy 回退。Nodestone 种子忽略顶层 `url-list`，官方源 WebSeed 始终保留，镜像 URL 按最长 `from` 匹配拼接。对应 SDK 接口为 `AddTorrentOptions::web_seed_mirrors`（`WebSeedMirrorHost` / `WebSeedMirrorMount`）。
 
-固定提交 `2d5120b26` 合入的调度器仅对 Nodestone 元数据种子启用。它不增加 SDK 设置项，但会按连接速率限制在途请求、为同一来源增加最多 8 条 HTTP lane，并按来源组聚合停滞检测。普通 BitTorrent peer 与非 NS web seed 不受影响；实现说明与模拟器结果见 [design/download-scheduler.md](design/download-scheduler.md)。
+固定提交 `d0c3489f0` 合入的调度器仅对 Nodestone 元数据种子启用。它不增加 SDK 设置项，但会按连接速率限制在途请求、为同一来源增加最多 8 条 HTTP lane，并按来源组聚合停滞检测。普通 BitTorrent peer 与非 NS web seed 不受影响；实现说明与模拟器结果见 [design/download-scheduler.md](design/download-scheduler.md)。
 
 可核实范围：本仓库不包含 fork 的源码树，本文对 fork 行为的描述以当前锁定的 `519ebaf01` 及引擎测试为准；当前可核实的事实还包括锁文件记录、拉取脚本行为、补丁目录为空、垫片引用的上述设置项，以及持续集成与发布工作流都从该固定提交构建。
 
