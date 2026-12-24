@@ -445,9 +445,11 @@ pub struct Config {
     pub providers: Vec<Provider>,
     /// Directory the client owns; its state lives under
     /// `<cache_dir>/.nodestone/` (SQLite database, manifests, metadata cache,
-    /// torrent cache and default session state).
+    /// torrent cache and default session state). A relative path is resolved
+    /// against the process working directory when the client is opened.
     pub cache_dir: PathBuf,
-    /// Directory files are written into.
+    /// Directory files are written into. A relative path is resolved against
+    /// the process working directory when the client is opened.
     pub download_dir: PathBuf,
     /// Session/engine tunables.
     pub options: Options,
