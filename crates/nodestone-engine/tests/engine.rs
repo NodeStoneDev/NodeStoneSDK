@@ -240,12 +240,17 @@ fn handle_mirror_request(mut stream: TcpStream, requests: &Mutex<Vec<String>>) {
         }
     }
     let text = String::from_utf8_lossy(&request).into_owned();
-    let target = text
+    // libtorrent may open and close speculative web-seed lane connections
+    // without sending a request. Those are not HTTP requests and must not be
+    // recorded as a bogus "/" path.
+    let Some(target) = text
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("/")
-        .to_string();
+        .map(str::to_owned)
+    else {
+        return;
+    };
     requests.lock().unwrap().push(target.clone());
 
     let body: &[u8] = match target.as_str() {

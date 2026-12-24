@@ -67,12 +67,16 @@ impl TestServer {
                     }
                 }
                 let request_text = String::from_utf8_lossy(&request).into_owned();
-                let path = request_text
+                // Ignore speculative connections that close without sending a
+                // request line instead of recording them as "/".
+                let Some(path) = request_text
                     .lines()
                     .next()
                     .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/")
-                    .to_string();
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
                 server_requests.lock().unwrap().push(path.clone());
                 let route = server_routes
                     .lock()
