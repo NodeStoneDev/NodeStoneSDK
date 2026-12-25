@@ -20,8 +20,10 @@ NS_LIBTORRENT_BRANCH=NS
 # d0c3489f0 adds the experimental NS HTTP web-seed scheduler (dynamic lanes,
 # rate-aware in-flight caps and group-level stall handling); 7766a92b8 scales
 # lanes to max_lanes_per_group and makes web seeds yield to healthy peers.
+# 49bf469bb uses the whole global lane budget, batches web-seed range
+# requests, returns surplus lanes and retries the download tail sooner.
 # Older libtorrent headers fail the engine shim's build.
-NS_LIBTORRENT_COMMIT=5f9c874bb7aded3955dae6b1225e052d06f5927b
+NS_LIBTORRENT_COMMIT=49bf469bffa4fb1928c862c4a3a4855a113659b6
 
 # Only deps/try_signal is initialised (webtorrent is off, and OpenSSL is used
 # instead of GnuTLS). The gitlink recorded by the pinned commit above governs
