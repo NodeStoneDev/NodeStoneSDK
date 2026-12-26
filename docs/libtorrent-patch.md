@@ -10,7 +10,7 @@
 | --- | --- |
 | 仓库 | `https://github.com/NodeStoneDev/libtorrent-ns` |
 | 分支 | `NS` |
-| 固定提交 | `519ebaf0179c451fa04fa86abf649c0798ee8977` |
+| 固定提交 | `49bf469bffa4fb1928c862c4a3a4855a113659b6` |
 | 子模块 `deps/try_signal` 提交 | `105cce59972f925a33aa6b1c3109e4cd3caf583d` |
 
 选择固定 fork 与固定提交，是因为 SDK 依赖 fork 在 `NS` 分支提供的设置项与 `add_torrent_params` 扩展，而不是跟随分支顶端。锁文件注释说明，提交 `fc9e4963c` 引入了 SDK 需要的 `ns_web_seed_stall_*` 设置，提交 `d0c3489f0` 合入 NS HTTP web seed 调度器（动态 lane、速率感知在途上限与组级停滞处理，见 [design/download-scheduler.md](design/download-scheduler.md)），提交 `519ebaf01` 在 `add_torrent_params` 中加入 `web_seed_mirrors` 外部镜像挂载表并让 Nodestone web seed 消费它；早于包含这些改动的提交无法通过构建。当前引擎垫片还会无条件引用 `ns_source_filter` 与 `ns_no_proxy`（见下文清单）。拉取脚本只把 `deps/try_signal` 作为必需子模块初始化，因为构建关闭了 webtorrent 并改用 OpenSSL。该子模块的 gitlink 由固定提交的源码树决定，锁文件中的对应记录用于审核；若两者不一致，脚本打印警告并以源码树内的 gitlink 为准。
@@ -37,7 +37,7 @@
 - 应用顺序固定为文件名字节序，结果与运行机器区域设置无关；补丁与固定提交必须匹配，升级固定提交时需同步重做或删除补丁。
 - 已有补丁进入 fork 的 `NS` 分支后，应删除对应文件并移动固定提交，避免锁文件与补丁文件形成两份事实来源。
 
-当前事实：固定提交为 `519ebaf0179c451fa04fa86abf649c0798ee8977`，`cmake/fork-pending/` 中没有 `*.patch` 文件，因此拉取结果应为 `fork_pending_patches_count=0`，`.pin.json` 中的 `fork_pending_patches` 为空数组。
+当前事实：固定提交为 `49bf469bffa4fb1928c862c4a3a4855a113659b6`，`cmake/fork-pending/` 中有 1 个补丁 `0001-ns-clear-picker-on-lane-erase.patch`，因此拉取结果应为 `fork_pending_patches_count=1`，`.pin.json` 的 `fork_pending_patches` 记录该补丁的 `name`、`sha256` 与 `bytes`。补丁修复下载连接被重置后的崩溃（issue #19）：`torrent::ns_ensure_web_seed_lanes()` 清理空闲 lane 时直接 `erase` `web_seed_t`，但该表项内嵌的 `torrent_peer` 仍被分片选择器引用，哈希完成后 `torrent::piece_passed()` 会解引用已释放的内存；改为调用 `remove_web_seed_iter()`，先清除选择器中的 peer 引用再删除表项。补丁合入 fork `NS` 分支后应移动固定提交并删除该补丁。
 
 ## 当前 SDK 依赖的 fork 能力
 
@@ -52,11 +52,11 @@
 | `ns_web_seed_stall_limit` | 会话创建与运行期设置；最大降级次数，SDK 默认 24，0 表示不限 |
 | `ns_no_proxy` | 显式代理配置；向 web seed 传递逐条代理豁免列表，取自代理选项的 `no_proxy` |
 
-固定提交 `519ebaf01` 还在 `add_torrent_params` 中加入 `web_seed_mirrors`（归一化源主机到已展开、已校验的 `from` 挂载项列表的映射），供引擎垫片把 manifest 的 WebSeed 镜像表在添加种子时交给 libtorrent。键存在即对该主机生效：空挂载列表或无效挂载会禁止该主机的 legacy `info["ns-mirrors"]` 回退；键缺失的主机保留 legacy 回退。Nodestone 种子忽略顶层 `url-list`，官方源 WebSeed 始终保留，镜像 URL 按最长 `from` 匹配拼接。对应 SDK 接口为 `AddTorrentOptions::web_seed_mirrors`（`WebSeedMirrorHost` / `WebSeedMirrorMount`）。
+提交 `519ebaf01` 还在 `add_torrent_params` 中加入 `web_seed_mirrors`（归一化源主机到已展开、已校验的 `from` 挂载项列表的映射），供引擎垫片把 manifest 的 WebSeed 镜像表在添加种子时交给 libtorrent。键存在即对该主机生效：空挂载列表或无效挂载会禁止该主机的 legacy `info["ns-mirrors"]` 回退；键缺失的主机保留 legacy 回退。Nodestone 种子忽略顶层 `url-list`，官方源 WebSeed 始终保留，镜像 URL 按最长 `from` 匹配拼接。对应 SDK 接口为 `AddTorrentOptions::web_seed_mirrors`（`WebSeedMirrorHost` / `WebSeedMirrorMount`）。
 
-固定提交 `d0c3489f0` 合入的调度器仅对 Nodestone 元数据种子启用。它不增加 SDK 设置项，但会按连接速率限制在途请求、为同一来源增加最多 8 条 HTTP lane，并按来源组聚合停滞检测。普通 BitTorrent peer 与非 NS web seed 不受影响；实现说明与模拟器结果见 [design/download-scheduler.md](design/download-scheduler.md)。
+提交 `d0c3489f0` 合入的调度器仅对 Nodestone 元数据种子启用。它不增加 SDK 设置项，但会按连接速率限制在途请求、为同一来源增加最多 8 条 HTTP lane，并按来源组聚合停滞检测。普通 BitTorrent peer 与非 NS web seed 不受影响；实现说明与模拟器结果见 [design/download-scheduler.md](design/download-scheduler.md)。
 
-可核实范围：本仓库不包含 fork 的源码树，本文对 fork 行为的描述以当前锁定的 `519ebaf01` 及引擎测试为准；当前可核实的事实还包括锁文件记录、拉取脚本行为、补丁目录为空、垫片引用的上述设置项，以及持续集成与发布工作流都从该固定提交构建。
+可核实范围：本仓库不包含 fork 的源码树，本文对 fork 行为的描述以当前锁定的 `49bf469bf`、`cmake/fork-pending/` 中的补丁及引擎测试为准；当前可核实的事实还包括锁文件记录、拉取脚本行为、补丁清单、垫片引用的上述设置项，以及持续集成与发布工作流都从该固定提交构建。
 
 ## 本地复现拉取与构建
 
