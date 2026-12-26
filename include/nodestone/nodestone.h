@@ -146,6 +146,9 @@
  *   "session_state_path": "/path",
  *   "client_id": "string",
  *   "max_web_seed_connections": 0,       // i32 >= 0, 0 and omitted = default 64
+ *   "download_rate_limit": 0,            // i64 0..=2147483647, 0 = unlimited
+ *   "enable_peers": true,                // bool, default true
+ *   "enable_web_seeds": true,            // bool, default true
  *   "source_filter": "both" | "mirror" | "origin", // default "both"
  *   "stall_timeout_seconds": 0,          // i32, 0 and omitted = default 30; negative disables
  *   "max_parallel_torrents": 0,          // i32, 0 and omitted = default 8; negative = unlimited
@@ -191,7 +194,10 @@
  * certificates fail client open as InvalidArgument.
  * Negative upload_limits values and negative max_web_seed_connections are
  * rejected by this ABI as InvalidArgument (parse). Core open validates the
- * remaining option combinations.
+ * remaining option combinations. download_rate_limit limits libtorrent peer
+ * and web-seed traffic for the whole session; direct HTTP downloads are not
+ * affected. enable_peers and enable_web_seeds take effect immediately and
+ * keep the underlying web-seed candidates so a later re-enable can reuse them.
  *
  * Operation envelope (op_json)
  * ----------------------------
@@ -306,6 +312,18 @@
  *   stop_seed                 args {"torrenthash": string} -> {}
  *   set_upload_limits         args {"rate_limit": i64, "daily_limit": i64} -> {}
  *       Both values must be >= 0; 0 means unlimited.
+ *   set_download_rate_limit   args {"rate_limit": i64} -> {}
+ *       Applies to libtorrent peer and web-seed traffic; must be within
+ *       0..=2147483647; 0 means unlimited.
+ *   set_download_threads      args {"threads": i32} -> {}
+ *       Sets max_web_seed_connections for subsequent connections; 0 selects
+ *       the default 64; negative is rejected. Lowering the value does not
+ *       cancel blocks already in flight.
+ *   set_peers_enabled         args {"enabled": bool} -> {}
+ *       Enables or disables BitTorrent peer transport at runtime.
+ *   set_web_seeds_enabled     args {"enabled": bool} -> {}
+ *       Enables or disables HTTP web seeds at runtime; candidates are kept
+ *       for a later re-enable.
  *   upload_policy             args {}                    -> {"upload_policy": UploadPolicy}
  *   set_upload_policy         args UploadPolicy          -> {}
  *       All three UploadPolicy fields are optional booleans with the defaults

@@ -18,9 +18,9 @@
 
 ## 版本与 ABI 策略
 
-SDK 当前稳定版本为 0.5.0，ABI 版本为 0：宏 `NODESTONE_ABI_VERSION` 的值为 `0u`，`nodestone_abi_version()` 返回同一数值。ABI 0 是稳定契约，同一 ABI 版本内的导出符号与 JSON 结构保持兼容；任何不兼容的调整都必须提升 ABI 版本，并同步更新各平台的库名、SONAME、install name 与 Windows DLL 命名规则。
+SDK 当前稳定版本为 0.5.2，ABI 版本为 0：宏 `NODESTONE_ABI_VERSION` 的值为 `0u`，`nodestone_abi_version()` 返回同一数值。ABI 0 是稳定契约，同一 ABI 版本内的导出符号与 JSON 结构保持兼容；任何不兼容的调整都必须提升 ABI 版本，并同步更新各平台的库名、SONAME、install name 与 Windows DLL 命名规则。
 
-`nodestone_version()` 返回产品版本字符串（如 `0.5.0`），它是软件版本而非 ABI 版本；集成方判断二进制兼容性时应检查 `nodestone_abi_version()` 是否等于编译期宏 `NODESTONE_ABI_VERSION`。
+`nodestone_version()` 返回产品版本字符串（如 `0.5.2`），它是软件版本而非 ABI 版本；集成方判断二进制兼容性时应检查 `nodestone_abi_version()` 是否等于编译期宏 `NODESTONE_ABI_VERSION`。
 
 ## 类型与回调
 
@@ -190,6 +190,9 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 | `session_state_path` | 核心默认 | 会话恢复数据目录 |
 | `client_id` | 核心默认 | 客户端标识 |
 | `max_web_seed_connections` | `64` | web seed 连接上限，非负；0 视为默认值 |
+| `download_rate_limit` | `0` | libtorrent 会话级下载限速（字节/秒），范围 `0..=2147483647`；0 表示不限。只限制 peer 与 web seed 流量，不影响直链 HTTP |
+| `enable_peers` | `true` | 是否允许 BitTorrent peer 传输；关闭时断开已有 peer 连接，tracker、DHT、LSD 的发现设置不受影响 |
+| `enable_web_seeds` | `true` | 是否允许 HTTP web seed（含种子 url-list 与 NS 注入源）；关闭时立即断连并保留候选，重新开启后复用 |
 | `source_filter` | `"both"` | `"both"`、`"mirror"` 或 `"origin"`；兼容整数 1/2/3 |
 | `stall_timeout_seconds` | `30` | 停滞判定秒数，0 视为默认值，负数禁用 |
 | `max_parallel_torrents` | `8` | 并行种子数上限，0 视为默认值，负数不限 |
@@ -247,6 +250,10 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 | `seed_state` | `{"torrenthash": string}` | `{"state": "checking"\|"downloading"\|"seeding"\|"finished"\|"stalled"\|"error"\|"unknown"}` |
 | `pause_seed` / `resume_seed` / `stop_seed` | `{"torrenthash": string}` | `{}` |
 | `set_upload_limits` | `{"rate_limit": i64, "daily_limit": i64}` | `{}`，两项均须大于等于 0 |
+| `set_download_rate_limit` | `{"rate_limit": i64}` | `{}`，范围 `0..=2147483647`，0 表示不限；只影响 peer 与 web seed 流量 |
+| `set_download_threads` | `{"threads": i32}` | `{}`，负数拒绝，0 视为默认值 64；只影响后续新建连接，不中止在途分块 |
+| `set_peers_enabled` | `{"enabled": bool}` | `{}`，立即生效；关闭时断开已有 peer 连接 |
+| `set_web_seeds_enabled` | `{"enabled": bool}` | `{}`，立即生效；关闭时断连并保留候选，重新开启后可复用 |
 | `upload_policy` | `{}` | `{"upload_policy": UploadPolicy}` |
 | `set_upload_policy` | `UploadPolicy` | `{}` |
 | `network_cost` | `{}` | `{"network_cost": "unknown"\|"unmetered"\|"metered"}` |
@@ -368,4 +375,4 @@ int main(void) {
 }
 ```
 
-适用 SDK 0.5.0 · 最后核对 2026-12-22
+适用 SDK 0.5.2 · 最后核对 2026-12-26

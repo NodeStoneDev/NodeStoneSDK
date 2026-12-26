@@ -21,6 +21,9 @@ fn defaults_match_the_documented_0_4_values() {
     assert_eq!(options.stall_timeout_seconds, 30);
     assert_eq!(options.max_web_seed_connections, 64);
     assert_eq!(options.max_parallel_torrents, 8);
+    assert_eq!(options.download_rate_limit, 0);
+    assert!(options.enable_peers);
+    assert!(options.enable_web_seeds);
 }
 
 #[test]

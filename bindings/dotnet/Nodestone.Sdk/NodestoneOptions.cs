@@ -37,6 +37,12 @@ namespace Nodestone
         public bool? EnableDht { get; set; }
         public bool? EnableLsd { get; set; }
         public int? MaxWebSeedConnections { get; set; }
+        /// <summary>Download rate limit in bytes per second for libtorrent peer/web-seed traffic; 0 is unlimited.</summary>
+        public long? DownloadRateLimit { get; set; }
+        /// <summary>Whether libtorrent peers may connect and be discovered; null keeps the SDK default.</summary>
+        public bool? EnablePeers { get; set; }
+        /// <summary>Whether libtorrent web seeds may be used; null keeps the SDK default.</summary>
+        public bool? EnableWebSeeds { get; set; }
         public SourceFilterMode? SourceFilter { get; set; }
         public int? UploadRateLimit { get; set; }
         public UploadLimits? UploadLimits { get; set; }
@@ -86,6 +92,9 @@ namespace Nodestone
             Add(options, "session_state_path", SessionStatePath);
             Add(options, "client_id", ClientId);
             Add(options, "max_web_seed_connections", MaxWebSeedConnections);
+            Add(options, "download_rate_limit", DownloadRateLimit);
+            Add(options, "enable_peers", EnablePeers);
+            Add(options, "enable_web_seeds", EnableWebSeeds);
             if (SourceFilter.HasValue)
             {
                 switch (SourceFilter.Value)

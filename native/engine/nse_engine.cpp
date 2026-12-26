@@ -21,6 +21,7 @@
 #include <libtorrent/error_code.hpp>
 #include <libtorrent/file_storage.hpp>
 #include <libtorrent/info_hash.hpp>
+#include <libtorrent/ip_filter.hpp>
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/portmap.hpp>
@@ -45,10 +46,12 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -56,12 +59,14 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
+#include <iomanip>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -133,9 +138,13 @@ struct nse_session
     int32_t port_mapping_external_port = 0;
     std::string port_mapping_last_error;
     std::string port_mapping_external_address;
+    bool diagnostics_enabled = false;
+    std::deque<std::string> diagnostic_events;
 };
 
 namespace {
+
+void capture_diagnostic_alerts(nse_session& self, std::vector<lt::alert*> const& alerts);
 
 // ---------------------------------------------------------------------------
 // Thread-local last error
@@ -589,6 +598,7 @@ int32_t shutdown_locked(nse_session& self)
             // against the save-resume requests below.
             std::vector<lt::alert*> alerts;
             self.session->pop_alerts(&alerts);
+            capture_diagnostic_alerts(self, alerts);
 
             std::vector<std::pair<std::string, lt::torrent_handle>> pending;
             for (auto& entry : self.torrents)
@@ -616,6 +626,7 @@ int32_t shutdown_locked(nse_session& self)
             {
                 incoming.clear();
                 self.session->pop_alerts(&incoming);
+                capture_diagnostic_alerts(self, incoming);
                 for (lt::alert* raw : incoming)
                 {
                     if (auto const* saved = lt::alert_cast<lt::save_resume_data_alert>(raw))
@@ -1283,6 +1294,64 @@ uint32_t probe_windows_network_cost()
 }
 #endif
 
+std::string diagnostics_json_escape(std::string_view value)
+{
+    static char const hex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(value.size() + 16);
+    for (unsigned char c : value)
+    {
+        switch (c)
+        {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20)
+            {
+                out += "\\u00";
+                out += hex[(c >> 4) & 0x0f];
+                out += hex[c & 0x0f];
+            }
+            else
+            {
+                out += static_cast<char>(c);
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+std::string diagnostics_json_double(double value)
+{
+    if (!std::isfinite(value)) return "null";
+    std::ostringstream out;
+    out << std::setprecision(9) << value;
+    return out.str();
+}
+
+void capture_diagnostic_alerts(nse_session& self, std::vector<lt::alert*> const& alerts)
+{
+    if (!self.diagnostics_enabled) return;
+    for (lt::alert* raw : alerts)
+    {
+        if (!raw) continue;
+        std::string event;
+        event.reserve(64 + raw->message().size());
+        event += "{\"type\":\"";
+        event += diagnostics_json_escape(raw->what() ? raw->what() : "alert");
+        event += "\",\"message\":\"";
+        event += diagnostics_json_escape(raw->message());
+        event += "\"}";
+        self.diagnostic_events.push_back(std::move(event));
+    }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1359,6 +1428,8 @@ int32_t nse_session_create(nse_session_config const* config, nse_session** out_s
             throw_error(NSE_ERR_OUT_OF_RANGE, "listen port must be within 0..=65535");
         if (config->upload_rate_limit < 0 || config->upload_rate_limit > static_cast<std::int64_t>(INT32_MAX))
             throw_error(NSE_ERR_OUT_OF_RANGE, "upload_rate_limit must be within 0..=2147483647");
+        if (config->download_rate_limit < 0 || config->download_rate_limit > static_cast<std::int64_t>(INT32_MAX))
+            throw_error(NSE_ERR_OUT_OF_RANGE, "download_rate_limit must be within 0..=2147483647");
         if (config->source_filter < 0 || config->source_filter > 2)
             throw_error(NSE_ERR_OUT_OF_RANGE, "source_filter must be 0, 1, or 2");
         if (config->max_web_seed_connections < 0)
@@ -1429,7 +1500,11 @@ int32_t nse_session_create(nse_session_config const* config, nse_session** out_s
         pack.set_int(lt::settings_pack::max_web_seed_connections,
                      config->max_web_seed_connections > 0
                          ? config->max_web_seed_connections
-                         : 32);
+                         : 64);
+        pack.set_bool(lt::settings_pack::ns_enable_peers, config->enable_peers != 0);
+        pack.set_bool(lt::settings_pack::ns_enable_web_seeds, config->enable_web_seeds != 0);
+        pack.set_int(lt::settings_pack::download_rate_limit,
+                     static_cast<int>(config->download_rate_limit));
         pack.set_int(lt::settings_pack::ns_web_seed_stall_timeout,
                      config->web_seed_stall_timeout_seconds);
         pack.set_int(lt::settings_pack::ns_web_seed_stall_rate, config->web_seed_stall_rate_bytes);
@@ -1467,6 +1542,21 @@ int32_t nse_session_create(nse_session_config const* config, nse_session** out_s
         created->extra_trackers = std::move(trackers);
         created->nat_traversal = config->nat_traversal;
         created->session = std::make_unique<lt::session>(std::move(params));
+        {
+            // libtorrent's constructor assigns loopback/LAN peers to the
+            // unlimited local peer class. Replace that mapping with the
+            // global class so configured rate limits apply to every peer.
+            // This must happen before any torrent is added.
+            lt::ip_filter filter;
+            std::uint32_t const global_class = std::uint32_t{1}
+                << static_cast<std::uint32_t>(lt::session_handle::global_peer_class_id);
+            filter.add_rule(lt::make_address("0.0.0.0"),
+                            lt::make_address("255.255.255.255"), global_class);
+            filter.add_rule(lt::make_address("::"),
+                            lt::make_address("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+                            global_class);
+            created->session->set_peer_class_filter(filter);
+        }
         *out_session = created.release();
         return NSE_OK;
     });
@@ -1544,6 +1634,7 @@ int32_t nse_session_port_mapping_state(nse_session* session, nse_port_mapping_st
         if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
         std::vector<lt::alert*> alerts;
         session->session->pop_alerts(&alerts);
+        capture_diagnostic_alerts(*session, alerts);
         update_port_mapping_from_alerts(*session, alerts);
         out_state->nat_traversal = session->nat_traversal;
         out_state->mapped = session->port_mapping_mapped;
@@ -1605,6 +1696,8 @@ int32_t nse_session_apply_settings(nse_session* session, nse_runtime_settings co
             throw_error(NSE_ERR_OUT_OF_RANGE, "web-seed stall settings must not be negative");
         if (settings->connections_limit < 0)
             throw_error(NSE_ERR_OUT_OF_RANGE, "connections_limit must not be negative");
+        if (settings->download_rate_limit < 0 || settings->download_rate_limit > static_cast<std::int64_t>(INT32_MAX))
+            throw_error(NSE_ERR_OUT_OF_RANGE, "download_rate_limit must be within 0..=2147483647");
         if (settings->nat_traversal < NSE_NAT_OFF || settings->nat_traversal > NSE_NAT_NATPMP)
             throw_error(NSE_ERR_INVALID_ARGUMENT, "nat_traversal must be 0 (off), 1 (auto), 2 (upnp), or 3 (natpmp)");
         std::lock_guard<std::mutex> lock(session->mutex);
@@ -1618,7 +1711,11 @@ int32_t nse_session_apply_settings(nse_session* session, nse_runtime_settings co
         pack.set_int(lt::settings_pack::max_web_seed_connections,
                      settings->max_web_seed_connections > 0
                          ? settings->max_web_seed_connections
-                         : 32);
+                         : 64);
+        pack.set_bool(lt::settings_pack::ns_enable_peers, settings->enable_peers != 0);
+        pack.set_bool(lt::settings_pack::ns_enable_web_seeds, settings->enable_web_seeds != 0);
+        pack.set_int(lt::settings_pack::download_rate_limit,
+                     static_cast<int>(settings->download_rate_limit));
         pack.set_int(lt::settings_pack::ns_web_seed_stall_timeout,
                      settings->web_seed_stall_timeout_seconds);
         pack.set_int(lt::settings_pack::ns_web_seed_stall_rate,
@@ -1633,6 +1730,275 @@ int32_t nse_session_apply_settings(nse_session* session, nse_runtime_settings co
         session->nat_traversal = settings->nat_traversal;
         session->session->apply_settings(pack);
         return NSE_OK;
+    });
+}
+
+int64_t nse_session_diagnostics_json(nse_session* session, char* buffer, int64_t capacity)
+{
+    return call<int64_t>([&]() -> int64_t {
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        if (capacity < 0) throw_error(NSE_ERR_INVALID_ARGUMENT, "capacity must be non-negative");
+        if (capacity > 0 && !buffer) throw_error(NSE_ERR_INVALID_ARGUMENT, "buffer is null");
+        std::lock_guard<std::mutex> lock(session->mutex);
+        if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
+        if (session->diagnostics_enabled)
+            session->session->post_session_stats();
+
+        std::ostringstream out;
+        out << "{\"torrents\":[";
+        bool first_torrent = true;
+        std::int64_t valid_torrents = 0;
+        std::int64_t total_download = 0;
+        std::int64_t total_upload = 0;
+        std::int64_t num_peers = 0;
+        std::int64_t num_seeds = 0;
+        double download_rate = 0.0;
+        double upload_rate = 0.0;
+
+        for (auto const& entry : session->torrents)
+        {
+            lt::torrent_handle const& handle = entry.second;
+            if (!handle.is_valid()) continue;
+            lt::torrent_status const st =
+                handle.status(lt::torrent_handle::query_accurate_download_counters | lt::torrent_handle::query_name);
+            ++valid_torrents;
+            total_download += static_cast<std::int64_t>(st.total_download);
+            total_upload += static_cast<std::int64_t>(st.total_upload);
+            num_peers += st.num_peers;
+            num_seeds += st.num_seeds;
+            download_rate += st.download_payload_rate;
+            upload_rate += st.upload_payload_rate;
+
+            if (!first_torrent) out << ',';
+            first_torrent = false;
+            out << "{\"id\":\"" << diagnostics_json_escape(entry.first) << "\"";
+            out << ",\"name\":\"" << diagnostics_json_escape(st.name) << "\"";
+            out << ",\"state\":" << map_state(st.state);
+            out << ",\"paused\":"
+                << ((handle.flags() & lt::torrent_flags::paused) ? "true" : "false");
+            out << ",\"error\":" << static_cast<int>(st.errc.value());
+            out << ",\"error_message\":\"" << diagnostics_json_escape(st.errc.message()) << "\"";
+            out << ",\"progress\":" << diagnostics_json_double(st.progress);
+            out << ",\"total\":" << static_cast<std::int64_t>(st.total);
+            out << ",\"total_done\":" << static_cast<std::int64_t>(st.total_done);
+            out << ",\"total_wanted\":" << static_cast<std::int64_t>(st.total_wanted);
+            out << ",\"total_wanted_done\":" << static_cast<std::int64_t>(st.total_wanted_done);
+            out << ",\"total_payload_download\":"
+                << static_cast<std::int64_t>(st.total_payload_download);
+            out << ",\"total_payload_upload\":"
+                << static_cast<std::int64_t>(st.total_payload_upload);
+            out << ",\"download_rate\":" << diagnostics_json_double(st.download_payload_rate);
+            out << ",\"upload_rate\":" << diagnostics_json_double(st.upload_payload_rate);
+            out << ",\"num_peers\":" << st.num_peers;
+            out << ",\"num_seeds\":" << st.num_seeds;
+            out << ",\"num_complete\":" << st.num_complete;
+            out << ",\"num_incomplete\":" << st.num_incomplete;
+            out << ",\"active_duration\":" << st.active_duration.count();
+
+            out << ",\"peers\":[";
+            std::vector<lt::peer_info> peers;
+            handle.get_peer_info(peers);
+            bool first_peer = true;
+            for (lt::peer_info const& p : peers)
+            {
+                if (!first_peer) out << ',';
+                first_peer = false;
+                char const* connection = "bittorrent";
+                if ((p.connection_type & lt::peer_info::web_seed) != lt::peer_info::connection_type_t{})
+                    connection = "web_seed";
+                else if ((p.connection_type & lt::peer_info::http_seed) != lt::peer_info::connection_type_t{})
+                    connection = "http_seed";
+                lt::tcp::endpoint const ep = p.remote_endpoint();
+                out << "{\"ip\":\"" << diagnostics_json_escape(ep.address().to_string()) << "\"";
+                out << ",\"port\":" << ep.port();
+                out << ",\"client\":\"" << diagnostics_json_escape(p.client) << "\"";
+                out << ",\"connection_type\":\"" << connection << "\"";
+                out << ",\"outgoing\":"
+                    << ((p.flags & lt::peer_info::outgoing_connection) ? "true" : "false");
+                out << ",\"seed\":" << ((p.flags & lt::peer_info::seed) ? "true" : "false");
+                out << ",\"remote_choked\":"
+                    << ((p.flags & lt::peer_info::remote_choked) ? "true" : "false");
+                out << ",\"upload_only\":" << ((p.flags & lt::peer_info::upload_only) ? "true" : "false");
+                out << ",\"utp_socket\":" << ((p.flags & lt::peer_info::utp_socket) ? "true" : "false");
+                out << ",\"ssl_socket\":" << ((p.flags & lt::peer_info::ssl_socket) ? "true" : "false");
+                out << ",\"source\":"
+                    << static_cast<unsigned int>(static_cast<std::uint8_t>(p.source));
+                out << ",\"flags\":"
+                    << static_cast<unsigned int>(static_cast<std::uint32_t>(p.flags));
+                out << ",\"total_download\":" << static_cast<std::int64_t>(p.total_download);
+                out << ",\"total_upload\":" << static_cast<std::int64_t>(p.total_upload);
+                out << ",\"download_rate\":" << diagnostics_json_double(p.payload_down_speed);
+                out << ",\"upload_rate\":" << diagnostics_json_double(p.payload_up_speed);
+                out << ",\"progress_ppm\":" << p.progress_ppm;
+                out << ",\"queue_bytes\":" << p.queue_bytes;
+                out << ",\"download_queue_length\":" << p.download_queue_length;
+                out << ",\"timed_out_requests\":" << p.timed_out_requests;
+                out << ",\"busy_requests\":" << p.busy_requests;
+                out << ",\"requests_in_buffer\":" << p.requests_in_buffer;
+                out << ",\"target_dl_queue_length\":" << p.target_dl_queue_length;
+                out << ",\"pending_disk_bytes\":" << p.pending_disk_bytes;
+                out << ",\"rtt\":" << p.rtt;
+                out << ",\"failcount\":" << p.failcount;
+                out << ",\"num_hashfails\":" << p.num_hashfails;
+                out << ",\"download_rate_peak\":" << p.download_rate_peak;
+                out << ",\"upload_rate_peak\":" << p.upload_rate_peak;
+                out << "}";
+            }
+
+            out << "],\"web_seeds\":[";
+            lt::ns_torrent_diagnostic diag;
+            handle.ns_diagnostics(diag);
+            bool first_web_seed = true;
+            for (lt::ns_web_seed_diagnostic const& w : diag.web_seeds)
+            {
+                if (!first_web_seed) out << ',';
+                first_web_seed = false;
+                out << "{\"url\":\"" << diagnostics_json_escape(w.url) << "\"";
+                out << ",\"lane_group\":\"" << diagnostics_json_escape(w.lane_group) << "\"";
+                out << ",\"endpoint\":\"" << diagnostics_json_escape(w.endpoint) << "\"";
+                out << ",\"lane\":" << static_cast<unsigned int>(w.lane);
+                out << ",\"is_origin\":" << (w.is_origin ? "true" : "false");
+                out << ",\"connected\":" << (w.connected ? "true" : "false");
+                out << ",\"resolving\":" << (w.resolving ? "true" : "false");
+                out << ",\"disabled\":" << (w.disabled ? "true" : "false");
+                out << ",\"interesting\":" << (w.interesting ? "true" : "false");
+                out << ",\"ephemeral\":" << (w.ephemeral ? "true" : "false");
+                out << ",\"supports_keepalive\":" << (w.supports_keepalive ? "true" : "false");
+                out << ",\"stall_samples\":" << w.stall_samples;
+                out << ",\"lane_slow_samples\":" << w.lane_slow_samples;
+                out << ",\"fail_count\":" << w.fail_count;
+                out << ",\"redirect_depth\":" << w.redirect_depth;
+                out << ",\"total_download\":" << w.total_download;
+                out << ",\"total_upload\":" << w.total_upload;
+                out << "}";
+            }
+
+            out << "],\"scheduler\":{\"groups\":[";
+            bool first_group = true;
+            for (lt::ns_scheduler_group_diagnostic const& g : diag.scheduler_groups)
+            {
+                if (!first_group) out << ',';
+                first_group = false;
+                out << "{\"group\":\"" << diagnostics_json_escape(g.group) << "\"";
+                out << ",\"active\":" << g.active;
+                out << ",\"rate_short\":" << diagnostics_json_double(g.rate_short);
+                out << ",\"rate_long\":" << diagnostics_json_double(g.rate_long);
+                out << ",\"max_long\":" << diagnostics_json_double(g.max_long);
+                out << ",\"first_seen_ms\":" << g.first_seen_ms;
+                out << "}";
+            }
+            out << "],\"entries\":[";
+            bool first_entry = true;
+            for (lt::ns_scheduler_entry_diagnostic const& e : diag.scheduler_entries)
+            {
+                if (!first_entry) out << ',';
+                first_entry = false;
+                out << "{\"id\":" << e.id;
+                out << ",\"group\":\"" << diagnostics_json_escape(e.group) << "\"";
+                out << ",\"active\":" << (e.active ? "true" : "false");
+                out << ",\"laneable\":" << (e.laneable ? "true" : "false");
+                out << ",\"webseed\":" << (e.webseed ? "true" : "false");
+                out << ",\"rate_short\":" << diagnostics_json_double(e.rate_short);
+                out << ",\"rate_long\":" << diagnostics_json_double(e.rate_long);
+                out << ",\"cooldown_until\":" << e.cooldown_until;
+                out << "}";
+            }
+            out << "],\"lane_targets\":{";
+            bool first_lane = true;
+            for (auto const& kv : diag.lane_targets)
+            {
+                if (!first_lane) out << ',';
+                first_lane = false;
+                out << "\"" << diagnostics_json_escape(kv.first) << "\":" << kv.second;
+            }
+            out << "},\"max_web_seed_connections\":" << diag.max_web_seed_connections;
+            out << ",\"peer_priority\":" << (diag.peer_priority ? "true" : "false");
+            out << ",\"stall_retries\":" << diag.stall_retries;
+            out << "}}";
+        }
+
+        out << "],\"totals\":{\"torrent_count\":" << valid_torrents;
+        out << ",\"num_peers\":" << num_peers;
+        out << ",\"num_seeds\":" << num_seeds;
+        out << ",\"total_download\":" << total_download;
+        out << ",\"total_upload\":" << total_upload;
+        out << ",\"download_rate\":" << diagnostics_json_double(download_rate);
+        out << ",\"upload_rate\":" << diagnostics_json_double(upload_rate);
+        out << "}}";
+
+        std::string const result = out.str();
+        std::int64_t const required = static_cast<std::int64_t>(result.size()) + 1;
+        if (capacity > 0)
+        {
+            std::size_t const copy = std::min(result.size(), static_cast<std::size_t>(capacity - 1));
+            std::memcpy(buffer, result.data(), copy);
+            buffer[copy] = '\0';
+        }
+        return required;
+    });
+}
+
+int32_t nse_session_set_diagnostics_enabled(nse_session* session, int32_t enabled)
+{
+    return call<int32_t>([&]() -> int32_t {
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        std::lock_guard<std::mutex> lock(session->mutex);
+        if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
+        lt::settings_pack pack;
+        if (enabled != 0)
+        {
+            std::vector<lt::alert*> pending;
+            session->session->pop_alerts(&pending);
+            session->diagnostic_events.clear();
+            session->diagnostics_enabled = true;
+            pack.set_int(lt::settings_pack::alert_mask, lt::alert_category::all);
+        }
+        else
+        {
+            session->diagnostics_enabled = false;
+            session->diagnostic_events.clear();
+            pack.set_int(lt::settings_pack::alert_mask,
+                         lt::alert_category::error | lt::alert_category::status
+                             | lt::alert_category::storage | lt::alert_category::port_mapping);
+        }
+        session->session->apply_settings(pack);
+        return NSE_OK;
+    });
+}
+
+int64_t nse_session_diagnostics_events_json(nse_session* session, char* buffer, int64_t capacity)
+{
+    return call<int64_t>([&]() -> int64_t {
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        if (capacity < 0) throw_error(NSE_ERR_INVALID_ARGUMENT, "capacity must be non-negative");
+        if (capacity > 0 && !buffer) throw_error(NSE_ERR_INVALID_ARGUMENT, "buffer is null");
+        std::lock_guard<std::mutex> lock(session->mutex);
+        if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
+        std::vector<lt::alert*> alerts;
+        session->session->pop_alerts(&alerts);
+        capture_diagnostic_alerts(*session, alerts);
+        std::string out = "[";
+        bool first = true;
+        if (session->diagnostics_enabled)
+        {
+            for (auto const& event : session->diagnostic_events)
+            {
+                if (!first) out += ',';
+                first = false;
+                out += event;
+            }
+        }
+        out += ']';
+        std::int64_t const required = static_cast<std::int64_t>(out.size()) + 1;
+        if (buffer && capacity > 0)
+        {
+            if (capacity < required)
+                throw_error(NSE_ERR_BUFFER_TOO_SMALL, "diagnostics events buffer is too small");
+            std::memcpy(buffer, out.data(), out.size());
+            buffer[out.size()] = '\0';
+            session->diagnostic_events.clear();
+        }
+        return required;
     });
 }
 
@@ -2038,6 +2404,7 @@ int64_t nse_session_torrent_export(nse_session* session, char const* id, uint8_t
         {
             std::vector<lt::alert*> alerts;
             session->session->pop_alerts(&alerts);
+            capture_diagnostic_alerts(*session, alerts);
             for (lt::alert* raw : alerts)
             {
                 if (auto const* resume = lt::alert_cast<lt::save_resume_data_alert>(raw))
@@ -2132,6 +2499,7 @@ int32_t nse_session_torrent_flush(nse_session* session, char const* id, int32_t 
         for (;;) {
             std::vector<lt::alert*> alerts;
             session->session->pop_alerts(&alerts);
+            capture_diagnostic_alerts(*session, alerts);
             for (lt::alert* raw : alerts) {
                 if (auto const* flushed = lt::alert_cast<lt::cache_flushed_alert>(raw)) {
                     if (flushed->handle.is_valid()

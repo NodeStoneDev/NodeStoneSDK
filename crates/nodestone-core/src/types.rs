@@ -255,6 +255,20 @@ pub struct LogEvent {
     pub message: String,
 }
 
+/// One structured diagnostic event belonging to an operation.
+///
+/// The client's diagnostic sink receives these only while a sink is attached.
+/// The event names and fields are part of the internal diagnostic schema used
+/// by the bundled `nodestone` client; they are not a public C ABI promise.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiagnosticEvent {
+    /// Stable event name, for example `http_request_start`.
+    pub name: String,
+    /// Event-specific fields. URLs in this payload are already stripped of
+    /// credentials, query strings and fragments.
+    pub detail: serde_json::Value,
+}
+
 /// Where a launcher keeps one Minecraft version, for
 /// [`Client::seed_version`](crate::Client::seed_version).
 #[derive(Debug, Clone, PartialEq, Eq)]

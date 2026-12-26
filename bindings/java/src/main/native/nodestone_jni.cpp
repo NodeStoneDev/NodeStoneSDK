@@ -2244,4 +2244,82 @@ Java_io_nodestone_sdk_NodestoneClient_nativeOptionsJson(JNIEnv* env, jclass, jlo
     }
 }
 
+JNIEXPORT void JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeSetDownloadRateLimit(JNIEnv* env, jclass,
+                                                                 jlong handle,
+                                                                 jlong bytes_per_second) {
+    if (!init_cache(env)) return;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["rate_limit"] = static_cast<int64_t>(bytes_per_second);
+        CallResult result =
+                call_operation(env, ctx, "set_download_rate_limit", args, nullptr);
+        if (!check_result(env, result)) return;
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeSetDownloadThreads(JNIEnv* env, jclass, jlong handle,
+                                                               jint threads) {
+    if (!init_cache(env)) return;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["threads"] = static_cast<int64_t>(threads);
+        CallResult result = call_operation(env, ctx, "set_download_threads", args, nullptr);
+        if (!check_result(env, result)) return;
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeSetPeersEnabled(JNIEnv* env, jclass, jlong handle,
+                                                            jboolean enabled) {
+    if (!init_cache(env)) return;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["enabled"] = (enabled == JNI_TRUE);
+        CallResult result = call_operation(env, ctx, "set_peers_enabled", args, nullptr);
+        if (!check_result(env, result)) return;
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeSetWebSeedsEnabled(JNIEnv* env, jclass, jlong handle,
+                                                               jboolean enabled) {
+    if (!init_cache(env)) return;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["enabled"] = (enabled == JNI_TRUE);
+        CallResult result = call_operation(env, ctx, "set_web_seeds_enabled", args, nullptr);
+        if (!check_result(env, result)) return;
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+    }
+}
+
 }  // extern "C"

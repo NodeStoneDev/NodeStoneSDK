@@ -521,6 +521,9 @@ fn open_basic_operations_and_structured_errors() {
     assert_eq!(value["options"]["source_filter"], json!(1));
     assert_eq!(value["options"]["metadata_verification"], json!(4));
     assert_eq!(value["options"]["max_web_seed_connections"], json!(64));
+    assert_eq!(value["options"]["download_rate_limit"], json!(0));
+    assert_eq!(value["options"]["enable_peers"], json!(true));
+    assert_eq!(value["options"]["enable_web_seeds"], json!(true));
     assert!(value["options"]["user_agent"]
         .as_str()
         .is_some_and(|agent| agent.starts_with("NodestoneSDK/")));
@@ -533,7 +536,7 @@ fn open_basic_operations_and_structured_errors() {
     let (rc, value) = unsafe {
         call_op(
             client,
-            r#"{"op":"set_options","args":{"enable_dht":false,"source_filter":2,"metadata_verification":2,"max_parallel_torrents":4,"stall_timeout_seconds":-1}}"#,
+            r#"{"op":"set_options","args":{"enable_dht":false,"source_filter":2,"metadata_verification":2,"max_parallel_torrents":4,"stall_timeout_seconds":-1,"download_rate_limit":500,"enable_peers":false,"enable_web_seeds":false}}"#,
             None,
             ptr::null_mut(),
             ptr::null_mut(),
@@ -541,6 +544,136 @@ fn open_basic_operations_and_structured_errors() {
     };
     assert_eq!(rc, 0, "set_options failed: {value}");
     assert_eq!(value, json!({}));
+    let (rc, value) = unsafe {
+        call_op(
+            client,
+            r#"{"op":"options_json","args":{}}"#,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "options_json failed: {value}");
+    assert_eq!(value["options"]["download_rate_limit"], json!(500));
+    assert_eq!(value["options"]["enable_peers"], json!(false));
+    assert_eq!(value["options"]["enable_web_seeds"], json!(false));
+
+    // Download controls: settings patch and immediate runtime operations.
+    let (rc, value) = unsafe {
+        call_op(
+            client,
+            r#"{"op":"set_download_rate_limit","args":{"rate_limit":123456}}"#,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "set_download_rate_limit failed: {value}");
+    let (rc, value) = unsafe {
+        call_op(
+            client,
+            r#"{"op":"set_download_threads","args":{"threads":0}}"#,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "set_download_threads failed: {value}");
+    let (rc, value) = unsafe {
+        call_op(
+            client,
+            r#"{"op":"set_peers_enabled","args":{"enabled":false}}"#,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "set_peers_enabled failed: {value}");
+    let (rc, value) = unsafe {
+        call_op(
+            client,
+            r#"{"op":"set_web_seeds_enabled","args":{"enabled":false}}"#,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "set_web_seeds_enabled failed: {value}");
+    let (rc, value) = unsafe {
+        call_op(
+            client,
+            r#"{"op":"options_json","args":{}}"#,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "options_json failed: {value}");
+    assert_eq!(value["options"]["download_rate_limit"], json!(123456));
+    assert_eq!(value["options"]["max_web_seed_connections"], json!(64));
+    assert_eq!(value["options"]["enable_peers"], json!(false));
+    assert_eq!(value["options"]["enable_web_seeds"], json!(false));
+    for (op, expected) in [
+        (
+            r#"{"op":"set_peers_enabled","args":{"enabled":true}}"#,
+            true,
+        ),
+        (
+            r#"{"op":"set_web_seeds_enabled","args":{"enabled":true}}"#,
+            true,
+        ),
+    ] {
+        let (rc, value) = unsafe { call_op(client, op, None, ptr::null_mut(), ptr::null_mut()) };
+        assert_eq!(rc, 0, "{op} failed: {value}");
+        let field = if expected {
+            if op.contains("peers") {
+                "enable_peers"
+            } else {
+                "enable_web_seeds"
+            }
+        } else {
+            ""
+        };
+        let (rc, value) = unsafe {
+            call_op(
+                client,
+                r#"{"op":"options_json","args":{}}"#,
+                None,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "options_json failed: {value}");
+        assert_eq!(value["options"][field], json!(expected));
+    }
+
+    // Invalid values leave the previous controls untouched.
+    for invalid in [
+        r#"{"op":"set_download_rate_limit","args":{"rate_limit":-1}}"#,
+        r#"{"op":"set_download_threads","args":{"threads":-1}}"#,
+        r#"{"op":"set_peers_enabled","args":{"enabled":1}}"#,
+        r#"{"op":"set_web_seeds_enabled","args":{"bogus":true}}"#,
+    ] {
+        let (rc, value) =
+            unsafe { call_op(client, invalid, None, ptr::null_mut(), ptr::null_mut()) };
+        assert_ne!(rc, 0, "invalid control should fail: {invalid}");
+        assert_error_shape(&value, rc);
+        assert_eq!(value["code"], json!(1));
+    }
+    let (rc, value) = unsafe {
+        call_op(
+            client,
+            r#"{"op":"options_json","args":{}}"#,
+            None,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "options_json failed: {value}");
+    assert_eq!(value["options"]["download_rate_limit"], json!(123456));
+    assert_eq!(value["options"]["max_web_seed_connections"], json!(64));
+    assert_eq!(value["options"]["enable_peers"], json!(true));
+    assert_eq!(value["options"]["enable_web_seeds"], json!(true));
 
     let (rc, value) = unsafe {
         call_op(
