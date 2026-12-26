@@ -17,7 +17,7 @@
 | .NET SDK | 8.0.x（CI 验证版本） | 构建与运行 .NET 绑定和冒烟项目 |
 | 其他工具 | Git、Python 3.8+；Linux 打包时另需 `patchelf` | 拉取脚本写 `.pin.json`；打包脚本生成 SBOM、NOTICES、`native.json` 与归档 |
 
-Linux CI 的完整依赖集合为 `build-essential cmake ninja-build git pkg-config libboost-dev libssl-dev libsqlite3-dev zlib1g-dev`；macOS CI 使用 Homebrew 的 `cmake`、`ninja`、`boost`、`openssl@3`；Windows x64 CI 在 MSYS2 UCRT64 中安装 GCC、CMake、Ninja、make、Perl、SQLite、zlib、Boost、Python 与 Git，并从锁定源码构建最小静态 OpenSSL；Windows arm64 CI 在 MSYS2 CLANGARM64 中安装 clang、lld、CMake、Ninja、OpenSSL、SQLite、zlib、Boost、Python 与 Git。Rust 使用 `stable` 工具链并安装 `rustfmt`、`clippy` 组件；Windows x64 使用 `stable-x86_64-pc-windows-gnu`，Windows arm64 使用 `stable` 并安装 `aarch64-pc-windows-gnullvm` 目标。
+Linux CI 与发布任务的完整依赖集合为 `build-essential cmake ninja-build git pkg-config libboost-dev libssl-dev libsqlite3-dev zlib1g-dev`；macOS 发布任务使用 Homebrew 的 `cmake`、`ninja`、`boost`、`openssl@3`；Windows x64 CI 在 MSYS2 UCRT64 中安装 GCC、CMake、Ninja、make、Perl、SQLite、zlib、Boost、Python 与 Git，并从锁定源码构建最小静态 OpenSSL；Windows arm64 发布任务在 MSYS2 CLANGARM64 中安装 clang、lld、CMake、Ninja、OpenSSL、SQLite、zlib、Boost、Python 与 Git。Rust 使用 `stable` 工具链并安装 `rustfmt`、`clippy` 组件；Windows x64 使用 `stable-x86_64-pc-windows-gnu`，Windows arm64 使用 `stable` 并安装 `aarch64-pc-windows-gnullvm` 目标。
 
 ## 拉取与构建固定提交的 libtorrent
 
@@ -55,7 +55,7 @@ CI 使用同一组开关：`MinSizeRel` 构建类型、共享库、关闭 webtor
 | 1 | 保守裁剪 | 关闭 streaming、super-seeding、share-mode |
 | 2 | 完整裁剪集（发布默认） | 在 1 基础上关闭 logging、mutable-torrents、I2P、mmap 磁盘读写 |
 
-构建 SDK 时设置 `NODESTONE_TRIM_LEVEL`（0/1/2，未设置时为 0）。级别 1 与 2 要求 libtorrent 前缀存在 `share/nodestone/libtorrent-trim.txt` stamp，且级别与 `NODESTONE_TRIM_LEVEL` 一致；`crates/nodestone-engine/build.rs` 会编译并运行布局探针，把 libtorrent 结构布局与裁剪开关指纹写入生成的 `nse_layout.h`。`nse_session_create` 会再次计算指纹，不一致时返回 `NSE_ERR_ABI_MISMATCH`。修改裁剪级别后必须同时重建 libtorrent 与 SDK。CI 和发布工作流默认使用级别 2，并额外用 `trim-matrix` 在 Linux x64 上测试级别 0、1、2；`native.json` 的 `libtorrent_trim` 字段记录级别、标签与宏列表。发布默认关闭 logging、mutable-torrents、I2P 与 mmap 磁盘 I/O；依赖这些能力的下游需要显式使用级别 1 构建。
+构建 SDK 时设置 `NODESTONE_TRIM_LEVEL`（0/1/2，未设置时为 0）。级别 1 与 2 要求 libtorrent 前缀存在 `share/nodestone/libtorrent-trim.txt` stamp，且级别与 `NODESTONE_TRIM_LEVEL` 一致；`crates/nodestone-engine/build.rs` 会编译并运行布局探针，把 libtorrent 结构布局与裁剪开关指纹写入生成的 `nse_layout.h`。`nse_session_create` 会再次计算指纹，不一致时返回 `NSE_ERR_ABI_MISMATCH`。修改裁剪级别后必须同时重建 libtorrent 与 SDK。CI 和发布工作流默认使用级别 2；`native.json` 的 `libtorrent_trim` 字段记录级别、标签与宏列表。发布默认关闭 logging、mutable-torrents、I2P 与 mmap 磁盘 I/O；依赖这些能力的下游需要显式使用级别 1 构建。
 
 ## 指定依赖前缀
 

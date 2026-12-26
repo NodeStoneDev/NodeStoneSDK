@@ -16,7 +16,7 @@
 
 | 范围 | Linux x64 / arm64 | Windows x64 | Windows arm64 | macOS arm64 / x64 |
 | --- | --- | --- | --- | --- |
-| 持续集成 `ci.yml` | Rust 格式、Clippy 与工作区测试；C 冒烟；Java 与 .NET 绑定构建及冒烟 | 与 Linux 相同的 Rust、C 与绑定步骤 | 与 Linux 相同的 Rust、C 与绑定步骤（gnullvm） | 与 Linux 相同的 Rust、C 与绑定步骤 |
+| 持续集成 `ci.yml` | Rust 格式、Clippy 与工作区测试；C 冒烟；Java 与 .NET 绑定构建及冒烟 | 与 Linux 相同的 Rust、C 与绑定步骤 | 不在默认门槛（发布工作流构建） | 不在默认门槛（发布工作流构建） |
 | 发布 `native-release.yml` | release 构建与测试；C 冒烟；Java 与 .NET 构建测试；打包 | 同左 | 同左 | 同左 |
 | 发布产物 | native、java、dotnet 三类归档及校验文件 | 同左 | 同左 | 同左 |
 
@@ -28,7 +28,7 @@
 
 1. **其他平台**：当前构建与发布矩阵为 Linux x64/arm64、Windows x64、Windows arm64（MSYS2 CLANGARM64、`aarch64-pc-windows-gnullvm`）与 macOS arm64/x64；MSVC 等其他平台仍不支持。
 2. **归档安装冒烟**：`verify` 任务已解包检查布局、动态库标识、运行时依赖闭包与 ABI 标识，但尚未在干净环境实际编译并运行 C/Java/.NET 冒烟；验收步骤已整理在 [real-network-acceptance.md](real-network-acceptance.md)，仍需按平台实际执行并记录结果。
-3. **裁剪体积基线**：`ci.yml` 的 `trim-matrix` 在 Linux x64 记录 level 0/1/2 的库体积；Windows 与 macOS 的基线和回归阈值尚未采集，需在固定 runner 上记录后再设阈值。
+3. **裁剪体积基线**：Linux、Windows 与 macOS 的库体积基线和回归阈值尚未在固定 runner 上采集，需记录后再设阈值。
 
 ### 离线端到端测试
 

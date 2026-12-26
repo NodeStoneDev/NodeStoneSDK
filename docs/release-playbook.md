@@ -8,7 +8,7 @@
 - 触发自动发布的标签格式为 `native-v<SDK 版本>`，例如当前版本的标签是 `native-v0.5.0`。推送该格式的标签会运行六个平台的构建任务与逐平台归档校验任务，全部成功后才执行发布任务。
 - 预发布判断基于去掉 `native-v` 前缀后的版本字符串：包含连字符 `-` 时，发布任务自动传入 `--prerelease`；不含连字符时按正式版本发布。标签名前缀不参与该判断。
 - 手动试运行（`workflow_dispatch`）用于验证六平台构建、打包与归档校验。在 Actions 页面选择 `native-release`，填入 `version` 后运行即可；此时发布任务的条件不满足，不会创建或修改 GitHub Release，只会上传六个平台的构建产物。合并发布前应先完成一次手动试运行，或确认分支上的提交已有通过的发布工作流记录。
-- 不要用 `ci.yml` 的普通分支构建代替发布验证：`ci.yml` 会在六个平台（含 Windows arm64）检查 Rust 与 C 冒烟测试，以及 Java 与 .NET 绑定构建和冒烟，但不生成发布压缩包，也不执行归档校验。
+- 不要用 `ci.yml` 的普通分支构建代替发布验证：`ci.yml` 的默认门槛只在 Linux x64、Linux arm64 与 Windows x64 上检查 Rust 与 C 冒烟测试，以及 Java 与 .NET 绑定构建和冒烟；Windows arm64 与 macOS 只在 `native-release.yml` 中构建。`ci.yml` 不生成发布压缩包，也不执行归档校验。
 
 ## 工作流阶段
 
@@ -97,7 +97,7 @@ sha256sum -c *.sha256
 - [ ] 根 `Cargo.toml` 的工作区版本已经确定，且与计划使用的 `native-v<SDK 版本>` 标签后缀一致；`Cargo.lock` 已随依赖变化提交。
 - [ ] `NODESTONE_TRIM_LEVEL=2` 与 libtorrent 前缀的 `share/nodestone/libtorrent-trim.txt` stamp 一致，`native.json` 的 `libtorrent_trim.level` 为 2。
 - [ ] Windows x64 包使用最小静态 OpenSSL：`NODESTONE_OPENSSL_STATIC=1`，`sbom.cdx.json` 含 `static:openssl`（3.6.2）且 `bin/` 中没有 `libssl-*`/`libcrypto-*` DLL，`licenses/` 含 OpenSSL 许可证文本。
-- [ ] 目标提交上的 `ci.yml` 已通过六个平台的 Rust、C、Java、.NET 检查；分支上的 `native-release` 手动试运行已通过，六个平台 artifact 均已生成且 `verify` 任务全部通过。
+- [ ] 目标提交上的 `ci.yml` 已通过默认平台的 Rust、C、Java、.NET 检查；分支上的 `native-release` 手动试运行已通过，六个平台 artifact 均已生成且 `verify` 任务全部通过。
 - [ ] `cmake/libtorrent-ns.lock` 的提交、分支与子模块是本次预期的输入；`cmake/fork-pending/` 中的补丁集合已确认，`scripts/fetch-libtorrent.sh` 运行后生成的 `.pin.json` 与预期一致。
 - [ ] 工作区干净，标签指向已通过检查的同一提交；没有未提交的打包脚本、工作流或绑定改动。
 - [ ] 抽查六个平台的包：`native` 包含头文件、导入库/共享库与符号链接；`java` 包含 JAR、JNI 库与原生库；`dotnet` 包含托管程序集与 `bin/` 下的原生库；三类包均有 `LICENSE` 与 `README.md`。

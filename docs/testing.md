@@ -78,18 +78,18 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.OfflineTests --no-build
 scripts/benchmark.sh -o baseline.json -- --http-iterations 3 --loopback-iterations 3 --download-mib 8
 ```
 
-基准只用于本地对比与趋势观察，当前不作为 CI 门槛。测量应固定硬件、工具链与参数；命令参数见脚本 `--help`。
+基准只用于本地对比与趋势观察，不在 CI 中运行。测量应固定硬件、工具链与参数；命令参数见脚本 `--help`。
 
 ## 持续集成
 
-`.github/workflows/ci.yml` 包含六个平台任务：
+`.github/workflows/ci.yml` 的默认门槛在每次 pull request 与推送到 `main` 时运行 Linux x64、Linux arm64 与 Windows x64：
 
 | 任务 | 运行内容 |
 | --- | --- |
 | `linux-x64`、`linux-arm64` | 拉取并构建锁定版本 libtorrent；`cargo fmt`、`cargo clippy`、`cargo test --workspace`；C 冒烟测试；Java 绑定构建与 ctest；.NET 绑定构建、冒烟与离线一致性测试 |
 | `windows-x64` | MSYS2 UCRT64 环境执行与 Linux 相同的 Rust、C、Java、.NET 步骤 |
-| `windows-arm64` | MSYS2 CLANGARM64 与 `aarch64-pc-windows-gnullvm` 目标执行与 Linux 相同的 Rust、C、Java、.NET 步骤；libtorrent 使用 clang 构建 |
-| `macos-arm64`、`macos-x64` | Homebrew 安装依赖并构建 libtorrent；运行 Rust 检查与测试、C 冒烟测试以及 Java 与 .NET 绑定构建、冒烟与离线一致性测试 |
+
+推送到 `main` 或手动触发 `workflow_dispatch` 时，工作流额外运行 Linux x64 的 ASan/UBSan sanitizers 任务与 Linux/Windows 打包布局冒烟任务。只改动 Markdown 或 `docs/` 的 push 与 pull request 会跳过 CI。
 
 发布工作流 `.github/workflows/native-release.yml` 在 `native-v*` 标签上执行六个平台的构建、测试与打包，随后由 `verify` 任务解包校验每个平台的归档，全部通过后才发布。详见 [release-playbook.md](release-playbook.md)。
 
@@ -97,7 +97,7 @@ scripts/benchmark.sh -o baseline.json -- --http-iterations 3 --loopback-iteratio
 
 - **Windows**：x64 在 MSYS2 UCRT64 中安装 `gcc`、`cmake`、`ninja`、`openssl`、`sqlite3`、`zlib`、`boost` 与 Rust GNU 工具链；arm64 在 MSYS2 CLANGARM64 中安装 clang、lld 及同样的依赖并安装 `aarch64-pc-windows-gnullvm` 目标。libtorrent 依赖目录中默认使用 `_toolchain`，也可用 `NODESTONE_TOOLCHAIN_ROOT` 指向自定义目录；跨平台构建时设置 `NODESTONE_LIBTORRENT_PREFIX` 等前缀变量，arm64 必须显式设置这些前缀。
 - **Linux**：准备 `build-essential`、`cmake`、`ninja-build`、`git`、`pkg-config`、`libboost-dev`、`libssl-dev`、`libsqlite3-dev` 与 `zlib1g-dev` 等开发包；设置 `NODESTONE_LIBTORRENT_PREFIX`，必要时设置 `NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`。
-- **macOS**：通过 Homebrew 安装 `cmake`、`ninja`、`boost`、`openssl@3`，并为绑定测试安装 JDK 17 与 .NET 8；环境变量同上。持续集成在 macOS 上同样执行 Java 与 .NET 绑定测试。
+- **macOS**：通过 Homebrew 安装 `cmake`、`ninja`、`boost`、`openssl@3`，并为绑定测试安装 JDK 17 与 .NET 8；环境变量同上。macOS 在发布工作流中构建并执行 Java 与 .NET 绑定测试。
 - 本地开发时可在 `PATH` 前端加入 `target/debug` 与 libtorrent 依赖的 `bin` 目录，避免运行时找不到动态库。
 
 ## 文档检查
