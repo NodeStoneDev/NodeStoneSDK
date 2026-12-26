@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to stamp into artifacts (e.g. 0.5.1-pre.2)"
+        description: "Version to stamp into artifacts (e.g. 0.5.1)"
         required: true
-        default: "0.5.1-pre.2"
+        default: "0.5.1"
 
 permissions:
   contents: read

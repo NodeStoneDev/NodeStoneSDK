@@ -108,4 +108,4 @@ cmake --install _toolchain/lt-sched-build
 
 随后设置 `NODESTONE_LIBTORRENT_PREFIX` 指向安装前缀构建 SDK 和 Client。注意 Windows 上从工作区启动的进程可能因沙箱限制无法读取系统证书/写入 `D:/tmp`；复现真实下载时把可执行文件与 DLL 复制到可写目录（例如 `D:/tmp/nodestone-sched-bin`）运行。
 
-适用 SDK 0.5.1-pre.2 开发分支 · 最后核对 2026-12-23
+适用 SDK 0.5.1 · 最后核对 2026-12-26
