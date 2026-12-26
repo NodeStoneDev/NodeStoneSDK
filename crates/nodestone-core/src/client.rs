@@ -5,12 +5,12 @@
 //! download and torrent listing; torrent engine operations are added in later
 //! slices without changing the callback contract.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -47,9 +47,9 @@ use crate::registry::{
 use crate::store::{DirectFileState, NsciRow, Store};
 use crate::types::{
     BatchItem, BatchOutcome, Delivery as PublicDelivery, DeliveryKind as PublicDeliveryKind,
-    Diagnostics, FileFailure, FileOutcome, FileRequest, LogEvent, Progress, ProgressScope,
-    SeedFilePlan, SeedPlan, SeedState, SeedStatus, SeedVersionOptions, SeedVersionResult,
-    TorrentFile, TorrentListing, TorrentMeta,
+    DiagnosticEvent, Diagnostics, FileFailure, FileOutcome, FileRequest, LogEvent, Progress,
+    ProgressScope, SeedFilePlan, SeedPlan, SeedState, SeedStatus, SeedVersionOptions,
+    SeedVersionResult, TorrentFile, TorrentListing, TorrentMeta,
 };
 use crate::util::{base64_decode, base64_encode, to_hex};
 
@@ -61,6 +61,8 @@ fn now_secs() -> i64 {
 }
 
 type LogSink = Arc<dyn Fn(LogEvent) + Send + Sync>;
+/// Callback for structured SDK diagnostic events.
+pub type DiagnosticSink = Arc<dyn Fn(DiagnosticEvent) + Send + Sync>;
 type ProviderFetchResult = Result<(Manifest, Vec<u8>)>;
 type AppliedStoreState = (Option<Manifest>, Vec<(u8, String)>);
 
@@ -865,6 +867,21 @@ fn redact_proxy_url(raw: &str) -> String {
     }
 }
 
+/// Removes credentials, query parameters and fragments before a URL enters a
+/// diagnostic event. Paths are kept because they identify the published file.
+fn diagnostic_url(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => raw.split(['?', '#']).next().unwrap_or(raw).to_string(),
+    }
+}
+
 fn nsfid_from_input(input: &str) -> Result<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -1135,6 +1152,8 @@ pub struct Client {
     network_probe: Mutex<Option<NetworkCostProbe>>,
     upload_policy: Mutex<UploadPolicy>,
     log_sink: Mutex<Option<LogSink>>,
+    diagnostic_sink: Mutex<Option<DiagnosticSink>>,
+    diagnostic_next_id: AtomicU64,
     shut_down: AtomicBool,
     shutdown_cancel: CancelHandle,
     active_ops: Mutex<HashMap<ThreadId, usize>>,
@@ -1248,6 +1267,8 @@ impl Client {
             network_probe: Mutex::new(None),
             upload_policy: Mutex::new(upload_policy),
             log_sink: Mutex::new(None),
+            diagnostic_sink: Mutex::new(None),
+            diagnostic_next_id: AtomicU64::new(1),
             shut_down: AtomicBool::new(false),
             shutdown_cancel: CancelHandle::new(),
             active_ops: Mutex::new(HashMap::new()),
@@ -1284,6 +1305,34 @@ impl Client {
             .log_sink
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = sink;
+    }
+
+    /// Installs (or removes) a structured diagnostic event sink.
+    ///
+    /// Events are only produced while a sink is installed. They currently
+    /// cover direct HTTP transfers, including individual URL candidates and
+    /// retries, with sanitized URLs. No C ABI exposes this hook.
+    pub fn set_diagnostic_sink(&self, sink: Option<DiagnosticSink>) {
+        *self
+            .diagnostic_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = sink;
+    }
+
+    fn diagnostic_sink(&self) -> Option<DiagnosticSink> {
+        self.diagnostic_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn emit_diagnostic(&self, name: &str, detail: serde_json::Value) {
+        if let Some(sink) = self.diagnostic_sink() {
+            sink(DiagnosticEvent {
+                name: name.to_string(),
+                detail,
+            });
+        }
     }
 
     /// Runs `operation` with a temporary log sink for all operations on the
@@ -1692,6 +1741,58 @@ impl Client {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = limits;
         self.sync_upload_rate()
+    }
+
+    /// Sets the session-wide libtorrent download rate limit in bytes per
+    /// second. `0` removes the limit. Direct HTTP downloads are unaffected.
+    pub fn set_download_rate_limit(&self, rate_limit: i64) -> Result<()> {
+        if !(0..=i32::MAX as i64).contains(&rate_limit) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "download_rate_limit must be within 0..=2147483647",
+            ));
+        }
+        self.update_runtime_options(|options| options.download_rate_limit = rate_limit)
+    }
+
+    /// Changes the web-seed/thread budget used by subsequent connections.
+    /// `0` selects the default of 64. Lowering the value does not cancel
+    /// blocks already in flight.
+    pub fn set_download_threads(&self, threads: i32) -> Result<()> {
+        if threads < 0 {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "threads must not be negative",
+            ));
+        }
+        let threads = if threads == 0 { 64 } else { threads };
+        self.update_runtime_options(|options| options.max_web_seed_connections = threads)
+    }
+
+    /// Enables or disables BitTorrent peer transport at runtime.
+    pub fn set_peers_enabled(&self, enabled: bool) -> Result<()> {
+        self.update_runtime_options(|options| options.enable_peers = enabled)
+    }
+
+    /// Enables or disables HTTP web seeds at runtime. The candidate list is
+    /// retained, so re-enabling resumes web-seed use.
+    pub fn set_web_seeds_enabled(&self, enabled: bool) -> Result<()> {
+        self.update_runtime_options(|options| options.enable_web_seeds = enabled)
+    }
+
+    fn update_runtime_options(&self, change: impl FnOnce(&mut Options)) -> Result<()> {
+        let _operation = self.begin_operation();
+        self.require_running()?;
+        let mut options = self.current_options();
+        change(&mut options);
+        validate_options(&options)?;
+        self.apply_runtime_settings(&options)?;
+        *self
+            .options
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = options;
+        self.emit_log(0, "runtime options applied");
+        Ok(())
     }
 
     pub fn upload_limits(&self) -> Result<UploadLimits> {
@@ -3264,6 +3365,7 @@ impl Client {
                 let mut succeeded: Option<u64> = None;
                 let mut refreshed = false;
                 let http = self.http_client();
+                let tracing = self.diagnostic_sink().is_some();
                 for attempt in 0..2 {
                     let spec = DownloadSpec {
                         max_bytes: None,
@@ -3271,8 +3373,35 @@ impl Client {
                         sha256: Some(hash.clone()),
                     };
                     last_error = None;
-                    for candidate in &urls {
+                    for (candidate_index, candidate) in urls.iter().enumerate() {
                         check_cancel(cancel)?;
+                        let request_id = if tracing {
+                            self.diagnostic_next_id.fetch_add(1, Ordering::Relaxed)
+                        } else {
+                            0
+                        };
+                        let sanitized_url = if tracing {
+                            diagnostic_url(candidate)
+                        } else {
+                            String::new()
+                        };
+                        let started = Instant::now();
+                        if tracing {
+                            self.emit_diagnostic(
+                                "http_request_start",
+                                serde_json::json!({
+                                    "request_id": request_id,
+                                    "url": sanitized_url,
+                                    "nsfid": resolved.row.nsfid,
+                                    "torrenthash": hash,
+                                    "attempt": attempt,
+                                    "candidate": candidate_index,
+                                    "role": "direct",
+                                }),
+                            );
+                        }
+                        let received = Cell::new(0u64);
+                        let last_done = Cell::new(0u64);
                         let mut callback = progress.as_deref_mut();
                         let http_result = http.download_to_file(
                             candidate,
@@ -3280,6 +3409,15 @@ impl Client {
                             &spec,
                             cancel,
                             |done, _total| {
+                                if tracing {
+                                    let previous = last_done.get();
+                                    if done >= previous {
+                                        received.set(received.get() + (done - previous));
+                                    } else {
+                                        received.set(received.get() + done);
+                                    }
+                                    last_done.set(done);
+                                }
                                 tracker.advance(base_bytes.saturating_add(done as i64));
                                 self.service_upload_budget();
                                 if let Some(callback) = callback.as_deref_mut() {
@@ -3292,6 +3430,29 @@ impl Client {
                                 }
                             },
                         );
+                        if tracing {
+                            let error = http_result
+                                .as_ref()
+                                .err()
+                                .map(|error| format!("{}: {}", error.code_name(), error.message));
+                            self.emit_diagnostic(
+                                "http_request_end",
+                                serde_json::json!({
+                                    "request_id": request_id,
+                                    "url": sanitized_url,
+                                    "nsfid": resolved.row.nsfid,
+                                    "torrenthash": hash,
+                                    "attempt": attempt,
+                                    "candidate": candidate_index,
+                                    "role": "direct",
+                                    "ok": http_result.is_ok(),
+                                    "bytes": received.get(),
+                                    "file_size": http_result.as_ref().ok(),
+                                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                                    "error": error,
+                                }),
+                            );
+                        }
                         match http_result {
                             Ok(size) => {
                                 succeeded = Some(size);
@@ -3396,6 +3557,34 @@ impl Client {
             exact_size: None,
             sha256: None,
         };
+        let tracing = self.diagnostic_sink().is_some();
+        let request_id = if tracing {
+            self.diagnostic_next_id.fetch_add(1, Ordering::Relaxed)
+        } else {
+            0
+        };
+        let sanitized_url = if tracing {
+            diagnostic_url(&item.url)
+        } else {
+            String::new()
+        };
+        let started = Instant::now();
+        if tracing {
+            self.emit_diagnostic(
+                "http_request_start",
+                serde_json::json!({
+                    "request_id": request_id,
+                    "url": sanitized_url,
+                    "nsfid": item.nsfid,
+                    "torrenthash": null,
+                    "attempt": 0,
+                    "candidate": 0,
+                    "role": "arbitrary",
+                }),
+            );
+        }
+        let received = Cell::new(0u64);
+        let last_done = Cell::new(0u64);
         let mut callback = progress.as_deref_mut();
         let result = http.download_to_file(
             &item.url,
@@ -3403,6 +3592,15 @@ impl Client {
             &spec,
             cancel,
             |done, _total| {
+                if tracing {
+                    let previous = last_done.get();
+                    if done >= previous {
+                        received.set(received.get() + (done - previous));
+                    } else {
+                        received.set(received.get() + done);
+                    }
+                    last_done.set(done);
+                }
                 tracker.advance(base_bytes.saturating_add(done as i64));
                 self.service_upload_budget();
                 if let Some(callback) = callback.as_deref_mut() {
@@ -3410,6 +3608,29 @@ impl Client {
                 }
             },
         );
+        if tracing {
+            let error = result
+                .as_ref()
+                .err()
+                .map(|error| format!("{}: {}", error.code_name(), error.message));
+            self.emit_diagnostic(
+                "http_request_end",
+                serde_json::json!({
+                    "request_id": request_id,
+                    "url": sanitized_url,
+                    "nsfid": item.nsfid,
+                    "torrenthash": null,
+                    "attempt": 0,
+                    "candidate": 0,
+                    "role": "arbitrary",
+                    "ok": result.is_ok(),
+                    "bytes": received.get(),
+                    "file_size": result.as_ref().ok(),
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "error": error,
+                }),
+            );
+        }
         let size = match result {
             Ok(size) => size,
             Err(error) => {
@@ -4255,6 +4476,9 @@ impl Client {
             enable_dht: options.dht_enabled(),
             enable_lsd: options.lsd_enabled(),
             upload_rate_limit: self.effective_upload_rate(),
+            download_rate_limit: options.download_rate_limit.max(0) as u64,
+            enable_peers: options.enable_peers,
+            enable_web_seeds: options.enable_web_seeds,
             source_filter: match options.source_filter {
                 crate::config::SourceFilter::Both => 0,
                 crate::config::SourceFilter::MirrorOnly => 1,
@@ -5192,6 +5416,24 @@ impl Client {
         self.diagnostics_snapshot().to_string()
     }
 
+    /// Live engine diagnostics, serialized by the engine shim as JSON.
+    ///
+    /// This includes per-torrent libtorrent status, peer entries, web-seed
+    /// state and NS scheduler state. It is intended for an active diagnostics
+    /// sink; callers should not poll it on hot paths when logging is off.
+    pub fn live_diagnostics(&self) -> Result<serde_json::Value> {
+        let engine = self.engine()?;
+        let raw = engine
+            .diagnostics_json()
+            .map_err(|error| Error::new(ErrorCode::InternalError, error.to_string()))?;
+        serde_json::from_str(&raw).map_err(|error| {
+            Error::new(
+                ErrorCode::InternalError,
+                format!("invalid engine diagnostics JSON: {error}"),
+            )
+        })
+    }
+
     pub fn diagnostics_snapshot(&self) -> Diagnostics {
         let options = self.current_options();
         let upload_limits = *self
@@ -6105,6 +6347,9 @@ fn runtime_settings_for(options: &Options) -> RuntimeSettings {
         user_agent: Some(options.effective_user_agent()),
         enable_dht: options.dht_enabled(),
         enable_lsd: options.lsd_enabled(),
+        download_rate_limit: options.download_rate_limit.max(0) as u64,
+        enable_peers: options.enable_peers,
+        enable_web_seeds: options.enable_web_seeds,
         source_filter: match options.source_filter {
             crate::config::SourceFilter::Both => 0,
             crate::config::SourceFilter::MirrorOnly => 1,
@@ -6130,6 +6375,18 @@ fn validate_options(options: &Options) -> Result<()> {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
             "upload limits cannot be negative",
+        ));
+    }
+    if !(0..=i32::MAX as i64).contains(&options.download_rate_limit) {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "download_rate_limit must be within 0..=2147483647",
+        ));
+    }
+    if options.max_web_seed_connections < 0 {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "max_web_seed_connections must not be negative",
         ));
     }
     if options.listen_port_start < 0 || options.listen_port_end < 0 {

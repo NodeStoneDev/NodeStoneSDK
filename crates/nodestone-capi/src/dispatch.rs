@@ -217,6 +217,26 @@ pub(crate) fn dispatch(
             })?;
             Ok(json!({}))
         }
+        "set_download_rate_limit" => {
+            let parsed: wire::DownloadRateLimitArgs = wire::parse_args(op, args)?;
+            client.set_download_rate_limit(parsed.rate_limit)?;
+            Ok(json!({}))
+        }
+        "set_download_threads" => {
+            let parsed: wire::DownloadThreadsArgs = wire::parse_args(op, args)?;
+            client.set_download_threads(parsed.threads)?;
+            Ok(json!({}))
+        }
+        "set_peers_enabled" => {
+            let parsed: wire::SwitchArgs = wire::parse_args(op, args)?;
+            client.set_peers_enabled(parsed.enabled)?;
+            Ok(json!({}))
+        }
+        "set_web_seeds_enabled" => {
+            let parsed: wire::SwitchArgs = wire::parse_args(op, args)?;
+            client.set_web_seeds_enabled(parsed.enabled)?;
+            Ok(json!({}))
+        }
         "upload_policy" => {
             let _: wire::EmptyArgs = wire::parse_args(op, args)?;
             let policy: UploadPolicy = client.upload_policy();

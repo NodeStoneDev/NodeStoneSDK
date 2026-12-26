@@ -336,6 +336,13 @@ pub struct SessionConfig {
     pub enable_lsd: bool,
     /// Upload rate limit in bytes per second; 0 means unlimited.
     pub upload_rate_limit: u64,
+    /// Download rate limit in bytes per second for peer and web-seed traffic;
+    /// 0 means unlimited.
+    pub download_rate_limit: u64,
+    /// Allow BitTorrent peer transport.
+    pub enable_peers: bool,
+    /// Allow HTTP web seeds (torrent url-list and NS web seeds).
+    pub enable_web_seeds: bool,
     /// Web seed source filter: 0 = origin and mirrors, 1 = mirrors only,
     /// 2 = origin only.
     pub source_filter: i32,
@@ -369,6 +376,9 @@ pub struct RuntimeSettings {
     pub user_agent: Option<String>,
     pub enable_dht: bool,
     pub enable_lsd: bool,
+    pub download_rate_limit: u64,
+    pub enable_peers: bool,
+    pub enable_web_seeds: bool,
     pub source_filter: i32,
     pub max_web_seed_connections: i32,
     pub web_seed_stall_timeout_seconds: i32,
@@ -391,6 +401,9 @@ impl Default for SessionConfig {
             enable_dht: true,
             enable_lsd: false,
             upload_rate_limit: 0,
+            download_rate_limit: 0,
+            enable_peers: true,
+            enable_web_seeds: true,
             source_filter: 0,
             max_web_seed_connections: 0,
             web_seed_stall_timeout_seconds: 15,
@@ -457,6 +470,14 @@ impl Session {
         let upload_rate_limit = i64::try_from(config.upload_rate_limit).map_err(|_| {
             EngineError::InvalidArgument("upload_rate_limit is too large".to_owned())
         })?;
+        let download_rate_limit = i64::try_from(config.download_rate_limit).map_err(|_| {
+            EngineError::InvalidArgument("download_rate_limit is too large".to_owned())
+        })?;
+        if download_rate_limit > i32::MAX as i64 {
+            return Err(EngineError::InvalidArgument(
+                "download_rate_limit must be within 0..=2147483647".to_owned(),
+            ));
+        }
         if !(0..=2).contains(&config.source_filter) {
             return Err(EngineError::InvalidArgument(
                 "source_filter must be 0, 1, or 2".to_owned(),
@@ -550,6 +571,9 @@ impl Session {
             proxy_url: proxy_url.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
             no_proxy: no_proxy.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
             nat_traversal: config.nat_traversal.as_ffi(),
+            download_rate_limit,
+            enable_peers: i32::from(config.enable_peers),
+            enable_web_seeds: i32::from(config.enable_web_seeds),
         };
 
         let mut handle: *mut ffi::NseSession = ptr::null_mut();
@@ -634,6 +658,35 @@ impl Session {
             upload_rate: raw.upload_rate.max(0) as u64,
             download_rate: raw.download_rate.max(0) as u64,
         })
+    }
+
+    /// Live diagnostics JSON: per-torrent libtorrent status, peer entries,
+    /// web-seed state and NS scheduler state.
+    ///
+    /// Use this only when a diagnostics sink is active. The call synchronously
+    /// serializes the current session state and is not meant for hot paths.
+    pub fn diagnostics_json(&self) -> Result<String> {
+        let required =
+            unsafe { ffi::nse_session_diagnostics_json(self.handle, ptr::null_mut(), 0) };
+        if required < 0 {
+            return Err(error_from_code(required as i32));
+        }
+        if required == 0 {
+            return Ok(String::new());
+        }
+        let mut buffer = vec![0u8; required as usize];
+        let written = unsafe {
+            ffi::nse_session_diagnostics_json(
+                self.handle,
+                buffer.as_mut_ptr() as *mut c_char,
+                required,
+            )
+        };
+        if written < 0 {
+            return Err(error_from_code(written as i32));
+        }
+        let length = (written as usize).min(buffer.len()).saturating_sub(1);
+        Ok(String::from_utf8_lossy(&buffer[..length]).into_owned())
     }
 
     /// Cumulative upload bytes for every torrent currently in the session.
@@ -1014,6 +1067,11 @@ impl Session {
                 "max_web_seed_connections must not be negative".to_owned(),
             ));
         }
+        if settings.download_rate_limit > i32::MAX as u64 {
+            return Err(EngineError::InvalidArgument(
+                "download_rate_limit must be within 0..=2147483647".to_owned(),
+            ));
+        }
         for (name, value) in [
             (
                 "web_seed_stall_timeout_seconds",
@@ -1053,6 +1111,9 @@ impl Session {
             web_seed_stall_limit: settings.web_seed_stall_limit,
             connections_limit: settings.connections_limit as i32,
             nat_traversal: settings.nat_traversal.as_ffi(),
+            download_rate_limit: settings.download_rate_limit as i64,
+            enable_peers: i32::from(settings.enable_peers),
+            enable_web_seeds: i32::from(settings.enable_web_seeds),
         };
         check(unsafe { ffi::nse_session_apply_settings(self.handle, &raw) })
     }

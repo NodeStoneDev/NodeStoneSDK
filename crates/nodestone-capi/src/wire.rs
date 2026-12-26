@@ -340,6 +340,9 @@ struct OptionsWire {
     session_state_path: Option<PathBuf>,
     client_id: Option<String>,
     max_web_seed_connections: Option<i32>,
+    download_rate_limit: Option<i64>,
+    enable_peers: Option<bool>,
+    enable_web_seeds: Option<bool>,
     source_filter: Option<SourceFilterWire>,
     nat_traversal: Option<NatTraversal>,
     stall_timeout_seconds: Option<i32>,
@@ -399,6 +402,15 @@ impl OptionsWire {
         }
         if let Some(value) = self.max_web_seed_connections {
             options.max_web_seed_connections = value;
+        }
+        if let Some(value) = self.download_rate_limit {
+            options.download_rate_limit = value;
+        }
+        if let Some(value) = self.enable_peers {
+            options.enable_peers = value;
+        }
+        if let Some(value) = self.enable_web_seeds {
+            options.enable_web_seeds = value;
         }
         if let Some(value) = self.source_filter {
             options.source_filter = SourceFilter::from(value);
@@ -483,6 +495,11 @@ impl OptionsWire {
         if options.max_web_seed_connections < 0 {
             return Err(parse_err("max_web_seed_connections must not be negative"));
         }
+        if !(0..=i32::MAX as i64).contains(&options.download_rate_limit) {
+            return Err(parse_err(
+                "download_rate_limit must be within 0..=2147483647",
+            ));
+        }
         // C ABI callers use zero for "default" on these numeric knobs, while
         // core treats non-positive values as disabled/unlimited. Normalize
         // before handing options to core; negative values keep their meaning.
@@ -557,6 +574,9 @@ pub(crate) fn options_to_json(options: &Options) -> Value {
         "extra_trackers": options.extra_trackers,
         "enable_dht": options.dht_enabled(),
         "enable_lsd": options.lsd_enabled(),
+        "download_rate_limit": options.download_rate_limit,
+        "enable_peers": options.enable_peers,
+        "enable_web_seeds": options.enable_web_seeds,
         "max_web_seed_connections": options.effective_max_web_seed_connections(),
         "source_filter": SourceFilterWire::wire_value(options.source_filter),
         "nat_traversal": options.nat_traversal.as_str(),
@@ -663,6 +683,24 @@ pub(crate) fn parse_config(text: &str) -> Result<nodestone_core::Config, Error> 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EmptyArgs {}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DownloadRateLimitArgs {
+    pub(crate) rate_limit: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DownloadThreadsArgs {
+    pub(crate) threads: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SwitchArgs {
+    pub(crate) enabled: bool,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

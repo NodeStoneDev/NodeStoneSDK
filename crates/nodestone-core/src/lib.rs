@@ -20,7 +20,7 @@ pub mod util;
 
 pub use async_api::{open_async, spawn_blocking, AsyncTask};
 pub use cancel::CancelHandle;
-pub use client::Client;
+pub use client::{Client, DiagnosticSink};
 pub use config::{
     Config, MetadataVerification, NatTraversal, NetworkCost, Options, Provider, ProxyConfig,
     ProxyMode, SourceFilter, TlsConfig, UploadLimits, UploadPolicy,
@@ -28,9 +28,9 @@ pub use config::{
 pub use error::{Error, ErrorCode, ErrorPhase, Result};
 pub use metadata::{VerifyOutcome, VerifyVerdict};
 pub use types::{
-    BatchItem, BatchOutcome, Delivery, DeliveryKind, Diagnostics, FileFailure, FileOutcome,
-    FileRequest, LogEvent, Progress, ProgressScope, SeedFilePlan, SeedPlan, SeedState, SeedStatus,
-    SeedVersionOptions, SeedVersionResult, TorrentFile, TorrentListing, TorrentMeta,
+    BatchItem, BatchOutcome, Delivery, DeliveryKind, DiagnosticEvent, Diagnostics, FileFailure,
+    FileOutcome, FileRequest, LogEvent, Progress, ProgressScope, SeedFilePlan, SeedPlan, SeedState,
+    SeedStatus, SeedVersionOptions, SeedVersionResult, TorrentFile, TorrentListing, TorrentMeta,
 };
 
 /// Version of the Rust core crate.

@@ -40,7 +40,7 @@ extern "C" {
 #endif
 
 /* Version of this C ABI. Bumped on incompatible layout or signature changes. */
-#define NSE_ABI_VERSION 1u
+#define NSE_ABI_VERSION 2u
 
 /*
  * Capacity needed to hold any torrent id (64 hex chars + NUL). Torrent ids
@@ -194,6 +194,14 @@ typedef struct nse_session_config
     /* NSE_NAT_*. Default (zeroed) is NSE_NAT_OFF; callers normally pass
      * NSE_NAT_AUTO explicitly. */
     int32_t nat_traversal;
+    /* Session-wide download rate limit in bytes/second for libtorrent peer
+     * and web-seed traffic; 0 = unlimited. Direct HTTP downloads are not
+     * affected. Must be within 0..=2147483647. */
+    int64_t download_rate_limit;
+    /* Non-zero allows BitTorrent peer transport. */
+    int32_t enable_peers;
+    /* Non-zero allows HTTP web seeds (torrent url-list and NS web seeds). */
+    int32_t enable_web_seeds;
 } nse_session_config;
 
 typedef struct nse_file_rename
@@ -339,6 +347,11 @@ typedef struct nse_runtime_settings
     int32_t connections_limit;
     /* NSE_NAT_*. Applied to the running session. */
     int32_t nat_traversal;
+    /* Session-wide download rate limit in bytes/second; 0 = unlimited. */
+    int64_t download_rate_limit;
+    /* Runtime peer and web-seed transport switches. */
+    int32_t enable_peers;
+    int32_t enable_web_seeds;
 } nse_runtime_settings;
 
 /* ------------------------------------------------------------------------ */
@@ -402,6 +415,12 @@ int32_t nse_session_port_mapping_state(nse_session *session,
                                        nse_port_mapping_state *out_state);
 /* Aggregate rates, transfer totals and swarm counts over all torrents. */
 int32_t nse_session_totals(nse_session *session, nse_totals *out_totals);
+/* Serialize live diagnostics (per-torrent libtorrent status, peers,
+ * web-seed state and NS scheduler state) as UTF-8 JSON. Returns the total
+ * required byte count including the terminating NUL, or a negative NSE_ERR_*.
+ * When buffer is non-NULL and capacity > 0, copies at most capacity - 1 bytes
+ * and NUL-terminates. Pass buffer = NULL and capacity = 0 to query the size. */
+int64_t nse_session_diagnostics_json(nse_session *session, char *buffer, int64_t capacity);
 /* Snapshot the cumulative upload counter of every active torrent. On entry
  * *out_count receives the number of active torrents. If out_entries is NULL
  * or capacity is smaller than that count, no entries are written and the
