@@ -542,6 +542,59 @@ def test_duplicate_license_texts(tmp):
     assert text.count("licenses/alpha-LICENSE.txt") >= 3, "shared text not mapped to both components"
 
 
+def test_cargo_components_use_explicit_and_prefixed_root_license_fallback(tmp):
+    """Cargo components fall back to explicit/root license files on runs without crate sources.
+
+    The macOS release job builds the SBOM without reading the Cargo registry;
+    an `openssl` Cargo component must still resolve the checked-in
+    `openssl-LICENSE.txt` via `--license-file` instead of aborting before the
+    builtin-license fallback.
+    """
+    root = tmp / "license-src"
+    openssl_license = root / "openssl-LICENSE.txt"
+    foo_license = root / "foo-LICENSE.txt"
+    write_file(openssl_license, "OpenSSL license text\n")
+    write_file(foo_license, "foo license text\n")
+    sbom = tmp / "sbom.cdx.json"
+    write_file(
+        sbom,
+        json.dumps({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.5",
+            "version": 1,
+            "metadata": {"component": {"name": "nodestone-sdk", "version": SDK_VERSION}},
+            "components": [
+                {"type": "library", "name": "openssl", "version": "0.10.83",
+                 "bom-ref": "cargo:openssl@0.10.83", "licenses": [{"expression": "Apache-2.0"}],
+                 "properties": [{"name": "nodestone:kind", "value": "cargo"}]},
+                {"type": "library", "name": "foo", "version": "1.0.0",
+                 "bom-ref": "cargo:foo@1.0.0", "licenses": [{"expression": "MIT"}],
+                 "properties": [{"name": "nodestone:kind", "value": "cargo"}]},
+            ],
+        }) + "\n",
+    )
+    notices = tmp / "THIRD-PARTY-NOTICES.txt"
+    licenses = tmp / "licenses"
+    empty_registry = tmp / "empty-registry"
+    empty_registry.mkdir()
+    run([
+        PYTHON, SCRIPTS / "gen-third-party-notices.py",
+        "--sbom", sbom,
+        "--out", notices,
+        "--licenses-dir", licenses,
+        "--cargo-registry", empty_registry,
+        "--license-file", "openssl=%s" % openssl_license,
+        "--license-root", root,
+        "--product", "NodeStone SDK",
+        "--version", SDK_VERSION,
+        "--source-date-epoch", str(EPOCH),
+    ])
+    files = sorted(path.name for path in licenses.iterdir())
+    assert files == ["foo-foo-LICENSE.txt", "openssl-openssl-LICENSE.txt"], files
+    assert "OpenSSL license text" in (licenses / "openssl-openssl-LICENSE.txt").read_text(encoding="utf-8")
+    assert "foo license text" in (licenses / "foo-foo-LICENSE.txt").read_text(encoding="utf-8")
+
+
 def test_libtorrent_version_fallback(tmp):
     """A lock-only pin can take version fields from the build prefix."""
     stage, repo, registry = make_fixture(tmp / "src")
@@ -802,6 +855,7 @@ def main():
         ("metadata and checksums", test_metadata_and_checksums),
         ("static OpenSSL metadata", test_static_openssl_metadata),
         ("duplicate license texts", test_duplicate_license_texts),
+        ("cargo license fallbacks", test_cargo_components_use_explicit_and_prefixed_root_license_fallback),
         ("libtorrent version fallback", test_libtorrent_version_fallback),
         ("deterministic archives", test_deterministic_archives),
         ("symlinks and rejections", test_symlinks_and_rejections),
