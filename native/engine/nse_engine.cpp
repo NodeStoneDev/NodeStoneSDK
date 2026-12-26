@@ -21,6 +21,7 @@
 #include <libtorrent/error_code.hpp>
 #include <libtorrent/file_storage.hpp>
 #include <libtorrent/info_hash.hpp>
+#include <libtorrent/ip_filter.hpp>
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/portmap.hpp>
@@ -50,6 +51,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -136,9 +138,13 @@ struct nse_session
     int32_t port_mapping_external_port = 0;
     std::string port_mapping_last_error;
     std::string port_mapping_external_address;
+    bool diagnostics_enabled = false;
+    std::deque<std::string> diagnostic_events;
 };
 
 namespace {
+
+void capture_diagnostic_alerts(nse_session& self, std::vector<lt::alert*> const& alerts);
 
 // ---------------------------------------------------------------------------
 // Thread-local last error
@@ -592,6 +598,7 @@ int32_t shutdown_locked(nse_session& self)
             // against the save-resume requests below.
             std::vector<lt::alert*> alerts;
             self.session->pop_alerts(&alerts);
+            capture_diagnostic_alerts(self, alerts);
 
             std::vector<std::pair<std::string, lt::torrent_handle>> pending;
             for (auto& entry : self.torrents)
@@ -619,6 +626,7 @@ int32_t shutdown_locked(nse_session& self)
             {
                 incoming.clear();
                 self.session->pop_alerts(&incoming);
+                capture_diagnostic_alerts(self, incoming);
                 for (lt::alert* raw : incoming)
                 {
                     if (auto const* saved = lt::alert_cast<lt::save_resume_data_alert>(raw))
@@ -1327,6 +1335,23 @@ std::string diagnostics_json_double(double value)
     return out.str();
 }
 
+void capture_diagnostic_alerts(nse_session& self, std::vector<lt::alert*> const& alerts)
+{
+    if (!self.diagnostics_enabled) return;
+    for (lt::alert* raw : alerts)
+    {
+        if (!raw) continue;
+        std::string event;
+        event.reserve(64 + raw->message().size());
+        event += "{\"type\":\"";
+        event += diagnostics_json_escape(raw->what() ? raw->what() : "alert");
+        event += "\",\"message\":\"";
+        event += diagnostics_json_escape(raw->message());
+        event += "\"}";
+        self.diagnostic_events.push_back(std::move(event));
+    }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1517,6 +1542,21 @@ int32_t nse_session_create(nse_session_config const* config, nse_session** out_s
         created->extra_trackers = std::move(trackers);
         created->nat_traversal = config->nat_traversal;
         created->session = std::make_unique<lt::session>(std::move(params));
+        {
+            // libtorrent's constructor assigns loopback/LAN peers to the
+            // unlimited local peer class. Replace that mapping with the
+            // global class so configured rate limits apply to every peer.
+            // This must happen before any torrent is added.
+            lt::ip_filter filter;
+            std::uint32_t const global_class = std::uint32_t{1}
+                << static_cast<std::uint32_t>(lt::session_handle::global_peer_class_id);
+            filter.add_rule(lt::make_address("0.0.0.0"),
+                            lt::make_address("255.255.255.255"), global_class);
+            filter.add_rule(lt::make_address("::"),
+                            lt::make_address("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+                            global_class);
+            created->session->set_peer_class_filter(filter);
+        }
         *out_session = created.release();
         return NSE_OK;
     });
@@ -1594,6 +1634,7 @@ int32_t nse_session_port_mapping_state(nse_session* session, nse_port_mapping_st
         if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
         std::vector<lt::alert*> alerts;
         session->session->pop_alerts(&alerts);
+        capture_diagnostic_alerts(*session, alerts);
         update_port_mapping_from_alerts(*session, alerts);
         out_state->nat_traversal = session->nat_traversal;
         out_state->mapped = session->port_mapping_mapped;
@@ -1700,6 +1741,8 @@ int64_t nse_session_diagnostics_json(nse_session* session, char* buffer, int64_t
         if (capacity > 0 && !buffer) throw_error(NSE_ERR_INVALID_ARGUMENT, "buffer is null");
         std::lock_guard<std::mutex> lock(session->mutex);
         if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
+        if (session->diagnostics_enabled)
+            session->session->post_session_stats();
 
         std::ostringstream out;
         out << "{\"torrents\":[";
@@ -1890,6 +1933,70 @@ int64_t nse_session_diagnostics_json(nse_session* session, char* buffer, int64_t
             std::size_t const copy = std::min(result.size(), static_cast<std::size_t>(capacity - 1));
             std::memcpy(buffer, result.data(), copy);
             buffer[copy] = '\0';
+        }
+        return required;
+    });
+}
+
+int32_t nse_session_set_diagnostics_enabled(nse_session* session, int32_t enabled)
+{
+    return call<int32_t>([&]() -> int32_t {
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        std::lock_guard<std::mutex> lock(session->mutex);
+        if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
+        lt::settings_pack pack;
+        if (enabled != 0)
+        {
+            std::vector<lt::alert*> pending;
+            session->session->pop_alerts(&pending);
+            session->diagnostic_events.clear();
+            session->diagnostics_enabled = true;
+            pack.set_int(lt::settings_pack::alert_mask, lt::alert_category::all);
+        }
+        else
+        {
+            session->diagnostics_enabled = false;
+            session->diagnostic_events.clear();
+            pack.set_int(lt::settings_pack::alert_mask,
+                         lt::alert_category::error | lt::alert_category::status
+                             | lt::alert_category::storage | lt::alert_category::port_mapping);
+        }
+        session->session->apply_settings(pack);
+        return NSE_OK;
+    });
+}
+
+int64_t nse_session_diagnostics_events_json(nse_session* session, char* buffer, int64_t capacity)
+{
+    return call<int64_t>([&]() -> int64_t {
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        if (capacity < 0) throw_error(NSE_ERR_INVALID_ARGUMENT, "capacity must be non-negative");
+        if (capacity > 0 && !buffer) throw_error(NSE_ERR_INVALID_ARGUMENT, "buffer is null");
+        std::lock_guard<std::mutex> lock(session->mutex);
+        if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
+        std::vector<lt::alert*> alerts;
+        session->session->pop_alerts(&alerts);
+        capture_diagnostic_alerts(*session, alerts);
+        std::string out = "[";
+        bool first = true;
+        if (session->diagnostics_enabled)
+        {
+            for (auto const& event : session->diagnostic_events)
+            {
+                if (!first) out += ',';
+                first = false;
+                out += event;
+            }
+        }
+        out += ']';
+        std::int64_t const required = static_cast<std::int64_t>(out.size()) + 1;
+        if (buffer && capacity > 0)
+        {
+            if (capacity < required)
+                throw_error(NSE_ERR_BUFFER_TOO_SMALL, "diagnostics events buffer is too small");
+            std::memcpy(buffer, out.data(), out.size());
+            buffer[out.size()] = '\0';
+            session->diagnostic_events.clear();
         }
         return required;
     });
@@ -2297,6 +2404,7 @@ int64_t nse_session_torrent_export(nse_session* session, char const* id, uint8_t
         {
             std::vector<lt::alert*> alerts;
             session->session->pop_alerts(&alerts);
+            capture_diagnostic_alerts(*session, alerts);
             for (lt::alert* raw : alerts)
             {
                 if (auto const* resume = lt::alert_cast<lt::save_resume_data_alert>(raw))
@@ -2391,6 +2499,7 @@ int32_t nse_session_torrent_flush(nse_session* session, char const* id, int32_t 
         for (;;) {
             std::vector<lt::alert*> alerts;
             session->session->pop_alerts(&alerts);
+            capture_diagnostic_alerts(*session, alerts);
             for (lt::alert* raw : alerts) {
                 if (auto const* flushed = lt::alert_cast<lt::cache_flushed_alert>(raw)) {
                     if (flushed->handle.is_valid()

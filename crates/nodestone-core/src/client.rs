@@ -1153,6 +1153,8 @@ pub struct Client {
     upload_policy: Mutex<UploadPolicy>,
     log_sink: Mutex<Option<LogSink>>,
     diagnostic_sink: Mutex<Option<DiagnosticSink>>,
+    engine_diagnostics: AtomicBool,
+    active_http: Mutex<BTreeMap<u64, serde_json::Value>>,
     diagnostic_next_id: AtomicU64,
     shut_down: AtomicBool,
     shutdown_cancel: CancelHandle,
@@ -1268,6 +1270,8 @@ impl Client {
             upload_policy: Mutex::new(upload_policy),
             log_sink: Mutex::new(None),
             diagnostic_sink: Mutex::new(None),
+            engine_diagnostics: AtomicBool::new(false),
+            active_http: Mutex::new(BTreeMap::new()),
             diagnostic_next_id: AtomicU64::new(1),
             shut_down: AtomicBool::new(false),
             shutdown_cancel: CancelHandle::new(),
@@ -1333,6 +1337,61 @@ impl Client {
                 detail,
             });
         }
+    }
+
+    /// Enables or disables the engine diagnostic event stream. Events are
+    /// drained with [`Self::take_engine_diagnostics_events`]. This is a
+    /// client-side Rust API and is not exposed through the C ABI.
+    pub fn set_engine_diagnostics(&self, enabled: bool) -> Result<()> {
+        if self.is_shut_down() {
+            return Err(Error::new(ErrorCode::NotInitialised, "client is shut down"));
+        }
+        self.engine_diagnostics.store(enabled, Ordering::SeqCst);
+        let session = self
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(session) = session {
+            session
+                .set_diagnostics_enabled(enabled)
+                .map_err(|error| Error::new(ErrorCode::InternalError, error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Drains queued libtorrent engine events. Only populated while engine
+    /// diagnostics are enabled; returns an empty vector when no engine exists
+    /// or no events are pending.
+    pub fn take_engine_diagnostics_events(&self) -> Result<Vec<serde_json::Value>> {
+        let session = self
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(session) = session else {
+            return Ok(Vec::new());
+        };
+        let raw = session
+            .diagnostics_events_json()
+            .map_err(|error| Error::new(ErrorCode::InternalError, error.to_string()))?;
+        serde_json::from_str(&raw).map_err(|error| {
+            Error::new(
+                ErrorCode::InternalError,
+                format!("invalid engine diagnostics events JSON: {error}"),
+            )
+        })
+    }
+
+    /// Snapshot of direct HTTP requests currently in flight, for diagnostic
+    /// detail samples. Empty when diagnostics are disabled.
+    pub fn active_http_requests(&self) -> Vec<serde_json::Value> {
+        self.active_http
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Runs `operation` with a temporary log sink for all operations on the
@@ -3387,23 +3446,36 @@ impl Client {
                         };
                         let started = Instant::now();
                         if tracing {
-                            self.emit_diagnostic(
-                                "http_request_start",
-                                serde_json::json!({
-                                    "request_id": request_id,
-                                    "url": sanitized_url,
-                                    "nsfid": resolved.row.nsfid,
-                                    "torrenthash": hash,
-                                    "attempt": attempt,
-                                    "candidate": candidate_index,
-                                    "role": "direct",
-                                }),
-                            );
+                            let start = serde_json::json!({
+                                "request_id": request_id,
+                                "url": sanitized_url,
+                                "nsfid": resolved.row.nsfid,
+                                "torrenthash": hash,
+                                "attempt": attempt,
+                                "candidate": candidate_index,
+                                "role": "direct",
+                            });
+                            self.emit_diagnostic("http_request_start", start.clone());
+                            self.active_http
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .insert(request_id, start);
                         }
                         let received = Cell::new(0u64);
                         let last_done = Cell::new(0u64);
                         let mut callback = progress.as_deref_mut();
-                        let http_result = http.download_to_file(
+                        let trace = |name: &str, mut detail: serde_json::Value| {
+                            if tracing {
+                                if let Some(object) = detail.as_object_mut() {
+                                    object.insert(
+                                        "request_id".to_string(),
+                                        serde_json::json!(request_id),
+                                    );
+                                }
+                                self.emit_diagnostic(name, detail);
+                            }
+                        };
+                        let http_result = http.download_to_file_traced(
                             candidate,
                             &destination,
                             &spec,
@@ -3429,6 +3501,7 @@ impl Client {
                                     ));
                                 }
                             },
+                            Some(&trace),
                         );
                         if tracing {
                             let error = http_result
@@ -3452,6 +3525,10 @@ impl Client {
                                     "error": error,
                                 }),
                             );
+                            self.active_http
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .remove(&request_id);
                         }
                         match http_result {
                             Ok(size) => {
@@ -3570,23 +3647,33 @@ impl Client {
         };
         let started = Instant::now();
         if tracing {
-            self.emit_diagnostic(
-                "http_request_start",
-                serde_json::json!({
-                    "request_id": request_id,
-                    "url": sanitized_url,
-                    "nsfid": item.nsfid,
-                    "torrenthash": null,
-                    "attempt": 0,
-                    "candidate": 0,
-                    "role": "arbitrary",
-                }),
-            );
+            let start = serde_json::json!({
+                "request_id": request_id,
+                "url": sanitized_url,
+                "nsfid": item.nsfid,
+                "torrenthash": null,
+                "attempt": 0,
+                "candidate": 0,
+                "role": "arbitrary",
+            });
+            self.emit_diagnostic("http_request_start", start.clone());
+            self.active_http
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(request_id, start);
         }
         let received = Cell::new(0u64);
         let last_done = Cell::new(0u64);
         let mut callback = progress.as_deref_mut();
-        let result = http.download_to_file(
+        let trace = |name: &str, mut detail: serde_json::Value| {
+            if tracing {
+                if let Some(object) = detail.as_object_mut() {
+                    object.insert("request_id".to_string(), serde_json::json!(request_id));
+                }
+                self.emit_diagnostic(name, detail);
+            }
+        };
+        let result = http.download_to_file_traced(
             &item.url,
             &item.destination,
             &spec,
@@ -3607,6 +3694,7 @@ impl Client {
                     callback(self.progress_frame(tracker, Some(index), ProgressScope::File, false));
                 }
             },
+            Some(&trace),
         );
         if tracing {
             let error = result
@@ -3630,6 +3718,10 @@ impl Client {
                     "error": error,
                 }),
             );
+            self.active_http
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&request_id);
         }
         let size = match result {
             Ok(size) => size,
@@ -4513,6 +4605,11 @@ impl Client {
                     format!("cannot apply the session settings: {error}"),
                 )
             })?;
+        if self.engine_diagnostics.load(Ordering::SeqCst) {
+            session
+                .set_diagnostics_enabled(true)
+                .map_err(|error| Error::new(ErrorCode::InternalError, error.to_string()))?;
+        }
         let session = Arc::new(session);
         *guard = Some(Arc::clone(&session));
         Ok(session)

@@ -689,6 +689,45 @@ impl Session {
         Ok(String::from_utf8_lossy(&buffer[..length]).into_owned())
     }
 
+    /// Enable or disable engine diagnostic event capture. When enabled,
+    /// libtorrent alerts are retained for [`Self::diagnostics_events_json`].
+    pub fn set_diagnostics_enabled(&self, enabled: bool) -> Result<()> {
+        check(unsafe { ffi::nse_session_set_diagnostics_enabled(self.handle, i32::from(enabled)) })
+    }
+
+    /// Drain queued libtorrent alerts as a JSON array of event objects.
+    /// The returned string is `[]` when diagnostics are disabled or no alerts
+    /// are pending.
+    pub fn diagnostics_events_json(&self) -> Result<String> {
+        loop {
+            let required = unsafe {
+                ffi::nse_session_diagnostics_events_json(self.handle, ptr::null_mut(), 0)
+            };
+            if required < 0 {
+                return Err(error_from_code(required as i32));
+            }
+            if required == 0 {
+                return Ok("[]".to_owned());
+            }
+            let mut buffer = vec![0u8; required as usize];
+            let written = unsafe {
+                ffi::nse_session_diagnostics_events_json(
+                    self.handle,
+                    buffer.as_mut_ptr() as *mut c_char,
+                    required,
+                )
+            };
+            if written < 0 {
+                if written == i64::from(ffi::NSE_ERR_BUFFER_TOO_SMALL) {
+                    continue;
+                }
+                return Err(error_from_code(written as i32));
+            }
+            let length = (written as usize).min(buffer.len()).saturating_sub(1);
+            return Ok(String::from_utf8_lossy(&buffer[..length]).into_owned());
+        }
+    }
+
     /// Cumulative upload bytes for every torrent currently in the session.
     ///
     /// A torrent that is removed is absent from later snapshots; callers

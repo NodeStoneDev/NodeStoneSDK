@@ -563,8 +563,18 @@ fn fetch_files_tier2_downloads_arbitrary_urls_without_manifest_hashes() {
             .iter()
             .filter(|event| event.name == "http_request_end")
             .collect();
+        let hops: Vec<_> = events
+            .iter()
+            .filter(|event| event.name == "http_hop_start")
+            .collect();
+        let responses: Vec<_> = events
+            .iter()
+            .filter(|event| event.name == "http_response")
+            .collect();
         assert_eq!(starts.len(), 2, "one start event per direct URL");
         assert_eq!(ends.len(), 2, "one end event per direct URL");
+        assert_eq!(hops.len(), 2, "one hop start per direct URL");
+        assert_eq!(responses.len(), 2, "one response per direct URL");
         assert!(starts.iter().all(|event| event.detail["url"]
             .as_str()
             .map(|url| !url.contains("token="))

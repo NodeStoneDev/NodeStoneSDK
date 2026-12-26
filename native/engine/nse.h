@@ -421,6 +421,14 @@ int32_t nse_session_totals(nse_session *session, nse_totals *out_totals);
  * When buffer is non-NULL and capacity > 0, copies at most capacity - 1 bytes
  * and NUL-terminates. Pass buffer = NULL and capacity = 0 to query the size. */
 int64_t nse_session_diagnostics_json(nse_session *session, char *buffer, int64_t capacity);
+/* Enable or disable engine diagnostic event capture (default disabled). While
+ * enabled, libtorrent alerts are queued for nse_session_diagnostics_events_json. */
+int32_t nse_session_set_diagnostics_enabled(nse_session *session, int32_t enabled);
+/* Drain queued diagnostic alerts as a JSON array of {"type","message"}.
+ * Returns the total byte count including NUL, or negative NSE_ERR_*.
+ * A size query (buffer == NULL, capacity == 0) does not clear the queue;
+ * a successful copy clears it. */
+int64_t nse_session_diagnostics_events_json(nse_session *session, char *buffer, int64_t capacity);
 /* Snapshot the cumulative upload counter of every active torrent. On entry
  * *out_count receives the number of active torrents. If out_entries is NULL
  * or capacity is smaller than that count, no entries are written and the

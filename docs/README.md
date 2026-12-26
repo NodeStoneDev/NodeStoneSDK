@@ -43,7 +43,7 @@
 
 - **NCP**：NodeStone Compass Protocol，清单与内容定位协议，当前修订见 `nodestone_ncp_version()`。
 - **NSFID**：由规范化 URL 派生的内容标识，格式为 `url:` 加 URL 的 Base64。
-- **C ABI 0**：公开 C 接口，头文件为 `include/nodestone/nodestone.h`，共享库名为 `nodestone`。SDK 0.5.0 为当前稳定版本，ABI 版本为 0，由 `NODESTONE_ABI_VERSION` 与 `nodestone_abi_version()` 报告。
+- **C ABI 0**：公开 C 接口，头文件为 `include/nodestone/nodestone.h`，共享库名为 `nodestone`。SDK 0.5.2 为当前稳定版本，ABI 版本为 0，由 `NODESTONE_ABI_VERSION` 与 `nodestone_abi_version()` 报告。
 - **核心**：`crates/nodestone-core`，负责清单、HTTP、存储、下载编排与做种策略。
 - **引擎垫片**：`native/engine/` 与 `crates/nodestone-engine`，通过私有边界封装 libtorrent 会话。
 
@@ -55,4 +55,4 @@
 - 修改文档后运行 `python3 scripts/docs-lint.py` 检查行数预算、链接、围栏语言与术语。
 - 对外版本号以 `Cargo.toml` 工作区版本为准，引用时使用 `<SDK 版本>` 或完整预发布版本字符串。
 
-适用 SDK 0.5.0 · 最后核对 2026-12-22
+适用 SDK 0.5.2 · 最后核对 2026-12-26

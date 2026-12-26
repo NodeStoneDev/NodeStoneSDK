@@ -373,6 +373,12 @@ extern "C" {
         buffer: *mut c_char,
         capacity: i64,
     ) -> i64;
+    pub fn nse_session_set_diagnostics_enabled(session: *mut NseSession, enabled: i32) -> i32;
+    pub fn nse_session_diagnostics_events_json(
+        session: *mut NseSession,
+        buffer: *mut c_char,
+        capacity: i64,
+    ) -> i64;
     pub fn nse_session_upload_snapshot(
         session: *mut NseSession,
         out_entries: *mut NseTorrentUpload,

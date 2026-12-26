@@ -1116,6 +1116,44 @@ fn runtime_peer_switch_blocks_and_resumes_loopback_transfer() {
 }
 
 #[test]
+fn diagnostics_events_capture_libtorrent_alerts_and_session_stats() {
+    let temp = TempDir::new("diag-events");
+    let session = Session::new(&base_config(temp.path())).expect("session");
+    session
+        .set_diagnostics_enabled(true)
+        .expect("enable diagnostics");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut found = false;
+    while Instant::now() < deadline {
+        // Snapshotting in diagnostic mode requests libtorrent session stats.
+        let _ = session.diagnostics_json().expect("diagnostics snapshot");
+        let events = session
+            .diagnostics_events_json()
+            .expect("diagnostics events");
+        if events.contains("\"type\":\"session_stats\"") {
+            found = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        found,
+        "engine diagnostics should surface libtorrent session stats alerts"
+    );
+
+    session
+        .set_diagnostics_enabled(false)
+        .expect("disable diagnostics");
+    assert_eq!(
+        session
+            .diagnostics_events_json()
+            .expect("events while disabled"),
+        "[]"
+    );
+}
+
+#[test]
 fn runtime_web_seed_switch_blocks_and_resumes_mirror_download() {
     let server = MirrorServer::start();
     let temp = TempDir::new("web-seed-switch");
@@ -1305,4 +1343,62 @@ fn web_seed_mirrors_supply_mirror_urls_for_download() {
         "unexpected non-mirror requests: {requests:?}"
     );
     session.shutdown().expect("shutdown");
+}
+
+#[test]
+fn download_rate_limit_throttles_loopback_peer_transfer() {
+    let temp = TempDir::new("rate-limit");
+    let root = temp.path();
+    let seed_dir = root.join("seed");
+    let leech_dir = root.join("leech");
+    fs::create_dir_all(&seed_dir).unwrap();
+    write_content(&seed_dir);
+
+    let mut seed_config = base_config(root);
+    seed_config.download_dir = seed_dir.clone();
+    let seeder = Session::new(&seed_config).expect("seeder session");
+    let mut seed_options = AddTorrentOptions::new(&seed_dir);
+    seed_options.force_recheck = true;
+    let seed_id = seeder
+        .add_torrent(TORRENT, &seed_options)
+        .expect("seed add");
+    let seed_port = seeder.listen_port().expect("seeder listen port");
+    assert!(wait_until(Duration::from_secs(20), || {
+        seeder
+            .torrent_status(&seed_id)
+            .map(|status| status.is_seeding)
+            .unwrap_or(false)
+    }));
+
+    let mut leech_config = base_config(root);
+    leech_config.download_dir = leech_dir.clone();
+    leech_config.download_rate_limit = 8 * 1024;
+    let leecher = Session::new(&leech_config).expect("leecher session");
+    let mut leech_options = AddTorrentOptions::new(&leech_dir);
+    leech_options.initial_peers = vec![format!("{}:{}", Ipv4Addr::LOCALHOST, seed_port)];
+    let started = Instant::now();
+    let leech_id = leecher
+        .add_torrent(TORRENT, &leech_options)
+        .expect("leech add");
+    let finished = wait_until(Duration::from_secs(20), || {
+        leecher
+            .torrent_status(&leech_id)
+            .map(|status| status.is_finished || status.progress > 0.999)
+            .unwrap_or(false)
+    });
+    let elapsed = started.elapsed();
+    assert!(
+        finished,
+        "throttled transfer did not finish: {:?}",
+        leecher.torrent_status(&leech_id).map(|s| describe(&s))
+    );
+    assert!(
+        elapsed >= Duration::from_millis(1500),
+        "8 KiB/s download limit did not throttle a 20 KiB loopback transfer: {elapsed:?}"
+    );
+    let status = leecher.torrent_status(&leech_id).expect("leech status");
+    assert!(status.total_download >= 20_041);
+
+    seeder.shutdown().expect("shutdown seeder");
+    leecher.shutdown().expect("shutdown leecher");
 }
