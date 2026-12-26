@@ -547,6 +547,34 @@ fn sync_file_best_effort(path: &Path) {
     }
 }
 
+/// Flushes completed files in parallel so a batch with thousands of small
+/// files does not pay one serial fsync per file at completion.
+fn sync_files_best_effort(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    if workers <= 1 || paths.len() < 64 {
+        for path in paths {
+            sync_file_best_effort(path);
+        }
+        return;
+    }
+    let chunk = paths.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        for part in paths.chunks(chunk) {
+            scope.spawn(move || {
+                for path in part {
+                    sync_file_best_effort(path);
+                }
+            });
+        }
+    });
+}
+
 /// Extracts the HTTP status from the errors produced by the HTTP layer
 /// (`HTTP <status> from <url>`).
 fn http_status_from_error(error: &Error) -> Option<u16> {
@@ -3859,7 +3887,11 @@ impl Client {
                     }
                 }
                 if completed {
-                    if let Err(error) = session.flush_torrent(&id, Duration::from_secs(5)) {
+                    // Request the cache flush without blocking here. The
+                    // per-file size check below observes when libtorrent has
+                    // materialized each destination, and the fsync in the
+                    // verification pass is the durability barrier.
+                    if let Err(error) = session.flush_torrent(&id, Duration::from_secs(0)) {
                         self.emit_log(
                             1,
                             format!(
@@ -3869,30 +3901,98 @@ impl Client {
                         );
                     }
                     let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut pending: Vec<usize> = bucket
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| entry.result.is_none())
+                        .map(|(index, _)| index)
+                        .collect();
+                    let mut any_error = false;
+                    let mut first_error: Option<Error> = None;
+                    let mut completed_bytes = 0i64;
+                    let mut sync_paths: Vec<PathBuf> = Vec::new();
                     loop {
-                        let ready = bucket
-                            .entries
-                            .iter()
-                            .filter(|entry| entry.result.is_none())
-                            .all(|entry| {
-                                entry
-                                    .destination
-                                    .as_ref()
-                                    .and_then(|destination| fs::metadata(destination).ok())
-                                    .map(|metadata| {
-                                        entry.expected < 0
-                                            || metadata.len() as i64 == entry.expected
-                                    })
-                                    .unwrap_or(false)
-                            });
-                        if ready || Instant::now() >= deadline {
+                        let deadline_reached = Instant::now() >= deadline;
+                        let mut waiting = Vec::new();
+                        for index in pending {
+                            let entry = &mut bucket.entries[index];
+                            let Some(destination) = entry.destination.as_ref() else {
+                                continue;
+                            };
+                            let metadata = match fs::metadata(destination) {
+                                Ok(metadata) => metadata,
+                                Err(_) if !deadline_reached => {
+                                    waiting.push(index);
+                                    continue;
+                                }
+                                Err(error) => {
+                                    let failure = Error::new(
+                                        ErrorCode::StorageFailure,
+                                        format!(
+                                            "torrent completed without creating {}: {error}",
+                                            destination.display()
+                                        ),
+                                    )
+                                    .with_phase(ErrorPhase::Verify)
+                                    .with_nsfid(&entry.nsfid);
+                                    if first_error.is_none() {
+                                        first_error = Some(failure.clone());
+                                    }
+                                    any_error = true;
+                                    entry.result = Some(Err(failure));
+                                    bucket.pending -= 1;
+                                    continue;
+                                }
+                            };
+                            let size = metadata.len() as i64;
+                            let wrong_size = entry.expected >= 0 && size != entry.expected;
+                            if wrong_size && !deadline_reached {
+                                waiting.push(index);
+                                continue;
+                            }
+                            let outcome = if wrong_size {
+                                let failure = Error::new(
+                                    ErrorCode::IntegrityFailure,
+                                    format!(
+                                        "torrent file is {size} bytes, expected {} bytes",
+                                        entry.expected
+                                    ),
+                                )
+                                .with_phase(ErrorPhase::Verify)
+                                .with_nsfid(&entry.nsfid);
+                                if first_error.is_none() {
+                                    first_error = Some(failure.clone());
+                                }
+                                any_error = true;
+                                Err(failure)
+                            } else {
+                                sync_paths.push(destination.clone());
+                                completed_bytes = completed_bytes.saturating_add(size.max(0));
+                                Ok(FileOutcome {
+                                    nsfid: entry.nsfid.clone(),
+                                    local_path: destination.to_string_lossy().into_owned(),
+                                    orig_url: entry.orig_url.clone(),
+                                    torrenthash: Some(entry.torrenthash.clone()),
+                                })
+                            };
+                            entry.result = Some(outcome);
+                            bucket.pending -= 1;
+                        }
+                        if waiting.is_empty() {
                             break;
                         }
+                        if Instant::now() >= deadline {
+                            pending = waiting;
+                            continue;
+                        }
                         if let Err(error) = check_cancel(cancel) {
+                            sync_files_best_effort(&sync_paths);
                             remove_all(&buckets);
                             return Err(error);
                         }
                         if self.is_shut_down() {
+                            sync_files_best_effort(&sync_paths);
                             remove_all(&buckets);
                             return Err(Error::new(
                                 ErrorCode::NotInitialised,
@@ -3900,65 +4000,9 @@ impl Client {
                             ));
                         }
                         std::thread::sleep(Duration::from_millis(25));
+                        pending = waiting;
                     }
-                    let mut any_error = false;
-                    let mut first_error: Option<Error> = None;
-                    let mut completed_bytes = 0i64;
-                    for entry in bucket.entries.iter_mut() {
-                        if entry.result.is_some() {
-                            continue;
-                        }
-                        let Some(destination) = entry.destination.as_ref() else {
-                            continue;
-                        };
-                        let outcome = match fs::metadata(destination) {
-                            Err(error) => Err(Error::new(
-                                ErrorCode::StorageFailure,
-                                format!(
-                                    "torrent completed without creating {}: {error}",
-                                    destination.display()
-                                ),
-                            )
-                            .with_phase(ErrorPhase::Verify)
-                            .with_nsfid(&entry.nsfid)),
-                            Ok(metadata) => {
-                                let size = metadata.len() as i64;
-                                if entry.expected >= 0 && size != entry.expected {
-                                    Err(Error::new(
-                                        ErrorCode::IntegrityFailure,
-                                        format!(
-                                            "torrent file is {size} bytes, expected {} bytes",
-                                            entry.expected
-                                        ),
-                                    )
-                                    .with_phase(ErrorPhase::Verify)
-                                    .with_nsfid(&entry.nsfid))
-                                } else {
-                                    sync_file_best_effort(destination);
-                                    completed_bytes = completed_bytes.saturating_add(size.max(0));
-                                    Ok(FileOutcome {
-                                        nsfid: entry.nsfid.clone(),
-                                        local_path: destination.to_string_lossy().into_owned(),
-                                        orig_url: entry.orig_url.clone(),
-                                        torrenthash: Some(entry.torrenthash.clone()),
-                                    })
-                                }
-                            }
-                        };
-                        if let Err(error) = &outcome {
-                            any_error = true;
-                            if first_error.is_none() {
-                                first_error = Some(error.clone());
-                            }
-                        } else if let Ok(file_outcome) = &outcome {
-                            let _ = file_outcome;
-                            if let Some(callback) = progress.as_deref_mut() {
-                                let _ = callback;
-                            }
-                        }
-                        entry.result = Some(outcome);
-                        bucket.pending -= 1;
-                    }
+                    sync_files_best_effort(&sync_paths);
                     let previous = bucket.done_bytes;
                     bucket.done_bytes = completed_bytes;
                     aggregate_total = aggregate_total
@@ -3967,17 +4011,8 @@ impl Client {
                     if aggregate_total > tracker.bytes_done {
                         tracker.advance(aggregate_total);
                     }
-                    for entry in bucket.entries.iter() {
-                        if matches!(entry.result, Some(Ok(_))) {
-                            if let Some(callback) = progress.as_deref_mut() {
-                                callback(self.progress_frame(
-                                    tracker,
-                                    Some(entry.index),
-                                    ProgressScope::File,
-                                    false,
-                                ));
-                            }
-                        }
+                    if let Some(callback) = progress.as_deref_mut() {
+                        callback(self.progress_frame(tracker, None, ProgressScope::Batch, false));
                     }
                     let _ = session.remove_torrent(&id, false);
                     bucket.id = None;
