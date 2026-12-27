@@ -193,6 +193,7 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 | `download_rate_limit` | `0` | libtorrent 会话级下载限速（字节/秒），范围 `0..=2147483647`；0 表示不限。只限制 peer 与 web seed 流量，不影响直链 HTTP |
 | `enable_peers` | `true` | 是否允许 BitTorrent peer 传输；关闭时断开已有 peer 连接，tracker、DHT、LSD 的发现设置不受影响 |
 | `enable_web_seeds` | `true` | 是否允许 HTTP web seed（含种子 url-list 与 NS 注入源）；关闭时立即断连并保留候选，重新开启后复用 |
+| `enable_trackers` | `true` | 是否允许 tracker announce 与 scrape；关闭时立即停止后续请求及定时器，重新开启后恢复调度，不影响 peer、web seed、DHT 与 LSD |
 | `source_filter` | `"both"` | `"both"`、`"mirror"` 或 `"origin"`；兼容整数 1/2/3 |
 | `stall_timeout_seconds` | `30` | 停滞判定秒数，0 视为默认值，负数禁用 |
 | `max_parallel_torrents` | `8` | 并行种子数上限，0 视为默认值，负数不限 |
@@ -216,6 +217,10 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 | `version_metadata_ids` | 空 | 版本元数据标识列表 |
 
 `upload_policy` 三个字段的默认值为 `seed_on_metered: false`、`upload_while_downloading: true`、`detect_network_cost: true`。显式代理模式必须提供 `url`（支持 `http`、`https`、`socks5`、`socks5h`），其他模式拒绝 `url` 与 `no_proxy`；代理配置非法或额外根证书不可读、非 PEM 时，打开客户端返回 `InvalidArgument`。系统根证书之外还可增量加载 `NODESTONE_CA_BUNDLE`、Windows 模块旁 `nodestone-ca.pem` 与 `SSL_CERT_FILE` 中的 PEM 证书，这类兼容来源缺失或无效时忽略。`options_json` 返回生效后的选项值，其中包括归一化后的数值枚举常量、生效上限与 `proxy`、`tls` 对象。
+
+`enable_peers=false` 只关闭 peer 传输，不会自动关闭 tracker、DHT 或 LSD；需要纯 HTTP 下载时应在打开客户端时同时配置 `enable_trackers=false`、`enable_dht=false`、`enable_lsd=false` 与 `nat_traversal="off"`，并保留 `enable_web_seeds=true`。运行期可用 `set_peers_enabled`、`set_web_seeds_enabled` 与 `set_trackers_enabled` 切换对应开关。
+
+`upload_limits.rate_limit` 是 libtorrent 上传通道的速率上限，`daily_limit` 是每日上传字节上限，两者均为 0 时表示不限。每日用量按 UTC 日切，持久化保存且跨会话累计；统计口径是 libtorrent 各种子的上传字节之和，不含 DHT、tracker 等控制流量。达到 `daily_limit` 后，SDK 硬阻断种子分片负载上传，不再读取并发送分片数据，并保持到 UTC 日切、调高额度或取消额度；不是把上传速率降到 1 B/s。硬阻断仍放行握手、请求、控制消息与元数据扩展，以便下载继续进行，这些少量非分片字节仍可能计入 libtorrent 上传统计，因此不能把该状态理解成所有链路字节严格为 0。额度在下载进度与做种服务的轮询采样点累计，达到额度前的最后一个采样间隔可能略有超出，不能当作严格的实时上限。计费网络且 `upload_while_downloading=false` 时，客户端存在活动 torrent 下载期间同样硬阻断种子分片上传，下载结束后解除该临时阻断，后续是否做种仍由 `seed_on_metered` 与准入控制决定；它不改变 `rate_limit` 或下载速率，也不再使用 1 B/s 软降速，且不替代每日额度的硬阻断。具体推荐值见[启动器接入指南](launcher-integration.md)。
 
 四个 `web_seed_*` 数值遵循旧 C ABI 约定：`0` 保留当前值（打开客户端时为默认值），正数按上限 `3600` 秒、`1048576` 字节、`3600` 秒、`256` 次钳制；`web_seed_stall_timeout_seconds` 为负数时关闭停滞切换，其余三个字段的负数忽略。
 
@@ -254,6 +259,7 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 | `set_download_threads` | `{"threads": i32}` | `{}`，负数拒绝，0 视为默认值 64；只影响后续新建连接，不中止在途分块 |
 | `set_peers_enabled` | `{"enabled": bool}` | `{}`，立即生效；关闭时断开已有 peer 连接 |
 | `set_web_seeds_enabled` | `{"enabled": bool}` | `{}`，立即生效；关闭时断连并保留候选，重新开启后可复用 |
+| `set_trackers_enabled` | `{"enabled": bool}` | `{}`，立即生效；关闭时停止后续 announce/scrape 与定时器，重新开启后恢复，不改 peer、web seed、DHT 或 LSD |
 | `upload_policy` | `{}` | `{"upload_policy": UploadPolicy}` |
 | `set_upload_policy` | `UploadPolicy` | `{}` |
 | `network_cost` | `{}` | `{"network_cost": "unknown"\|"unmetered"\|"metered"}` |
@@ -374,5 +380,3 @@ int main(void) {
     return 0;
 }
 ```
-
-适用 SDK 0.5.2 · 最后核对 2026-12-26

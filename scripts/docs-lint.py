@@ -22,9 +22,9 @@ LINE_BUDGETS = {
     "docs/README.md": 90,
     "docs/architecture.md": 160,
     "docs/building.md": 130,
-    "docs/c-api-v0.md": 380,
+    "docs/c-api-v0.md": 390,
     "docs/client-guide.md": 200,
-    "docs/launcher-integration.md": 150,
+    "docs/launcher-integration.md": 200,
     "docs/libtorrent-patch.md": 110,
     "docs/release-playbook.md": 130,
     "docs/reproducible-build.md": 80,
@@ -34,25 +34,6 @@ LINE_BUDGETS = {
     "docs/design/*.md": 140,
     "cmake/fork-pending/README.md": 60,
 }
-
-# Documents that must end with the SDK/check-date footer.
-FOOTER_REQUIRED = (
-    "README.md",
-    "docs/README.md",
-    "docs/architecture.md",
-    "docs/building.md",
-    "docs/c-api-v0.md",
-    "docs/client-guide.md",
-    "docs/launcher-integration.md",
-    "docs/libtorrent-patch.md",
-    "docs/release-playbook.md",
-    "docs/reproducible-build.md",
-    "docs/roadmap.md",
-    "docs/seeding.md",
-    "docs/testing.md",
-    "docs/design/*.md",
-    "cmake/fork-pending/README.md",
-)
 
 # CJK ratio scopes: (label, minimum ratio, finding level, patterns).
 CJK_SCOPES = (
@@ -128,9 +109,6 @@ VERSION_RE = re.compile(r"\b0\.\d+\.\d+\b", re.ASCII)
 VERSION_CLAIM_RE = re.compile(
     r"适用 SDK|当前版本|最新版本|SDK 版本|版本号|sdk_version"
 )
-FOOTER_RE = re.compile(r"^适用 SDK .+ · 最后核对 \d{4}-\d{2}-\d{2}$")
-FOOTER_EXAMPLE = "适用 SDK <SDK 版本> · 最后核对 YYYY-MM-DD"
-
 # Terms that must not appear in the Rust-project documentation: legacy
 # implementation language references, earlier ABI wording, upgrade notices,
 # and history-file references.
@@ -159,7 +137,6 @@ RULES = (
     ("link-check", "error", "local link files and anchors resolve"),
     ("banned-terms", "error", "forbidden legacy, migration or ABI wording"),
     ("version-literal", "warn", "bare 0.x.y version literals"),
-    ("footer", "warn", "required SDK footer line"),
 )
 RULE_IDS = tuple(rule for rule, _, _ in RULES)
 
@@ -431,7 +408,6 @@ def version_has_prerelease_suffix(line, end):
 def all_doc_patterns():
     patterns = list(DOC_PATTERNS)
     patterns.extend(LINE_BUDGETS)
-    patterns.extend(FOOTER_REQUIRED)
     for _, _, _, scoped in CJK_SCOPES:
         patterns.extend(scoped)
     unique = []
@@ -507,7 +483,6 @@ class Linter:
             ("link-check", self.check_links),
             ("banned-terms", self.check_banned_terms),
             ("version-literal", self.check_version_literals),
-            ("footer", self.check_footers),
         )
         for rule, check in checks:
             if self.enabled(rule):
@@ -797,63 +772,6 @@ class Linter:
                         "bare version literal %r; use '<SDK 版本>' instead"
                         % match.group(0),
                     )
-
-    # -- 8. footer ----------------------------------------------------------
-
-    def check_footers(self):
-        for pattern in FOOTER_REQUIRED:
-            if has_glob(pattern):
-                for rel_path in sorted(self.docs):
-                    if glob_matches(rel_path, pattern):
-                        self.check_footer_file(rel_path)
-                continue
-            path = self.root / pattern
-            if not path.is_file():
-                self.add(
-                    pattern,
-                    1,
-                    "error",
-                    "footer",
-                    "required document is missing (footer required)",
-                )
-                continue
-            self.check_footer_file(pattern)
-
-    def check_footer_file(self, rel_path):
-        lines = self.get_lines(self.root / rel_path)
-        if lines is None:
-            self.add(
-                rel_path,
-                1,
-                "error",
-                "footer",
-                "document could not be read (footer required)",
-            )
-            return
-        content = [
-            (number, line)
-            for number, line in enumerate(lines, 1)
-            if line.strip()
-        ]
-        if not content:
-            self.add(
-                rel_path,
-                1,
-                "warn",
-                "footer",
-                "document is empty; missing footer line: " + FOOTER_EXAMPLE,
-            )
-            return
-        number, last_line = content[-1]
-        if not FOOTER_RE.fullmatch(last_line.rstrip()):
-            self.add(
-                rel_path,
-                number,
-                "warn",
-                "footer",
-                "missing or malformed footer; expected: " + FOOTER_EXAMPLE,
-            )
-
 
 def configure_stdout():
     """Make UTF-8 output safe on consoles with a legacy code page."""

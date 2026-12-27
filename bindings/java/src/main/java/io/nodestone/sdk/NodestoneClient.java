@@ -949,6 +949,16 @@ public final class NodestoneClient implements AutoCloseable {
         }
     }
 
+    /** Enables or disables tracker announces and scrapes in the running session. */
+    public void setTrackersEnabled(boolean enabled) {
+        long h = acquire();
+        try {
+            nativeSetTrackersEnabled(h, enabled);
+        } finally {
+            release();
+        }
+    }
+
     /** The client's effective settings as a JSON object string. */
     public String optionsJson() {
         long h = acquire();
@@ -1061,6 +1071,8 @@ public final class NodestoneClient implements AutoCloseable {
     private static native void nativeSetPeersEnabled(long handle, boolean enabled);
 
     private static native void nativeSetWebSeedsEnabled(long handle, boolean enabled);
+
+    private static native void nativeSetTrackersEnabled(long handle, boolean enabled);
 
     // -- private helpers --------------------------------------------------
 

@@ -22,7 +22,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use blake2::digest::Digest;
 use blake2::Blake2b512;
 use ed25519_dalek::{Signer, SigningKey};
-use nodestone_core::config::{Config, NetworkCost, Options, Provider, UploadLimits};
+use nodestone_core::config::{
+    Config, NetworkCost, Options, Provider, ProxyConfig, ProxyMode, UploadLimits,
+};
 use nodestone_core::error::ErrorCode;
 use nodestone_core::protocol::url::nsfid_from_url;
 use nodestone_core::types::{FileRequest, SeedState};
@@ -624,6 +626,12 @@ fn seeds_bytes_to_a_second_client_over_a_tracker() {
     let seeder_options = Options {
         enable_dht: Some(false),
         enable_lsd: Some(false),
+        enable_trackers: false,
+        proxy: ProxyConfig {
+            mode: ProxyMode::Disabled,
+            url: None,
+            no_proxy: None,
+        },
         manifest_ttl_seconds: 3600,
         connect_timeout_seconds: 10,
         request_timeout_seconds: 30,
@@ -677,6 +685,48 @@ fn seeds_bytes_to_a_second_client_over_a_tracker() {
         seeder.seed_status()
     );
 
+    // Tracker access is a runtime switch, including when it starts disabled.
+    // The test tracker's interval is five seconds, so a full interval without
+    // any announce proves the disabled state is not merely delaying startup.
+    let announce_hash = &TORRENT_HASH[..40];
+    thread::sleep(Duration::from_secs(6));
+    assert_eq!(
+        tracker.announce_count(announce_hash),
+        0,
+        "a client opened with trackers disabled still announced: {:?}",
+        tracker.announced()
+    );
+    seeder.set_trackers_enabled(true).unwrap();
+    assert!(
+        wait_for(
+            || tracker.announce_count(announce_hash) > 0,
+            Duration::from_secs(5),
+            || {}
+        ),
+        "enabling trackers did not start announces: {:?}",
+        tracker.announced()
+    );
+    seeder.set_trackers_enabled(false).unwrap();
+    thread::sleep(Duration::from_millis(250));
+    let paused_announces = tracker.announce_count(announce_hash);
+    thread::sleep(Duration::from_secs(6));
+    assert_eq!(
+        tracker.announce_count(announce_hash),
+        paused_announces,
+        "a running client kept announcing after trackers were disabled: {:?}",
+        tracker.announced()
+    );
+    seeder.set_trackers_enabled(true).unwrap();
+    assert!(
+        wait_for(
+            || tracker.announce_count(announce_hash) > paused_announces,
+            Duration::from_secs(8),
+            || {}
+        ),
+        "re-enabling trackers did not resume announces: {:?}",
+        tracker.announced()
+    );
+
     // -- the downloader -----------------------------------------------------
     let downloader_root = temp.path().join("downloader");
     let (downloader_start, downloader_end) = next_ports();
@@ -688,6 +738,11 @@ fn seeds_bytes_to_a_second_client_over_a_tracker() {
         request_timeout_seconds: 30,
         stall_timeout_seconds: 10,
         extra_trackers: vec![tracker_url.clone()],
+        proxy: ProxyConfig {
+            mode: ProxyMode::Disabled,
+            url: None,
+            no_proxy: None,
+        },
         listen_port_start: downloader_start,
         listen_port_end: downloader_end,
         ..Options::default()
@@ -699,7 +754,14 @@ fn seeds_bytes_to_a_second_client_over_a_tracker() {
         options: downloader_options,
     })
     .unwrap();
-    downloader.set_network_cost(NetworkCost::Unmetered).unwrap();
+    // A metered download with upload-during-download disabled must suppress
+    // piece payload uploads only; the download itself stays unthrottled.
+    downloader.set_network_cost(NetworkCost::Metered).unwrap();
+    let mut downloader_policy = downloader.upload_policy();
+    assert!(downloader_policy.upload_while_downloading);
+    downloader_policy.upload_while_downloading = false;
+    downloader_policy.seed_on_metered = true;
+    downloader.set_upload_policy(downloader_policy).unwrap();
     // A client without a daily allowance reports "unlimited", not a number.
     assert_eq!(downloader.remaining_daily_upload(), -1);
     assert_eq!(downloader.uploaded_today(), 0);

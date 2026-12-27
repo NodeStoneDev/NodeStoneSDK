@@ -237,6 +237,11 @@ pub(crate) fn dispatch(
             client.set_web_seeds_enabled(parsed.enabled)?;
             Ok(json!({}))
         }
+        "set_trackers_enabled" => {
+            let parsed: wire::SwitchArgs = wire::parse_args(op, args)?;
+            client.set_trackers_enabled(parsed.enabled)?;
+            Ok(json!({}))
+        }
         "upload_policy" => {
             let _: wire::EmptyArgs = wire::parse_args(op, args)?;
             let policy: UploadPolicy = client.upload_policy();

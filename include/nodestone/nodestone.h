@@ -149,6 +149,7 @@
  *   "download_rate_limit": 0,            // i64 0..=2147483647, 0 = unlimited
  *   "enable_peers": true,                // bool, default true
  *   "enable_web_seeds": true,            // bool, default true
+ *   "enable_trackers": true,             // bool, default true
  *   "source_filter": "both" | "mirror" | "origin", // default "both"
  *   "stall_timeout_seconds": 0,          // i32, 0 and omitted = default 30; negative disables
  *   "max_parallel_torrents": 0,          // i32, 0 and omitted = default 8; negative = unlimited
@@ -156,6 +157,9 @@
  *   "upload_policy": {"seed_on_metered": false,
  *                     "upload_while_downloading": true,
  *                     "detect_network_cost": true},
+ *     // upload_while_downloading=false hard-blocks piece payload uploads only
+ *     // while a torrent download runs on a metered link; it never throttles
+ *     // downloads. Peer wire control and metadata traffic stay available.
  *   "proxy": {"mode": "auto" | "disabled" | "explicit", // default "auto"
  *             "url": "http://proxy:8080",  // explicit only; http/https/socks5/socks5h
  *             "no_proxy": "localhost,.example.com"}, // explicit only
@@ -198,6 +202,8 @@
  * and web-seed traffic for the whole session; direct HTTP downloads are not
  * affected. enable_peers and enable_web_seeds take effect immediately and
  * keep the underlying web-seed candidates so a later re-enable can reuse them.
+ * enable_trackers takes effect immediately; disabling suppresses tracker
+ * announces and scrapes without disabling peers, web seeds, DHT or LSD.
  *
  * Operation envelope (op_json)
  * ----------------------------
@@ -324,6 +330,9 @@
  *   set_web_seeds_enabled     args {"enabled": bool} -> {}
  *       Enables or disables HTTP web seeds at runtime; candidates are kept
  *       for a later re-enable.
+ *   set_trackers_enabled      args {"enabled": bool} -> {}
+ *       Enables or disables tracker announces and scrapes at runtime without
+ *       changing peer, web-seed, DHT or LSD settings.
  *   upload_policy             args {}                    -> {"upload_policy": UploadPolicy}
  *   set_upload_policy         args UploadPolicy          -> {}
  *       All three UploadPolicy fields are optional booleans with the defaults
@@ -344,6 +353,11 @@
  *   uploaded_today            args {}                    -> {"bytes": i64}
  *   remaining_daily_upload    args {}                    -> {"bytes": i64}
  *   upload_limits             args {}                    -> {"upload_limits": {"rate_limit": i64, "daily_limit": i64}}
+ *       Daily upload counts libtorrent torrent upload bytes in UTC and is
+ *       persisted across sessions. Reaching daily_limit hard-blocks piece
+ *       payload uploads; peer wire control and metadata traffic stay
+ *       available so downloads can continue. Those small non-piece bytes can
+ *       still appear in upload counters.
  *   cache_size                args {}                    -> {"bytes": u64}
  *   prune                     args {}                    -> {}
  *   diagnostics               args {}                    -> {"diagnostics": Diagnostics}

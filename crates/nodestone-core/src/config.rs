@@ -79,7 +79,9 @@ impl NetworkCost {
 pub struct UploadPolicy {
     /// Allow seeding while the link is metered.
     pub seed_on_metered: bool,
-    /// Keep uploading while a download is running on a metered link.
+    /// Allow piece uploads while a torrent download is running on a metered
+    /// link. When false, piece payload uploads are hard-blocked for the
+    /// duration of the download; downloads are never rate-limited by this.
     pub upload_while_downloading: bool,
     /// Ask the platform for the link cost when available.
     pub detect_network_cost: bool,
@@ -269,6 +271,9 @@ pub struct Options {
     /// NS-injected web seeds (default `true`). Does not affect direct HTTP
     /// downloads or metadata.
     pub enable_web_seeds: bool,
+    /// Allow tracker announces and scrapes (default `true`). When false,
+    /// tracker timers and explicit re-announce/scrape paths are suppressed.
+    pub enable_trackers: bool,
     /// Which delivery paths torrents may use.
     pub source_filter: SourceFilter,
     /// Router port mapping for the libtorrent listening socket (default
@@ -338,6 +343,7 @@ impl Default for Options {
             download_rate_limit: 0,
             enable_peers: true,
             enable_web_seeds: true,
+            enable_trackers: true,
             source_filter: SourceFilter::Both,
             nat_traversal: NatTraversal::Auto,
             stall_timeout_seconds: 30,

@@ -61,5 +61,3 @@ NCP v0.12 起，核心在清单模型中解析顶层 `web_seed_mirrors`（`Manif
 ## HTTP web seed 调度器
 
 固定 fork 在 `ns_web_seed_stall_*` 之外还提供试验性的 NS web seed 调度器：按连接速率限制在途队列、为同一来源动态增加 HTTP lane，并按来源组聚合停滞检测。它只对 Nodestone 元数据种子启用，普通 peer 与普通 web seed 不受影响。算法、fork 集成点、模拟器结果和已知限制见 [download-scheduler.md](download-scheduler.md)。
-
-适用 SDK 0.5.0 · 最后核对 2026-12-24

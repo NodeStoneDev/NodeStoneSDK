@@ -343,6 +343,7 @@ struct OptionsWire {
     download_rate_limit: Option<i64>,
     enable_peers: Option<bool>,
     enable_web_seeds: Option<bool>,
+    enable_trackers: Option<bool>,
     source_filter: Option<SourceFilterWire>,
     nat_traversal: Option<NatTraversal>,
     stall_timeout_seconds: Option<i32>,
@@ -411,6 +412,9 @@ impl OptionsWire {
         }
         if let Some(value) = self.enable_web_seeds {
             options.enable_web_seeds = value;
+        }
+        if let Some(value) = self.enable_trackers {
+            options.enable_trackers = value;
         }
         if let Some(value) = self.source_filter {
             options.source_filter = SourceFilter::from(value);
@@ -577,6 +581,7 @@ pub(crate) fn options_to_json(options: &Options) -> Value {
         "download_rate_limit": options.download_rate_limit,
         "enable_peers": options.enable_peers,
         "enable_web_seeds": options.enable_web_seeds,
+        "enable_trackers": options.enable_trackers,
         "max_web_seed_connections": options.effective_max_web_seed_connections(),
         "source_filter": SourceFilterWire::wire_value(options.source_filter),
         "nat_traversal": options.nat_traversal.as_str(),

@@ -111,5 +111,3 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bi
 ## 许可证
 
 本项目基于 Apache License 2.0 发布，详见 [LICENSE](LICENSE)。
-
-适用 SDK 0.5.2 · 最后核对 2026-12-26

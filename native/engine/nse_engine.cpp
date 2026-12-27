@@ -1503,6 +1503,8 @@ int32_t nse_session_create(nse_session_config const* config, nse_session** out_s
                          : 64);
         pack.set_bool(lt::settings_pack::ns_enable_peers, config->enable_peers != 0);
         pack.set_bool(lt::settings_pack::ns_enable_web_seeds, config->enable_web_seeds != 0);
+        pack.set_bool(lt::settings_pack::ns_enable_trackers, config->enable_trackers != 0);
+        pack.set_bool(lt::settings_pack::ns_block_upload, config->block_upload != 0);
         pack.set_int(lt::settings_pack::download_rate_limit,
                      static_cast<int>(config->download_rate_limit));
         pack.set_int(lt::settings_pack::ns_web_seed_stall_timeout,
@@ -1604,6 +1606,23 @@ int32_t nse_session_set_upload_rate_limit(nse_session* session, int64_t bytes_pe
         if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
         lt::settings_pack pack;
         pack.set_int(lt::settings_pack::upload_rate_limit, static_cast<int>(bytes_per_second));
+        session->session->apply_settings(pack);
+        return NSE_OK;
+    });
+}
+
+int32_t nse_session_set_upload_state(nse_session* session, int64_t bytes_per_second,
+                                     int32_t block_upload)
+{
+    return call<int32_t>([&]() -> int32_t {
+        if (!session) throw_error(NSE_ERR_INVALID_ARGUMENT, "session is null");
+        if (bytes_per_second < 0 || bytes_per_second > static_cast<std::int64_t>(INT32_MAX))
+            throw_error(NSE_ERR_OUT_OF_RANGE, "upload rate limit must be within 0..=2147483647");
+        std::lock_guard<std::mutex> lock(session->mutex);
+        if (!session->session) throw_error(NSE_ERR_NOT_RUNNING, "session is shut down");
+        lt::settings_pack pack;
+        pack.set_int(lt::settings_pack::upload_rate_limit, static_cast<int>(bytes_per_second));
+        pack.set_bool(lt::settings_pack::ns_block_upload, block_upload != 0);
         session->session->apply_settings(pack);
         return NSE_OK;
     });
@@ -1714,6 +1733,8 @@ int32_t nse_session_apply_settings(nse_session* session, nse_runtime_settings co
                          : 64);
         pack.set_bool(lt::settings_pack::ns_enable_peers, settings->enable_peers != 0);
         pack.set_bool(lt::settings_pack::ns_enable_web_seeds, settings->enable_web_seeds != 0);
+        pack.set_bool(lt::settings_pack::ns_enable_trackers, settings->enable_trackers != 0);
+        pack.set_bool(lt::settings_pack::ns_block_upload, settings->block_upload != 0);
         pack.set_int(lt::settings_pack::download_rate_limit,
                      static_cast<int>(settings->download_rate_limit));
         pack.set_int(lt::settings_pack::ns_web_seed_stall_timeout,

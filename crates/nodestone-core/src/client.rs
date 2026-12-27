@@ -1148,6 +1148,10 @@ pub struct Client {
     /// torrent cannot lower the watermark for the others; covered torrents
     /// include downloads as well as seeds.
     upload_watermarks: Mutex<HashMap<String, u64>>,
+    /// Last (rate, hard-block) pair successfully applied to the live session.
+    /// This lets periodic quota ticks detect a UTC day rollover and a finished
+    /// metered download without waiting for more billed upload bytes.
+    applied_upload_state: Mutex<Option<(u64, bool)>>,
     network_cost: Mutex<NetworkCostState>,
     network_probe: Mutex<Option<NetworkCostProbe>>,
     upload_policy: Mutex<UploadPolicy>,
@@ -1175,19 +1179,24 @@ struct DownloadStopGuard<'a> {
 
 impl Drop for DownloadStopGuard<'_> {
     fn drop(&mut self) {
-        let mut downloads = self
-            .client
-            .active_downloads
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut empty = false;
-        if let Some(flags) = downloads.get_mut(&self.hash) {
-            flags.retain(|flag| !Arc::ptr_eq(flag, &self.flag));
-            empty = flags.is_empty();
+        {
+            let mut downloads = self
+                .client
+                .active_downloads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut empty = false;
+            if let Some(flags) = downloads.get_mut(&self.hash) {
+                flags.retain(|flag| !Arc::ptr_eq(flag, &self.flag));
+                empty = flags.is_empty();
+            }
+            if empty {
+                downloads.remove(&self.hash);
+            }
         }
-        if empty {
-            downloads.remove(&self.hash);
-        }
+        // A metered download policy may have blocked uploads for the duration
+        // of this transfer; restore the normal upload state once it ends.
+        let _ = self.client.sync_upload_rate();
     }
 }
 
@@ -1261,6 +1270,7 @@ impl Client {
             seeds: Mutex::new(BTreeMap::new()),
             active_downloads: Mutex::new(HashMap::new()),
             upload_watermarks: Mutex::new(HashMap::new()),
+            applied_upload_state: Mutex::new(None),
             network_cost: Mutex::new(NetworkCostState {
                 cost: NetworkCost::Unknown,
                 declared: false,
@@ -1499,7 +1509,8 @@ impl Client {
     }
 
     fn apply_runtime_settings(&self, options: &Options) -> Result<()> {
-        let settings = runtime_settings_for(options);
+        let mut settings = runtime_settings_for(options);
+        settings.upload_blocked = self.upload_blocked();
         let guard = self
             .engine
             .lock()
@@ -1522,7 +1533,9 @@ impl Client {
                 options.proxy.url.as_deref(),
                 options.proxy.no_proxy.as_deref(),
             ) {
-                let _ = session.apply_settings(&runtime_settings_for(&previous));
+                let mut previous_settings = runtime_settings_for(&previous);
+                previous_settings.upload_blocked = self.upload_blocked();
+                let _ = session.apply_settings(&previous_settings);
                 return Err(Error::new(
                     ErrorCode::InvalidArgument,
                     format!("cannot apply the proxy settings to the session: {error}"),
@@ -1839,6 +1852,11 @@ impl Client {
         self.update_runtime_options(|options| options.enable_web_seeds = enabled)
     }
 
+    /// Enables or disables tracker announces and scrapes at runtime.
+    pub fn set_trackers_enabled(&self, enabled: bool) -> Result<()> {
+        self.update_runtime_options(|options| options.enable_trackers = enabled)
+    }
+
     fn update_runtime_options(&self, change: impl FnOnce(&mut Options)) -> Result<()> {
         let _operation = self.begin_operation();
         self.require_running()?;
@@ -2014,21 +2032,43 @@ impl Client {
         }
     }
 
+    /// Whether the daily upload allowance has been reached. When true the
+    /// engine hard-blocks new piece payload uploads until the UTC day changes
+    /// or the allowance is raised.
+    fn upload_quota_exhausted(&self) -> bool {
+        let limits = *self
+            .upload_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        limits.daily_limit > 0 && self.uploaded_today() >= limits.daily_limit
+    }
+
     fn effective_upload_rate(&self) -> u64 {
         let limits = *self
             .upload_limits
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let spent = limits.daily_limit > 0 && self.uploaded_today() >= limits.daily_limit;
-        if spent {
-            return 1;
-        }
-        let cost = self.network_cost();
-        let policy = self.upload_policy();
-        if cost == NetworkCost::Metered && !policy.upload_while_downloading {
-            return 1;
-        }
         limits.rate_limit.max(0) as u64
+    }
+
+    /// Suppresses torrent piece payload uploads independently of the rate
+    /// limit when the daily allowance is spent or a metered download forbids
+    /// uploading; peer wire control traffic keeps downloads progressing.
+    fn upload_blocked(&self) -> bool {
+        self.upload_quota_exhausted() || self.metered_download_upload_blocked()
+    }
+
+    fn metered_download_upload_blocked(&self) -> bool {
+        if self.upload_policy().upload_while_downloading
+            || self.network_cost() != NetworkCost::Metered
+        {
+            return false;
+        }
+        !self
+            .active_downloads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
     }
 
     fn sync_upload_rate(&self) -> Result<()> {
@@ -2039,9 +2079,17 @@ impl Client {
             .clone();
         if let Some(session) = session {
             let rate = self.effective_upload_rate();
-            session
-                .set_upload_rate_limit(rate)
-                .map_err(|error| engine_failure("cannot apply the upload rate limit", error, ""))?;
+            let blocked = self.upload_blocked();
+            let mut applied = self
+                .applied_upload_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *applied != Some((rate, blocked)) {
+                session.set_upload_state(rate, blocked).map_err(|error| {
+                    engine_failure("cannot apply the upload rate limit", error, "")
+                })?;
+                *applied = Some((rate, blocked));
+            }
         }
         Ok(())
     }
@@ -3896,6 +3944,8 @@ impl Client {
                 }),
             }
         }
+        // Apply a metered-download upload block before any payload moves.
+        let _ = self.sync_upload_rate();
         let base_all = tracker.bytes_done;
         let session = self.engine()?;
         let web_seed_mirrors = self.prepared_web_seed_mirrors();
@@ -4568,9 +4618,11 @@ impl Client {
             enable_dht: options.dht_enabled(),
             enable_lsd: options.lsd_enabled(),
             upload_rate_limit: self.effective_upload_rate(),
+            upload_blocked: self.upload_blocked(),
             download_rate_limit: options.download_rate_limit.max(0) as u64,
             enable_peers: options.enable_peers,
             enable_web_seeds: options.enable_web_seeds,
+            enable_trackers: options.enable_trackers,
             source_filter: match options.source_filter {
                 crate::config::SourceFilter::Both => 0,
                 crate::config::SourceFilter::MirrorOnly => 1,
@@ -4597,14 +4649,14 @@ impl Client {
         };
         let session = Session::new(&config)
             .map_err(|error| Error::new(ErrorCode::InternalError, error.to_string()))?;
-        session
-            .apply_settings(&runtime_settings_for(&options))
-            .map_err(|error| {
-                Error::new(
-                    ErrorCode::InternalError,
-                    format!("cannot apply the session settings: {error}"),
-                )
-            })?;
+        let mut settings = runtime_settings_for(&options);
+        settings.upload_blocked = self.upload_blocked();
+        session.apply_settings(&settings).map_err(|error| {
+            Error::new(
+                ErrorCode::InternalError,
+                format!("cannot apply the session settings: {error}"),
+            )
+        })?;
         if self.engine_diagnostics.load(Ordering::SeqCst) {
             session
                 .set_diagnostics_enabled(true)
@@ -5174,21 +5226,27 @@ impl Client {
             engine.clone()
         };
         let Some(session) = session else { return };
+        let uploads = match session.torrent_uploads() {
+            Ok(uploads) => uploads,
+            Err(_) => {
+                let _ = self.sync_upload_rate();
+                return;
+            }
+        };
         let delta = {
             let mut watermarks = self
                 .upload_watermarks
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Ok(uploads) = session.torrent_uploads() else {
-                return;
-            };
             accumulate_torrent_uploads(&mut watermarks, &uploads)
         };
         if delta > 0 {
             let day = utc_day_now();
             let _ = self.store.add_uploaded_bytes(day, delta);
-            let _ = self.sync_upload_rate();
         }
+        // Always reconcile so a UTC day rollover or the end of a metered
+        // download is observed even without a later upload delta.
+        let _ = self.sync_upload_rate();
     }
 
     pub fn seed_torrent(&self, path: &str, content_path: Option<&str>) -> Result<String> {
@@ -6447,6 +6505,8 @@ fn runtime_settings_for(options: &Options) -> RuntimeSettings {
         download_rate_limit: options.download_rate_limit.max(0) as u64,
         enable_peers: options.enable_peers,
         enable_web_seeds: options.enable_web_seeds,
+        enable_trackers: options.enable_trackers,
+        upload_blocked: false,
         source_filter: match options.source_filter {
             crate::config::SourceFilter::Both => 0,
             crate::config::SourceFilter::MirrorOnly => 1,

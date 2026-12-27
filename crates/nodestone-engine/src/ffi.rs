@@ -9,7 +9,7 @@
 use std::os::raw::c_char;
 
 /// Must match `NSE_ABI_VERSION` in `nse.h`.
-pub const NSE_ABI_VERSION: u32 = 2;
+pub const NSE_ABI_VERSION: u32 = 3;
 
 /// Bytes needed for any torrent id (64 hex chars + NUL).
 pub const NSE_MAX_ID_LEN: usize = 65;
@@ -102,6 +102,8 @@ pub struct NseSessionConfig {
     pub download_rate_limit: i64,
     pub enable_peers: i32,
     pub enable_web_seeds: i32,
+    pub enable_trackers: i32,
+    pub block_upload: i32,
 }
 
 impl Default for NseSessionConfig {
@@ -130,6 +132,8 @@ impl Default for NseSessionConfig {
             download_rate_limit: 0,
             enable_peers: 1,
             enable_web_seeds: 1,
+            enable_trackers: 1,
+            block_upload: 0,
         }
     }
 }
@@ -279,6 +283,8 @@ pub struct NseRuntimeSettings {
     pub download_rate_limit: i64,
     pub enable_peers: i32,
     pub enable_web_seeds: i32,
+    pub enable_trackers: i32,
+    pub block_upload: i32,
 }
 
 impl Default for NseRuntimeSettings {
@@ -298,6 +304,8 @@ impl Default for NseRuntimeSettings {
             download_rate_limit: 0,
             enable_peers: 1,
             enable_web_seeds: 1,
+            enable_trackers: 1,
+            block_upload: 0,
         }
     }
 }
@@ -348,6 +356,11 @@ extern "C" {
     pub fn nse_session_set_upload_rate_limit(
         session: *mut NseSession,
         bytes_per_second: i64,
+    ) -> i32;
+    pub fn nse_session_set_upload_state(
+        session: *mut NseSession,
+        bytes_per_second: i64,
+        block_upload: i32,
     ) -> i32;
     pub fn nse_session_set_connections_limit(
         session: *mut NseSession,

@@ -43,6 +43,8 @@ namespace Nodestone
         public bool? EnablePeers { get; set; }
         /// <summary>Whether libtorrent web seeds may be used; null keeps the SDK default.</summary>
         public bool? EnableWebSeeds { get; set; }
+        /// <summary>Whether tracker announces and scrapes are allowed; null keeps the SDK default (enabled).</summary>
+        public bool? EnableTrackers { get; set; }
         public SourceFilterMode? SourceFilter { get; set; }
         public int? UploadRateLimit { get; set; }
         public UploadLimits? UploadLimits { get; set; }
@@ -95,6 +97,7 @@ namespace Nodestone
             Add(options, "download_rate_limit", DownloadRateLimit);
             Add(options, "enable_peers", EnablePeers);
             Add(options, "enable_web_seeds", EnableWebSeeds);
+            Add(options, "enable_trackers", EnableTrackers);
             if (SourceFilter.HasValue)
             {
                 switch (SourceFilter.Value)

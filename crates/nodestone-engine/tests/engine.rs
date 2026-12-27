@@ -108,6 +108,8 @@ fn runtime_defaults() -> RuntimeSettings {
         download_rate_limit: 0,
         enable_peers: true,
         enable_web_seeds: true,
+        enable_trackers: true,
+        upload_blocked: false,
         source_filter: 0,
         max_web_seed_connections: 0,
         web_seed_stall_timeout_seconds: 15,
@@ -359,7 +361,7 @@ fn report_versions_and_static_assertions() {
     assert_send_sync::<TorrentInfo>();
     assert_send_sync::<TorrentId>();
 
-    assert_eq!(engine_abi_version(), 2);
+    assert_eq!(engine_abi_version(), 3);
     let version = libtorrent_version();
     assert!(
         version.starts_with("2.1"),
@@ -672,6 +674,8 @@ fn nat_traversal_settings_and_port_mapping_snapshot() {
         download_rate_limit: 0,
         enable_peers: true,
         enable_web_seeds: true,
+        enable_trackers: true,
+        upload_blocked: false,
         source_filter: 0,
         max_web_seed_connections: 0,
         web_seed_stall_timeout_seconds: 15,
@@ -1108,6 +1112,97 @@ fn runtime_peer_switch_blocks_and_resumes_loopback_transfer() {
                 .unwrap_or(false)
         }),
         "download did not resume after re-enabling peers: {:?}",
+        leecher.torrent_status(&leech_id).map(|s| describe(&s))
+    );
+    read_content(&leech_dir);
+    leecher.shutdown().expect("shutdown leecher");
+    seeder.shutdown().expect("shutdown seeder");
+}
+
+#[test]
+fn upload_hard_block_holds_peer_payload_at_zero_until_cleared() {
+    let temp = TempDir::new("upload-block");
+    let root = temp.path();
+    let seed_dir = root.join("seed");
+    let leech_dir = root.join("leech");
+    fs::create_dir_all(&seed_dir).unwrap();
+    write_content(&seed_dir);
+
+    let mut seed_config = base_config(root);
+    seed_config.download_dir = seed_dir.clone();
+    let seeder = Session::new(&seed_config).expect("seeder session");
+    let mut seed_options = AddTorrentOptions::new(&seed_dir);
+    seed_options.force_recheck = true;
+    let seed_id = seeder
+        .add_torrent(TORRENT, &seed_options)
+        .expect("seed add");
+    let seed_port = seeder.listen_port().expect("seeder listen port");
+    assert!(wait_until(Duration::from_secs(20), || {
+        seeder
+            .torrent_status(&seed_id)
+            .map(|status| status.is_seeding)
+            .unwrap_or(false)
+    }));
+
+    // The peer transport stays connected while piece payload upload is
+    // hard-blocked. Wire control and extension traffic may still flow.
+    seeder
+        .set_upload_state(0, true)
+        .expect("block upload payload");
+    let mut leech_config = base_config(root);
+    leech_config.download_dir = leech_dir.clone();
+    let leecher = Session::new(&leech_config).expect("leecher session");
+    let mut leech_options = AddTorrentOptions::new(&leech_dir);
+    leech_options.initial_peers = vec![format!("{}:{}", Ipv4Addr::LOCALHOST, seed_port)];
+    let leech_id = leecher
+        .add_torrent(TORRENT, &leech_options)
+        .expect("leech add");
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            leecher
+                .torrent_status(&leech_id)
+                .map(|status| status.num_peers > 0)
+                .unwrap_or(false)
+        }),
+        "leecher never connected to the blocked seeder: {:?}",
+        leecher.torrent_status(&leech_id).map(|s| describe(&s))
+    );
+    thread::sleep(Duration::from_millis(1500));
+    let blocked_leecher = leecher.torrent_status(&leech_id).expect("leech status");
+    let blocked_seeder = seeder.torrent_status(&seed_id).expect("seeder status");
+    let blocked_totals = seeder.session_totals().expect("seeder totals");
+    assert_eq!(
+        blocked_leecher.total_done,
+        0,
+        "blocked upload leaked piece payload: {}",
+        describe(&blocked_leecher)
+    );
+    assert_eq!(
+        blocked_leecher.progress,
+        0.0,
+        "blocked upload advanced file progress: {}",
+        describe(&blocked_leecher)
+    );
+    assert_eq!(
+        blocked_seeder.total,
+        blocked_leecher.total,
+        "both peers must still describe the torrent while upload is blocked: {}",
+        describe(&blocked_seeder)
+    );
+    assert_eq!(blocked_totals.torrent_count, 1, "{blocked_totals:?}");
+    assert!(!blocked_leecher.is_finished);
+
+    seeder
+        .set_upload_state(0, false)
+        .expect("clear upload block");
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            leecher
+                .torrent_status(&leech_id)
+                .map(|status| status.is_finished)
+                .unwrap_or(false)
+        }),
+        "download did not resume after lifting the hard block: {:?}",
         leecher.torrent_status(&leech_id).map(|s| describe(&s))
     );
     read_content(&leech_dir);

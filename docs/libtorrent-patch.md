@@ -32,12 +32,12 @@
 
 ## fork-pending 补丁机制
 
-- `cmake/fork-pending/` 存放固定提交之上需要额外应用的补丁，默认只保留 [说明文件](../cmake/fork-pending/README.md)，此时构建输入就是锁文件记录的提交本身。
+- `cmake/fork-pending/` 存放固定提交之上需要额外应用的补丁与[说明文件](../cmake/fork-pending/README.md)。当前包含 `0001-tracker-switch-and-upload-hard-block.patch`；没有 `*.patch` 时构建输入就是锁文件记录的提交本身。
 - 只识别 `*.patch` 文件，建议使用 `NNNN-简短说明.patch` 命名；补丁以固定提交的源码树根目录为基准。
 - 应用顺序固定为文件名字节序，结果与运行机器区域设置无关；补丁与固定提交必须匹配，升级固定提交时需同步重做或删除补丁。
 - 已有补丁进入 fork 的 `NS` 分支后，应删除对应文件并移动固定提交，避免锁文件与补丁文件形成两份事实来源。
 
-当前事实：固定提交为 `d70acb0e8eba892a205e716dc231aab16e1f6612`，`cmake/fork-pending/` 中没有 `*.patch` 文件，因此拉取结果应为 `fork_pending_patches_count=0`，`.pin.json` 中的 `fork_pending_patches` 为空数组。
+当前事实：固定提交为 `d70acb0e8eba892a205e716dc231aab16e1f6612`，`cmake/fork-pending/` 中有且仅有一个补丁 `0001-tracker-switch-and-upload-hard-block.patch`（7582 字节，SHA-256 `dfe1dc743315aa359682309bb247f76709591fe873c84b5abe138bf397644205`）。拉取脚本应输出 `fork_pending_patches_count=1`，并在 `.pin.json` 的 `fork_pending_patches` 中记录该文件的名称、摘要与字节数。该补丁已对固定提交执行 `git apply --check --whitespace=nowarn` 通过；合入 fork 的 `NS` 分支后应删除补丁并更新固定提交。
 
 ## 当前 SDK 依赖的 fork 能力
 
@@ -53,6 +53,8 @@
 | `ns_no_proxy` | 显式代理配置；向 web seed 传递逐条代理豁免列表，取自代理选项的 `no_proxy` |
 | `ns_enable_peers` | 会话运行期设置；BitTorrent peer 开关，关闭时暂停接入与连出并立即断开现有 peer 连接，默认开启 |
 | `ns_enable_web_seeds` | 会话运行期设置；torrent web seed 与 NS 镜像 web seed 开关，关闭时立即断开并保留候选列表，默认开启 |
+| `ns_enable_trackers` | 由待应用补丁新增；会话运行期设置，控制 tracker announce 与 scrape，关闭时取消定时器并抑制显式重新 announce，重新开启后恢复，默认开启 |
+| `ns_block_upload` | 由待应用补丁新增；会话运行期设置，每日额度耗尽或计费网络下载期间硬阻断种子分片负载上传：保留握手、请求、控制消息与元数据交换，只暂停分片读取和发送，解除后继续处理排队请求，默认关闭 |
 
 固定提交 `d70acb0e8` 还在 `add_torrent_params` 中保留 `web_seed_mirrors`（归一化源主机到已展开、已校验的 `from` 挂载项列表的映射），供引擎垫片把 manifest 的 WebSeed 镜像表在添加种子时交给 libtorrent。键存在即对该主机生效：空挂载列表或无效挂载会禁止该主机的 legacy `info["ns-mirrors"]` 回退；键缺失的主机保留 legacy 回退。Nodestone 种子忽略顶层 `url-list`，官方源 WebSeed 始终保留，镜像 URL 按最长 `from` 匹配拼接。对应 SDK 接口为 `AddTorrentOptions::web_seed_mirrors`（`WebSeedMirrorHost` / `WebSeedMirrorMount`）。
 
@@ -60,7 +62,7 @@
 
 同一提交还提供 `torrent_handle::ns_diagnostics(ns_torrent_diagnostic&)`（头文件 `include/libtorrent/ns_diagnostics.hpp`）：返回 torrent 的 web-seed 状态、NS scheduler 组/条目、lane 目标、peer 优先级与停滞次数，供引擎垫片的 `nse_session_diagnostics_json` 组装只读快照。该接口是同步调用，不改变 torrent 行为。默认 `max_web_seed_connections` 改为 64，SDK 的 ABI 线协议也保持 0 映射到 64。peer 与 web seed 开关由会话级布尔设置控制，切换时立即断开对应连接；重新打开不会重新创建 peer，但会保留 web-seed 候选并允许再次连接。
 
-可核实范围：本仓库不包含 fork 的源码树，本文对 fork 行为的描述以当前锁定的 `d70acb0e8` 及引擎测试为准；当前可核实的事实还包括锁文件记录、拉取脚本行为、补丁目录为空、垫片引用的上述设置项，以及持续集成与发布工作流都从该固定提交构建。
+可核实范围：本仓库不包含 fork 的源码树，本文对锁定提交行为的描述以当前锁定的 `d70acb0e8` 及引擎测试为准；待应用补丁中的 `ns_enable_trackers` 与 `ns_block_upload` 由 `0001-tracker-switch-and-upload-hard-block.patch` 提供，未打补丁的固定提交不含这两个设置项。当前可核实的事实还包括锁文件记录、拉取脚本行为、补丁目录内容与上述校验摘要、垫片引用的设置项，以及持续集成与发布工作流从固定提交加补丁构建。
 
 ## 本地复现拉取与构建
 
@@ -95,5 +97,3 @@ macOS 需通过 `CMAKE_PREFIX_PATH` 传入 OpenSSL 3 与 Boost 前缀，并设�
 ## 新增或移除补丁
 
 新增补丁时，把以固定提交源码树根目录为基准的 `.patch` 文件放入 `cmake/fork-pending/`，运行拉取脚本确认可干净应用，并核对 `.pin.json` 中 `fork_pending_patches_count` 与数组记录包含文件名、`sha256` 与字节数；随后运行完整测试与打包验证。移除补丁时直接删除对应文件，重新拉取并确认补丁数量为 0、数组为空。补丁只用于尚未合入 fork 的临时修复；修复进入 `NS` 分支后，应移动固定提交并删除补丁，使发布产物元数据与源码保持一一对应。
-
-适用 SDK 0.5.2 · 最后核对 2026-12-26
