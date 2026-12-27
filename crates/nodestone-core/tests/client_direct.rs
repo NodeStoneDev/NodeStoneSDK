@@ -18,7 +18,7 @@ use nodestone_core::error::ErrorCode;
 use nodestone_core::protocol::url::nsfid_from_url;
 use nodestone_core::types::{BatchItem, DeliveryKind, FileRequest, ProgressScope};
 use nodestone_core::util::base64_encode;
-use nodestone_core::{CancelHandle, Client};
+use nodestone_core::{CancelHandle, Client, DiagnosticEvent};
 
 type RouteMap = HashMap<String, (u16, Vec<u8>)>;
 
@@ -517,6 +517,11 @@ fn fetch_files_tier2_downloads_arbitrary_urls_without_manifest_hashes() {
     let client = Client::open(config).unwrap();
     let plain_url = format!("{base}/open/plain.bin");
     let query_url = format!("{base}/open/signed.txt?token=abc");
+    let events: Arc<Mutex<Vec<DiagnosticEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_events = Arc::clone(&events);
+    client.set_diagnostic_sink(Some(Arc::new(move |event| {
+        sink_events.lock().unwrap().push(event);
+    })));
 
     let outcome = client
         .fetch_files(&[plain_url.clone(), query_url.clone()], None, None)
@@ -548,6 +553,42 @@ fn fetch_files_tier2_downloads_arbitrary_urls_without_manifest_hashes() {
         temp.downloads().join("signed.txt")
     );
     assert_eq!(std::fs::read(&query.local_path).unwrap(), b"query tier two");
+    {
+        let events = events.lock().unwrap();
+        let starts: Vec<_> = events
+            .iter()
+            .filter(|event| event.name == "http_request_start")
+            .collect();
+        let ends: Vec<_> = events
+            .iter()
+            .filter(|event| event.name == "http_request_end")
+            .collect();
+        let hops: Vec<_> = events
+            .iter()
+            .filter(|event| event.name == "http_hop_start")
+            .collect();
+        let responses: Vec<_> = events
+            .iter()
+            .filter(|event| event.name == "http_response")
+            .collect();
+        assert_eq!(starts.len(), 2, "one start event per direct URL");
+        assert_eq!(ends.len(), 2, "one end event per direct URL");
+        assert_eq!(hops.len(), 2, "one hop start per direct URL");
+        assert_eq!(responses.len(), 2, "one response per direct URL");
+        assert!(starts.iter().all(|event| event.detail["url"]
+            .as_str()
+            .map(|url| !url.contains("token="))
+            .unwrap_or(false)));
+        assert!(starts.iter().any(|event| event.detail["url"]
+            .as_str()
+            .map(|url| url.ends_with("/open/signed.txt"))
+            .unwrap_or(false)));
+        assert!(
+            ends.iter()
+                .all(|event| event.detail["ok"] == true
+                    && event.detail["bytes"].as_u64().unwrap() > 0)
+        );
+    }
 
     // Explicit destinations work for tier-2 URLs too.
     let targeted = client

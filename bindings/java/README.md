@@ -82,6 +82,8 @@ try (NodestoneClient client = NodestoneClient.create(provider, cacheDir, downloa
 | `setUploadLimits(limits)` / `uploadLimits()` / `uploadedToday()` / `remainingDailyUpload()` | 上传限速、每日额度与当日用量；额度值由客户端侧记录。 |
 | `uploadPolicy()` / `setUploadPolicy(policy)` / `networkCost()` / `setNetworkCost(cost)` | 上传策略与网络计费状态。 |
 | `setOptions(options)` / `optionsJson()` | 运行中修改选项（未设置字段保持原值）与读取生效选项 JSON。 |
+| `setDownloadRateLimit(bytesPerSecond)` / `setDownloadThreads(n)` | 运行中调整 libtorrent 下载限速（0 不限）与 web-seed 并发预算（0 使用默认 64）。 |
+| `setPeersEnabled(enabled)` / `setWebSeedsEnabled(enabled)` | 运行中独立开关 BitTorrent peer 与 HTTP web seed；关闭会断开对应连接，重开保留候选源。 |
 | `prune()` / `diagnostics()` / `shutdown()` / `cacheSize()` | 清理过期缓存、诊断 JSON、提前关闭会话、缓存字节数。 |
 | `setLogListener(listener)` | 持久日志监听器，接收调用期间及后台线程产生的日志，传 `null` 清除。 |
 | `close()` / `isClosed()` | 关闭会话（幂等），取消在飞操作并释放句柄。 |
@@ -170,7 +172,7 @@ for (TorrentListing listing : client.listTorrents()) {
 
 ## 8. 调参：`Options`
 
-`Options` 接受与 C ABI 同名的一组顶层键；未知字段会被核心拒绝（`INVALID_ARGUMENT`）。`Options.builder()` 覆盖全部字段，未设置的字段不发送 JSON；`0`、`null` 与 `TriState.DEFAULT` 也按未设置处理：
+`Options` 接受与 C ABI 同名的一组顶层键；未知字段会被核心拒绝（`INVALID_ARGUMENT`）。`Options.builder()` 覆盖全部字段，未设置的字段不发送 JSON；除有独立含义的字段外，`0`、`null` 与 `TriState.DEFAULT` 按未设置处理。`downloadRateLimit` 用单独的 `hasDownloadRateLimit()` 区分“未设置”和显式 `0`（不限）：
 
 ```java
 Options options = Options.builder()
@@ -189,6 +191,9 @@ Options options = Options.builder()
         .userAgent("MyClient/1.0")
         .clientId("my-client")
         .maxWebSeedConnections(64)                     // 0 = 默认（64）
+        .downloadRateLimit(0)                          // 显式 0 = 不限；不调用则不发送
+        .enablePeers(Options.TriState.ENABLED)         // DEFAULT / ENABLED / DISABLED
+        .enableWebSeeds(Options.TriState.ENABLED)
         .sourceFilter(SourceFilter.ALL)                // ALL / MIRRORS_ONLY / ORIGIN_ONLY
         .stallTimeoutSeconds(45)                       // 0 = 默认（30），<0 = 关闭
         .maxParallelTorrents(4)                        // 0 = 默认（8），<0 = 不限
@@ -207,7 +212,8 @@ Options options = Options.builder()
         .build();
 ```
 
-* `maxWebSeedConnections` 是吞吐的第一杠杆：Nodestone 的种子是纯 HTTP、暴露大量 URL 种子。
+* `maxWebSeedConnections` 是吞吐的第一杠杆：Nodestone 的种子是纯 HTTP、暴露大量 URL 种子；默认 64。
+* `downloadRateLimit` 只限制 libtorrent 的 peer/web-seed 流量，直链 HTTP 不受影响；`enablePeers` / `enableWebSeeds` 可独立关闭，关闭后对应连接会被断开，重新开启保留候选源。
 * `sourceFilter` 的 Java 枚举经绑定映射为 `"mirror"` / `"origin"`，`ALL` 不发送该字段（核心默认 `"both"`）。
 * `uploadPolicy` 对应核心 `upload_policy`（`seed_on_metered`、`upload_while_downloading`、`detect_network_cost`）；`Options.uploadPolicy()` 默认 `UploadPolicy.DEFAULT`（`false/true/true`）。
 * `setOptions(options)` 只修改本次设置的字段，`optionsJson()` 返回当前生效的选项 JSON；启动后不可变的字段（如监听端口）在运行期修改会被核心拒绝。`metadataVerification` 使用 `Options.VERIFY_*` 常量，`proxy` 的 `explicit` 模式必须提供 URL 且其他模式拒绝 URL/no_proxy。

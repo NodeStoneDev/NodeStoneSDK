@@ -257,6 +257,18 @@ pub struct Options {
     /// Max concurrent HTTP web-seed connections per torrent. Values <= 0 select
     /// the documented default of 64.
     pub max_web_seed_connections: i32,
+    /// Session-wide download rate limit in bytes per second for libtorrent
+    /// peer and web-seed transfers. 0 means unlimited. Direct HTTP downloads
+    /// are not affected.
+    pub download_rate_limit: i64,
+    /// Allow BitTorrent peer transport (default `true`). When false, no peer
+    /// connections are opened or accepted. Tracker, DHT and LSD discovery keep
+    /// their own settings.
+    pub enable_peers: bool,
+    /// Allow HTTP web seeds, including both the torrent's url-list and the
+    /// NS-injected web seeds (default `true`). Does not affect direct HTTP
+    /// downloads or metadata.
+    pub enable_web_seeds: bool,
     /// Which delivery paths torrents may use.
     pub source_filter: SourceFilter,
     /// Router port mapping for the libtorrent listening socket (default
@@ -323,6 +335,9 @@ impl Default for Options {
             session_state_path: None,
             client_id: None,
             max_web_seed_connections: 64,
+            download_rate_limit: 0,
+            enable_peers: true,
+            enable_web_seeds: true,
             source_filter: SourceFilter::Both,
             nat_traversal: NatTraversal::Auto,
             stall_timeout_seconds: 30,

@@ -13,7 +13,7 @@
 | 固定提交 | `49bf469bffa4fb1928c862c4a3a4855a113659b6` |
 | 子模块 `deps/try_signal` 提交 | `105cce59972f925a33aa6b1c3109e4cd3caf583d` |
 
-选择固定 fork 与固定提交，是因为 SDK 依赖 fork 在 `NS` 分支提供的设置项与 `add_torrent_params` 扩展，而不是跟随分支顶端。锁文件注释说明，提交 `fc9e4963c` 引入了 SDK 需要的 `ns_web_seed_stall_*` 设置，提交 `d0c3489f0` 合入 NS HTTP web seed 调度器（动态 lane、速率感知在途上限与组级停滞处理，见 [design/download-scheduler.md](design/download-scheduler.md)），提交 `519ebaf01` 在 `add_torrent_params` 中加入 `web_seed_mirrors` 外部镜像挂载表并让 Nodestone web seed 消费它；早于包含这些改动的提交无法通过构建。当前引擎垫片还会无条件引用 `ns_source_filter` 与 `ns_no_proxy`（见下文清单）。拉取脚本只把 `deps/try_signal` 作为必需子模块初始化，因为构建关闭了 webtorrent 并改用 OpenSSL。该子模块的 gitlink 由固定提交的源码树决定，锁文件中的对应记录用于审核；若两者不一致，脚本打印警告并以源码树内的 gitlink 为准。
+选择固定 fork 与固定提交，是因为 SDK 依赖 fork 在 `NS` 分支提供的设置项、`add_torrent_params` 扩展和诊断快照接口，而不是跟随分支顶端。锁文件注释说明，提交 `fc9e4963c` 引入了 SDK 需要的 `ns_web_seed_stall_*` 设置，提交 `d0c3489f0` 合入 NS HTTP web seed 调度器（动态 lane、速率感知在途上限与组级停滞处理，见 [design/download-scheduler.md](design/download-scheduler.md)），提交 `49bf469bb` 让调度器使用全局 lane 预算并优化尾部重试，当前提交 `d70acb0e8` 加入 `ns_enable_peers`、`ns_enable_web_seeds`、默认 64 的 web-seed 连接数以及 `torrent_handle::ns_diagnostics` 快照接口；早于包含这些改动的提交无法通过构建。当前引擎垫片还会无条件引用 `ns_source_filter` 与 `ns_no_proxy`（见下文清单）。拉取脚本只把 `deps/try_signal` 作为必需子模块初始化，因为构建关闭了 webtorrent 并改用 OpenSSL。该子模块的 gitlink 由固定提交的源码树决定，锁文件中的对应记录用于审核；若两者不一致，脚本打印警告并以源码树内的 gitlink 为准。
 
 ## 拉取与校验流程
 
@@ -51,6 +51,8 @@
 | `ns_web_seed_dwell` | 会话创建与运行期设置；被降级 web seed 的驻留秒数，SDK 默认 8 |
 | `ns_web_seed_stall_limit` | 会话创建与运行期设置；最大降级次数，SDK 默认 24，0 表示不限 |
 | `ns_no_proxy` | 显式代理配置；向 web seed 传递逐条代理豁免列表，取自代理选项的 `no_proxy` |
+| `ns_enable_peers` | 会话运行期设置；BitTorrent peer 开关，关闭时暂停接入与连出并立即断开现有 peer 连接，默认开启 |
+| `ns_enable_web_seeds` | 会话运行期设置；torrent web seed 与 NS 镜像 web seed 开关，关闭时立即断开并保留候选列表，默认开启 |
 
 提交 `519ebaf01` 还在 `add_torrent_params` 中加入 `web_seed_mirrors`（归一化源主机到已展开、已校验的 `from` 挂载项列表的映射），供引擎垫片把 manifest 的 WebSeed 镜像表在添加种子时交给 libtorrent。键存在即对该主机生效：空挂载列表或无效挂载会禁止该主机的 legacy `info["ns-mirrors"]` 回退；键缺失的主机保留 legacy 回退。Nodestone 种子忽略顶层 `url-list`，官方源 WebSeed 始终保留，镜像 URL 按最长 `from` 匹配拼接。对应 SDK 接口为 `AddTorrentOptions::web_seed_mirrors`（`WebSeedMirrorHost` / `WebSeedMirrorMount`）。
 
@@ -92,4 +94,4 @@ macOS 需通过 `CMAKE_PREFIX_PATH` 传入 OpenSSL 3 与 Boost 前缀，并设�
 
 新增补丁时，把以固定提交源码树根目录为基准的 `.patch` 文件放入 `cmake/fork-pending/`，运行拉取脚本确认可干净应用，并核对 `.pin.json` 中 `fork_pending_patches_count` 与数组记录包含文件名、`sha256` 与字节数；随后运行完整测试与打包验证。移除补丁时直接删除对应文件，重新拉取并确认补丁数量为 0、数组为空。补丁只用于尚未合入 fork 的临时修复；修复进入 `NS` 分支后，应移动固定提交并删除补丁，使发布产物元数据与源码保持一一对应。
 
-适用 SDK 0.5.1 · 最后核对 2026-12-26
+适用 SDK 0.5.2 · 最后核对 2026-12-26

@@ -70,6 +70,10 @@ public final class Options {
     private final TriState enableDht;
     private final TriState enableLsd;
     private final int maxWebSeedConnections;
+    private final long downloadRateLimit;
+    private final boolean downloadRateLimitSet;
+    private final TriState enablePeers;
+    private final TriState enableWebSeeds;
     private final SourceFilter sourceFilter;
     private final TriState failFast;
     private final String userAgent;
@@ -106,6 +110,10 @@ public final class Options {
         this.enableDht = builder.enableDht;
         this.enableLsd = builder.enableLsd;
         this.maxWebSeedConnections = builder.maxWebSeedConnections;
+        this.downloadRateLimit = builder.downloadRateLimit;
+        this.downloadRateLimitSet = builder.downloadRateLimitSet;
+        this.enablePeers = builder.enablePeers;
+        this.enableWebSeeds = builder.enableWebSeeds;
         this.sourceFilter = builder.sourceFilter;
         this.failFast = builder.failFast;
         this.userAgent = builder.userAgent;
@@ -157,6 +165,10 @@ public final class Options {
         builder.enableDht = enableDht;
         builder.enableLsd = enableLsd;
         builder.maxWebSeedConnections = maxWebSeedConnections;
+        builder.downloadRateLimit = downloadRateLimit;
+        builder.downloadRateLimitSet = downloadRateLimitSet;
+        builder.enablePeers = enablePeers;
+        builder.enableWebSeeds = enableWebSeeds;
         builder.sourceFilter = sourceFilter;
         builder.failFast = failFast;
         builder.userAgent = userAgent;
@@ -254,6 +266,34 @@ public final class Options {
      */
     public int maxWebSeedConnections() {
         return maxWebSeedConnections;
+    }
+
+    /**
+     * Download rate limit in bytes per second for libtorrent peer and web-seed
+     * traffic; 0 means unlimited. Only meaningful when {@link #hasDownloadRateLimit()}
+     * is true.
+     */
+    public long downloadRateLimit() {
+        return downloadRateLimit;
+    }
+
+    /**
+     * Whether {@link Builder#downloadRateLimit(long)} was called. An unset
+     * rate limit is omitted from the JSON patch so {@link NodestoneClient#setOptions}
+     * leaves the current limit untouched; an explicit 0 clears it.
+     */
+    public boolean hasDownloadRateLimit() {
+        return downloadRateLimitSet;
+    }
+
+    /** Whether libtorrent peers may connect; {@link TriState#DEFAULT} keeps the SDK default (enabled). */
+    public TriState enablePeers() {
+        return enablePeers;
+    }
+
+    /** Whether libtorrent web seeds may be used; {@link TriState#DEFAULT} keeps the SDK default (enabled). */
+    public TriState enableWebSeeds() {
+        return enableWebSeeds;
     }
 
     /** Which HTTP sources torrents may use as web seeds. */
@@ -506,6 +546,15 @@ public final class Options {
         if (maxWebSeedConnections > 0) {
             first = appendField(out, first, "max_web_seed_connections", maxWebSeedConnections);
         }
+        if (downloadRateLimitSet) {
+            first = appendField(out, first, "download_rate_limit", downloadRateLimit);
+        }
+        if (enablePeers != TriState.DEFAULT) {
+            first = appendField(out, first, "enable_peers", enablePeers == TriState.ENABLED);
+        }
+        if (enableWebSeeds != TriState.DEFAULT) {
+            first = appendField(out, first, "enable_web_seeds", enableWebSeeds == TriState.ENABLED);
+        }
         if (sourceFilter != SourceFilter.ALL) {
             String wire = sourceFilter == SourceFilter.MIRRORS_ONLY ? "mirror" : "origin";
             first = appendRawField(out, first, "source_filter", Json.quote(wire));
@@ -603,6 +652,8 @@ public final class Options {
                 + ", timeouts=" + connectTimeoutSeconds + "/" + requestTimeoutSeconds
                 + ", dht=" + enableDht + ", lsd=" + enableLsd
                 + ", webSeeds=" + maxWebSeedConnections + ", sources=" + sourceFilter
+                + ", downloadRateLimit=" + (downloadRateLimitSet ? downloadRateLimit : "unset")
+                + ", peers=" + enablePeers + ", webSeedsEnabled=" + enableWebSeeds
                 + ", failFast=" + failFast
                 + ", trackers=" + extraTrackers.size() + ", upload=" + uploadLimits
                 + ", uploadPolicy=" + uploadPolicy
@@ -634,6 +685,10 @@ public final class Options {
         private TriState enableDht = TriState.DEFAULT;
         private TriState enableLsd = TriState.DEFAULT;
         private int maxWebSeedConnections;
+        private long downloadRateLimit;
+        private boolean downloadRateLimitSet;
+        private TriState enablePeers = TriState.DEFAULT;
+        private TriState enableWebSeeds = TriState.DEFAULT;
         private SourceFilter sourceFilter = SourceFilter.ALL;
         private TriState failFast = TriState.DEFAULT;
         private String userAgent;
@@ -731,6 +786,30 @@ public final class Options {
         /** 0 keeps the SDK default (64). */
         public Builder maxWebSeedConnections(int count) {
             this.maxWebSeedConnections = requireNonNegative(count, "maxWebSeedConnections");
+            return this;
+        }
+
+        /**
+         * Download rate limit in bytes per second for libtorrent peer and
+         * web-seed traffic. Unlike the "0 means default" knobs, 0 is an
+         * explicit unlimited value; callers may leave it untouched to preserve
+         * the current limit when applying an options patch.
+         */
+        public Builder downloadRateLimit(long bytesPerSecond) {
+            this.downloadRateLimit = requireNonNegative(bytesPerSecond, "downloadRateLimit");
+            this.downloadRateLimitSet = true;
+            return this;
+        }
+
+        /** Enable or disable libtorrent peer connections; DEFAULT keeps the SDK default (true). */
+        public Builder enablePeers(TriState state) {
+            this.enablePeers = Objects.requireNonNull(state, "enablePeers");
+            return this;
+        }
+
+        /** Enable or disable libtorrent web seeds; DEFAULT keeps the SDK default (true). */
+        public Builder enableWebSeeds(TriState state) {
+            this.enableWebSeeds = Objects.requireNonNull(state, "enableWebSeeds");
             return this;
         }
 

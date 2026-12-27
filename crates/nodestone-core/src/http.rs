@@ -35,6 +35,23 @@ use crate::error::{Error, ErrorCode, ErrorPhase, Result};
 static PART_COUNTER: AtomicU64 = AtomicU64::new(0);
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 
+/// Callback for hop, redirect, response and retry trace events.
+pub type HttpTraceCallback<'a> = &'a (dyn Fn(&str, serde_json::Value) + Send + Sync);
+
+/// Removes credentials, query parameters and fragments for trace events.
+fn trace_url(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => raw.split(['?', '#']).next().unwrap_or(raw).to_string(),
+    }
+}
+
 /// Two retries (three attempts) for transient failures.
 const MAX_RETRIES: u32 = 2;
 /// Ceiling for a server supplied `Retry-After` value.
@@ -302,12 +319,30 @@ impl HttpClient {
     where
         F: FnMut(u64, Option<u64>),
     {
+        self.download_to_file_traced(url, destination, spec, cancel, &mut on_progress, None)
+    }
+
+    /// Like [`Self::download_to_file`], but reports hop, redirect, response and
+    /// retry events to `trace`. Used by the Client diagnostic sink.
+    pub fn download_to_file_traced<F>(
+        &self,
+        url: &str,
+        destination: &Path,
+        spec: &DownloadSpec,
+        cancel: &CancelHandle,
+        mut on_progress: F,
+        trace: Option<HttpTraceCallback<'_>>,
+    ) -> Result<u64>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
         self.runtime.block_on(self.download_to_file_async(
             url,
             destination,
             spec,
             cancel,
             &mut on_progress,
+            trace,
         ))
     }
 
@@ -490,6 +525,7 @@ impl HttpClient {
         spec: &DownloadSpec,
         cancel: &CancelHandle,
         on_progress: &mut F,
+        trace: Option<HttpTraceCallback<'_>>,
     ) -> Result<u64>
     where
         F: FnMut(u64, Option<u64>),
@@ -560,6 +596,18 @@ impl HttpClient {
                     .then(|| (resume_from, validator.clone().unwrap_or_default()));
                 let mut redirects = 0u32;
                 let mut response = loop {
+                    if let Some(trace) = trace {
+                        trace(
+                            "http_hop_start",
+                            serde_json::json!({
+                                "url": trace_url(current.as_str()),
+                                "retries": retries,
+                                "redirects": redirects,
+                                "resume_offset": range.as_ref().map(|(offset, _)| *offset).unwrap_or(0),
+                                "resumable": settings.resume,
+                            }),
+                        );
+                    }
                     match self
                         .send_hop(
                             reqwest::Method::GET,
@@ -590,6 +638,18 @@ impl HttpClient {
                                     }
                                     WaitOutcome::NoBudget => {}
                                     WaitOutcome::Ready => {
+                                        if let Some(trace) = trace {
+                                            trace(
+                                                "http_retry",
+                                                serde_json::json!({
+                                                    "reason": "transport",
+                                                    "detail": detail,
+                                                    "delay_ms": retry_delay(None, retries).as_millis() as u64,
+                                                    "next_retry": retries + 1,
+                                                    "url": trace_url(current.as_str()),
+                                                }),
+                                            );
+                                        }
                                         retries += 1;
                                         deadlines.renew_connect(settings.connect_timeout);
                                         current = original.clone();
@@ -623,6 +683,16 @@ impl HttpClient {
                             }
                             match resolve_location(&current, &location) {
                                 Ok(next) => {
+                                    if let Some(trace) = trace {
+                                        trace(
+                                            "http_redirect",
+                                            serde_json::json!({
+                                                "from": trace_url(current.as_str()),
+                                                "to": trace_url(next.as_str()),
+                                                "redirects": redirects + 1,
+                                            }),
+                                        );
+                                    }
                                     current = next;
                                     redirects += 1;
                                     continue;
@@ -636,6 +706,15 @@ impl HttpClient {
                         SendHop::Response(response) => {
                             deadlines.refresh_total();
                             let status = response.status().as_u16();
+                            if let Some(trace) = trace {
+                                trace(
+                                    "http_response",
+                                    serde_json::json!({
+                                        "url": trace_url(current.as_str()),
+                                        "status": status,
+                                    }),
+                                );
+                            }
                             if status == 206 && range.is_some() {
                                 match parse_content_range_start(response.headers()) {
                                     Some(start) if start == resume_from => {
@@ -686,6 +765,19 @@ impl HttpClient {
                                         }
                                         WaitOutcome::NoBudget => {}
                                         WaitOutcome::Ready => {
+                                            if let Some(trace) = trace {
+                                                trace(
+                                                    "http_retry",
+                                                    serde_json::json!({
+                                                        "reason": "status",
+                                                        "status": status,
+                                                        "retry_after_seconds": retry_after,
+                                                        "delay_ms": retry_delay(retry_after, retries).as_millis() as u64,
+                                                        "next_retry": retries + 1,
+                                                        "url": trace_url(current.as_str()),
+                                                    }),
+                                                );
+                                            }
                                             retries += 1;
                                             deadlines.renew_connect(settings.connect_timeout);
                                             current = original.clone();
@@ -901,6 +993,18 @@ impl HttpClient {
                                 }
                                 WaitOutcome::NoBudget => {}
                                 WaitOutcome::Ready => {
+                                    if let Some(trace) = trace {
+                                        trace(
+                                            "http_retry",
+                                            serde_json::json!({
+                                                "reason": "body",
+                                                "detail": detail,
+                                                "delay_ms": retry_delay(None, retries).as_millis() as u64,
+                                                "next_retry": retries + 1,
+                                                "url": trace_url(current.as_str()),
+                                            }),
+                                        );
+                                    }
                                     retries += 1;
                                     deadlines.renew_connect(settings.connect_timeout);
                                     current = original.clone();
@@ -959,6 +1063,18 @@ impl HttpClient {
                 let _ = fs::remove_file(&meta_path);
                 if !integrity_retry_used {
                     integrity_retry_used = true;
+                    if let Some(trace) = trace {
+                        trace(
+                            "http_retry",
+                            serde_json::json!({
+                                "reason": "integrity",
+                                "detail": error.to_string(),
+                                "delay_ms": 0,
+                                "next_retry": 1,
+                                "url": trace_url(current.as_str()),
+                            }),
+                        );
+                    }
                     state.reset(&part)?;
                     etag = None;
                     last_modified = None;

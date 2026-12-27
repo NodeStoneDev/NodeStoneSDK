@@ -897,6 +897,58 @@ public final class NodestoneClient implements AutoCloseable {
         }
     }
 
+    /**
+     * Applies a download rate limit in bytes per second for libtorrent peer and
+     * web-seed traffic. 0 means unlimited.
+     */
+    public void setDownloadRateLimit(long bytesPerSecond) {
+        if (bytesPerSecond < 0) {
+            throw new IllegalArgumentException("bytesPerSecond must not be negative");
+        }
+        long h = acquire();
+        try {
+            nativeSetDownloadRateLimit(h, bytesPerSecond);
+        } finally {
+            release();
+        }
+    }
+
+    /**
+     * Sets the per-client web-seed connection budget (the SDK's "download
+     * threads"). 0 selects the default of 64.
+     */
+    public void setDownloadThreads(int threads) {
+        if (threads < 0) {
+            throw new IllegalArgumentException("threads must not be negative");
+        }
+        long h = acquire();
+        try {
+            nativeSetDownloadThreads(h, threads);
+        } finally {
+            release();
+        }
+    }
+
+    /** Enables or disables libtorrent peer connections in the running session. */
+    public void setPeersEnabled(boolean enabled) {
+        long h = acquire();
+        try {
+            nativeSetPeersEnabled(h, enabled);
+        } finally {
+            release();
+        }
+    }
+
+    /** Enables or disables libtorrent web seeds in the running session. */
+    public void setWebSeedsEnabled(boolean enabled) {
+        long h = acquire();
+        try {
+            nativeSetWebSeedsEnabled(h, enabled);
+        } finally {
+            release();
+        }
+    }
+
     /** The client's effective settings as a JSON object string. */
     public String optionsJson() {
         long h = acquire();
@@ -1001,6 +1053,14 @@ public final class NodestoneClient implements AutoCloseable {
     private static native void nativeSetOptions(long handle, String optionsJson);
 
     private static native String nativeOptionsJson(long handle);
+
+    private static native void nativeSetDownloadRateLimit(long handle, long bytesPerSecond);
+
+    private static native void nativeSetDownloadThreads(long handle, int threads);
+
+    private static native void nativeSetPeersEnabled(long handle, boolean enabled);
+
+    private static native void nativeSetWebSeedsEnabled(long handle, boolean enabled);
 
     // -- private helpers --------------------------------------------------
 

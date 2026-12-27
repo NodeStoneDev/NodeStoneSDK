@@ -22,8 +22,10 @@ NS_LIBTORRENT_BRANCH=NS
 # lanes to max_lanes_per_group and makes web seeds yield to healthy peers.
 # 49bf469bb uses the whole global lane budget, batches web-seed range
 # requests, returns surplus lanes and retries the download tail sooner.
-# Older libtorrent headers fail the engine shim's build.
-NS_LIBTORRENT_COMMIT=49bf469bffa4fb1928c862c4a3a4855a113659b6
+# d70acb0e8 adds the peer/web-seed transport switches, a 64-connection web-seed
+# default, and the read-only torrent diagnostics snapshot used by the engine
+# shim. Older libtorrent headers fail the engine shim's build.
+NS_LIBTORRENT_COMMIT=d70acb0e8eba892a205e716dc231aab16e1f6612
 
 # Only deps/try_signal is initialised (webtorrent is off, and OpenSSL is used
 # instead of GnuTLS). The gitlink recorded by the pinned commit above governs

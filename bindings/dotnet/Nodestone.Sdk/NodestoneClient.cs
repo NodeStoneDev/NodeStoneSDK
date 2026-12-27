@@ -192,6 +192,36 @@ namespace Nodestone
             CallRaw("set_options", options.ToJsonObject(), null, false, null);
         }
 
+        /// <summary>Applies a download rate limit in bytes per second; 0 means unlimited.</summary>
+        public void SetDownloadRateLimit(long bytesPerSecond)
+        {
+            if (bytesPerSecond < 0) throw new ArgumentOutOfRangeException(nameof(bytesPerSecond));
+            CallRaw("set_download_rate_limit",
+                new Dictionary<string, object?> { ["rate_limit"] = bytesPerSecond }, null, false, null);
+        }
+
+        /// <summary>Sets the per-client web-seed connection budget; 0 uses the default of 64.</summary>
+        public void SetDownloadThreads(int threads)
+        {
+            if (threads < 0) throw new ArgumentOutOfRangeException(nameof(threads));
+            CallRaw("set_download_threads",
+                new Dictionary<string, object?> { ["threads"] = threads }, null, false, null);
+        }
+
+        /// <summary>Enables or disables libtorrent peer connections at runtime.</summary>
+        public void SetPeersEnabled(bool enabled)
+        {
+            CallRaw("set_peers_enabled",
+                new Dictionary<string, object?> { ["enabled"] = enabled }, null, false, null);
+        }
+
+        /// <summary>Enables or disables libtorrent web seeds at runtime.</summary>
+        public void SetWebSeedsEnabled(bool enabled)
+        {
+            CallRaw("set_web_seeds_enabled",
+                new Dictionary<string, object?> { ["enabled"] = enabled }, null, false, null);
+        }
+
         /// <summary>Returns the effective session options as JSON.</summary>
         public string OptionsJson()
         {
