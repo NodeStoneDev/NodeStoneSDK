@@ -1,12 +1,12 @@
 # 异步任务（C ABI）
 
-`nodestone_job_*` 在一个后台线程上执行一份操作 JSON 信封。它是各语言绑定实现异步的 C ABI 基础；同步的 `nodestone_client_call` 保持不变，仍可继续使用。
+`nodestone_job_*` 在一个后台线程上执行一份操作 JSON 信封。它是各语言绑定做异步的 C ABI 基础；同步的 `nodestone_client_call` 保持不变，仍然可用。
 
 ## 函数
 
 | 函数 | 作用 |
 | --- | --- |
-| `nodestone_job_submit(client, op_json, progress_cb, log_cb, user, cancel, out_job, error_json)` | 校验并启动操作，立刻返回任务句柄 |
+| `nodestone_job_submit(client, op_json, progress_cb, log_cb, user, cancel, out_job, error_json)` | 校验并启动操作，立刻返回一个任务句柄 |
 | `nodestone_job_wait(job, timeout_ms, out_json)` | 等待（`0` 为轮询，`UINT32_MAX` 为一直阻塞）；运行中返回 `NODESTONE_JOB_WAIT_TIMEOUT (-1)`，否则返回结果码并写出结果或错误 JSON |
 | `nodestone_job_is_done(job)` | 完成返回 1，运行中返回 0 |
 | `nodestone_job_cancel(job)` | 请求取消，效果等同于取消传入的 `nodestone_cancel` |
@@ -27,7 +27,7 @@ char *out = NULL;
 for (;;) {
     int rc = nodestone_job_wait(job, 200, &out);
     if (rc == NODESTONE_JOB_WAIT_TIMEOUT) continue;   /* 仍在运行 */
-    /* rc == 0 表示成功；非 0 为错误码，out 里是错误 JSON */
+    /* rc == 0 表示成功；非 0 为错误码，out 里是对应的 JSON */
     nodestone_string_free(out);
     break;
 }
@@ -38,9 +38,9 @@ nodestone_cancel_free(cancel);
 ## 语义与生命周期
 
 - 输入的 `op_json` 在 `submit` 返回前已经复制，调用方可以随即释放。
-- `progress_cb`、`log_cb` 和 `user` 会保留到任务结束。在 `nodestone_job_wait` 报告完成或 `nodestone_job_free` 返回之前，必须保证它们有效。回调在工作线程上执行，任务完成后不会再调用，`nodestone_job_free` 返回之后也不会。
+- `progress_cb`、`log_cb` 和 `user` 会保留到任务结束。在 `nodestone_job_wait` 报告完成或 `nodestone_job_free` 返回之前，要保证它们有效。回调在工作线程上执行，任务完成后不会再调用，`nodestone_job_free` 返回之后也不会。
 - `cancel` 在提交时被克隆，调用方可以自行释放或取消它。`nodestone_job_cancel` 取消的是同一个令牌。
-- 结果遵循 `nodestone_client_call` 的语义：相同的操作信封、进度帧、错误 JSON 结构和修订号字段。
+- 结果遵循 `nodestone_client_call` 的语义：同样的操作信封、进度帧、错误 JSON 结构和修订号字段。
 - `nodestone_job_wait` 可以反复调用，它不会释放任务。
 - `nodestone_job_free` 会一直阻塞到工作线程停止（先请求取消），所以它返回之后不会再有任何回调到来。不要在任务自己的回调或线程里调用它。
 - 任务在内部持有客户端状态的引用，所以任务运行期间关闭客户端是安全的；但任务仍然要等到自己完成或调用 `nodestone_job_free`，句柄才会释放。
