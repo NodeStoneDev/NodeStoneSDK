@@ -1,10 +1,10 @@
 # 发布手册
 
-本文面向拥有仓库写权限的维护者，说明如何通过 [native-release.yml](../.github/workflows/native-release.yml) 构建、打包并发布 NodeStone SDK 的原生库、Java 绑定与 .NET 绑定。发布工作流当前覆盖 Linux x64、Linux arm64、Windows x64、Windows arm64（MSYS2 CLANGARM64、gnullvm 工具链）与 macOS arm64/x64 六个目标；MSVC 等其他平台或架构不在发布范围内。发布内容由工作流生成，只描述本次标签对应的产物；每个归档还会生成并携带 SBOM、第三方声明、`native.json` 与 `sha256sums.txt`。
+本文面向拥有仓库写权限的维护者，说明如何通过 [native-release.yml](../.github/workflows/native-release.yml) 构建、打包并发布 NodeStone SDK 的原生库、Java 绑定与 .NET 绑定，并把 `nodestone-engine` 与 `nodestone-core` 发布到 crates.io。发布工作流当前覆盖 Linux x64、Linux arm64、Windows x64、Windows arm64（MSYS2 CLANGARM64、gnullvm 工具链）与 macOS arm64/x64 六个目标；MSVC 等其他平台或架构不在发布范围内。发布内容由工作流生成，只描述本次标签对应的产物；每个归档还会生成并携带 SBOM、第三方声明、`native.json` 与 `sha256sums.txt`。
 
 ## 版本与标签
 
-- 版本的唯一来源是根目录 `Cargo.toml` 中 `[workspace.package]` 的 `version`，工作区各 crate、Java JAR 名和 .NET 程序集版本都应与之相同。发布工作流不会读取 `Cargo.toml` 校验版本，它只使用标签或手动输入中的版本字符串；维护者必须自行确保两者一致。
+- 版本的唯一来源是根目录 `Cargo.toml` 中 `[workspace.package]` 的 `version`，工作区各 crate、Java JAR 名和 .NET 程序集版本都应与之相同。GitHub Release 打包阶段只使用标签或手动输入中的版本字符串；`publish-crates` 会校验 `native-v` 后缀与 `nodestone-core` 版本一致，不一致时不发布 crates.io。维护者仍必须自行确保所有产物版本一致。
 - 触发自动发布的标签格式为 `native-v<SDK 版本>`，例如当前版本的标签是 `native-v0.5.3`。推送该格式的标签会运行六个平台的构建任务与逐平台归档校验任务，全部成功后才执行发布任务。
 - 预发布判断基于去掉 `native-v` 前缀后的版本字符串：包含连字符 `-` 时，发布任务自动传入 `--prerelease`；不含连字符时按正式版本发布。标签名前缀不参与该判断。
 - 手动试运行（`workflow_dispatch`）用于验证六平台构建、打包与归档校验。在 Actions 页面选择 `native-release`，填入 `version` 后运行即可；此时发布任务的条件不满足，不会创建或修改 GitHub Release，只会上传六个平台的构建产物。合并发布前应先完成一次手动试运行，或确认分支上的提交已有通过的发布工作流记录。
@@ -26,6 +26,20 @@
    - 标签还没有 Release 时，用 `gh release create` 创建 Release，标题为 `Nodestone native bundle <标签>`，并上传 `dist/*`；
    - 标签已有 Release 时，用 `gh release edit` 更新标题和说明，再用 `gh release upload --clobber` 覆盖上传 `dist/*`；
    - 版本字符串含连字符时，创建或编辑 Release 均附加 `--prerelease`。
+6. **发布 crates.io 源码包。** `publish-crates` 任务（显示名 `publish-crates-io`）只在标签触发时运行，依赖 GitHub Release `publish` 成功。它使用 `id-token: write` 权限与 `rust-lang/crates-io-auth-action@v1` 换取短期 crates.io token，不保存长期 API token。任务在 Ubuntu 24.04 上按级别 2 构建锁定的 libtorrent-ns，校验版本后依次发布 `nodestone-engine` 与 `nodestone-core`（crate 内包含 `native/engine` 垫片源码，但不包含 libtorrent/Boost/OpenSSL 二进制）。已存在的同版本 crate 会跳过，`nodestone-core` 在等待新建的 engine 进入索引时会重试。
+
+### crates.io Trusted Publishing 配置
+
+首次发布 crate 只能使用 API token；crate 创建后，在 crates.io 的 `nodestone-engine` 与 `nodestone-core` 各自页面进入 **Settings → Trusted Publishing → Add**，平台选 GitHub，填写：
+
+| 字段 | 值 |
+| --- | --- |
+| Repository owner | `NodeStoneDev` |
+| Repository name | `NodeStoneSDK` |
+| Workflow filename | `native-release.yml` |
+| Environment | 留空（工作流未声明 environment） |
+
+两个 crate 都要配置。配置后无需在 GitHub 仓库添加 `CARGO_REGISTRY_TOKEN` secret；该 job 从 GitHub OIDC 获取短期 token。crates.io 版本不可覆盖，若已发布的版本有缺陷，应修复并提升版本后重新发布，旧版本只能 yank，不能替换文件。
 
 ## 产物与包内布局
 
@@ -100,6 +114,7 @@ sha256sum -c *.sha256
 - [ ] 目标提交上的 `ci.yml` 已通过默认平台的 Rust、C、Java、.NET 检查；分支上的 `native-release` 手动试运行已通过，六个平台 artifact 均已生成且 `verify` 任务全部通过。
 - [ ] `cmake/libtorrent-ns.lock` 的提交、分支与子模块是本次预期的输入；`cmake/fork-pending/` 中的补丁集合已确认，`scripts/fetch-libtorrent.sh` 运行后生成的 `.pin.json` 与预期一致。
 - [ ] 工作区干净，标签指向已通过检查的同一提交；没有未提交的打包脚本、工作流或绑定改动。
+- [ ] `nodestone-engine` 与 `nodestone-core` 的 crates.io Trusted Publishing 已按上表配置（或已确认两个 crate 的同版本均已发布，任务会跳过）；若 crates.io 发布已部分完成，不要修改同版本已有产物，修复 core 后可重跑该任务。
 - [ ] 抽查六个平台的包：`native` 包含头文件、导入库/共享库与符号链接；`java` 包含 JAR、JNI 库与原生库；`dotnet` 包含托管程序集与 `bin/` 下的原生库；三类包均有 `LICENSE` 与 `README.md`。
 - [ ] 抽查每个包都含 `sbom.cdx.json`、`THIRD-PARTY-NOTICES.txt`、`licenses/`、`native.json` 与 `sha256sums.txt`，解包后校验和清单与 `native.json` 中的文件哈希均通过，`README.md` 与实际文件一致；`verify-package.sh` 已在 `dist` 上通过。
 - [ ] 确认打包使用的 `SOURCE_DATE_EPOCH`、`GITHUB_SHA`、`GITHUB_REF_NAME` 与 `.pin.json` 符合预期；重复打包同一暂存内容时归档字节一致。
