@@ -4,7 +4,7 @@
 
 ## 版本与标签
 
-- 版本的唯一来源是根目录 `Cargo.toml` 中 `[workspace.package]` 的 `version`，工作区各 crate、Java JAR 名和 .NET 程序集版本都应与之相同。GitHub Release 打包阶段只使用标签或手动输入中的版本字符串；`publish-crates` 会校验 `native-v` 后缀与 `nodestone-core` 版本一致，不一致时不发布 crates.io。维护者仍必须自行确保所有产物版本一致。
+- 版本的唯一来源是根目录 `Cargo.toml` 中 `[workspace.package]` 的 `version`，工作区各 crate、Java JAR 名和 .NET 程序集版本都应与之相同。`crates/nodestone-core/Cargo.toml` 对 `nodestone-engine` 的精确版本依赖（`version = "=<version>"`）也必须随每次发版同步修改，否则 crates.io 发布校验会失败。GitHub Release 打包阶段只使用标签或手动输入中的版本字符串；`publish-crates` 会校验 `native-v` 后缀与 `nodestone-core` 版本一致，不一致时不发布 crates.io。维护者仍必须自行确保所有产物版本一致。
 - 触发自动发布的标签格式为 `native-v<SDK 版本>`，例如当前版本的标签是 `native-v0.5.3`。推送该格式的标签会运行六个平台的构建任务与逐平台归档校验任务，全部成功后才执行发布任务。
 - 预发布判断基于去掉 `native-v` 前缀后的版本字符串：包含连字符 `-` 时，发布任务自动传入 `--prerelease`；不含连字符时按正式版本发布。标签名前缀不参与该判断。
 - 手动试运行（`workflow_dispatch`）用于验证六平台构建、打包与归档校验。在 Actions 页面选择 `native-release`，填入 `version` 后运行即可；此时发布任务的条件不满足，不会创建或修改 GitHub Release，只会上传六个平台的构建产物。合并发布前应先完成一次手动试运行，或确认分支上的提交已有通过的发布工作流记录。
