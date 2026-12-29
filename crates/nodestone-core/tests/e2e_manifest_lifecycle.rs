@@ -32,7 +32,7 @@ use nodestone_core::protocol::manifest::{
 };
 use nodestone_core::protocol::url::nsfid_from_url;
 use nodestone_core::store::{DirectFileState, Store};
-use nodestone_core::types::BatchItem;
+use nodestone_core::types::{BatchItem, FileRequest};
 use nodestone_core::util::base64_encode;
 use nodestone_core::Client;
 
@@ -83,6 +83,8 @@ struct Route {
 struct TestServer {
     addr: SocketAddr,
     routes: Arc<Mutex<HashMap<String, Route>>>,
+    sequences: Arc<Mutex<HashMap<String, Vec<Route>>>>,
+    delays: Arc<Mutex<HashMap<String, Duration>>>,
     requests: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -93,9 +95,14 @@ impl TestServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let routes: Arc<Mutex<HashMap<String, Route>>> = Arc::new(Mutex::new(HashMap::new()));
+        let sequences: Arc<Mutex<HashMap<String, Vec<Route>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let delays: Arc<Mutex<HashMap<String, Duration>>> = Arc::new(Mutex::new(HashMap::new()));
         let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let server_routes = Arc::clone(&routes);
+        let server_sequences = Arc::clone(&sequences);
+        let server_delays = Arc::clone(&delays);
         let server_requests = Arc::clone(&requests);
         let server_stop = Arc::clone(&stop);
         let thread = thread::spawn(move || {
@@ -105,13 +112,19 @@ impl TestServer {
                 }
                 let Ok(stream) = stream else { continue };
                 let routes = Arc::clone(&server_routes);
+                let sequences = Arc::clone(&server_sequences);
+                let delays = Arc::clone(&server_delays);
                 let requests = Arc::clone(&server_requests);
-                thread::spawn(move || handle_connection(stream, routes, requests));
+                thread::spawn(move || {
+                    handle_connection(stream, routes, sequences, delays, requests)
+                });
             }
         });
         TestServer {
             addr,
             routes,
+            sequences,
+            delays,
             requests,
             stop,
             thread: Some(thread),
@@ -127,6 +140,21 @@ impl TestServer {
             .lock()
             .unwrap()
             .insert(path.to_string(), Route { status, body });
+    }
+
+    fn sequence(&self, path: &str, responses: Vec<(u16, Vec<u8>)>) {
+        let routes = responses
+            .into_iter()
+            .map(|(status, body)| Route { status, body })
+            .collect();
+        self.sequences
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), routes);
+    }
+
+    fn delay(&self, path: &str, delay: Duration) {
+        self.delays.lock().unwrap().insert(path.to_string(), delay);
     }
 
     fn recorded_paths(&self) -> Vec<String> {
@@ -147,6 +175,8 @@ impl Drop for TestServer {
 fn handle_connection(
     mut stream: TcpStream,
     routes: Arc<Mutex<HashMap<String, Route>>>,
+    sequences: Arc<Mutex<HashMap<String, Vec<Route>>>>,
+    delays: Arc<Mutex<HashMap<String, Duration>>>,
     requests: Arc<Mutex<Vec<String>>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -168,10 +198,29 @@ fn handle_connection(
     let first = text.lines().next().unwrap_or_default();
     let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
     requests.lock().unwrap().push(path.clone());
-    let route = routes.lock().unwrap().get(&path).cloned().unwrap_or(Route {
-        status: 404,
-        body: b"not found".to_vec(),
-    });
+    let delay = delays.lock().unwrap().get(&path).copied();
+    if let Some(delay) = delay {
+        thread::sleep(delay);
+    }
+    let sequenced = {
+        let mut sequences = sequences.lock().unwrap();
+        sequences.get_mut(&path).map(|responses| {
+            if responses.len() > 1 {
+                responses.remove(0)
+            } else {
+                responses.first().cloned().unwrap_or(Route {
+                    status: 404,
+                    body: Vec::new(),
+                })
+            }
+        })
+    };
+    let route = sequenced
+        .or_else(|| routes.lock().unwrap().get(&path).cloned())
+        .unwrap_or(Route {
+            status: 404,
+            body: b"not found".to_vec(),
+        });
     let reason = match route.status {
         200 => "OK",
         404 => "Not Found",
@@ -772,5 +821,583 @@ fn refreshing_a_manifest_sweeps_dropped_state_and_keeps_published_direct_files()
     assert!(
         store.direct_file_state(&drop_hash).unwrap().is_none(),
         "unpublished direct-file bookkeeping is pruned"
+    );
+}
+
+#[test]
+fn direct_file_404_refreshes_manifest_and_retries_changed_mapping() {
+    let server = TestServer::start();
+    let namespace = "direct-404-heal";
+    let base = server.base();
+    let logical_url = "http://example.invalid/minecraft/world.bin";
+    let nsfid = nsfid_from_url(logical_url).unwrap();
+    let old_body = b"old payload that is gone".to_vec();
+    let new_body = b"replacement payload".to_vec();
+    let old_hash = sha256_hex(&old_body);
+    let new_hash = sha256_hex(&new_body);
+    let old_url = format!("{base}/files/old.bin");
+    let new_url = format!("{base}/files/new.bin");
+    server.route("/files/new.bin", 200, new_body.clone());
+    let manifest_path = format!("/v012/{namespace}/latest.json");
+
+    let body1 = manifest_body(
+        namespace,
+        1,
+        json!({ nsfid.clone(): old_hash.clone() }),
+        json!({}),
+        json!({
+            old_hash.clone(): {
+                "size": old_body.len(),
+                "delivery": { "url": [old_url.clone()] }
+            }
+        }),
+    );
+    let (signature1, public_key) = sign_manifest(&body1, namespace);
+    install_signed_manifest(&server, &manifest_path, &body1, &signature1);
+
+    let temp = TempRoot::new("direct-404-heal");
+    let client = open_client(&temp, namespace, &base, public_key);
+    assert_eq!(client.refresh_manifest().unwrap(), 1);
+
+    let body2 = manifest_body(
+        namespace,
+        2,
+        json!({ nsfid.clone(): new_hash.clone() }),
+        json!({}),
+        json!({
+            new_hash.clone(): {
+                "size": new_body.len(),
+                "delivery": { "url": [new_url.clone()] }
+            }
+        }),
+    );
+    let (signature2, _) = sign_manifest(&body2, namespace);
+    install_signed_manifest(&server, &manifest_path, &body2, &signature2);
+
+    let requests = vec![FileRequest {
+        nsfid_or_url: logical_url.to_string(),
+        target_path: Some("healed/world.bin".to_string()),
+    }];
+    let outcome = client.download_files(&requests, None, None).unwrap();
+    assert!(outcome.is_total_success(), "{:?}", outcome.results);
+    assert_eq!(
+        fs::read(temp.downloads().join("healed").join("world.bin")).unwrap(),
+        new_body
+    );
+    assert_eq!(client.local_revision(), 2);
+    let recorded = server.recorded_paths();
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|path| **path == manifest_path)
+            .count(),
+        2,
+        "one forced refresh, then the changed mapping is retried: {recorded:?}"
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|path| **path == "/files/old.bin")
+            .count(),
+        1,
+        "the gone asset is not retried until the mapping changes: {recorded:?}"
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|path| **path == "/files/new.bin")
+            .count(),
+        1,
+        "{recorded:?}"
+    );
+}
+
+#[test]
+fn unchanged_mapping_after_direct_404_returns_original_error_without_retry() {
+    let server = TestServer::start();
+    let namespace = "direct-404-unchanged";
+    let base = server.base();
+    let logical_url = "http://example.invalid/minecraft/still-missing.bin";
+    let nsfid = nsfid_from_url(logical_url).unwrap();
+    let missing_body = b"missing".to_vec();
+    let missing_hash = sha256_hex(&missing_body);
+    let missing_url = format!("{base}/files/missing.bin");
+    let manifest_path = format!("/v012/{namespace}/latest.json");
+    let body = manifest_body(
+        namespace,
+        1,
+        json!({ nsfid.clone(): missing_hash.clone() }),
+        json!({}),
+        json!({
+            missing_hash.clone(): {
+                "size": missing_body.len(),
+                "delivery": { "url": [missing_url.clone()] }
+            }
+        }),
+    );
+    let (signature, public_key) = sign_manifest(&body, namespace);
+    install_signed_manifest(&server, &manifest_path, &body, &signature);
+
+    let temp = TempRoot::new("direct-404-unchanged");
+    let client = open_client(&temp, namespace, &base, public_key);
+    assert_eq!(client.refresh_manifest().unwrap(), 1);
+    let requests = vec![FileRequest {
+        nsfid_or_url: logical_url.to_string(),
+        target_path: None,
+    }];
+    let outcome = client.download_files(&requests, None, None).unwrap();
+    assert_eq!(outcome.failure_count(), 1);
+    let BatchItem::Failure(failure) = &outcome.results[0] else {
+        panic!("expected a 404 failure: {:?}", outcome.results[0]);
+    };
+    assert_eq!(failure.code, ErrorCode::SourceUnreachable as i32);
+    assert!(failure.message.contains("404"), "{}", failure.message);
+
+    let recorded = server.recorded_paths();
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|path| **path == manifest_path)
+            .count(),
+        2,
+        "the 404 triggers one refresh even when the mapping is unchanged: {recorded:?}"
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|path| **path == "/files/missing.bin")
+            .count(),
+        1,
+        "an unchanged mapping must not retry the gone asset: {recorded:?}"
+    );
+}
+
+#[test]
+fn missing_mapping_forces_refresh_even_with_a_fresh_ttl() {
+    let server = TestServer::start();
+    let namespace = "mapping-miss-refresh";
+    let base = server.base();
+    let first_url = "http://example.invalid/minecraft/one.bin";
+    let second_url = "http://example.invalid/minecraft/two.bin";
+    let first_nsfid = nsfid_from_url(first_url).unwrap();
+    let second_nsfid = nsfid_from_url(second_url).unwrap();
+    let first_body = b"one".to_vec();
+    let second_body = b"two".to_vec();
+    let first_hash = sha256_hex(&first_body);
+    let second_hash = sha256_hex(&second_body);
+    let manifest_path = format!("/v012/{namespace}/latest.json");
+
+    let body1 = manifest_body(namespace, 1, json!({}), json!({}), json!({}));
+    let (signature1, public_key) = sign_manifest(&body1, namespace);
+    install_signed_manifest(&server, &manifest_path, &body1, &signature1);
+    let temp = TempRoot::new("mapping-miss-refresh");
+    let client = open_client(&temp, namespace, &base, public_key);
+    assert_eq!(client.refresh_manifest().unwrap(), 1);
+
+    let body2 = manifest_body(
+        namespace,
+        2,
+        json!({ first_nsfid.clone(): first_hash.clone() }),
+        json!({}),
+        json!({
+            first_hash.clone(): {
+                "size": first_body.len(),
+                "delivery": { "url": [format!("{base}/files/one.bin")] }
+            }
+        }),
+    );
+    let (signature2, _) = sign_manifest(&body2, namespace);
+    install_signed_manifest(&server, &manifest_path, &body2, &signature2);
+
+    // The manifest was fetched moments ago, so its TTL is still fresh. A
+    // missing mapping must still force a refresh instead of returning NotFound.
+    let resolved = client
+        .get_file(first_url)
+        .expect("missing mapping refreshes");
+    assert!(resolved.ends_with("one.bin"));
+    assert_eq!(client.local_revision(), 2);
+
+    let body3 = manifest_body(
+        namespace,
+        3,
+        json!({
+            first_nsfid.clone(): first_hash.clone(),
+            second_nsfid.clone(): second_hash.clone()
+        }),
+        json!({}),
+        json!({
+            first_hash.clone(): {
+                "size": first_body.len(),
+                "delivery": { "url": [format!("{base}/files/one.bin")] }
+            },
+            second_hash.clone(): {
+                "size": second_body.len(),
+                "delivery": { "url": [format!("{base}/files/two.bin")] }
+            }
+        }),
+    );
+    let (signature3, _) = sign_manifest(&body3, namespace);
+    install_signed_manifest(&server, &manifest_path, &body3, &signature3);
+    let batch = client
+        .get_files(&[second_url.to_string()])
+        .expect("a missing mapping in a batch also refreshes");
+    assert_eq!(batch.failure_count(), 0, "{:?}", batch.results);
+    assert!(matches!(batch.results[0], BatchItem::File(_)));
+    assert_eq!(client.local_revision(), 3);
+    assert_eq!(
+        server
+            .recorded_paths()
+            .iter()
+            .filter(|path| **path == manifest_path)
+            .count(),
+        3,
+        "one explicit refresh followed by one forced refresh per missing mapping"
+    );
+}
+
+#[test]
+fn torrent_url_404_refreshes_manifest_and_resolves_from_new_mapping() {
+    let server = TestServer::start();
+    let namespace = "torrent-404-heal";
+    let base = server.base();
+    let alpha_nsfid = nsfid_from_url(ALPHA_URL).unwrap();
+    let old_torrent_hash = "ab".repeat(32);
+    let old_torrent_url = format!("{base}/fixtures/old.torrent");
+    let new_torrent_url = format!("{base}/fixtures/new.torrent");
+    server.route("/fixtures/new.torrent", 200, TORRENT.to_vec());
+    let manifest_path = format!("/v012/{namespace}/latest.json");
+
+    let body1 = manifest_body(
+        namespace,
+        1,
+        json!({ alpha_nsfid.clone(): old_torrent_hash.clone() }),
+        json!({
+            old_torrent_hash.clone(): {
+                "delivery": { "url": [old_torrent_url.clone()] }
+            }
+        }),
+        json!({}),
+    );
+    let (signature1, public_key) = sign_manifest(&body1, namespace);
+    install_signed_manifest(&server, &manifest_path, &body1, &signature1);
+
+    let temp = TempRoot::new("torrent-404-heal");
+    let client = open_client(&temp, namespace, &base, public_key);
+    assert_eq!(client.refresh_manifest().unwrap(), 1);
+
+    let body2 = manifest_body(
+        namespace,
+        2,
+        json!({ alpha_nsfid.clone(): TORRENT_HASH }),
+        json!({
+            TORRENT_HASH: {
+                "delivery": { "url": [new_torrent_url.clone()] }
+            }
+        }),
+        json!({}),
+    );
+    let (signature2, _) = sign_manifest(&body2, namespace);
+    install_signed_manifest(&server, &manifest_path, &body2, &signature2);
+
+    let path = client
+        .get_file(ALPHA_URL)
+        .expect("the gone .torrent URL refreshes and uses the new mapping");
+    assert!(path.ends_with("alpha.txt"), "{path}");
+    assert_eq!(client.local_revision(), 2);
+    let recorded = server.recorded_paths();
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|path| **path == manifest_path)
+            .count(),
+        2,
+        "{recorded:?}"
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|path| **path == "/fixtures/old.torrent")
+            .count(),
+        1,
+        "{recorded:?}"
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|path| **path == "/fixtures/new.torrent")
+            .count(),
+        1,
+        "{recorded:?}"
+    );
+}
+
+fn install_external_nsci_manifest(
+    server: &TestServer,
+    namespace: &str,
+    index_body: &[u8],
+) -> (String, String) {
+    let base = server.base();
+    let index_hash = sha256_hex(index_body);
+    let index_url = format!("{base}/assets/nsci/{index_hash}.json");
+    server.route("/fixtures/seeding-fixture.torrent", 200, TORRENT.to_vec());
+    let manifest = json!({
+        "filetype": "nscl/v0.12",
+        "namespace": namespace,
+        "revision": 1,
+        "generatedBy": "nodestone-test",
+        "generateDate": "2026-01-01T00:00:00Z",
+        "nsci": format!("sha256:{index_hash}"),
+        "assets": {
+            "torrents": {
+                TORRENT_HASH: {
+                    "delivery": { "url": [format!("{base}/fixtures/seeding-fixture.torrent")] }
+                }
+            },
+            "direct_file": {
+                index_hash.clone(): {
+                    "delivery": { "url": [index_url] }
+                }
+            }
+        }
+    });
+    let body = serde_json::to_vec(&manifest).unwrap();
+    let (signature, public_key) = sign_manifest(&body, namespace);
+    let path = format!("/v012/{namespace}/latest.json");
+    install_signed_manifest(server, &path, &body, &signature);
+    (public_key, index_hash)
+}
+
+#[test]
+fn entry_index_404_retries_the_provider_refresh_once() {
+    let server = TestServer::start();
+    let namespace = "nsci-404-retry";
+    let base = server.base();
+    let alpha_nsfid = nsfid_from_url(ALPHA_URL).unwrap();
+    let index_body = serde_json::to_vec(&json!({
+        "revision": 1,
+        "raw_kv": { alpha_nsfid: TORRENT_HASH }
+    }))
+    .unwrap();
+    let (public_key, index_hash) = install_external_nsci_manifest(&server, namespace, &index_body);
+    server.sequence(
+        &format!("/assets/nsci/{index_hash}.json"),
+        vec![(404, b"not uploaded yet".to_vec()), (200, index_body)],
+    );
+
+    let temp = TempRoot::new("nsci-404-retry");
+    let client = open_client(&temp, namespace, &base, public_key);
+    assert_eq!(
+        client
+            .refresh_manifest()
+            .expect("one retry finds the lagging NSCI"),
+        1
+    );
+    assert!(client.get_file(ALPHA_URL).is_ok());
+    let recorded = server.recorded_paths();
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|path| **path == format!("/assets/nsci/{index_hash}.json"))
+            .count(),
+        2,
+        "the entry index is retried exactly once: {recorded:?}"
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|path| **path == format!("/v012/{namespace}/latest.json"))
+            .count(),
+        2,
+        "the retry goes through a fresh manifest fetch: {recorded:?}"
+    );
+}
+
+#[test]
+fn entry_index_404_is_not_retried_more_than_once() {
+    let server = TestServer::start();
+    let namespace = "nsci-404-twice";
+    let base = server.base();
+    let index_body = b"never available".to_vec();
+    let (public_key, index_hash) = install_external_nsci_manifest(&server, namespace, &index_body);
+    server.route(
+        &format!("/assets/nsci/{index_hash}.json"),
+        404,
+        b"missing".to_vec(),
+    );
+    let temp = TempRoot::new("nsci-404-twice");
+    let client = open_client(&temp, namespace, &base, public_key);
+    let error = client
+        .refresh_manifest()
+        .expect_err("a permanently missing entry index must fail");
+    assert_eq!(error.code, ErrorCode::SourceUnreachable, "{error}");
+    assert!(error.message.contains("404"), "{}", error.message);
+    let recorded = server.recorded_paths();
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|path| **path == format!("/assets/nsci/{index_hash}.json"))
+            .count(),
+        2,
+        "exactly one entry-index retry: {recorded:?}"
+    );
+}
+
+#[test]
+fn concurrent_404s_share_one_forced_manifest_refresh() {
+    let server = TestServer::start();
+    let namespace = "concurrent-404";
+    let base = server.base();
+    let logical_url = "http://example.invalid/minecraft/concurrent.bin";
+    let nsfid = nsfid_from_url(logical_url).unwrap();
+    let old_body = b"old concurrent payload".to_vec();
+    let new_body = b"new concurrent payload".to_vec();
+    let old_hash = sha256_hex(&old_body);
+    let new_hash = sha256_hex(&new_body);
+    let old_url = format!("{base}/files/slow-old.bin");
+    let new_url = format!("{base}/files/new-concurrent.bin");
+    server.route("/files/new-concurrent.bin", 200, new_body.clone());
+    server.delay("/files/slow-old.bin", Duration::from_millis(250));
+    let manifest_path = format!("/v012/{namespace}/latest.json");
+
+    let body1 = manifest_body(
+        namespace,
+        1,
+        json!({ nsfid.clone(): old_hash.clone() }),
+        json!({}),
+        json!({
+            old_hash.clone(): {
+                "size": old_body.len(),
+                "delivery": { "url": [old_url.clone()] }
+            }
+        }),
+    );
+    let (signature1, public_key) = sign_manifest(&body1, namespace);
+    install_signed_manifest(&server, &manifest_path, &body1, &signature1);
+    let temp = TempRoot::new("concurrent-404");
+    let client = open_client(&temp, namespace, &base, public_key);
+    assert_eq!(client.refresh_manifest().unwrap(), 1);
+
+    let body2 = manifest_body(
+        namespace,
+        2,
+        json!({ nsfid.clone(): new_hash.clone() }),
+        json!({}),
+        json!({
+            new_hash.clone(): {
+                "size": new_body.len(),
+                "delivery": { "url": [new_url.clone()] }
+            }
+        }),
+    );
+    let (signature2, _) = sign_manifest(&body2, namespace);
+    install_signed_manifest(&server, &manifest_path, &body2, &signature2);
+
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for index in 0..3 {
+            let barrier = Arc::clone(&barrier);
+            let client = &client;
+            let logical_url = logical_url.to_string();
+            workers.push(scope.spawn(move || {
+                barrier.wait();
+                let requests = vec![FileRequest {
+                    nsfid_or_url: logical_url,
+                    target_path: Some(format!("concurrent/heal-{index}.bin")),
+                }];
+                client.download_files(&requests, None, None)
+            }));
+        }
+        for worker in workers {
+            let outcome = worker.join().unwrap().expect("concurrent download");
+            assert!(outcome.is_total_success(), "{:?}", outcome.results);
+        }
+    });
+    for index in 0..3 {
+        assert_eq!(
+            fs::read(
+                temp.downloads()
+                    .join("concurrent")
+                    .join(format!("heal-{index}.bin"))
+            )
+            .unwrap(),
+            new_body
+        );
+    }
+    let recorded = server.recorded_paths();
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|path| **path == manifest_path)
+            .count(),
+        2,
+        "three concurrent failures must coalesce into one refresh: {recorded:?}"
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|path| **path == "/files/slow-old.bin")
+            .count(),
+        3,
+        "each request observes the old mapping first: {recorded:?}"
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|path| **path == "/files/new-concurrent.bin")
+            .count(),
+        3,
+        "{recorded:?}"
+    );
+}
+
+#[test]
+fn server_error_does_not_force_a_manifest_refresh() {
+    let server = TestServer::start();
+    let namespace = "direct-500-no-refresh";
+    let base = server.base();
+    let logical_url = "http://example.invalid/minecraft/error.bin";
+    let nsfid = nsfid_from_url(logical_url).unwrap();
+    let body = b"error payload".to_vec();
+    let hash = sha256_hex(&body);
+    let error_url = format!("{base}/files/server-error.bin");
+    server.route("/files/server-error.bin", 500, b"broken".to_vec());
+    let manifest_path = format!("/v012/{namespace}/latest.json");
+    let body1 = manifest_body(
+        namespace,
+        1,
+        json!({ nsfid.clone(): hash.clone() }),
+        json!({}),
+        json!({
+            hash.clone(): {
+                "size": body.len(),
+                "delivery": { "url": [error_url.clone()] }
+            }
+        }),
+    );
+    let (signature, public_key) = sign_manifest(&body1, namespace);
+    install_signed_manifest(&server, &manifest_path, &body1, &signature);
+    let temp = TempRoot::new("direct-500-no-refresh");
+    let client = open_client(&temp, namespace, &base, public_key);
+    assert_eq!(client.refresh_manifest().unwrap(), 1);
+    let outcome = client
+        .download_files(
+            &[FileRequest {
+                nsfid_or_url: logical_url.to_string(),
+                target_path: None,
+            }],
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome.failure_count(), 1);
+    let recorded = server.recorded_paths();
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|path| **path == manifest_path)
+            .count(),
+        1,
+        "5xx must not trigger a forced manifest refresh: {recorded:?}"
     );
 }
