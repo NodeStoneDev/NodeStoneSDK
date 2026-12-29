@@ -7,7 +7,7 @@ NodeStone SDK 的 libtorrent 引擎边界，供 `nodestone-core` 使用。crate 
 ## 前置依赖
 
 - Rust 1.89 及以上；
-- 匹配当前 SDK 版本的 libtorrent-ns 开发前缀：提交见 SDK 仓库的 `cmake/libtorrent-ns.lock`，并按 `cmake/fork-pending/` 打补丁。前缀需包含 `include/libtorrent/session.hpp` 与共享库（Windows 另有 `bin/libtorrent-rasterbar*.dll`，并需对应的导入库 `lib/libtorrent-rasterbar.dll.a`）；
+- 匹配当前 SDK 版本的 libtorrent-ns 开发前缀：提交见 SDK 仓库的 `cmake/libtorrent-ns.lock`（当前固定提交已包含所需扩展；如有临时补丁则按 `cmake/fork-pending/` 应用）。前缀需包含 `include/libtorrent/session.hpp` 与共享库（Windows 另有 `bin/libtorrent-rasterbar*.dll`，并需对应的导入库 `lib/libtorrent-rasterbar.dll.a`）；
 - C++17 编译器（Windows GNU 下为 MinGW `g++`）；
 - Boost 与 OpenSSL 头文件。若 libtorrent 动态链接 OpenSSL，还需其库和 DLL / 共享库；若静态链接，则设置 `NODESTONE_OPENSSL_STATIC=1`。
 

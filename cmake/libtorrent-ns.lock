@@ -29,8 +29,13 @@ NS_LIBTORRENT_BRANCH=NS
 # 614d077cb merges 84e5ec66b (retry the next queued web-seed endpoint immediately
 # after an endpoint fails, including TLS handshake failures) and dd4674716 (open
 # Windows ROOT stores read-only and import both machine and current-user CAs).
+# 92ea6227c adds the ns_enable_trackers and ns_block_upload settings directly to
+# the fork (previously carried as an SDK fork-pending patch). 79f48c2f5 merges
+# upstream RC_2_1 at a6e765b6d (libtorrent 2.1.3) into NS, keeping the NS
+# scheduler and transport switches while taking upstream's proxy-auth, Windows
+# certificate-store, URL, piece-picker and hardening fixes.
 # Older libtorrent headers fail the engine shim's build.
-NS_LIBTORRENT_COMMIT=614d077cb0b74886e6b854441a770323b839d813
+NS_LIBTORRENT_COMMIT=79f48c2f5b30860c078d6e6b2006fd450f9dcfdc
 
 # Only deps/try_signal is initialised (webtorrent is off, and OpenSSL is used
 # instead of GnuTLS). The gitlink recorded by the pinned commit above governs

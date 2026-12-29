@@ -1,6 +1,6 @@
 # fork-pending：libtorrent 附加补丁
 
-本目录存放需要在固定 libtorrent 提交之上额外应用的补丁。当前包含 `0001-tracker-switch-and-upload-hard-block.patch`，为会话增加 `ns_enable_trackers` 与 `ns_block_upload` 两个设置并接入引擎；`ns_block_upload` 只硬阻断种子分片负载上传，握手、请求、控制消息与元数据交换保持可用，以免连带停住下载。没有 `*.patch` 时构建输入就是 `cmake/libtorrent-ns.lock` 记录的提交本身。
+本目录存放需要在固定 libtorrent 提交之上额外应用的补丁。当前没有 `*.patch` 文件；`ns_enable_trackers` 与 `ns_block_upload` 已随提交 `92ea6227c` 并入 fork 的 `NS` 分支，其中 `ns_block_upload` 只硬阻断种子分片负载上传，握手、请求、控制消息与元数据交换保持可用，以免连带停住下载。没有 `*.patch` 时构建输入就是 `cmake/libtorrent-ns.lock` 记录的提交本身。
 
 ## 固定提交
 
