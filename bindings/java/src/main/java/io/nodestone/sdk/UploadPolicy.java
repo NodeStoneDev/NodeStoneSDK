@@ -40,7 +40,12 @@ public final class UploadPolicy {
         return seedOnMetered;
     }
 
-    /** Whether torrents may upload while they are still downloading. */
+    /**
+     * Whether torrents may upload while they are still downloading. When
+     * false, piece payload uploads are hard-blocked on every network type for
+     * the duration of an active download on this client; explicit seeding
+     * after the download finishes is not disabled by this flag.
+     */
     public boolean uploadWhileDownloading() {
         return uploadWhileDownloading;
     }

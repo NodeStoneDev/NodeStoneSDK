@@ -50,5 +50,3 @@
 `stall_timeout_seconds` 默认 30 秒，同时用作 HTTP 单次读取超时与种子停滞窗口，取值不大于 0 时关闭；`request_timeout_seconds` 默认 60 秒，`connect_timeout_seconds` 默认 10 秒，版本元数据请求使用 `metadata_timeout_seconds`（默认 15 秒）。HTTP 文件下载把总预算当作空闲限制，每次收到响应块后重新计时。
 
 `max_parallel_torrents` 默认 8，控制单次批量下载中同时推进的种子数量；取值不大于 0 表示不限制。直链文件在批量中按解析结果串行交付，版本元数据校验与种子分组会改变实际完成顺序，但结果仍按请求顺序返回。
-
-适用 SDK 0.5.0 · 最后核对 2026-12-22

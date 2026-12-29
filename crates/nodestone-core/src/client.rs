@@ -585,6 +585,10 @@ fn http_status_from_error(error: &Error) -> Option<u16> {
     digits.parse().ok()
 }
 
+fn is_gone_error(error: &Error) -> bool {
+    matches!(http_status_from_error(error), Some(404 | 410))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ResumeFileFingerprint {
     file_index: u32,
@@ -1061,6 +1065,7 @@ struct ResolvedDirect {
     delivery: ManifestDelivery,
     expected_size: i64,
     orig_url: Option<String>,
+    manifest_generation: u64,
 }
 
 /// A tier-2 URL that is not described by any manifest or NSCL row. It has no
@@ -1092,6 +1097,29 @@ enum PreparedFile {
     Direct(ResolvedDirect),
     Torrent(ResolvedTorrent),
     Arbitrary(ArbitraryDownload),
+}
+
+enum ResolvedManifestFile {
+    Direct(ResolvedDirect),
+    Torrent(ResolvedTorrent),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManifestAssetKind {
+    Direct,
+    Torrent,
+}
+
+/// The manifest-controlled identity of one file resolution. Asset URLs and
+/// torrent hashes belong to it: after a forced refresh a change in either is
+/// what makes one retry worthwhile.
+#[derive(Clone, PartialEq, Eq)]
+struct FileMapping {
+    kind: ManifestAssetKind,
+    torrenthash: String,
+    rel_path: Option<String>,
+    orig_url: Option<String>,
+    delivery: Option<ManifestDelivery>,
 }
 
 struct RegistryState {
@@ -1132,6 +1160,10 @@ pub struct Client {
     metadata: Mutex<MetadataState>,
     registry: Mutex<RegistryState>,
     refresh_gate: Mutex<()>,
+    /// Incremented at the end of every real manifest refresh attempt. Asset
+    /// requests capture it when they resolve a file, so a 404 can tell whether
+    /// another request already refreshed the manifest since that resolution.
+    manifest_generation: AtomicU64,
     /// The last failed manifest refresh and the instant until which an
     /// implicit freshness check must not repeat it. An explicit
     /// `refresh_manifest` call bypasses this.
@@ -1148,6 +1180,10 @@ pub struct Client {
     /// torrent cannot lower the watermark for the others; covered torrents
     /// include downloads as well as seeds.
     upload_watermarks: Mutex<HashMap<String, u64>>,
+    /// Last (rate, hard-block) pair successfully applied to the live session.
+    /// This lets periodic quota ticks detect a UTC day rollover and a finished
+    /// download without waiting for more billed upload bytes.
+    applied_upload_state: Mutex<Option<(u64, bool)>>,
     network_cost: Mutex<NetworkCostState>,
     network_probe: Mutex<Option<NetworkCostProbe>>,
     upload_policy: Mutex<UploadPolicy>,
@@ -1175,19 +1211,24 @@ struct DownloadStopGuard<'a> {
 
 impl Drop for DownloadStopGuard<'_> {
     fn drop(&mut self) {
-        let mut downloads = self
-            .client
-            .active_downloads
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut empty = false;
-        if let Some(flags) = downloads.get_mut(&self.hash) {
-            flags.retain(|flag| !Arc::ptr_eq(flag, &self.flag));
-            empty = flags.is_empty();
+        {
+            let mut downloads = self
+                .client
+                .active_downloads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut empty = false;
+            if let Some(flags) = downloads.get_mut(&self.hash) {
+                flags.retain(|flag| !Arc::ptr_eq(flag, &self.flag));
+                empty = flags.is_empty();
+            }
+            if empty {
+                downloads.remove(&self.hash);
+            }
         }
-        if empty {
-            downloads.remove(&self.hash);
-        }
+        // The download policy may have blocked uploads for the duration of
+        // this transfer; restore the normal upload state once it ends.
+        let _ = self.client.sync_upload_rate();
     }
 }
 
@@ -1255,12 +1296,14 @@ impl Client {
                 manifest,
             }),
             refresh_gate: Mutex::new(()),
+            manifest_generation: AtomicU64::new(0),
             manifest_failure: Mutex::new(None),
             upload_limits: Mutex::new(upload_limits),
             engine: Mutex::new(None),
             seeds: Mutex::new(BTreeMap::new()),
             active_downloads: Mutex::new(HashMap::new()),
             upload_watermarks: Mutex::new(HashMap::new()),
+            applied_upload_state: Mutex::new(None),
             network_cost: Mutex::new(NetworkCostState {
                 cost: NetworkCost::Unknown,
                 declared: false,
@@ -1499,7 +1542,8 @@ impl Client {
     }
 
     fn apply_runtime_settings(&self, options: &Options) -> Result<()> {
-        let settings = runtime_settings_for(options);
+        let mut settings = runtime_settings_for(options);
+        settings.upload_blocked = self.upload_blocked();
         let guard = self
             .engine
             .lock()
@@ -1522,7 +1566,9 @@ impl Client {
                 options.proxy.url.as_deref(),
                 options.proxy.no_proxy.as_deref(),
             ) {
-                let _ = session.apply_settings(&runtime_settings_for(&previous));
+                let mut previous_settings = runtime_settings_for(&previous);
+                previous_settings.upload_blocked = self.upload_blocked();
+                let _ = session.apply_settings(&previous_settings);
                 return Err(Error::new(
                     ErrorCode::InvalidArgument,
                     format!("cannot apply the proxy settings to the session: {error}"),
@@ -1839,6 +1885,11 @@ impl Client {
         self.update_runtime_options(|options| options.enable_web_seeds = enabled)
     }
 
+    /// Enables or disables tracker announces and scrapes at runtime.
+    pub fn set_trackers_enabled(&self, enabled: bool) -> Result<()> {
+        self.update_runtime_options(|options| options.enable_trackers = enabled)
+    }
+
     fn update_runtime_options(&self, change: impl FnOnce(&mut Options)) -> Result<()> {
         let _operation = self.begin_operation();
         self.require_running()?;
@@ -2014,21 +2065,42 @@ impl Client {
         }
     }
 
+    /// Whether the daily upload allowance has been reached. When true the
+    /// engine hard-blocks new piece payload uploads until the UTC day changes
+    /// or the allowance is raised.
+    fn upload_quota_exhausted(&self) -> bool {
+        let limits = *self
+            .upload_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        limits.daily_limit > 0 && self.uploaded_today() >= limits.daily_limit
+    }
+
     fn effective_upload_rate(&self) -> u64 {
         let limits = *self
             .upload_limits
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let spent = limits.daily_limit > 0 && self.uploaded_today() >= limits.daily_limit;
-        if spent {
-            return 1;
-        }
-        let cost = self.network_cost();
-        let policy = self.upload_policy();
-        if cost == NetworkCost::Metered && !policy.upload_while_downloading {
-            return 1;
-        }
         limits.rate_limit.max(0) as u64
+    }
+
+    /// Suppresses torrent piece payload uploads independently of the rate
+    /// limit when the daily allowance is spent or the upload policy disables
+    /// uploading while a download is active; peer wire control traffic keeps
+    /// downloads progressing.
+    fn upload_blocked(&self) -> bool {
+        self.upload_quota_exhausted() || self.download_upload_blocked()
+    }
+
+    fn download_upload_blocked(&self) -> bool {
+        if self.upload_policy().upload_while_downloading {
+            return false;
+        }
+        !self
+            .active_downloads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
     }
 
     fn sync_upload_rate(&self) -> Result<()> {
@@ -2039,9 +2111,17 @@ impl Client {
             .clone();
         if let Some(session) = session {
             let rate = self.effective_upload_rate();
-            session
-                .set_upload_rate_limit(rate)
-                .map_err(|error| engine_failure("cannot apply the upload rate limit", error, ""))?;
+            let blocked = self.upload_blocked();
+            let mut applied = self
+                .applied_upload_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *applied != Some((rate, blocked)) {
+                session.set_upload_state(rate, blocked).map_err(|error| {
+                    engine_failure("cannot apply the upload rate limit", error, "")
+                })?;
+                *applied = Some((rate, blocked));
+            }
         }
         Ok(())
     }
@@ -2092,6 +2172,19 @@ impl Client {
             .refresh_gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let result = self.refresh_manifest_locked(cancel);
+        let cancelled = result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.code == ErrorCode::Cancelled);
+        if !cancelled {
+            self.manifest_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        result
+    }
+
+    /// Performs the actual refresh while the caller holds `refresh_gate`.
+    fn refresh_manifest_locked(&self, cancel: &CancelHandle) -> Result<i64> {
         let (was_empty, snapshot) = {
             let registry = self
                 .registry
@@ -2330,6 +2423,32 @@ impl Client {
         }
     }
 
+    /// Refreshes once after an asset returned 404/410. Concurrent asset
+    /// requests that resolved against the same manifest generation share the
+    /// first request's refresh attempt; later callers only re-resolve.
+    fn refresh_after_gone(&self, observed_generation: u64, cancel: &CancelHandle) -> Result<()> {
+        check_cancel(cancel)?;
+        let _refresh_guard = self
+            .refresh_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        check_cancel(cancel)?;
+        if self.manifest_generation.load(Ordering::SeqCst) != observed_generation {
+            return Ok(());
+        }
+        let result = self.refresh_manifest_locked(cancel);
+        if let Err(error) = result {
+            if error.code == ErrorCode::Cancelled {
+                return Err(error);
+            }
+        }
+        // A failed refresh also advances the generation: the manifest did not
+        // change, so callers compare the re-resolved mapping and return the
+        // original asset error without retrying or looping.
+        self.manifest_generation.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
     /// Lists every torrent advertised by the active manifest union.
     pub fn list_torrents(&self) -> Result<Vec<TorrentListing>> {
         self.list_torrents_with_cancel(&CancelHandle::new())
@@ -2406,7 +2525,17 @@ impl Client {
         }
 
         let direct_hash = direct_hash_of(nsfid);
+        let observed_generation = self.manifest_generation.load(Ordering::SeqCst);
         self.ensure_manifest_fresh(cancel)?;
+        if self.store.lookup(nsfid)?.is_none() && direct_hash.is_none() {
+            // A mapping can be absent only from a stale in-memory manifest
+            // while its TTL is still fresh. Force one refresh, but share it
+            // with anyone who refreshed while this lookup was waiting.
+            self.refresh_after_gone(observed_generation, cancel)?;
+            if let Some(row) = self.store.lookup(nsfid)? {
+                return Ok(row);
+            }
+        }
         self.finish_resolve(nsfid, direct_hash.as_deref(), None)
     }
 
@@ -2457,11 +2586,25 @@ impl Client {
     /// already been made. The batch passes the refresh error so an unresolvable
     /// entry reports why the manifest could not be confirmed instead of a
     /// misleading "not found".
-    fn resolve_batch(&self, nsfid: &str, refresh_error: Option<&Error>) -> Result<NsciRow> {
+    fn resolve_batch(
+        &self,
+        nsfid: &str,
+        refresh_error: Option<&Error>,
+        observed_generation: u64,
+        cancel: &CancelHandle,
+    ) -> Result<NsciRow> {
         if let Some(row) = self.store.lookup(nsfid)? {
             return Ok(row);
         }
         let direct_hash = direct_hash_of(nsfid);
+        if direct_hash.is_none() {
+            // Do not let a fresh TTL or a previous failure cooldown hide a
+            // newly published mapping. Coalesce with an in-flight refresh.
+            self.refresh_after_gone(observed_generation, cancel)?;
+            if let Some(row) = self.store.lookup(nsfid)? {
+                return Ok(row);
+            }
+        }
         self.finish_resolve(nsfid, direct_hash.as_deref(), refresh_error)
     }
 
@@ -2534,6 +2677,7 @@ impl Client {
         cancel: &CancelHandle,
     ) -> Result<ResolvedDirect> {
         check_cancel(cancel)?;
+        let manifest_generation = self.manifest_generation.load(Ordering::SeqCst);
         let orig_url = row
             .orig_url
             .clone()
@@ -2560,6 +2704,7 @@ impl Client {
             delivery,
             expected_size,
             orig_url,
+            manifest_generation,
         })
     }
 
@@ -2656,6 +2801,104 @@ impl Client {
             expected_size,
             orig_url,
         })
+    }
+
+    /// Describes the current manifest mapping for one row without fetching
+    /// asset bytes. Direct entries are identified by their delivery and
+    /// torrent entries by their hash plus advertised delivery.
+    fn file_mapping_for_row(&self, row: &NsciRow, cancel: &CancelHandle) -> Result<FileMapping> {
+        match self.resolve_direct(row.clone(), "", cancel) {
+            Ok(resolved) => Ok(Self::file_mapping_from_direct(&resolved)),
+            Err(error) if error.code == ErrorCode::TorrentUnavailable => Ok(FileMapping {
+                kind: ManifestAssetKind::Torrent,
+                torrenthash: row.torrenthash.to_ascii_lowercase(),
+                rel_path: row.rel_path.clone(),
+                orig_url: row
+                    .orig_url
+                    .clone()
+                    .or_else(|| orig_url_from_url_nsfid(&row.nsfid)),
+                delivery: self.torrent_entry(&row.torrenthash),
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn file_mapping_from_direct(resolved: &ResolvedDirect) -> FileMapping {
+        FileMapping {
+            kind: ManifestAssetKind::Direct,
+            torrenthash: resolved.row.torrenthash.to_ascii_lowercase(),
+            rel_path: resolved.row.rel_path.clone(),
+            orig_url: resolved.orig_url.clone(),
+            delivery: Some(resolved.delivery.clone()),
+        }
+    }
+
+    fn resolve_manifest_file_once(
+        &self,
+        row: NsciRow,
+        mapping: &FileMapping,
+        meta_cache: &mut HashMap<String, Arc<TorrentIndex>>,
+        cancel: &CancelHandle,
+    ) -> Result<ResolvedManifestFile> {
+        match mapping.kind {
+            ManifestAssetKind::Direct => Ok(ResolvedManifestFile::Direct(
+                self.resolve_direct(row, "", cancel)?,
+            )),
+            ManifestAssetKind::Torrent => Ok(ResolvedManifestFile::Torrent(
+                self.resolve_torrent(&row, meta_cache, cancel)?,
+            )),
+        }
+    }
+
+    /// Resolves one file, refreshing the manifest once when a manifest-owned
+    /// asset returns 404/410. The refreshed mapping is retried only when it
+    /// differs from the mapping that just failed.
+    fn resolve_manifest_file_with_retry(
+        &self,
+        row: NsciRow,
+        meta_cache: &mut HashMap<String, Arc<TorrentIndex>>,
+        cancel: &CancelHandle,
+    ) -> Result<ResolvedManifestFile> {
+        let observed_generation = self.manifest_generation.load(Ordering::SeqCst);
+        let mapping = self.file_mapping_for_row(&row, cancel)?;
+        match self.resolve_manifest_file_once(row.clone(), &mapping, meta_cache, cancel) {
+            Ok(resolved) => Ok(resolved),
+            Err(error) if is_gone_error(&error) => {
+                self.refresh_after_gone(observed_generation, cancel)?;
+                let Some(fresh_row) = self.resolve_row_without_refresh(&row.nsfid)? else {
+                    return Err(error);
+                };
+                let Ok(fresh_mapping) = self.file_mapping_for_row(&fresh_row, cancel) else {
+                    return Err(error);
+                };
+                if fresh_mapping == mapping {
+                    return Err(error);
+                }
+                self.resolve_manifest_file_once(fresh_row, &fresh_mapping, meta_cache, cancel)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Looks up an nsfid in the manifest/store state already in memory. Used
+    /// only after a forced refresh, never as a freshness decision.
+    fn resolve_row_without_refresh(&self, nsfid: &str) -> Result<Option<NsciRow>> {
+        if let Some(row) = self.store.lookup(nsfid)? {
+            return Ok(Some(row));
+        }
+        let direct_hash = direct_hash_of(nsfid);
+        let Some(hash) = direct_hash else {
+            return Ok(None);
+        };
+        if let Some((_, _)) = self.direct_source(&hash, Some(nsfid)) {
+            return Ok(Some(NsciRow {
+                nsfid: nsfid.to_string(),
+                torrenthash: hash,
+                rel_path: None,
+                orig_url: None,
+            }));
+        }
+        Ok(None)
     }
 
     fn direct_target_path(&self, row: &NsciRow, explicit: Option<&str>) -> Result<PathBuf> {
@@ -2904,6 +3147,7 @@ impl Client {
             }
         }
         let mut meta_cache: HashMap<String, Arc<TorrentIndex>> = HashMap::new();
+        let observed_generation = self.manifest_generation.load(Ordering::SeqCst);
         let ensure_error = if requests.is_empty() {
             None
         } else {
@@ -2949,7 +3193,12 @@ impl Client {
                     continue;
                 }
             };
-            let row = match self.resolve_batch(&nsfid, ensure_error.as_ref()) {
+            let row = match self.resolve_batch(
+                &nsfid,
+                ensure_error.as_ref(),
+                observed_generation,
+                &cancel,
+            ) {
                 Ok(row) => row,
                 Err(error) => {
                     let manifest_unavailable = ensure_error.as_ref().is_some_and(|refresh| {
@@ -2984,29 +3233,16 @@ impl Client {
                     continue;
                 }
             };
-            match self.resolve_direct(row.clone(), input, &cancel) {
-                Ok(resolved) => {
+            match self.resolve_manifest_file_with_retry(row, &mut meta_cache, &cancel) {
+                Ok(ResolvedManifestFile::Direct(resolved)) => {
                     bytes_total = bytes_total.saturating_add(direct_expected_bytes(&resolved));
                     prepared.push(Some(PreparedFile::Direct(resolved)));
                 }
-                Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
-                Err(error) if error.code == ErrorCode::TorrentUnavailable => {
-                    match self.resolve_torrent(&row, &mut meta_cache, &cancel) {
-                        Ok(resolved) => {
-                            bytes_total = bytes_total.saturating_add(resolved.expected_size);
-                            prepared.push(Some(PreparedFile::Torrent(resolved)));
-                        }
-                        Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
-                        Err(error) => {
-                            failures_at[index] = Some(failure_from_error(input, &nsfid, &error));
-                            finished_count += 1;
-                            prepared.push(None);
-                            if fail_fast {
-                                return Err(error);
-                            }
-                        }
-                    }
+                Ok(ResolvedManifestFile::Torrent(resolved)) => {
+                    bytes_total = bytes_total.saturating_add(resolved.expected_size);
+                    prepared.push(Some(PreparedFile::Torrent(resolved)));
                 }
+                Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
                 Err(error) => {
                     failures_at[index] = Some(failure_from_error(input, &nsfid, &error));
                     finished_count += 1;
@@ -3129,6 +3365,7 @@ impl Client {
                         &mut tracker,
                         &mut progress,
                         &cancel,
+                        true,
                     ),
                     PreparedFile::Torrent(resolved) => self.download_torrent_file(
                         request,
@@ -3294,6 +3531,7 @@ impl Client {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn download_one(
         &self,
         request: &FileRequest,
@@ -3302,8 +3540,10 @@ impl Client {
         tracker: &mut BatchTracker,
         progress: &mut Option<&mut dyn FnMut(Progress)>,
         cancel: &CancelHandle,
+        allow_refresh: bool,
     ) -> Result<FileOutcome> {
         check_cancel(cancel)?;
+        let observed_generation = resolved.manifest_generation;
         self.service_upload_budget();
         let destination = self.direct_target_path(&resolved.row, request.target_path.as_deref())?;
         let hash = resolved.row.torrenthash.to_ascii_lowercase();
@@ -3418,14 +3658,14 @@ impl Client {
                     .with_phase(ErrorPhase::Http)
                     .with_nsfid(&resolved.row.nsfid));
                 }
-                let mut urls = resolved.delivery.urls.clone();
-                let mut expected_size = resolved.expected_size;
-                let mut last_error: Option<Error> = None;
+                let urls = resolved.delivery.urls.clone();
+                let expected_size = resolved.expected_size;
+                let mut last_error: Option<Error>;
                 let mut succeeded: Option<u64> = None;
-                let mut refreshed = false;
                 let http = self.http_client();
                 let tracing = self.diagnostic_sink().is_some();
-                for attempt in 0..2 {
+                {
+                    let attempt = 0;
                     let spec = DownloadSpec {
                         max_bytes: None,
                         exact_size: (expected_size >= 0).then_some(expected_size as u64),
@@ -3541,51 +3781,54 @@ impl Client {
                             }
                         }
                     }
-                    if succeeded.is_some() {
-                        break;
-                    }
-                    // A signed manifest can rotate an expired direct URL. On
-                    // an explicit expiry status refresh once and retry the
-                    // URLs published by the refreshed manifest.
-                    if attempt == 0
-                        && matches!(
-                            last_error.as_ref().and_then(http_status_from_error),
-                            Some(401 | 403 | 404 | 410)
-                        )
-                        && !refreshed
-                    {
-                        refreshed = true;
-                        match self.refresh_manifest_with_cancel(cancel) {
-                            Ok(_) => {}
-                            Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
-                            Err(_) => break,
-                        }
-                        let Some((delivery, refreshed_size)) =
-                            self.direct_source(&hash, Some(&resolved.row.nsfid))
-                        else {
-                            break;
-                        };
-                        if delivery.urls.is_empty() {
-                            break;
-                        }
-                        urls = delivery.urls;
-                        expected_size = refreshed_size;
-                    } else {
-                        break;
-                    }
                 }
-                let size = match succeeded {
-                    Some(size) => size,
-                    None => {
-                        return Err(last_error.unwrap_or_else(|| {
-                            Error::new(
-                                ErrorCode::DownloadFailed,
-                                "all direct URL candidates failed",
-                            )
-                            .with_phase(ErrorPhase::Http)
-                            .with_nsfid(&resolved.row.nsfid)
-                        }))
+                let Some(size) = succeeded else {
+                    let error = last_error.unwrap_or_else(|| {
+                        Error::new(
+                            ErrorCode::DownloadFailed,
+                            "all direct URL candidates failed",
+                        )
+                        .with_phase(ErrorPhase::Http)
+                        .with_nsfid(&resolved.row.nsfid)
+                    });
+                    // A signed manifest can rotate an expired direct URL. On a
+                    // gone/expired status refresh once, re-resolve this nsfid,
+                    // and retry only when the refreshed mapping differs.
+                    let refreshable =
+                        matches!(http_status_from_error(&error), Some(401 | 403 | 404 | 410));
+                    if allow_refresh && refreshable {
+                        self.refresh_after_gone(observed_generation, cancel)?;
+                        if let Some(fresh_row) =
+                            self.resolve_row_without_refresh(&resolved.row.nsfid)?
+                        {
+                            if let Ok(fresh_mapping) = self.file_mapping_for_row(&fresh_row, cancel)
+                            {
+                                let old_mapping = Self::file_mapping_from_direct(&resolved);
+                                if fresh_mapping != old_mapping {
+                                    let mut meta_cache = HashMap::new();
+                                    match self.resolve_manifest_file_once(
+                                        fresh_row,
+                                        &fresh_mapping,
+                                        &mut meta_cache,
+                                        cancel,
+                                    )? {
+                                        ResolvedManifestFile::Direct(fresh) => {
+                                            return self.download_one(
+                                                request, fresh, index, tracker, progress, cancel,
+                                                false,
+                                            );
+                                        }
+                                        ResolvedManifestFile::Torrent(fresh) => {
+                                            return self.download_torrent_file(
+                                                request, fresh, index, tracker, progress, cancel,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
+                    return Err(error);
                 };
                 self.record_direct(&hash, size as i64, &destination)?;
                 tracker.advance(base_bytes.saturating_add(size as i64));
@@ -3896,6 +4139,8 @@ impl Client {
                 }),
             }
         }
+        // Apply the download-time upload block before any payload moves.
+        let _ = self.sync_upload_rate();
         let base_all = tracker.bytes_done;
         let session = self.engine()?;
         let web_seed_mirrors = self.prepared_web_seed_mirrors();
@@ -4437,27 +4682,27 @@ impl Client {
         if target_row.orig_url.is_none() {
             target_row.orig_url = orig_url.clone();
         }
-        if self
-            .direct_source(&target_row.torrenthash, Some(&target_row.nsfid))
-            .is_some()
-        {
-            let path = self.direct_target_path(&target_row, target)?;
-            return Ok(FileOutcome {
-                nsfid: target_row.nsfid,
-                local_path: path.to_string_lossy().into_owned(),
-                orig_url,
-                torrenthash: Some(target_row.torrenthash),
-            });
-        }
         let mut meta_cache = HashMap::new();
-        let resolved = self.resolve_torrent(&target_row, &mut meta_cache, cancel)?;
-        let path = self.torrent_target_path(&target_row, &resolved.relative, target)?;
-        Ok(FileOutcome {
-            nsfid: target_row.nsfid,
-            local_path: path.to_string_lossy().into_owned(),
-            orig_url: resolved.orig_url.or(orig_url),
-            torrenthash: Some(resolved.meta.torrenthash.clone()),
-        })
+        match self.resolve_manifest_file_with_retry(target_row, &mut meta_cache, cancel)? {
+            ResolvedManifestFile::Direct(resolved) => {
+                let path = self.direct_target_path(&resolved.row, target)?;
+                Ok(FileOutcome {
+                    nsfid: resolved.row.nsfid,
+                    local_path: path.to_string_lossy().into_owned(),
+                    orig_url: resolved.orig_url.or(orig_url),
+                    torrenthash: Some(resolved.row.torrenthash),
+                })
+            }
+            ResolvedManifestFile::Torrent(resolved) => {
+                let path = self.torrent_target_path(&resolved.row, &resolved.relative, target)?;
+                Ok(FileOutcome {
+                    nsfid: resolved.row.nsfid,
+                    local_path: path.to_string_lossy().into_owned(),
+                    orig_url: resolved.orig_url.or(orig_url),
+                    torrenthash: Some(resolved.meta.torrenthash.clone()),
+                })
+            }
+        }
     }
 
     /// Returns the local path for one file without fetching its bytes.
@@ -4510,6 +4755,7 @@ impl Client {
         self.require_running()?;
         let cancel = self.with_shutdown_cancel(cancel);
         let cancel = &cancel;
+        let observed_generation = self.manifest_generation.load(Ordering::SeqCst);
         let ensure_error = if inputs.is_empty() {
             None
         } else {
@@ -4522,7 +4768,8 @@ impl Client {
             let key = nsfid_from_url_or_id(input).unwrap_or_else(|_| input.clone());
             let outcome = (|| -> Result<FileOutcome> {
                 let nsfid = nsfid_from_url_or_id(input)?;
-                let row = self.resolve_batch(&nsfid, ensure_error.as_ref())?;
+                let row =
+                    self.resolve_batch(&nsfid, ensure_error.as_ref(), observed_generation, cancel)?;
                 self.obtain_local_path_for_row(row, None, cancel)
             })();
             match outcome {
@@ -4568,9 +4815,11 @@ impl Client {
             enable_dht: options.dht_enabled(),
             enable_lsd: options.lsd_enabled(),
             upload_rate_limit: self.effective_upload_rate(),
+            upload_blocked: self.upload_blocked(),
             download_rate_limit: options.download_rate_limit.max(0) as u64,
             enable_peers: options.enable_peers,
             enable_web_seeds: options.enable_web_seeds,
+            enable_trackers: options.enable_trackers,
             source_filter: match options.source_filter {
                 crate::config::SourceFilter::Both => 0,
                 crate::config::SourceFilter::MirrorOnly => 1,
@@ -4597,14 +4846,14 @@ impl Client {
         };
         let session = Session::new(&config)
             .map_err(|error| Error::new(ErrorCode::InternalError, error.to_string()))?;
-        session
-            .apply_settings(&runtime_settings_for(&options))
-            .map_err(|error| {
-                Error::new(
-                    ErrorCode::InternalError,
-                    format!("cannot apply the session settings: {error}"),
-                )
-            })?;
+        let mut settings = runtime_settings_for(&options);
+        settings.upload_blocked = self.upload_blocked();
+        session.apply_settings(&settings).map_err(|error| {
+            Error::new(
+                ErrorCode::InternalError,
+                format!("cannot apply the session settings: {error}"),
+            )
+        })?;
         if self.engine_diagnostics.load(Ordering::SeqCst) {
             session
                 .set_diagnostics_enabled(true)
@@ -4881,6 +5130,7 @@ impl Client {
                 delivery: delivery.clone(),
                 expected_size,
                 orig_url: orig_url.clone(),
+                manifest_generation: self.manifest_generation.load(Ordering::SeqCst),
             };
             let mut tracker = BatchTracker {
                 files_total: 1,
@@ -4897,6 +5147,7 @@ impl Client {
                 &mut tracker,
                 &mut no_progress,
                 cancel,
+                true,
             )?;
             let size = fs::metadata(&outcome.local_path)
                 .map(|meta| meta.len() as i64)
@@ -5174,21 +5425,27 @@ impl Client {
             engine.clone()
         };
         let Some(session) = session else { return };
+        let uploads = match session.torrent_uploads() {
+            Ok(uploads) => uploads,
+            Err(_) => {
+                let _ = self.sync_upload_rate();
+                return;
+            }
+        };
         let delta = {
             let mut watermarks = self
                 .upload_watermarks
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Ok(uploads) = session.torrent_uploads() else {
-                return;
-            };
             accumulate_torrent_uploads(&mut watermarks, &uploads)
         };
         if delta > 0 {
             let day = utc_day_now();
             let _ = self.store.add_uploaded_bytes(day, delta);
-            let _ = self.sync_upload_rate();
         }
+        // Always reconcile so a UTC day rollover or the end of a metered
+        // download is observed even without a later upload delta.
+        let _ = self.sync_upload_rate();
     }
 
     pub fn seed_torrent(&self, path: &str, content_path: Option<&str>) -> Result<String> {
@@ -6447,6 +6704,8 @@ fn runtime_settings_for(options: &Options) -> RuntimeSettings {
         download_rate_limit: options.download_rate_limit.max(0) as u64,
         enable_peers: options.enable_peers,
         enable_web_seeds: options.enable_web_seeds,
+        enable_trackers: options.enable_trackers,
+        upload_blocked: false,
         source_filter: match options.source_filter {
             crate::config::SourceFilter::Both => 0,
             crate::config::SourceFilter::MirrorOnly => 1,
@@ -7474,5 +7733,66 @@ mod runtime_settings_tests {
         assert!(client.download_dir().is_absolute());
         drop(client);
         let _ = fs::remove_dir_all(cwd.join(&name));
+    }
+
+    #[test]
+    fn upload_while_downloading_blocks_every_network_during_active_downloads() {
+        let root = std::env::temp_dir().join(format!(
+            "nodestone-upload-policy-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache = root.join("cache");
+        let downloads = root.join("downloads");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&downloads).unwrap();
+        let client = Client::open(Config {
+            providers: vec![Provider::minecraft()],
+            cache_dir: cache,
+            download_dir: downloads,
+            options: Options {
+                enable_dht: Some(false),
+                enable_lsd: Some(false),
+                ..Options::default()
+            },
+        })
+        .unwrap();
+
+        let policy = UploadPolicy {
+            upload_while_downloading: false,
+            ..UploadPolicy::default()
+        };
+        client.set_upload_policy(policy).unwrap();
+        for cost in [
+            NetworkCost::Unmetered,
+            NetworkCost::Metered,
+            NetworkCost::Unknown,
+        ] {
+            client.set_network_cost(cost).unwrap();
+            let (_flag, guard) = client.register_download_stop("upload-policy-test");
+            assert!(
+                client.upload_blocked(),
+                "upload_while_downloading=false must block while downloading on {cost:?}"
+            );
+            drop(guard);
+            assert!(
+                !client.upload_blocked(),
+                "the upload block must lift after the download ends on {cost:?}"
+            );
+        }
+
+        let policy = UploadPolicy {
+            upload_while_downloading: true,
+            ..policy
+        };
+        client.set_upload_policy(policy).unwrap();
+        let (_flag, guard) = client.register_download_stop("upload-policy-test");
+        assert!(!client.upload_blocked());
+        drop(guard);
+        drop(client);
+        let _ = fs::remove_dir_all(&root);
     }
 }

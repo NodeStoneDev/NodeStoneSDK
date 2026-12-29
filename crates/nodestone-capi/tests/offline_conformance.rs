@@ -301,7 +301,7 @@ fn abi_and_static_helpers_are_stable() {
         assert_eq!(nodestone_abi_version(), 0, "ABI version must be 0");
 
         let version = cstr_to_string(nodestone_version());
-        assert_eq!(version, "0.5.2");
+        assert_eq!(version, "0.5.3");
         assert!(!cstr_to_string(nodestone_libtorrent_version()).is_empty());
         assert!(!cstr_to_string(nodestone_ncp_version()).is_empty());
         assert!(cstr_to_string(nodestone_default_compass_url()).starts_with("http"));
@@ -781,7 +781,7 @@ fn offline_consistency_matrix_matches_bindings() {
             "unexpected default network_cost: {default_cost:?}"
         );
         let v = expect_ok(&call(client, r#"{"op":"options_json"}"#));
-        assert!(v["options"].is_object());
+        assert_eq!(v["options"]["enable_trackers"], true);
 
         // get_files single results: same failure shape the bindings decode.
         let res = call(
@@ -850,6 +850,20 @@ fn offline_consistency_matrix_matches_bindings() {
         assert_eq!(v, json!({}));
         let v = expect_ok(&call(client, r#"{"op":"options_json"}"#));
         assert_eq!(v["options"]["max_web_seed_connections"], 3);
+        let v = expect_ok(&call(
+            client,
+            r#"{"op":"set_options","args":{"enable_trackers":false}}"#,
+        ));
+        assert_eq!(v, json!({}));
+        let v = expect_ok(&call(client, r#"{"op":"options_json"}"#));
+        assert_eq!(v["options"]["enable_trackers"], false);
+        let v = expect_ok(&call(
+            client,
+            r#"{"op":"set_trackers_enabled","args":{"enabled":true}}"#,
+        ));
+        assert_eq!(v, json!({}));
+        let v = expect_ok(&call(client, r#"{"op":"options_json"}"#));
+        assert_eq!(v["options"]["enable_trackers"], true);
         let v = expect_ok(&call(
             client,
             r#"{"op":"set_network_cost","args":{"network_cost":"unmetered"}}"#,
@@ -1207,7 +1221,7 @@ fn many_string_results_free_path() {
         // Static helper strings freed repeatedly.
         for _ in 0..500 {
             let version = cstr_to_string(nodestone_version());
-            assert_eq!(version, "0.5.2");
+            assert_eq!(version, "0.5.3");
             let name = cstr_to_string(nodestone_error_code_name(20));
             assert_eq!(name, "NotFound");
         }

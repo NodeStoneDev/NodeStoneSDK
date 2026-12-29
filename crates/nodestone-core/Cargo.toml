@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+readme = "README.md"
+keywords = ["nodestone", "libtorrent", "torrent", "download", "p2p"]
+categories = ["network-programming"]
 
 [dependencies]
 base64 = { workspace = true }
@@ -14,7 +17,8 @@ blake2 = { workspace = true }
 crc32fast = { workspace = true }
 ed25519-dalek = { workspace = true }
 flate2 = { workspace = true }
-nodestone-engine = { path = "../nodestone-engine" }
+# Keep this version in lockstep with [workspace.package].version when releasing.
+nodestone-engine = { version = "=0.5.3", path = "../nodestone-engine" }
 reqwest = { workspace = true }
 rustls-native-certs = "0.8"
 rusqlite = { workspace = true }

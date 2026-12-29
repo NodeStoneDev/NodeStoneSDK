@@ -74,6 +74,7 @@ public final class Options {
     private final boolean downloadRateLimitSet;
     private final TriState enablePeers;
     private final TriState enableWebSeeds;
+    private final TriState enableTrackers;
     private final SourceFilter sourceFilter;
     private final TriState failFast;
     private final String userAgent;
@@ -114,6 +115,7 @@ public final class Options {
         this.downloadRateLimitSet = builder.downloadRateLimitSet;
         this.enablePeers = builder.enablePeers;
         this.enableWebSeeds = builder.enableWebSeeds;
+        this.enableTrackers = builder.enableTrackers;
         this.sourceFilter = builder.sourceFilter;
         this.failFast = builder.failFast;
         this.userAgent = builder.userAgent;
@@ -169,6 +171,7 @@ public final class Options {
         builder.downloadRateLimitSet = downloadRateLimitSet;
         builder.enablePeers = enablePeers;
         builder.enableWebSeeds = enableWebSeeds;
+        builder.enableTrackers = enableTrackers;
         builder.sourceFilter = sourceFilter;
         builder.failFast = failFast;
         builder.userAgent = userAgent;
@@ -294,6 +297,11 @@ public final class Options {
     /** Whether libtorrent web seeds may be used; {@link TriState#DEFAULT} keeps the SDK default (enabled). */
     public TriState enableWebSeeds() {
         return enableWebSeeds;
+    }
+
+    /** Whether tracker announces and scrapes are enabled; {@link TriState#DEFAULT} keeps the SDK default (enabled). */
+    public TriState enableTrackers() {
+        return enableTrackers;
     }
 
     /** Which HTTP sources torrents may use as web seeds. */
@@ -555,6 +563,9 @@ public final class Options {
         if (enableWebSeeds != TriState.DEFAULT) {
             first = appendField(out, first, "enable_web_seeds", enableWebSeeds == TriState.ENABLED);
         }
+        if (enableTrackers != TriState.DEFAULT) {
+            first = appendField(out, first, "enable_trackers", enableTrackers == TriState.ENABLED);
+        }
         if (sourceFilter != SourceFilter.ALL) {
             String wire = sourceFilter == SourceFilter.MIRRORS_ONLY ? "mirror" : "origin";
             first = appendRawField(out, first, "source_filter", Json.quote(wire));
@@ -654,6 +665,7 @@ public final class Options {
                 + ", webSeeds=" + maxWebSeedConnections + ", sources=" + sourceFilter
                 + ", downloadRateLimit=" + (downloadRateLimitSet ? downloadRateLimit : "unset")
                 + ", peers=" + enablePeers + ", webSeedsEnabled=" + enableWebSeeds
+                + ", trackersEnabled=" + enableTrackers
                 + ", failFast=" + failFast
                 + ", trackers=" + extraTrackers.size() + ", upload=" + uploadLimits
                 + ", uploadPolicy=" + uploadPolicy
@@ -689,6 +701,7 @@ public final class Options {
         private boolean downloadRateLimitSet;
         private TriState enablePeers = TriState.DEFAULT;
         private TriState enableWebSeeds = TriState.DEFAULT;
+        private TriState enableTrackers = TriState.DEFAULT;
         private SourceFilter sourceFilter = SourceFilter.ALL;
         private TriState failFast = TriState.DEFAULT;
         private String userAgent;
@@ -810,6 +823,12 @@ public final class Options {
         /** Enable or disable libtorrent web seeds; DEFAULT keeps the SDK default (true). */
         public Builder enableWebSeeds(TriState state) {
             this.enableWebSeeds = Objects.requireNonNull(state, "enableWebSeeds");
+            return this;
+        }
+
+        /** Enable or disable tracker announces and scrapes; DEFAULT keeps the SDK default (true). */
+        public Builder enableTrackers(TriState state) {
+            this.enableTrackers = Objects.requireNonNull(state, "enableTrackers");
             return this;
         }
 

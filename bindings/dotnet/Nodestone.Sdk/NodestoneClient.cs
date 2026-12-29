@@ -222,6 +222,13 @@ namespace Nodestone
                 new Dictionary<string, object?> { ["enabled"] = enabled }, null, false, null);
         }
 
+        /// <summary>Enables or disables tracker announces and scrapes at runtime.</summary>
+        public void SetTrackersEnabled(bool enabled)
+        {
+            CallRaw("set_trackers_enabled",
+                new Dictionary<string, object?> { ["enabled"] = enabled }, null, false, null);
+        }
+
         /// <summary>Returns the effective session options as JSON.</summary>
         public string OptionsJson()
         {
@@ -282,7 +289,7 @@ namespace Nodestone
             return ParseDelivery(Json.ExpectObject(root["delivery"], "delivery"));
         }
 
-        /// <summary>Gets the local path for one origin URL, optionally at a target path.</summary>
+        /// <summary>Resolves the local path for one input; does not download or verify bytes, and a target path only chooses the destination path.</summary>
         public string GetFile(string origUrl, string? targetPath = null)
         {
             if (origUrl == null) throw new ArgumentNullException(nameof(origUrl));
@@ -292,7 +299,7 @@ namespace Nodestone
             return Json.GetString(root, "local_path");
         }
 
-        /// <summary>Gets multiple files; equivalent to fetching their origin URLs.</summary>
+        /// <summary>Resolves multiple inputs to local paths; does not download them.</summary>
         public BatchResult GetFiles(IEnumerable<string> origUrls)
         {
             if (origUrls == null) throw new ArgumentNullException(nameof(origUrls));

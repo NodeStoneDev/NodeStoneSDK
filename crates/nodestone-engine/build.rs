@@ -13,10 +13,12 @@
 //! headers, but the SDK no longer links the `ssl`/`crypto` import libraries or
 //! stages their DLLs; OpenSSL is already inside libtorrent.
 //!
-//! Toolchain discovery: `NODESTONE_TOOLCHAIN_ROOT` (default
-//! `C:/Users/Redstix/Code/NodeStone/Client/_toolchain`) must contain
-//! `libtorrent-856-install`, `libtorrent-856` (for deps headers), `boost/ucrt64`
-//! and `openssl-3.6.2/ucrt64`.
+//! Toolchain discovery: `NODESTONE_LIBTORRENT_PREFIX` is the canonical way to
+//! point at an installed NodeStone libtorrent-ns prefix. Windows GNU developers
+//! may instead set `NODESTONE_TOOLCHAIN_ROOT`, or rely on a `_toolchain`
+//! directory beside the checkout, containing `libtorrent-856-install`,
+//! `libtorrent-856` (for deps headers), `boost/ucrt64` and
+//! `openssl-3.6.2/ucrt64`. Published source packages do not bundle libtorrent.
 //!
 //! Compiler: the `CXX` environment variable when set, otherwise `g++` from
 //! `PATH` (what `cc` itself uses for windows-gnu). The MinGW runtime DLLs are
@@ -24,8 +26,9 @@
 //! always match the test binary built with it.
 //!
 //! Supported targets:
-//!   * `*-windows-gnu`: defaults to the developer toolchain layout above
-//!     (still overridable with the prefix variables below).
+//!   * `*-windows-gnu`: uses `NODESTONE_LIBTORRENT_PREFIX` or the developer
+//!     toolchain layout above (still overridable with the prefix variables
+//!     below).
 //!   * `*-windows-gnullvm` (e.g. `aarch64-pc-windows-gnullvm`): requires
 //!     explicit `NODESTONE_LIBTORRENT_PREFIX`, `NODESTONE_BOOST_PREFIX` and
 //!     `NODESTONE_OPENSSL_PREFIX`; the C++ shim is compiled with clang and the
@@ -48,9 +51,6 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-/// Default libtorrent/Boost/OpenSSL toolchain used by the Windows dev setup.
-const DEFAULT_TOOLCHAIN_ROOT: &str = "C:/Users/Redstix/Code/NodeStone/Client/_toolchain";
 
 /// Static library name produced by `cc`.
 const SHIM_LIB_NAME: &str = "nodestone_engine_nse";
@@ -98,12 +98,7 @@ fn main() {
     let openssl_static = env_flag("NODESTONE_OPENSSL_STATIC");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    // crates/nodestone-engine -> workspace root -> native/engine
-    let native_dir = manifest_dir
-        .join("..")
-        .join("..")
-        .join("native")
-        .join("engine");
+    let native_dir = manifest_dir.join("native").join("engine");
 
     let env_prefix = |name: &str| {
         env::var(name)
@@ -111,38 +106,51 @@ fn main() {
             .filter(|value| !value.trim().is_empty())
             .map(PathBuf::from)
     };
-    let toolchain = PathBuf::from(
-        env::var("NODESTONE_TOOLCHAIN_ROOT").unwrap_or_else(|_| DEFAULT_TOOLCHAIN_ROOT.to_string()),
-    );
-    let default_lt = toolchain.join("libtorrent-856-install");
-    let default_lt_deps = toolchain.join("libtorrent-856").join("deps");
-    let default_boost = toolchain.join("boost").join("ucrt64");
-    let default_openssl = toolchain.join("openssl-3.6.2").join("ucrt64");
+    let toolchain = find_toolchain(&manifest_dir);
+    let default_lt = toolchain
+        .as_ref()
+        .map(|root| root.join("libtorrent-856-install"));
+    let default_lt_deps = toolchain
+        .as_ref()
+        .map(|root| root.join("libtorrent-856").join("deps"));
+    let default_boost = toolchain
+        .as_ref()
+        .map(|root| root.join("boost").join("ucrt64"));
+    let default_openssl = toolchain
+        .as_ref()
+        .map(|root| root.join("openssl-3.6.2").join("ucrt64"));
 
-    let lt_prefix = env_prefix("NODESTONE_LIBTORRENT_PREFIX").unwrap_or_else(|| {
-        if is_windows_gnu {
-            default_lt.clone()
-        } else {
+    let lt_prefix = env_prefix("NODESTONE_LIBTORRENT_PREFIX")
+        .or_else(|| {
+            if is_windows_gnu {
+                default_lt.clone()
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| {
             panic!(
                 "nodestone-engine: set NODESTONE_LIBTORRENT_PREFIX to an installed \
-                 libtorrent 2.x prefix on {target}"
+                 NodeStone libtorrent-ns 2.x prefix on {target} (expected \
+                 include/libtorrent/session.hpp and the shared library); crates.io \
+                 source packages do not bundle libtorrent"
             )
-        }
-    });
+        });
     let boost_prefix = env_prefix("NODESTONE_BOOST_PREFIX").or_else(|| {
         if is_windows_gnu {
-            Some(default_boost.clone())
+            default_boost.clone()
         } else {
             None
         }
     });
     let openssl_prefix = env_prefix("NODESTONE_OPENSSL_PREFIX").or_else(|| {
         if is_windows_gnu {
-            Some(default_openssl.clone())
+            default_openssl.clone()
         } else {
             None
         }
     });
+    let use_dev_layout = is_windows_gnu && default_lt.as_ref().is_some_and(|p| p == &lt_prefix);
 
     require(&native_dir.join("nse.h"), "shim header");
     require(&native_dir.join("nse_engine.cpp"), "shim source");
@@ -182,8 +190,8 @@ fn main() {
         &out_dir,
         &native_dir,
         &lt_prefix,
-        if is_windows_gnu && lt_prefix == default_lt {
-            Some(&default_lt_deps)
+        if use_dev_layout {
+            default_lt_deps.as_deref()
         } else {
             None
         },
@@ -221,8 +229,10 @@ fn main() {
     for (name, value) in trim_defines(trim_level) {
         build.define(name, value);
     }
-    if is_windows_gnu && lt_prefix == default_lt {
-        build.include(&default_lt_deps);
+    if use_dev_layout {
+        if let Some(deps) = &default_lt_deps {
+            build.include(deps);
+        }
     }
     if let Some(boost_prefix) = &boost_prefix {
         build.include(boost_prefix.join("include"));
@@ -431,6 +441,27 @@ fn env_flag(name: &str) -> bool {
             ),
         },
     }
+}
+
+/// Locate the Windows developer toolchain only when one actually exists.
+///
+/// Standard NodeStone checkouts keep `_toolchain` either in the repository
+/// root or beside it (the `Client/NodeStoneSDK` layout). A crate unpacked from
+/// crates.io has neither, so callers must pass the prefix variables instead.
+fn find_toolchain(manifest_dir: &Path) -> Option<PathBuf> {
+    if let Some(root) = env::var("NODESTONE_TOOLCHAIN_ROOT")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+    {
+        return Some(root);
+    }
+    let repo_root = manifest_dir.parent()?.parent()?;
+    let candidates = [
+        repo_root.join("_toolchain"),
+        repo_root.parent()?.join("_toolchain"),
+    ];
+    candidates.into_iter().find(|root| root.is_dir())
 }
 
 fn trim_level() -> u32 {

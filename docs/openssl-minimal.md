@@ -22,5 +22,3 @@ export NODESTONE_OPENSSL_STATIC=1
 `NODESTONE_OPENSSL_STATIC=1` 时，[build.rs](../crates/nodestone-engine/build.rs) 仍用该前缀的 OpenSSL 头文件编译垫片，但不再链接 `ssl`/`crypto` 导入库，也不再要求或暂存 OpenSSL DLL；SDK 只需携带 libtorrent 与 MinGW 运行库 DLL。打包时 SBOM 把该构建输入记录为 `static:openssl`（Apache-2.0），许可证文本来自 `third_party/licenses/openssl-LICENSE.txt`。该模式当前仅在 Windows x64 验证；Linux、macOS 与 Windows arm64 不使用。被裁掉的协议、算法与动态加载能力不属于支持范围，需要时应修改脚本并重新验证 TLS tracker/webseed 路径。构建环境变量的完整列表见 [构建指南](building.md)。
 
 打包时可选变量 `NODESTONE_OPENSSL_VERSION` 用于静态 OpenSSL 写入 SBOM 的版本；`fetch-openssl.sh` 在 CI 中写入该变量，未设置时为 `3.6.2`。source 与版本也记录在 `native.json` 所引用的 SBOM 组件中；只安装头文件与两个静态库的前缀不提供 OpenSSL 许可证文件，因此许可证随包显式来自仓库内的 `third_party/licenses/openssl-LICENSE.txt`。
-
-适用 SDK 0.5.0 · 最后核对 2026-12-23

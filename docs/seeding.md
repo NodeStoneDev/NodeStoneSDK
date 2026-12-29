@@ -67,9 +67,9 @@
 
 ## 6. 上传限速、每日额度与策略
 
-`set_upload_limits` 同时设置 `rate_limit` 与 `daily_limit`，两者均须为非负整数，0 表示不限制。`upload_limits` 读取当前设置，`uploaded_today` 返回当日已上传字节数，`remaining_daily_upload` 返回当日剩余额度；当日上传统计保存在状态数据库中，跨会话累计。生效上传速率的规则是：若设置了每日额度且当天上传已达到额度，速率降为最小；若网络为计费网络且 `upload_while_downloading` 为 `false`，也降为最小；否则使用 `rate_limit` 配置值。
+`set_upload_limits` 同时设置 `rate_limit` 与 `daily_limit`，两者均须为非负整数，0 表示不限制。`upload_limits` 读取当前设置，`uploaded_today` 返回当日已上传字节数，`remaining_daily_upload` 返回当日剩余额度。每日用量按 UTC 日切，统计 libtorrent 各种子的上传字节之和（不含 DHT、tracker 等控制流量），保存在状态数据库中并跨会话累计。若设置了每日额度且当日上传已达到额度，SDK 会硬阻断种子分片负载上传，停止读取和发送分片数据，直到 UTC 日切或调高、取消额度；额度由轮询采样结算，最后一个采样间隔可能少量超出。硬阻断仍允许握手、请求、控制消息与元数据扩展，以保证下载能继续，这些少量非分片字节仍可能计入 libtorrent 上传统计。若 `upload_while_downloading` 为 `false`，只要客户端存在活动 torrent 下载，SDK 就对任意网络类型硬阻断分片上传，不依赖计费状态，下载结束后解除该临时阻断；此字段不禁止显式 `seed_*`，后续是否做种仍由 `seed_on_metered` 与准入控制决定。该阻断不改变 `rate_limit` 或下载速率，与每日额度的硬阻断独立生效；其余情况按 `rate_limit` 上传，0 表示不限。
 
-`upload_policy` 读取策略，`set_upload_policy` 设置策略，三个布尔字段为 `seed_on_metered`（默认 `false`）、`upload_while_downloading`（默认 `true`）与 `detect_network_cost`（默认 `true`）。策略修改立即生效：当策略拒绝在计费网络做种时，正在运行的种子会被策略暂停；策略恢复允许后，被策略暂停的种子会自动恢复，但显式暂停的种子保持暂停。`network_cost` 返回 `unknown`、`unmetered` 或 `metered`；`set_network_cost` 可以声明当前网络类型，传 `unknown` 会清除声明并交回自动探测。探测仅在未声明且启用 `detect_network_cost` 时进行，且最多每 30 秒一次；网络类型变化会立即重新计算准入与上传速率。
+`upload_policy` 读取策略，`set_upload_policy` 设置策略，三个布尔字段为 `seed_on_metered`（默认 `false`）、`upload_while_downloading`（默认 `true`）与 `detect_network_cost`（默认 `true`）。`upload_while_downloading=false` 会在任意网络类型的活动下载期间硬阻断分片上传，修改该字段立即生效；推荐启动器按配置 1 显式传入 `false`，不能依赖省略字段。策略修改立即生效：当策略拒绝在计费网络做种时，正在运行的种子会被策略暂停；策略恢复允许后，被策略暂停的种子会自动恢复，但显式暂停的种子保持暂停。`network_cost` 返回 `unknown`、`unmetered` 或 `metered`；`set_network_cost` 可以声明当前网络类型，传 `unknown` 会清除声明并交回自动探测。探测仅在未声明且启用 `detect_network_cost` 时进行，且最多每 30 秒一次；网络类型变化会立即重新计算准入与上传速率。
 
 ```json
 {"op": "set_upload_limits", "args": {"rate_limit": 1048576, "daily_limit": 10737418240}}
@@ -109,4 +109,10 @@ Java 绑定通过 `seedTorrent(path, savePath, contentPath)` 添加种子，`pla
 4. 周期性调用 `service_seed` 驱动会话并更新界面；需要暂停时调用 `pause_seed`，结束时调用 `stop_seed`。
 5. 退出前停止所有做种并关闭客户端；恢复数据会在下次添加同一内容时自动尝试复用。
 
-适用 SDK 0.5.0 · 最后核对 2026-12-22
+## 10. 两种推荐配置中的上传与做种口径
+
+完整配置与启动器责任见[启动器接入指南](launcher-integration.md)的两种推荐配置。SDK 为兼容既有接入仍将 `upload_while_downloading` 的出厂默认保留为 `true`，启动器应按所选配方显式传值。
+
+配置 1 是推荐默认：启用 peer、web seed、tracker、DHT、LSD 与自动端口映射，从 peer 下载，并将 `upload_while_downloading` 设为 `false`。在存在活动 torrent 下载时，SDK 对任意网络类型硬阻断种子分片上传，不依赖计费状态；启动器在整个产品流程中不得调用任何 `seed_*`，因此下载完成后不会继续上传。这个字段不是全局上传总开关，显式做种仍只由 `seed_on_metered` 与计费状态准入；严格关闭上传必须同时不调用 `seed_*`。非分片控制与元数据流量仍可能产生少量上传统计。
+
+配置 2 只在启动器向用户如实披露风险并取得明确同意后使用：除同样启用上述连接方式外，设置 `upload_while_downloading: true`，并推荐 `upload_limits` 为 `rate_limit: 1048576`（1 MiB/s）、`daily_limit: 838860800`（800 MiB/日），同时保留 `seed_on_metered: false` 与 `detect_network_cost: true`。下载完成后若要继续做种，启动器必须在用户同意的范围内显式调用 `seed_*`；计费网络默认仍拒绝手动做种。这些是推荐配方值，不改变 SDK 全局默认；此处的 1 MiB/s 来自 `rate_limit`，计费网络策略不会额外限速，也不会降低下载速度。每日额度按 UTC 自然日累计并轮询采样，达到额度后的分片上传硬阻断与计费边界以第 6 节为准。NodeStone 团队无法约束第三方启动器是否遵守配方；启动器不得在未获用户明确同意时启用配置 2 或调用 `seed_*`。

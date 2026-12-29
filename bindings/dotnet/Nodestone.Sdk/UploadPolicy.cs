@@ -13,6 +13,7 @@ namespace Nodestone
     public sealed class UploadPolicy
     {
         public bool? SeedOnMetered { get; set; }
+        /// <summary>Whether torrents may upload while still downloading. False hard-blocks piece payload uploads on every network type during an active download on this client; explicit seeding after downloads finish is unaffected.</summary>
         public bool? UploadWhileDownloading { get; set; }
         public bool? DetectNetworkCost { get; set; }
 

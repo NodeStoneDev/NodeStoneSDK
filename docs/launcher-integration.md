@@ -21,12 +21,14 @@
     "max_parallel_torrents": 8,
     "upload_policy": {
       "seed_on_metered": false,
-      "upload_while_downloading": true,
+      "upload_while_downloading": false,
       "detect_network_cost": true
     }
   }
 }
 ```
+
+上面的示例采用第 10 节的配置 1，必须显式写入 `"upload_while_downloading": false`。SDK 为兼容既有接入仍将该字段的出厂默认保留为 `true`，启动器不能靠省略字段来表达默认不上传。
 
 加载动态库后先核对 `nodestone_abi_version()` 与 `NODESTONE_ABI_VERSION`，再调用 `nodestone_client_open()`。打开过程会加载本地已有的缓存清单与状态数据库，但不要求网络立即可达；若配置非法、目录不可用或额外根证书无法读取，打开失败并通过 `error_json` 返回错误对象。打开后可用 `provider_count`、`providers` 与 `options_json` 核对生效配置。
 
@@ -64,7 +66,7 @@
 | 下载一组原始直链 | `fetch_files` | 以 URL 列表发起并返回批量结果；清单声明哈希的 URL 会校验，任意 URL 无哈希校验下载 |
 | 交给引擎做种 | `seed_torrent`、`seed_version` | 见 [seeding.md](seeding.md) |
 
-直链请求会被完整校验大小与摘要后落盘；种子请求由引擎加入会话并优先使用 `<cache_dir>/torrents/` 中缓存的 `.torrent`，缺少时再按清单地址获取或使用磁力链接。`get_file` 即使带 `target_path` 也只解析路径；`get_torrent` 的 `target_path` 仅对直链文件有效，种子交付会忽略它，而直链交付会下载并校验该文件。需要下载一批文件时使用批量接口：
+直链请求会被完整校验大小与摘要后落盘；种子请求由引擎加入会话并优先使用 `<cache_dir>/.nodestone/torrents/` 中缓存的 `.torrent`，缺少时再按清单地址获取或使用磁力链接。`get_file` 即使带 `target_path` 也只解析路径；`get_torrent` 的 `target_path` 仅对直链文件有效，种子交付会忽略它，而直链交付会下载并校验该文件。`fetch_files` 对清单中无法匹配的任意 URL 直接请求且不做哈希校验，这是明确的接口边界；需要完整性保证时，调用方必须自行校验或只接受可信来源。需要下载一批文件时使用批量接口：
 
 ```json
 {
@@ -89,9 +91,9 @@
 
 ## 6. 缓存、存储与清理
 
-`cache_size` 返回缓存占用字节数，`prune` 清理过期且未被使用的缓存条目，不会删除 `download_dir` 中已交付的文件。会话恢复数据位于 `session_state_path`（默认由核心决定），种子 `.torrent` 缓存位于 `<cache_dir>/torrents/`，校验数据库位于 `<cache_dir>/cache/`。删除缓存目录应只在客户端关闭后手工进行；运行期间清空会破坏状态数据库。
+SDK 自己的缓存状态都位于 `<cache_dir>/.nodestone/`：`.torrent` 在 `torrents/`，校验数据库 `nsci.db` 在 `cache/`，版本元数据在 `metadata/`，会话恢复数据与指纹在 `session/`（可用 `session_state_path` 覆盖）。`cache_size` 只统计该 `.nodestone/` 目录；`prune` 只删除不再属于当前已发布状态的 `.torrent` 缓存文件，不清理校验数据库、版本元数据或 `download_dir` 中已交付的文件，也不会删除仍被当前状态引用的 `.torrent` 文件。删除整个缓存目录应只在客户端关闭后手工进行；运行期间清空会破坏状态数据库。
 
-路径参数使用规范化绝对路径，避免 `..` 与符号链接歧义；向无权限目录写入、磁盘空间不足或目标被占用时，批量项会以 `StorageFailure`（40）或 `DiskFull`（45）失败。网络错误通常标记为可重试；可在 UI 中按错误码与 `retryable` 决定是否允许重试。代理与 TLS 选项在打开或 `set_options` 时校验，额外根证书必须可读且为 PEM。
+路径参数使用规范化绝对路径，避免 `..` 与符号链接歧义。显式传入的 `target_path` 按原样使用（相对路径拼到 `download_dir`），SDK 不会把它限制在下载目录内；路径合法性与目录穿越防护是启动器调用方的责任。向无权限目录写入、磁盘空间不足或目标被占用时，批量项会以 `StorageFailure`（40）或 `DiskFull`（45）失败。网络错误通常标记为可重试；可在 UI 中按错误码与 `retryable` 决定是否允许重试。代理与 TLS 选项在打开或 `set_options` 时校验，额外根证书必须可读且为 PEM。
 
 ## 7. 做种准备
 
@@ -133,4 +135,64 @@ static int32_t run_download(nodestone_client *client, const char *op_json, char 
 
 若用户点击取消，界面线程应对同一个取消句柄调用 `nodestone_cancel_cancel()`；调用返回后再释放句柄。若不需要进度与取消，可向 `nodestone_client_call()` 传入 `NULL`。
 
-适用 SDK 0.5.0 · 最后核对 2026-12-22
+## 10. 两种推荐配置与责任边界
+
+NodeStone 基于 BitTorrent，上传能帮助其他用户更快下载，但下载与上传是两件事。NodeStone 团队无法约束第三方启动器的实际行为，下面只给出推荐配方，不是 SDK 强制模式：所有启动器默认使用配置 1；只有启动器在开启上传前向用户如实说明并取得明确同意，才使用配置 2。SDK 为兼容既有接入仍将 `upload_while_downloading` 的出厂默认保留为 `true`，启动器必须按所选配方显式传值。
+
+### 配置 1：从 P2P 下载，但不上传文件分片（推荐默认）
+
+启用 peer、web seed、tracker、DHT、LSD 与自动端口映射，从其他 peer 获取数据，但不向其他节点提供文件分片。打开客户端时在 `options` 中一并传入：
+
+```json
+{
+  "enable_peers": true,
+  "enable_web_seeds": true,
+  "enable_trackers": true,
+  "enable_dht": true,
+  "enable_lsd": true,
+  "nat_traversal": "auto",
+  "upload_policy": {
+    "seed_on_metered": false,
+    "upload_while_downloading": false,
+    "detect_network_cost": true
+  }
+}
+```
+
+启动器在整个产品流程中不得调用任何 `seed_*` 接口（包括 `seed_torrent`、`seed_downloaded`、`seed_version` 与 `resume_seed`），下载完成后只保留正常文件，不把已下载内容加入做种。`upload_while_downloading=false` 时，只要该客户端存在活动 torrent 下载，SDK 就对任意网络类型（`unmetered`、`metered` 或 `unknown`）硬阻断种子分片负载上传，不依赖网络计费探测，也不改变上传限速或下载速率。下载结束、失败或取消后临时阻断解除，但由于没有调用 `seed_*`，SDK 不会在后台继续做种。
+
+`upload_while_downloading=false` 不是全局上传总开关：它不会让显式 `seed_*` 返回 `UploadDisabled`，也不会阻止显式做种。配置 1 的“不上传”要求启动器同时不调用 `seed_*`。硬阻断只停止分片负载，握手、请求、控制消息与元数据扩展仍需通行，否则下载会停住；这些少量非分片字节仍可能计入 libtorrent 上传统计，因此“不上传”不等于链路严格零字节发送。`upload_limits` 不能替代此开关，配置 1 无需设置上传限额。
+
+### 配置 2：用户明确同意后开启上传
+
+只有启动器向用户展示清晰、可拒绝的选择并取得明确同意后，才设置 `"upload_while_downloading": true`、调用 `seed_*`，或在下载完成后继续做种。配置 2 同样启用 peer、web seed、tracker、DHT、LSD 与自动端口映射，并允许在下载期间上传已下载的文件分片；下载完成后的继续做种仍由启动器在用户同意的范围内显式调用 `seed_torrent`、`seed_downloaded` 或 `seed_version`。
+
+开启前建议向用户说明以下内容；启动器可按自己的界面调整措辞，但不应删去风险与“无法保证”的部分：
+
+> NodeStone 基于 BitTorrent，上传可以帮助其他用户更快下载。默认不会上传文件分片；只有你明确开启后，客户端才会向其他节点提供当前下载任务的文件分片，不会读取或上传你的其他本地文件。
+>
+> 上传存在潜在的许可协议（EULA）风险。配置 2 将上传限速为 1 MiB/s、每日最多 800 MiB，已尽量把实际影响降到很低，国内社区关于 P2P 上传的争议也主要集中在潜在的 EULA 风险，但无法保证风险为零。Minecraft 社区的 BMCLAPI 等镜像服务已运行多年，通常不认为这类文件共享会遭到 Mojang 管理，但这不构成任何保证。你可以随时关闭上传，关闭后下载速度不受影响。
+
+```json
+{
+  "enable_peers": true,
+  "enable_web_seeds": true,
+  "enable_trackers": true,
+  "enable_dht": true,
+  "enable_lsd": true,
+  "nat_traversal": "auto",
+  "upload_policy": {
+    "seed_on_metered": false,
+    "upload_while_downloading": true,
+    "detect_network_cost": true
+  },
+  "upload_limits": {
+    "rate_limit": 1048576,
+    "daily_limit": 838860800
+  }
+}
+```
+
+这里的 1 MiB/s 与 800 MiB/日是配置 2 的推荐限额，不会改变 SDK 出厂默认（上传不限速、无每日额度）；`upload_limits` 中某项为 0 表示该项不限，不能当作关闭上传的开关。1 MiB/s 上限来自 `rate_limit`，计费网络策略不会额外限速，也不会降低下载速度。每日额度按 UTC 自然日累计 libtorrent 各 torrent 的上传字节，跨会话持久化；达到额度后引擎硬阻断种子分片负载上传，直到 UTC 日切或调高、取消额度。硬阻断仍允许握手、请求、控制消息与元数据扩展，下载可继续，这些少量非分片字节仍可能计入上传统计。额度在轮询采样点结算，达到额度前最后一个采样间隔可能少量超出，不能当作严格的实时上限。计费网络默认仍拒绝手动做种；保留 `detect_network_cost=true` 与 `seed_on_metered=false` 是配置 2 的安全边界。
+
+调用方还需明确两项不属于 SDK 缺陷的责任：任意 URL 的 `fetch_files` 下载不带哈希校验，需要完整性时由启动器校验；显式 `target_path` 原样使用，路径规范化与穿越防护由启动器负责。是否遵守配置 1 的默认、是否在启用配置 2 前向用户如实披露并取得同意、下载完成后何时调用做种接口以及界面如何表述，均由启动器自行负责。

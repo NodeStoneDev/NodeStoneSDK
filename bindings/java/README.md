@@ -70,7 +70,7 @@ try (NodestoneClient client = NodestoneClient.create(provider, cacheDir, downloa
 | --- | --- |
 | `NodestoneClient.create(provider(s), cacheDir, downloadDir, options?)` | 打开会话，发送一次 `nodestone_client_open` 配置 JSON。 |
 | `refreshManifest()` / `localRevision()` | 刷新清单；返回当前修订号。 |
-| `getFile(url)` / `getFile(url, targetPath)` | 解析单个文件，返回落盘路径。带 `targetPath` 时把 `target_path` 传给 `get_file` 作为直接文件目标。 |
+| `getFile(url)` / `getFile(url, targetPath)` | 只解析本地落盘路径，不下载或校验内容；`targetPath` 仅作为目标路径传给 `get_file`。 |
 | `getFiles(urls)` / `downloadFiles(requests, listener?)` / `fetchFiles(urls, listener?)` | 批量下载入口；逐项失败保留在 `BatchResult` 中。 |
 | `getTorrentForUrl(url)` / `getTorrent(hash, targetPath?)` | 返回 `DeliveryResult`；`isTorrent()` 区分种子与直接文件。 |
 | `seedTorrent(torrentFile[, savePath][, contentPath])` | 加入做种；新 hash 的 `savePath` 与 `contentPath` 至少提供一个，已在会话中的 hash 直接返回，见第 6 节。 |
@@ -79,11 +79,12 @@ try (NodestoneClient client = NodestoneClient.create(provider, cacheDir, downloa
 | `seedVersion(versionJson, seedDir[, fetchMetadata])` / `seedVersion(versionJson, seedDir, assetsDir, librariesDir[, fetchMetadata])` | 按版本批量做种，返回 `SeedVersionResult`，见第 6.1 节。 |
 | `seedState(hash)` | 查询单个种子的状态名（`checking`、`downloading`、`seeding`、`finished`、`stalled`、`error` 或 `unknown`）。 |
 | `listTorrents()` | 按清单顺序列出可解析的种子（不展开文件树），见第 7 节。 |
-| `setUploadLimits(limits)` / `uploadLimits()` / `uploadedToday()` / `remainingDailyUpload()` | 上传限速、每日额度与当日用量；额度值由客户端侧记录。 |
+| `setUploadLimits(limits)` / `uploadLimits()` / `uploadedToday()` / `remainingDailyUpload()` | 上传限速、每日额度与当日用量；按 UTC 累计并持久化，达到每日额度后硬阻断种子分片负载上传。 |
 | `uploadPolicy()` / `setUploadPolicy(policy)` / `networkCost()` / `setNetworkCost(cost)` | 上传策略与网络计费状态。 |
 | `setOptions(options)` / `optionsJson()` | 运行中修改选项（未设置字段保持原值）与读取生效选项 JSON。 |
 | `setDownloadRateLimit(bytesPerSecond)` / `setDownloadThreads(n)` | 运行中调整 libtorrent 下载限速（0 不限）与 web-seed 并发预算（0 使用默认 64）。 |
 | `setPeersEnabled(enabled)` / `setWebSeedsEnabled(enabled)` | 运行中独立开关 BitTorrent peer 与 HTTP web seed；关闭会断开对应连接，重开保留候选源。 |
+| `setTrackersEnabled(enabled)` | 运行中开关 tracker announce 与 scrape；关闭立即停止后续请求与定时器，重开恢复，不影响 peer、web seed、DHT 或 LSD。 |
 | `prune()` / `diagnostics()` / `shutdown()` / `cacheSize()` | 清理过期缓存、诊断 JSON、提前关闭会话、缓存字节数。 |
 | `setLogListener(listener)` | 持久日志监听器，接收调用期间及后台线程产生的日志，传 `null` 清除。 |
 | `close()` / `isClosed()` | 关闭会话（幂等），取消在飞操作并释放句柄。 |
@@ -194,6 +195,7 @@ Options options = Options.builder()
         .downloadRateLimit(0)                          // 显式 0 = 不限；不调用则不发送
         .enablePeers(Options.TriState.ENABLED)         // DEFAULT / ENABLED / DISABLED
         .enableWebSeeds(Options.TriState.ENABLED)
+        .enableTrackers(Options.TriState.ENABLED)
         .sourceFilter(SourceFilter.ALL)                // ALL / MIRRORS_ONLY / ORIGIN_ONLY
         .stallTimeoutSeconds(45)                       // 0 = 默认（30），<0 = 关闭
         .maxParallelTorrents(4)                        // 0 = 默认（8），<0 = 不限
@@ -213,16 +215,17 @@ Options options = Options.builder()
 ```
 
 * `maxWebSeedConnections` 是吞吐的第一杠杆：Nodestone 的种子是纯 HTTP、暴露大量 URL 种子；默认 64。
-* `downloadRateLimit` 只限制 libtorrent 的 peer/web-seed 流量，直链 HTTP 不受影响；`enablePeers` / `enableWebSeeds` 可独立关闭，关闭后对应连接会被断开，重新开启保留候选源。
+* `downloadRateLimit` 只限制 libtorrent 的 peer/web-seed 流量，直链 HTTP 不受影响；`enablePeers` / `enableWebSeeds` 可独立关闭，关闭后对应连接会被断开，重新开启保留候选源；`enableTrackers` 控制 announce 与 scrape，不改变其他发现和传输开关。
 * `sourceFilter` 的 Java 枚举经绑定映射为 `"mirror"` / `"origin"`，`ALL` 不发送该字段（核心默认 `"both"`）。
-* `uploadPolicy` 对应核心 `upload_policy`（`seed_on_metered`、`upload_while_downloading`、`detect_network_cost`）；`Options.uploadPolicy()` 默认 `UploadPolicy.DEFAULT`（`false/true/true`）。
+* `uploadPolicy` 对应核心 `upload_policy`（`seed_on_metered`、`upload_while_downloading`、`detect_network_cost`）；`Options.uploadPolicy()` 默认 `UploadPolicy.DEFAULT`（`false/true/true`），该字段的默认值用于兼容既有接入。需要下载期不上传时必须在 `UploadPolicy` 中显式传入 `uploadWhileDownloading=false`；SDK 会在任意网络类型的活动下载期间硬阻断分片上传，此字段不禁止显式做种，两种推荐配方见核心文档的启动器接入指南。
+* 每日上传额度按 UTC 日切并跨会话累计，统计 libtorrent 种子上传字节；达到额度后硬阻断种子分片负载上传，直到日切或调高、取消额度。硬阻断仍放行握手、请求、控制消息与元数据扩展，以便下载继续，这些少量非分片字节仍可能计入上传统计。`upload_while_downloading=false` 时客户端有活动 torrent 下载期间硬阻断分片上传，下载结束后解除该临时阻断，后续是否做种仍由 `seed_on_metered` 与准入控制决定；不改变上传限速或下载速率。额度按轮询采样，达到前最后一个间隔可能少量超出。
 * `setOptions(options)` 只修改本次设置的字段，`optionsJson()` 返回当前生效的选项 JSON；启动后不可变的字段（如监听端口）在运行期修改会被核心拒绝。`metadataVerification` 使用 `Options.VERIFY_*` 常量，`proxy` 的 `explicit` 模式必须提供 URL 且其他模式拒绝 URL/no_proxy。
 
 ## 9. 使用要点与坑
 
 * **入口在哪。** 没有 `NodestoneClient.builder(...)`，用 `NodestoneClient.create(...)`；`Nodestone` 静态类放版本串、默认地址、NSFID 和 native 加载。
 * **未知错误码。** `ErrorCode.fromCode(int)` 永不抛，未知数字返回 `UNKNOWN(-1)`；这个常量不会送到 native 层。
-* **三态布尔。** `enableDht` / `enableLsd` / `failFast` 用 `TriState` 区分“用默认值”与“显式关闭”。
+* **三态布尔。** `enableDht` / `enableLsd` / `enablePeers` / `enableWebSeeds` / `enableTrackers` / `failFast` 用 `TriState` 区分“用默认值”与“显式关闭”。
 * **字符串编码。** Java `String` 以 UTF-16 取出后转成严格 UTF-8，不走 `GetStringUTFChars` 的 modified UTF-8——后者会破坏 BMP 之外的字符。
 * **路径。** 一律用 `Path`，不要手拼反斜杠分隔符；需要交给 native 的路径用 `toAbsolutePath()`，且不能含 `..`。
 * **监听器异常。** 不会被吞：回调先当中止，异常随后在调用线程重抛，调用方要接住。
@@ -243,5 +246,3 @@ Options options = Options.builder()
 2026-12-21 在 Windows 本地使用 JDK 17.0.7 + MinGW g++ 16.2.0、`-DNODESTONE_LIBRARY=target/debug/libnodestone.dll.a` 配置并构建 `nodestone_jni`、`nodestone_java_classes`、`nodestone_java_test_classes`；`ctest` 的 `nodestone.java.smoke`、`nodestone.java.seeding`、`nodestone.java.consistency`、`nodestone.java.stress` 与新增 `nodestone.java.persistent` 全部通过（5/5；做种与持久日志测试使用仓库内夹具和离线路径）。`.github/workflows/ci.yml` 在 Linux/Windows 构建 JNI 并运行 `ctest` 全部测试，`native-release.yml` 在 Linux/Windows/macOS 构建、测试并打包。构建与 native 依赖要求见第 1 节。
 
 ---
-
-适用 SDK 0.5.0（C ABI 0） · 最后核对 2026-12-22

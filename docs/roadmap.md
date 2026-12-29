@@ -5,7 +5,7 @@
 ## 已完成能力
 
 - **Rust 核心**：`crates/nodestone-core` 提供清单解析与签名校验、URL 与 NSFID、种子解析、HTTP 客户端、SQLite 存储、多提供方注册表、下载编排、做种策略、上传额度与客户端状态，并对接私有引擎边界。
-- **引擎与固定依赖**：`crates/nodestone-engine` 与 `native/engine` 封装 libtorrent 2.x 会话，采用无回调的私有接口；libtorrent 源码通过锁定文件与拉取脚本固定在 fork 提交，机制见 [libtorrent-patch.md](libtorrent-patch.md)。
+- **引擎与固定依赖**：`crates/nodestone-engine`（含 `native/engine` 垫片）封装 libtorrent 2.x 会话，采用无回调的私有接口；libtorrent 源码通过锁定文件与拉取脚本固定在 fork 提交，机制见 [libtorrent-patch.md](libtorrent-patch.md)。
 - **分级裁剪与布局自检**：`scripts/libtorrent-trim.sh` 提供三级裁剪（0 不裁剪、1 发布默认、2 完整裁剪集），`build.rs` 生成布局指纹并在 `nse_session_create` 校验，不一致返回 `NSE_ERR_ABI_MISMATCH`；`native.json` 记录 `libtorrent_trim`。
 - **C ABI 0**：`include/nodestone/nodestone.h` 与 `crates/nodestone-capi` 导出 `nodestone_*` 符号，以 JSON 信封传递请求与结果；句柄、取消、同步回调、进度终态帧与错误映射已有自动化测试，C 冒烟测试可在三平台独立编译运行。
 - **语言绑定**：Java JNI 绑定与 .NET `Nodestone.Sdk` 绑定均已构建，并提供跨调用持久日志监听、做种控制面、冒烟、离线一致性、压力与做种冒烟测试工程。
@@ -38,6 +38,4 @@
 
 5. **沉淀人工真实网络验收**：真实清单刷新、完整下载、回环做种回取、长时间做种与跨公网对等节点仍主要靠人工验收，自动化测试保持离线。检查项、命令与记录模板见 [real-network-acceptance.md](real-network-acceptance.md)；Linux 与 macOS 的真实网络验证仍待按清单执行并归档结果，如需定期运行，应使用独立于常规持续集成的任务并显式允许公网访问。
 6. **建立性能回归门槛**：`scripts/benchmark.sh` 已提供回环 HTTP 与 libtorrent 的 JSON 基线；后续应在固定硬件与参数下采集各平台数据，确定吞吐、进度帧频率、回调开销与做种上传速率的可接受波动范围，再决定是否纳入发布前检查。
-7. **稳定版本后的维护**：0.5.x 为当前稳定版本线（最新 0.5.2）；后续仍需按 [real-network-acceptance.md](real-network-acceptance.md) 完成尚未记录的真实网络验收，补充安装冒烟与裁剪/性能基线。若需要不兼容调整，必须提升 ABI 版本并同步更新库名与文档。
-
-适用 SDK 0.5.2 · 最后核对 2026-12-26
+7. **稳定版本后的维护**：0.5.x 为当前稳定版本线（最新 0.5.3）；后续仍需按 [real-network-acceptance.md](real-network-acceptance.md) 完成尚未记录的真实网络验收，补充安装冒烟与裁剪/性能基线。若需要不兼容调整，必须提升 ABI 版本并同步更新库名与文档。

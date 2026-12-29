@@ -50,5 +50,3 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke    # 按 .NET 包 READM
 | 日期 | 平台/版本 | 安装冒烟 | 清单刷新 | 下载/缓存 | 跨节点做种 | 长时做种 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 |  |  |  |  |  |  |  |  |
-
-适用 SDK 0.5.0 · 最后核对 2026-12-22

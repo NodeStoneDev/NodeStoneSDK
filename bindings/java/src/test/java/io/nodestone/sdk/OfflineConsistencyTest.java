@@ -252,6 +252,14 @@ public final class OfflineConsistencyTest {
             client.setOptions(null);
             require(client.optionsJson().contains("\"max_web_seed_connections\":3"),
                     "setOptions(null) changed options");
+            require(client.optionsJson().contains("\"enable_trackers\":true"),
+                    "enable_trackers should default to true");
+            client.setTrackersEnabled(false);
+            require(client.optionsJson().contains("\"enable_trackers\":false"),
+                    "setTrackersEnabled(false) did not update options: " + client.optionsJson());
+            client.setOptions(Options.builder().enableTrackers(Options.TriState.ENABLED).build());
+            require(client.optionsJson().contains("\"enable_trackers\":true"),
+                    "Options.enableTrackers did not update options: " + client.optionsJson());
             client.setNetworkCost("unmetered");
             requireEquals("unmetered", client.networkCost(), "networkCost after set");
             expectNodestoneException(ErrorCode.INVALID_ARGUMENT,

@@ -11,10 +11,10 @@
 ## 2. 构建
 
 ```bash
-dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -p:NodestoneSdkVersion=0.5.0
+dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -p:NodestoneSdkVersion=0.5.3
 ```
 
-`NodestoneSdkVersion` 建议显式传成根 `Cargo.toml` 的 workspace 版本（上例为 `0.5.0`）；不传时构建只发警告，程序集不带版本号。smoke 项目可通过 `-p:NODESTONE_NATIVE_DIR=<目录>`（或同名环境变量）把 `nodestone.dll` 复制到输出目录。
+`NodestoneSdkVersion` 建议显式传成根 `Cargo.toml` 的 workspace 版本（上例为 `0.5.3`）；不传时构建只发警告，程序集不带版本号。smoke 项目可通过 `-p:NODESTONE_NATIVE_DIR=<目录>`（或同名环境变量）把 `nodestone.dll` 复制到输出目录。
 
 ## 3. 公开 API 与 C ABI 对应
 
@@ -32,6 +32,7 @@ C ABI 是基于 JSON 信封的不透明句柄接口：`nodestone_client_open(con
 | `SetOptions`, `OptionsJson` | `set_options`, `options_json` |
 | `SetDownloadRateLimit`, `SetDownloadThreads` | `set_download_rate_limit`, `set_download_threads` |
 | `SetPeersEnabled`, `SetWebSeedsEnabled` | `set_peers_enabled`, `set_web_seeds_enabled` |
+| `SetTrackersEnabled` | `set_trackers_enabled` |
 | `SetUploadLimits`, `UploadLimits`, `UploadedToday`, `RemainingDailyUpload`, `CacheSize` | `set_upload_limits`, `upload_limits`, `uploaded_today`, `remaining_daily_upload`, `cache_size` |
 | `GetUploadPolicy`, `SetUploadPolicy`, `GetNetworkCost`, `SetNetworkCost` | `upload_policy`, `set_upload_policy`, `network_cost`, `set_network_cost` |
 | `Prune`, `Diagnostics` | `prune`, `diagnostics` |
@@ -41,10 +42,11 @@ C ABI 是基于 JSON 信封的不透明句柄接口：`nodestone_client_open(con
 补充约定：
 
 * `GetTorrent(..., targetPath)` 把 `targetPath` 映射到 `get_torrent` 的可选 `target_path`（仅用于 direct-file 投递）；`GetTorrentForUrl` 没有目标路径参数。
-* `GetFile(url, targetPath)` 在 `targetPath == null` 时只解析；传入 `targetPath` 时由 `get_file` 直接下载到该路径。
+* `GetFile(url, targetPath)` 与 `GetFiles` 只调用 `get_file` / `get_files` 解析本地路径，不下载或校验文件内容；`targetPath` 只用于选择解析得到的目标路径。
 * `SetOptions` 只修改本次 `NodestoneOptions` 中设置的字段；`OptionsJson()` 返回当前生效的选项 JSON。启动后不可变的字段在运行期修改会被核心拒绝。
-* `NodestoneOptions` 覆盖全部选项字段，所有属性可空，`null` 保持核心默认值：`ManifestTtlSeconds`、`ConnectTimeoutSeconds`、`RequestTimeoutSeconds`、`MaxManifestBytes`、`MaxTorrentBytes`、`MaxSourcesToTry`、`StallTimeoutSeconds`、`MaxParallelTorrents`、`SessionStatePath`、`ListenPortStart`、`ListenPortEnd`、`ExtraTrackers`、`EnableDht`、`EnableLsd`、`MaxWebSeedConnections`（默认 64）、`DownloadRateLimit`（0 不限，只限制 libtorrent peer/web-seed）、`EnablePeers`、`EnableWebSeeds`、`SourceFilter`、`UploadRateLimit`、`UploadLimits`、`FailFast`、`UserAgent`、`ClientId`、`MetadataVerification`（`VerifyDisabled` … `VerifyAuto`）、`MetadataBaseUrl`、`MetadataTimeoutSeconds`、`VersionMetadataIds`、`WebSeedStallTimeoutSeconds`、`WebSeedStallRateBytes`、`WebSeedDwellSeconds`、`WebSeedStallLimit`、`UploadPolicy`、`ProxyMode`、`ProxyUrl`、`ProxyNoProxy`、`TlsExtraRootCertificates`。
-* `SetDownloadRateLimit(0)` 取消限速；`SetDownloadThreads(0)` 恢复默认 64；`SetPeersEnabled(false)` / `SetWebSeedsEnabled(false)` 断开对应连接但不丢失候选源，重开即重新连接。直链 HTTP 不受下载限速影响。
+* `NodestoneOptions` 覆盖全部选项字段，所有属性可空，`null` 保持核心默认值：`ManifestTtlSeconds`、`ConnectTimeoutSeconds`、`RequestTimeoutSeconds`、`MaxManifestBytes`、`MaxTorrentBytes`、`MaxSourcesToTry`、`StallTimeoutSeconds`、`MaxParallelTorrents`、`SessionStatePath`、`ListenPortStart`、`ListenPortEnd`、`ExtraTrackers`、`EnableDht`、`EnableLsd`、`MaxWebSeedConnections`（默认 64）、`DownloadRateLimit`（0 不限，只限制 libtorrent peer/web-seed）、`EnablePeers`、`EnableWebSeeds`、`EnableTrackers`、`SourceFilter`、`UploadRateLimit`、`UploadLimits`、`FailFast`、`UserAgent`、`ClientId`、`MetadataVerification`（`VerifyDisabled` … `VerifyAuto`）、`MetadataBaseUrl`、`MetadataTimeoutSeconds`、`VersionMetadataIds`、`WebSeedStallTimeoutSeconds`、`WebSeedStallRateBytes`、`WebSeedDwellSeconds`、`WebSeedStallLimit`、`UploadPolicy`、`ProxyMode`、`ProxyUrl`、`ProxyNoProxy`、`TlsExtraRootCertificates`。
+* `SetDownloadRateLimit(0)` 取消限速；`SetDownloadThreads(0)` 恢复默认 64；`SetPeersEnabled(false)` / `SetWebSeedsEnabled(false)` 断开对应连接但不丢失候选源，重开即重新连接；`SetTrackersEnabled(false)` 停止后续 tracker announce/scrape，不影响 peer、web seed、DHT 或 LSD。直链 HTTP 不受下载限速影响。
+* 每日上传额度按 UTC 日切并跨会话累计，统计 libtorrent 种子上传字节；达到额度后硬阻断种子分片负载上传，直到日切或调高、取消额度。硬阻断仍放行握手、请求、控制消息与元数据扩展，以便下载继续，这些少量非分片字节仍可能计入上传统计。`UploadPolicy.UploadWhileDownloading` 的 SDK 默认值为 `true`（兼容既有接入）；需要下载期不上传时应在 `UploadPolicy` 中显式设为 `false`，SDK 会在任意网络类型的活动下载期间硬阻断分片上传，下载结束后解除该临时阻断，后续是否做种仍由 `SeedOnMetered` 与准入控制决定。此字段不禁止显式做种，也不改变上传限速或下载速率；额度按轮询采样，达到前最后一个间隔可能少量超出，推荐配方见核心文档的启动器接入指南。
 
 ## 4. 进度与取消
 
@@ -58,7 +60,7 @@ C ABI 是基于 JSON 信封的不透明句柄接口：`nodestone_client_open(con
 
 `SeedTorrent(path, savePath?, contentPath?)` 返回 v2 info-hash。新 hash 的 `savePath` 与 `contentPath` 至少提供一个；两个都为空（包括只传 `path`）会以 `InvalidArgument` 失败；已在本会话中做种的 hash 直接返回，不检查目标路径。`PlanSeed(hash)` 返回 `SeedPlan`，`SeedDownloaded(hash)` 直接对已下载缓存做种。
 
-`ServiceSeed(hash, runForMs = 1000)` 调用 `service_seed` 并返回 `SeedStatus` 快照：最多推进 `runForMs` 毫秒（负值按 0），遇到 `seeding`/`finished` 可提前返回，`error`/`stalled` 也通过状态的 `State` 返回；未知 hash 抛 `TorrentUnavailable`。它直接传递 `run_for_ms`，不再通过定时器取消来模拟。`SeedStatus(hash)` 通过 `seed_status` 列表查找，未知 hash 抛 `TorrentUnavailable`。`SeedState(hash)` 直接调用 `seed_state`。
+`ServiceSeed(hash, runForMs = 1000)` 调用 `service_seed` 并返回 `SeedStatus` 快照：最多推进 `runForMs` 毫秒（负值按 0），遇到 `seeding`/`finished` 可提前返回，`error`/`stalled` 也通过状态的 `State` 返回；未知 hash 抛 `TorrentUnavailable`。它把 `runForMs` 直接传给 `service_seed` 的 `run_for_ms`。`SeedStatus(hash)` 通过 `seed_status` 列表查找，未知 hash 抛 `TorrentUnavailable`。`SeedState(hash)` 直接调用 `seed_state`。
 
 `SeedVersion(versionJson, seedDir = null, fetchMissingMetadata = false)` 保留原有默认行为；`SeedVersion(versionJson, seedDir, assetsDir, librariesDir, fetchMissingMetadata = false)` 可显式传入资源与库目录，`null` 时由核心按默认目录查找。两个重载在未显式指定时都传 `fetch_missing_metadata = false`，而 C ABI 省略该字段时为 `true`，需要抓取缺失元数据时要显式传 `true`。
 
@@ -77,10 +79,8 @@ C ABI 是基于 JSON 信封的不透明句柄接口：`nodestone_client_open(con
 ```bash
 export NODESTONE_NATIVE_DIR="$PWD/target/debug"
 export PATH="$PWD/target/debug:$PATH"
-dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -p:NodestoneSdkVersion=0.5.0
+dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -p:NodestoneSdkVersion=0.5.3
 dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj --no-build
-dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -p:NodestoneSdkVersion=0.5.0
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -p:NodestoneSdkVersion=0.5.3
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj --no-build -- bindings/test-fixtures/seeding
 ```
-
-适用 SDK 0.5.0 · 最后核对 2026-12-22

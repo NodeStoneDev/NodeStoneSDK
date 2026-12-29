@@ -21,7 +21,7 @@ Linux CI 与发布任务的完整依赖集合为 `build-essential cmake ninja-bu
 
 ## 拉取与构建固定提交的 libtorrent
 
-`cmake/libtorrent-ns.lock` 记录 libtorrent 仓库、分支、固定提交与子模块提交。不要直接克隆分支；用 [fetch-libtorrent.sh](../scripts/fetch-libtorrent.sh) 拉取锁定的提交，脚本会核对提交、按文件名顺序应用 `cmake/fork-pending/*.patch`，并把实际输入写入目标目录的 `.pin.json`。补丁目录当前为空时，`.pin.json` 中的 `fork_pending_patches` 为空数组。补丁约定见 [fork-pending/README.md](../cmake/fork-pending/README.md)。
+`cmake/libtorrent-ns.lock` 记录 libtorrent 仓库、分支、固定提交与子模块提交。不要直接克隆分支；用 [fetch-libtorrent.sh](../scripts/fetch-libtorrent.sh) 拉取锁定的提交，脚本会核对提交、按文件名顺序应用 `cmake/fork-pending/*.patch`，并把实际输入写入目标目录的 `.pin.json`。没有待应用补丁时，`.pin.json` 中的 `fork_pending_patches` 为空数组。补丁约定见 [fork-pending/README.md](../cmake/fork-pending/README.md)。
 
 以下命令在仓库根目录执行，并假设 shell 仍保留 `LT_SRC`、`LT_PREFIX` 等变量：
 
@@ -47,13 +47,7 @@ CI 使用同一组开关：`MinSizeRel` 构建类型、共享库、关闭 webtor
 
 ### 分级裁剪与布局自检
 
-0.5 提供三级 libtorrent 功能裁剪，由 `scripts/libtorrent-trim.sh` 统一生成 CMake 开关与预处理器宏：
-
-| 级别 | 含义 | 主要差异 |
-| --- | --- | --- |
-| 0 | 不裁剪（本地旧工具链兼容） | 不追加裁剪开关，libtorrent 前缀不要求 stamp |
-| 1 | 保守裁剪 | 关闭 streaming、super-seeding、share-mode |
-| 2 | 完整裁剪集（发布默认） | 在 1 基础上关闭 logging、mutable-torrents、I2P、mmap 磁盘读写 |
+0.5 提供三级 libtorrent 功能裁剪，由 `scripts/libtorrent-trim.sh` 统一生成 CMake 开关与预处理器宏：级别 0 不裁剪（本地旧工具链兼容），不追加裁剪开关，libtorrent 前缀不要求 stamp；级别 1 为保守裁剪，关闭 streaming、super-seeding、share-mode；级别 2 为完整裁剪集（发布默认），在级别 1 基础上关闭 logging、mutable-torrents、I2P、mmap 磁盘读写。
 
 构建 SDK 时设置 `NODESTONE_TRIM_LEVEL`（0/1/2，未设置时为 0）。级别 1 与 2 要求 libtorrent 前缀存在 `share/nodestone/libtorrent-trim.txt` stamp，且级别与 `NODESTONE_TRIM_LEVEL` 一致；`crates/nodestone-engine/build.rs` 会编译并运行布局探针，把 libtorrent 结构布局与裁剪开关指纹写入生成的 `nse_layout.h`。`nse_session_create` 会再次计算指纹，不一致时返回 `NSE_ERR_ABI_MISMATCH`。修改裁剪级别后必须同时重建 libtorrent 与 SDK。CI 和发布工作流默认使用级别 2；`native.json` 的 `libtorrent_trim` 字段记录级别、标签与宏列表。发布默认关闭 logging、mutable-torrents、I2P 与 mmap 磁盘 I/O；依赖这些能力的下游需要显式使用级别 1 构建。
 
@@ -63,13 +57,13 @@ CI 使用同一组开关：`MinSizeRel` 构建类型、共享库、关闭 webtor
 
 | 变量 | 适用平台 | 含义 |
 | --- | --- | --- |
-| `NODESTONE_TOOLCHAIN_ROOT` | Windows GNU | 开发工具链根目录。未设置时回退到当前开发目录 `C:/Users/Redstix/Code/NodeStone/Client/_toolchain`（简称 `_toolchain`）；换机器或换路径时必须显式设置 |
-| `NODESTONE_LIBTORRENT_PREFIX` | 全部 | libtorrent 前缀，包含 `include/libtorrent/session.hpp`；库位于 `lib` 或 `lib64`，Windows 的 DLL 位于 `bin`。Linux 与 macOS 必填 |
-| `NODESTONE_BOOST_PREFIX` | 全部 | Boost 前缀，头文件位于 `include/boost`。Linux/macOS 仅当编译器默认搜索路径找不到时设置；Windows 默认取根目录下 `boost/ucrt64` |
-| `NODESTONE_OPENSSL_PREFIX` | 全部 | OpenSSL 前缀，提供 `include/openssl`；动态链接时还提供库与 Windows DLL，静态模式只需头文件（静态库由 libtorrent 链接）。Linux/macOS 可选；Windows 默认取根目录下 `openssl-3.6.2/ucrt64` |
+| `NODESTONE_TOOLCHAIN_ROOT` | Windows GNU | 可选的开发工具链根目录。未设置时若仓库根或上一级目录存在 `_toolchain` 则自动使用；从 crates.io 使用源码包时应直接设置下面的前缀变量 |
+| `NODESTONE_LIBTORRENT_PREFIX` | 全部 | NodeStone libtorrent-ns 前缀，包含 `include/libtorrent/session.hpp`；库位于 `lib` 或 `lib64`，Windows 的 DLL 位于 `bin`。Linux 与 macOS 必填；Windows GNU 未设置时仅在发现 `_toolchain` 时回退到其 `libtorrent-856-install` |
+| `NODESTONE_BOOST_PREFIX` | 全部 | Boost 前缀，头文件位于 `include/boost`。默认使用编译器搜索路径；Windows GNU 开发工具链布局下取根目录下 `boost/ucrt64` |
+| `NODESTONE_OPENSSL_PREFIX` | 全部 | OpenSSL 前缀，提供 `include/openssl`；动态链接时还提供库与 Windows DLL，静态模式只需头文件（静态库由 libtorrent 链接）。默认使用编译器搜索路径；Windows GNU 开发工具链布局下取根目录下 `openssl-3.6.2/ucrt64` |
 | `CXX` | 全部 | 覆盖引擎垫片使用的编译器，默认 `g++`。Windows 还从该编译器所在目录收集 MinGW/GCC 运行库 DLL，因此该目录必须包含编译器所需的运行库 |
 
-Windows 默认根目录的布局是：`libtorrent-856-install/`（libtorrent 安装前缀）、`libtorrent-856/deps`（其依赖头文件，仅在 libtorrent 使用默认前缀时加入包含路径）、`boost/ucrt64/`、`openssl-3.6.2/ucrt64/`。如果本机目录结构不同，应分别设置 `NODESTONE_LIBTORRENT_PREFIX`、`NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`，不要假定默认路径存在。
+Windows 开发根目录的布局是：`libtorrent-856-install/`（libtorrent 安装前缀）、`libtorrent-856/deps`（其依赖头文件，仅在 libtorrent 使用默认前缀时加入包含路径）、`boost/ucrt64/`、`openssl-3.6.2/ucrt64/`。如果本机目录结构不同，或从 crates.io 使用源码包，应分别设置 `NODESTONE_LIBTORRENT_PREFIX`、`NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`，不要假定默认路径存在。
 
 ```bash
 export NODESTONE_LIBTORRENT_PREFIX="$LT_PREFIX"
@@ -131,14 +125,3 @@ export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
 bash scripts/package-050.sh native "$SDK_VERSION" dist
 bash scripts/verify-package.sh dist
 ```
-
-## 常见问题
-
-- **Windows 目标选择。** 支持 `*-windows-gnu` 与 `*-windows-gnullvm`：x64 使用 MSYS2 UCRT64 与 Rust 的 `x86_64-pc-windows-gnu` 标准库，arm64 使用 MSYS2 CLANGARM64、clang 与 Rust 的 `aarch64-pc-windows-gnullvm` 标准库；`gnullvm` 必须显式设置三个依赖前缀。MSVC 目标会在构建脚本中被拒绝。CMake 也使用 Ninja，UCRT64 与 CLANGARM64 环境分别加入 `/ucrt64/bin` 与 `/clangarm64/bin`。
-- **默认工具链路径不存在。** 如果构建脚本报告缺少 libtorrent 头文件、Boost 头文件或 OpenSSL 头文件，先检查 `NODESTONE_TOOLCHAIN_ROOT`。未设置时它会读取开发机的绝对路径；请指向包含前述四个子目录的根目录，或改用三个独立前缀变量。
-- **找不到动态库。** Rust 测试、C 冒烟测试、Java `ctest` 与 .NET 冒烟项目各有自己的加载时机：Linux 用 `LD_LIBRARY_PATH`，macOS 用 `DYLD_LIBRARY_PATH`，Windows 用 `PATH`。把 `target/debug`（发布构建用 `target/release`）、libtorrent 的库目录以及动态链接时的 OpenSSL 等依赖目录一起列出，或按上文为 Rust 构建添加 rpath。
-- **CMake 找不到 JNI 或 `nodestone`。** 设置 `JAVA_HOME` 并确认其中有 `include/jni.h`、`javac` 与 `jar`；若 CMake 已找到 JNI 但没有 `javac`，只会构建 `nodestone_jni`，Java 类与测试目标被跳过。找不到 `nodestone` 时先构建工作区，再传 `-DNODESTONE_LIBRARY=<路径>`，Windows 通常指向 `target/debug/libnodestone.dll.a`。
-- **工具组件缺失。** `cargo fmt` 或 `cargo clippy` 报错时，用 `rustup component add rustfmt clippy` 安装组件；格式化、Clippy 与测试命令应与 CI 保持一致。
-- **拉取脚本失败。** 先检查网络能否访问锁文件中的仓库与提交，以及目标目录是否可写；脚本会删除并重建目标目录，并用 Python 3 生成 `.pin.json`。补丁无法干净应用时会立即中止，按 [fork-pending/README.md](../cmake/fork-pending/README.md) 处理补丁，不要跳过脚本自行改写源码。
-
-适用 SDK 0.5.0 · 最后核对 2026-12-22

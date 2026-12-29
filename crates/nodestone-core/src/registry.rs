@@ -179,6 +179,7 @@ pub fn install_nsci(
                 }
                 let mut got = None;
                 let mut last = String::new();
+                let mut last_error = None;
                 for url in entry.delivery.urls.iter().take(MAX_URLS) {
                     match http.get(url, max_manifest_bytes, cancel) {
                         Ok(bytes) => {
@@ -186,12 +187,25 @@ pub fn install_nsci(
                             break;
                         }
                         Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
-                        Err(error) => last = error.message,
+                        Err(error) => {
+                            last = error.message.clone();
+                            last_error = Some(error);
+                        }
                     }
                 }
-                Some(got.ok_or_else(|| {
-                    source_error(format!("no entry-index source delivered {digest}: {last}"))
-                })?)
+                match got {
+                    Some(bytes) => Some(bytes),
+                    None => {
+                        // Preserve the final HTTP error so a 404/410 entry
+                        // index can be retried after refreshing the manifest.
+                        if let Some(error) = last_error {
+                            return Err(error);
+                        }
+                        return Err(source_error(format!(
+                            "no entry-index source delivered {digest}: {last}"
+                        )));
+                    }
+                }
             }
             DeliveryKind::Magnetic => {
                 return Err(Error::new(
@@ -325,6 +339,43 @@ pub fn persist(store: &Store, state: &ProviderState, body: &str) -> Result<()> {
 /// Fetches and verifies one provider. Returns the verified document and raw
 /// bytes; the caller applies cache and state updates only after success.
 pub fn fetch_provider(
+    http: &HttpClient,
+    store: &Store,
+    provider: &Provider,
+    local_revision: i64,
+    max_manifest_bytes: u64,
+    max_sources_to_try: usize,
+    cancel: &CancelHandle,
+) -> Result<(Manifest, Vec<u8>)> {
+    let mut retried_entry_index = false;
+    loop {
+        match fetch_provider_once(
+            http,
+            store,
+            provider,
+            local_revision,
+            max_manifest_bytes,
+            max_sources_to_try,
+            cancel,
+        ) {
+            Err(error)
+                if !retried_entry_index
+                    && error.code == ErrorCode::SourceUnreachable
+                    && (error.message.starts_with("HTTP 404 ")
+                        || error.message.starts_with("HTTP 410 ")) =>
+            {
+                // An entry-index object can lag the manifest that names it.
+                // Retry the whole provider fetch once; refresh_manifest holds
+                // the refresh gate, so concurrent readers share this attempt.
+                retried_entry_index = true;
+                continue;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn fetch_provider_once(
     http: &HttpClient,
     store: &Store,
     provider: &Provider,

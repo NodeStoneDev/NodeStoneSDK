@@ -40,7 +40,7 @@ extern "C" {
 #endif
 
 /* Version of this C ABI. Bumped on incompatible layout or signature changes. */
-#define NSE_ABI_VERSION 2u
+#define NSE_ABI_VERSION 3u
 
 /*
  * Capacity needed to hold any torrent id (64 hex chars + NUL). Torrent ids
@@ -202,6 +202,11 @@ typedef struct nse_session_config
     int32_t enable_peers;
     /* Non-zero allows HTTP web seeds (torrent url-list and NS web seeds). */
     int32_t enable_web_seeds;
+    /* Non-zero enables tracker announces and scrapes. */
+    int32_t enable_trackers;
+    /* Non-zero suppresses torrent piece payload uploads. Peer wire control,
+     * requests and metadata traffic remain available so downloads progress. */
+    int32_t block_upload;
 } nse_session_config;
 
 typedef struct nse_file_rename
@@ -352,6 +357,10 @@ typedef struct nse_runtime_settings
     /* Runtime peer and web-seed transport switches. */
     int32_t enable_peers;
     int32_t enable_web_seeds;
+    int32_t enable_trackers;
+    /* Non-zero suppresses torrent piece payload uploads. Peer wire control,
+     * requests and metadata traffic remain available so downloads progress. */
+    int32_t block_upload;
 } nse_runtime_settings;
 
 /* ------------------------------------------------------------------------ */
@@ -399,6 +408,12 @@ void nse_session_destroy(nse_session *session);
 int32_t nse_session_listen_port(nse_session *session);
 /* Apply a new session-wide upload rate limit (bytes/second, 0 = unlimited). */
 int32_t nse_session_set_upload_rate_limit(nse_session *session, int64_t bytes_per_second);
+/* Atomically apply the upload rate limit and the piece payload upload block.
+ * When block_upload is non-zero, piece reads and sends pause while queued
+ * requests, peer wire control and metadata traffic remain available; direct
+ * HTTP downloads are unaffected and resume when the flag is cleared. */
+int32_t nse_session_set_upload_state(nse_session *session, int64_t bytes_per_second,
+                                      int32_t block_upload);
 /* Apply the runtime-mutable subset of nse_session_config. */
 int32_t nse_session_apply_settings(nse_session *session,
                                     const nse_runtime_settings *settings);

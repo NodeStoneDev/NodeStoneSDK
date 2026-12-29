@@ -2322,4 +2322,23 @@ Java_io_nodestone_sdk_NodestoneClient_nativeSetWebSeedsEnabled(JNIEnv* env, jcla
     }
 }
 
+JNIEXPORT void JNICALL
+Java_io_nodestone_sdk_NodestoneClient_nativeSetTrackersEnabled(JNIEnv* env, jclass, jlong handle,
+                                                               jboolean enabled) {
+    if (!init_cache(env)) return;
+    try {
+        ClientContext* ctx = lookup_client(handle);
+        json args;
+        args["enabled"] = (enabled == JNI_TRUE);
+        CallResult result = call_operation(env, ctx, "set_trackers_enabled", args, nullptr);
+        if (!check_result(env, result)) return;
+    } catch (const JavaError& error) {
+        throw_nodestone(env, error);
+    } catch (const std::exception& error) {
+        throw_std(env, error);
+    } catch (...) {
+        throw_nodestone(env, JavaError(99, "unknown native error"));
+    }
+}
+
 }  // extern "C"

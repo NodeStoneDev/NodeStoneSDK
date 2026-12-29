@@ -1,12 +1,15 @@
 [package]
 name = "nodestone-engine"
-description = "Private libtorrent engine boundary for nodestone-core"
+description = "NodeStone libtorrent-ns engine boundary for nodestone-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+readme = "README.md"
+keywords = ["nodestone", "libtorrent", "torrent", "download", "p2p"]
+categories = ["network-programming"]
 build = "build.rs"
 
 [lib]

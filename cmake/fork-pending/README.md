@@ -1,10 +1,6 @@
 # fork-pending：libtorrent 附加补丁
 
-本目录存放需要在固定 libtorrent 提交之上额外应用的补丁。默认情况下目录为空（仅保留本说明），此时构建输入就是 `cmake/libtorrent-ns.lock` 记录的提交本身。
-
-## 当前补丁
-
-- `0001-ns-clear-picker-on-lane-erase.patch`：清理 NS web seed lane 时改走 `remove_web_seed_iter()`。下载连接被重置后，直接 `erase` 空闲 `web_seed_t` 会让分片选择器保留已释放的 `torrent_peer` 指针，哈希完成回调随后在 `torrent::piece_passed()` 崩溃（issue #19）。
+本目录存放需要在固定 libtorrent 提交之上额外应用的补丁。当前包含 `0001-tracker-switch-and-upload-hard-block.patch`，为会话增加 `ns_enable_trackers` 与 `ns_block_upload` 两个设置并接入引擎；`ns_block_upload` 只硬阻断种子分片负载上传，握手、请求、控制消息与元数据交换保持可用，以免连带停住下载。没有 `*.patch` 时构建输入就是 `cmake/libtorrent-ns.lock` 记录的提交本身。
 
 ## 固定提交
 
@@ -30,5 +26,3 @@
 ## 新增或移除补丁
 
 新增补丁时，把 `.patch` 文件放入本目录，运行一次 `scripts/fetch-libtorrent.sh` 确认可干净应用，再执行工作区测试与发布构建验证。移除补丁时直接删除对应文件，确认 `.pin.json` 中的 `fork_pending_patches` 为空数组且 `fork_pending_patches_count=0`。
-
-适用 SDK 0.5.1 · 最后核对 2026-12-26

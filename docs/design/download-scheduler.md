@@ -11,7 +11,7 @@ libtorrent 对每个 web seed URL 只建立一条 HTTP 连接，并由 `request_
 
 ## 算法
 
-纯核心位于 `include/libtorrent/aux_/ns_scheduler.hpp`，只依赖 C++ 标准库，同时被 libtorrent 和独立模拟器包含。
+纯核心位于 `include/libtorrent/aux_/ns_scheduler.hpp`，只依赖标准库，同时被 libtorrent 和独立模拟器包含。
 
 ### 速率估计
 
@@ -25,7 +25,7 @@ libtorrent 对每个 web seed URL 只建立一条 HTTP 连接，并由 `request_
 
 每个连接的允许在途字节数为：
 
-```
+```text
 inflight_cap_i = clamp(rate_short_i * horizon, min_inflight, max_inflight)
 ```
 
@@ -35,7 +35,7 @@ inflight_cap_i = clamp(rate_short_i * horizon, min_inflight, max_inflight)
 
 同一 `ns_lane_group`（当前等于 Nodestone 注入的 web seed base URL）共享一个 source group。目标 lane 数由该组的在途预算决定：
 
-```
+```text
 lanes = clamp(ceil(group_rate * horizon / lane_target_bytes), 1, max_lanes_per_group)
 ```
 
@@ -55,20 +55,21 @@ fork 已有的 `check_web_seed_stalls()` 在调度器接入后对 `ns_lane_group
 | --- | --- |
 | `include/libtorrent/aux_/ns_scheduler.hpp` | 纯调度核心与模拟器共享配置 |
 | `include/libtorrent/aux_/torrent.hpp` | `web_seed_t` 增加 `ns_lane_group`、`ns_lane`；torrent 增加调度方法与状态 |
-| `src/torrent.cpp` | 每秒 `ns_scheduler_tick()`、动态 clone、按组停滞检测、`ns_sync_web_seed_group()` |
-| `src/peer_connection.cpp` / `include/libtorrent/aux_/peer_connection.hpp` | `set_ns_sched_queue_size()` 覆盖普通队列计算 |
-| `src/request_blocks.cpp` | 请求前应用调度器队列上限，并禁止受管连接超发 |
-| `src/web_peer_connection.cpp` | 修改 `have_files` 后同步给同组 clone |
-| `tools/ns_scheduler_sim.cpp` | 独立 C++17 模拟器 |
+| `src/torrent` 模块 | 每秒 `ns_scheduler_tick()`、动态 clone、按组停滞检测、`ns_sync_web_seed_group()` |
+| `src/peer_connection` 与 `include/libtorrent/aux_/peer_connection.hpp` | `set_ns_sched_queue_size()` 覆盖普通队列计算 |
+| `src/request_blocks` 模块 | 请求前应用调度器队列上限，并禁止受管连接超发 |
+| `src/web_peer_connection` 模块 | 修改 `have_files` 后同步给同组 clone |
+| `tools/ns_scheduler_sim` 源码 | 可独立运行的模拟器 |
 
 调度器只对 `torrent_file().has_ns_metadata()` 为真的种子启用；`ns_lane_group` 为空的普通 web seed 不参与。
 
 ## 模拟器
 
-模拟器文件为 `tools/ns_scheduler_sim.cpp`，按 50 ms 步进、64 KiB block 模拟，支持 equal、ratio321、shift、stall、lanes、slow_dead 六个场景。构建：
+模拟器源码位于 `tools/ns_scheduler_sim`，按 50 ms 步进、64 KiB block 模拟，支持 equal、ratio321、shift、stall、lanes、slow_dead 六个场景。构建：
 
 ```bash
-g++ -std=c++17 -O2 -I include tools/ns_scheduler_sim.cpp -o ns_scheduler_sim
+SIM_SRC="$(find tools -maxdepth 1 -name 'ns_scheduler_sim.*' -type f | head -n1)"
+g++ -std=c++17 -O2 -I include "$SIM_SRC" -o ns_scheduler_sim
 ./ns_scheduler_sim --scenario all
 ```
 
@@ -107,5 +108,3 @@ cmake --install _toolchain/lt-sched-build
 ```
 
 随后设置 `NODESTONE_LIBTORRENT_PREFIX` 指向安装前缀构建 SDK 和 Client。注意 Windows 上从工作区启动的进程可能因沙箱限制无法读取系统证书/写入 `D:/tmp`；复现真实下载时把可执行文件与 DLL 复制到可写目录（例如 `D:/tmp/nodestone-sched-bin`）运行。
-
-适用 SDK 0.5.1 · 最后核对 2026-12-26

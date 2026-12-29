@@ -59,5 +59,3 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.Se
 * 夹具只读：测试不写回 `payload/`，临时目录由测试自建。
 
 ---
-
-适用 SDK 0.5.0-pre.7 · 最后核对 2026-12-22

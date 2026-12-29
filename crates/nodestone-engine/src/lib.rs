@@ -343,6 +343,11 @@ pub struct SessionConfig {
     pub enable_peers: bool,
     /// Allow HTTP web seeds (torrent url-list and NS web seeds).
     pub enable_web_seeds: bool,
+    /// Enable tracker announces and scrapes.
+    pub enable_trackers: bool,
+    /// Suppress torrent piece payload uploads while keeping peer wire control
+    /// and metadata traffic available.
+    pub upload_blocked: bool,
     /// Web seed source filter: 0 = origin and mirrors, 1 = mirrors only,
     /// 2 = origin only.
     pub source_filter: i32,
@@ -379,6 +384,8 @@ pub struct RuntimeSettings {
     pub download_rate_limit: u64,
     pub enable_peers: bool,
     pub enable_web_seeds: bool,
+    pub enable_trackers: bool,
+    pub upload_blocked: bool,
     pub source_filter: i32,
     pub max_web_seed_connections: i32,
     pub web_seed_stall_timeout_seconds: i32,
@@ -404,6 +411,8 @@ impl Default for SessionConfig {
             download_rate_limit: 0,
             enable_peers: true,
             enable_web_seeds: true,
+            enable_trackers: true,
+            upload_blocked: false,
             source_filter: 0,
             max_web_seed_connections: 0,
             web_seed_stall_timeout_seconds: 15,
@@ -574,6 +583,8 @@ impl Session {
             download_rate_limit,
             enable_peers: i32::from(config.enable_peers),
             enable_web_seeds: i32::from(config.enable_web_seeds),
+            enable_trackers: i32::from(config.enable_trackers),
+            block_upload: i32::from(config.upload_blocked),
         };
 
         let mut handle: *mut ffi::NseSession = ptr::null_mut();
@@ -643,6 +654,14 @@ impl Session {
             EngineError::InvalidArgument("upload_rate_limit is too large".to_owned())
         })?;
         check(unsafe { ffi::nse_session_set_upload_rate_limit(self.handle, value) })
+    }
+
+    /// Applies the upload rate limit and the hard upload block together.
+    pub fn set_upload_state(&self, bytes_per_second: u64, blocked: bool) -> Result<()> {
+        let value = i64::try_from(bytes_per_second).map_err(|_| {
+            EngineError::InvalidArgument("upload_rate_limit is too large".to_owned())
+        })?;
+        check(unsafe { ffi::nse_session_set_upload_state(self.handle, value, i32::from(blocked)) })
     }
 
     /// Aggregate snapshot over every torrent in the session.
@@ -1153,6 +1172,8 @@ impl Session {
             download_rate_limit: settings.download_rate_limit as i64,
             enable_peers: i32::from(settings.enable_peers),
             enable_web_seeds: i32::from(settings.enable_web_seeds),
+            enable_trackers: i32::from(settings.enable_trackers),
+            block_upload: i32::from(settings.upload_blocked),
         };
         check(unsafe { ffi::nse_session_apply_settings(self.handle, &raw) })
     }

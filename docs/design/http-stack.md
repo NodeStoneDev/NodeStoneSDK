@@ -64,5 +64,3 @@
 - 重定向上限固定为 8，不随 `Options` 调整；不重试 500、501、505 等未列入 429/502/503/504 的状态码。
 - 代理不支持 `https://` 代理协议与 PAC 求值；Windows 系统代理仅读取当前用户静态注册表项。
 - 本 HTTP 栈不管理 libtorrent 的 tracker、peer、DHT 或 web seed 连接；这些连接使用引擎自身网络栈和会话代理设置。相关参数约束见 [webseed.md](webseed.md)，完整选项表见 [c-api-v0.md](../c-api-v0.md)。
-
-适用 SDK 0.5.0 · 最后核对 2026-12-22

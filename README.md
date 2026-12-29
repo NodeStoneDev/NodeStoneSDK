@@ -6,7 +6,7 @@ NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下�
 
 - **清单分发**：解析签名的 NCP 清单，按命名空间聚合多个清单源，校验 Ed25519 签名并在源不可用时按顺序回退。
 - **直链与种子下载**：通过 libtorrent 2.x 下载磁力链接、`.torrent` 种子与 web seed，支持断点续传、本地缓存和完整性校验。
-- **上传与做种**：按网络计费状态、上传速率与每日配额限制上传，支持种子计划、版本目录就地做种与恢复。
+- **上传与做种**：支持下载期上传开关、网络计费状态、上传速率与每日配额控制，支持种子计划、版本目录就地做种与恢复。
 - **多语言接入**：C ABI 0 动态库 `nodestone`，Java JNI 绑定 `nodestone_jni`，.NET 绑定 `Nodestone.Sdk`。
 
 ## 仓库结构
@@ -14,9 +14,8 @@ NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下�
 | 路径 | 说明 |
 | --- | --- |
 | `crates/nodestone-core/` | 协议、HTTP、存储、下载编排、做种策略与客户端状态（Rust） |
-| `crates/nodestone-engine/` | 封装 libtorrent 的本机引擎垫片绑定（Rust `cc` 构建） |
+| `crates/nodestone-engine/` | 封装 libtorrent 的本机引擎垫片绑定（Rust `cc` 构建），内含 `native/engine/` 无回调垫片源码 |
 | `crates/nodestone-capi/` | 公开 C ABI 0，导出 `nodestone_*` 符号与 JSON 接口 |
-| `native/engine/` | 引擎垫片源码，提供私有、无回调的本机边界 |
 | `c/` | C 语言冒烟测试 `c/tests/smoke.c` |
 | `bindings/java/` | Java JNI 绑定与 `SmokeTest`、`SeedingSmokeTest` |
 | `bindings/dotnet/` | .NET 绑定 `Nodestone.Sdk` 与冒烟测试工程 |
@@ -27,7 +26,7 @@ NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下�
 
 ## C ABI 0
 
-公开 ABI 的头文件是 `include/nodestone/nodestone.h`，库名为 `nodestone`。SDK 当前稳定版本为 0.5.2，ABI 版本为 0：
+公开 ABI 的头文件是 `include/nodestone/nodestone.h`，库名为 `nodestone`。SDK 当前稳定版本为 0.5.3，ABI 版本为 0：
 
 | 平台 | 共享库 | 说明 |
 | --- | --- | --- |
@@ -53,7 +52,7 @@ scripts/fetch-libtorrent.sh /path/to/libtorrent-src
 
 ### Rust 工作区
 
-`crates/nodestone-engine` 的构建脚本通过环境变量定位本机依赖：Windows 默认读取开发工具链目录 `_toolchain`，也可显式设置 `NODESTONE_TOOLCHAIN_ROOT`；Linux 与 macOS 设置 `NODESTONE_LIBTORRENT_PREFIX`，必要时再设置 `NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`。
+`crates/nodestone-engine` 的构建脚本通过环境变量定位本机依赖：显式设置 `NODESTONE_LIBTORRENT_PREFIX`，必要时再设置 `NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`。Windows GNU 开发检出中若仓库根或上一级目录存在 `_toolchain`，也可自动使用开发工具链布局（或显式设置 `NODESTONE_TOOLCHAIN_ROOT`）。从 crates.io 使用源码包时请显式提供上述前缀；包内不附带 libtorrent、Boost 或 OpenSSL。
 
 ```bash
 cargo build --workspace
@@ -85,9 +84,9 @@ ctest --test-dir build/java --output-on-failure
 .NET 绑定构建 `Nodestone.Sdk` 及冒烟测试工程，版本号通过 `-p:NodestoneSdkVersion` 传入：
 
 ```bash
-dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.2
-dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.2
-dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.2
+dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.3
+dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.3
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.3
 dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke --no-build
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bindings/test-fixtures/seeding
 ```
@@ -111,5 +110,3 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bi
 ## 许可证
 
 本项目基于 Apache License 2.0 发布，详见 [LICENSE](LICENSE)。
-
-适用 SDK 0.5.2 · 最后核对 2026-12-26

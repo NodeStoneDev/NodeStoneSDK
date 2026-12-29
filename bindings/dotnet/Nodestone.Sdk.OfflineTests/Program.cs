@@ -391,6 +391,14 @@ namespace Nodestone.Sdk.OfflineTests
             Expect<ArgumentNullException>(() => client.SetOptions(null!), "SetOptions(null)");
             Require(client.OptionsJson().Contains("\"max_web_seed_connections\":3"),
                 "SetOptions(null) changed options");
+            Require(client.OptionsJson().Contains("\"enable_trackers\":true"),
+                "enable_trackers should default to true");
+            client.SetTrackersEnabled(false);
+            Require(client.OptionsJson().Contains("\"enable_trackers\":false"),
+                "SetTrackersEnabled(false) did not update options");
+            client.SetOptions(new NodestoneOptions { EnableTrackers = true });
+            Require(client.OptionsJson().Contains("\"enable_trackers\":true"),
+                "NodestoneOptions.EnableTrackers did not update options");
 
             client.SetNetworkCost(new NetworkCost(NetworkCost.Unmetered));
             Require(client.GetNetworkCost().Value == NetworkCost.Unmetered, "networkCost after set");
