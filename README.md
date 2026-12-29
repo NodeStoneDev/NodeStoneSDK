@@ -14,9 +14,8 @@ NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下�
 | 路径 | 说明 |
 | --- | --- |
 | `crates/nodestone-core/` | 协议、HTTP、存储、下载编排、做种策略与客户端状态（Rust） |
-| `crates/nodestone-engine/` | 封装 libtorrent 的本机引擎垫片绑定（Rust `cc` 构建） |
+| `crates/nodestone-engine/` | 封装 libtorrent 的本机引擎垫片绑定（Rust `cc` 构建），内含 `native/engine/` 无回调垫片源码 |
 | `crates/nodestone-capi/` | 公开 C ABI 0，导出 `nodestone_*` 符号与 JSON 接口 |
-| `native/engine/` | 引擎垫片源码，提供私有、无回调的本机边界 |
 | `c/` | C 语言冒烟测试 `c/tests/smoke.c` |
 | `bindings/java/` | Java JNI 绑定与 `SmokeTest`、`SeedingSmokeTest` |
 | `bindings/dotnet/` | .NET 绑定 `Nodestone.Sdk` 与冒烟测试工程 |
@@ -53,7 +52,7 @@ scripts/fetch-libtorrent.sh /path/to/libtorrent-src
 
 ### Rust 工作区
 
-`crates/nodestone-engine` 的构建脚本通过环境变量定位本机依赖：Windows 默认读取开发工具链目录 `_toolchain`，也可显式设置 `NODESTONE_TOOLCHAIN_ROOT`；Linux 与 macOS 设置 `NODESTONE_LIBTORRENT_PREFIX`，必要时再设置 `NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`。
+`crates/nodestone-engine` 的构建脚本通过环境变量定位本机依赖：显式设置 `NODESTONE_LIBTORRENT_PREFIX`，必要时再设置 `NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`。Windows GNU 开发检出中若仓库根或上一级目录存在 `_toolchain`，也可自动使用开发工具链布局（或显式设置 `NODESTONE_TOOLCHAIN_ROOT`）。从 crates.io 使用源码包时请显式提供上述前缀；包内不附带 libtorrent、Boost 或 OpenSSL。
 
 ```bash
 cargo build --workspace
