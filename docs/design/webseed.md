@@ -1,6 +1,6 @@
 # Web Seed 来源与选项
 
-本文说明当前 Rust 核心与 libtorrent 引擎垫片之间与 web seed 相关的约定、来源过滤模式、参数边界及默认值。核心侧实现见 `crates/nodestone-core/src/protocol/torrent.rs`、`config.rs` 与 `client.rs`；引擎侧实现见 `crates/nodestone-engine/src/lib.rs` 与 `native/engine` 目录。种子内的 web seed 传输由 libtorrent 会话执行，核心 HTTP 客户端不直接承担 web seed 下载。
+本文说明当前 Rust 核心与 libtorrent 引擎垫片之间与 web seed 相关的约定、来源过滤模式、参数边界及默认值。核心侧实现见 `crates/nodestone-core/src/protocol/torrent.rs`、`config.rs` 与 `client.rs`；引擎侧实现见 `crates/nodestone-engine/src/lib.rs` 与 `crates/nodestone-engine/native/engine` 目录。种子内的 web seed 传输由 libtorrent 会话执行，核心 HTTP 客户端不直接承担 web seed 下载。
 
 ## `ns-schemes` 与文件树来源
 

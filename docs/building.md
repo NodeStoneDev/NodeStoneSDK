@@ -57,13 +57,13 @@ CI 使用同一组开关：`MinSizeRel` 构建类型、共享库、关闭 webtor
 
 | 变量 | 适用平台 | 含义 |
 | --- | --- | --- |
-| `NODESTONE_TOOLCHAIN_ROOT` | Windows GNU | 开发工具链根目录。未设置时回退到当前开发目录 `C:/Users/Redstix/Code/NodeStone/Client/_toolchain`（简称 `_toolchain`）；换机器或换路径时必须显式设置 |
-| `NODESTONE_LIBTORRENT_PREFIX` | 全部 | libtorrent 前缀，包含 `include/libtorrent/session.hpp`；库位于 `lib` 或 `lib64`，Windows 的 DLL 位于 `bin`。Linux 与 macOS 必填 |
-| `NODESTONE_BOOST_PREFIX` | 全部 | Boost 前缀，头文件位于 `include/boost`。Linux/macOS 仅当编译器默认搜索路径找不到时设置；Windows 默认取根目录下 `boost/ucrt64` |
-| `NODESTONE_OPENSSL_PREFIX` | 全部 | OpenSSL 前缀，提供 `include/openssl`；动态链接时还提供库与 Windows DLL，静态模式只需头文件（静态库由 libtorrent 链接）。Linux/macOS 可选；Windows 默认取根目录下 `openssl-3.6.2/ucrt64` |
+| `NODESTONE_TOOLCHAIN_ROOT` | Windows GNU | 可选的开发工具链根目录。未设置时若仓库根或上一级目录存在 `_toolchain` 则自动使用；从 crates.io 使用源码包时应直接设置下面的前缀变量 |
+| `NODESTONE_LIBTORRENT_PREFIX` | 全部 | NodeStone libtorrent-ns 前缀，包含 `include/libtorrent/session.hpp`；库位于 `lib` 或 `lib64`，Windows 的 DLL 位于 `bin`。Linux 与 macOS 必填；Windows GNU 未设置时仅在发现 `_toolchain` 时回退到其 `libtorrent-856-install` |
+| `NODESTONE_BOOST_PREFIX` | 全部 | Boost 前缀，头文件位于 `include/boost`。默认使用编译器搜索路径；Windows GNU 开发工具链布局下取根目录下 `boost/ucrt64` |
+| `NODESTONE_OPENSSL_PREFIX` | 全部 | OpenSSL 前缀，提供 `include/openssl`；动态链接时还提供库与 Windows DLL，静态模式只需头文件（静态库由 libtorrent 链接）。默认使用编译器搜索路径；Windows GNU 开发工具链布局下取根目录下 `openssl-3.6.2/ucrt64` |
 | `CXX` | 全部 | 覆盖引擎垫片使用的编译器，默认 `g++`。Windows 还从该编译器所在目录收集 MinGW/GCC 运行库 DLL，因此该目录必须包含编译器所需的运行库 |
 
-Windows 默认根目录的布局是：`libtorrent-856-install/`（libtorrent 安装前缀）、`libtorrent-856/deps`（其依赖头文件，仅在 libtorrent 使用默认前缀时加入包含路径）、`boost/ucrt64/`、`openssl-3.6.2/ucrt64/`。如果本机目录结构不同，应分别设置 `NODESTONE_LIBTORRENT_PREFIX`、`NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`，不要假定默认路径存在。
+Windows 开发根目录的布局是：`libtorrent-856-install/`（libtorrent 安装前缀）、`libtorrent-856/deps`（其依赖头文件，仅在 libtorrent 使用默认前缀时加入包含路径）、`boost/ucrt64/`、`openssl-3.6.2/ucrt64/`。如果本机目录结构不同，或从 crates.io 使用源码包，应分别设置 `NODESTONE_LIBTORRENT_PREFIX`、`NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`，不要假定默认路径存在。
 
 ```bash
 export NODESTONE_LIBTORRENT_PREFIX="$LT_PREFIX"
