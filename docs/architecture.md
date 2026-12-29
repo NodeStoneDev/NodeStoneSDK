@@ -72,7 +72,7 @@ nodestone_jni   Nodestone.Sdk         |
 - 会话以不透明句柄表示，创建时传入序列化配置；句柄释放由引擎侧统一管理。
 - 下载状态、进度与统计通过轮询获取；libtorrent 的异步事件不会直接跨入 Rust 或 C ABI。
 - 垫片提供会话创建与关闭、种子与磁力添加、元数据导出、文件优先级、暂停与恢复、重新校验、上传限速、代理设置、状态与统计查询、会话状态保存与恢复等能力。
-- 构建脚本按目标平台定位依赖：显式设置 `NODESTONE_LIBTORRENT_PREFIX`，必要时再加 `NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`；Windows GNU 开发检出若仓库根或上一级目录存在 `_toolchain`，也可自动使用开发工具链布局，或用 `NODESTONE_TOOLCHAIN_ROOT` 指定。
+- 构建脚本不再自行定位依赖前缀，而是读取 `libtorrent-ns-sys` 导出的前缀、头文件、库目录与裁剪级别；该 crate 负责按目标平台下载并校验包含 libtorrent、Boost 与 OpenSSL 的预编译原生包。
 
 ## C ABI 边界
 

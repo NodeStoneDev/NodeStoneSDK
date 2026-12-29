@@ -18,6 +18,11 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+// The native payload is consumed through Cargo metadata in build.rs; keep the
+// dependency referenced here so Cargo exposes it to the build script without an
+// unused-dependency warning.
+use libtorrent_ns_sys as _;
+
 use ffi::{
     NseAddTorrentParams, NseFileRename, NseRuntimeSettings, NseSessionConfig, NseSessionTotals,
     NseTorrentStatus, NseTorrentUpload, NseWebSeedMirrorHost, NseWebSeedMirrorMount,

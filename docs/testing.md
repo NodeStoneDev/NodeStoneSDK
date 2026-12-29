@@ -95,9 +95,9 @@ scripts/benchmark.sh -o baseline.json -- --http-iterations 3 --loopback-iteratio
 
 ## 本地环境
 
-- **Windows**：x64 在 MSYS2 UCRT64 中安装 `gcc`、`cmake`、`ninja`、`openssl`、`sqlite3`、`zlib`、`boost` 与 Rust GNU 工具链；arm64 在 MSYS2 CLANGARM64 中安装 clang、lld 及同样的依赖并安装 `aarch64-pc-windows-gnullvm` 目标。libtorrent 依赖目录中默认使用 `_toolchain`，也可用 `NODESTONE_TOOLCHAIN_ROOT` 指向自定义目录；跨平台构建时设置 `NODESTONE_LIBTORRENT_PREFIX` 等前缀变量，arm64 必须显式设置这些前缀。
-- **Linux**：准备 `build-essential`、`cmake`、`ninja-build`、`git`、`pkg-config`、`libboost-dev`、`libssl-dev`、`libsqlite3-dev` 与 `zlib1g-dev` 等开发包；设置 `NODESTONE_LIBTORRENT_PREFIX`，必要时设置 `NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`。
-- **macOS**：通过 Homebrew 安装 `cmake`、`ninja`、`boost`、`openssl@3`，并为绑定测试安装 JDK 17 与 .NET 8；环境变量同上。macOS 在发布工作流中构建并执行 Java 与 .NET 绑定测试。
+- **Windows**：x64 在 MSYS2 UCRT64 中安装 `gcc` 与 Rust GNU 工具链；arm64 在 MSYS2 CLANGARM64 中安装 clang、lld 并安装 `aarch64-pc-windows-gnullvm` 目标。libtorrent、Boost 与 OpenSSL 头文件及 DLL 由 `libtorrent-ns-sys` 原生包提供。
+- **Linux**：准备 `build-essential` 与 Rust 工具链；需要自行构建原生包时再安装 `cmake`、`ninja-build`、`libboost-dev`、`libssl-dev`、`libsqlite3-dev` 与 `zlib1g-dev` 等开发包。
+- **macOS**：普通构建由 `libtorrent-ns-sys` 下载原生包；只有重建原生包时才需要通过 Homebrew 安装 `cmake`、`ninja`、`boost` 与 `openssl@3`。绑定测试另需 JDK 17 与 .NET 8；macOS 在发布工作流中构建并执行 Java 与 .NET 绑定测试。
 - 本地开发时可在 `PATH` 前端加入 `target/debug` 与 libtorrent 依赖的 `bin` 目录，避免运行时找不到动态库。
 
 ## 文档检查

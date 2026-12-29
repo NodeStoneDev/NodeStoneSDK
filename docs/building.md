@@ -1,8 +1,8 @@
 # 构建指南
 
-本文面向从源码构建 NodeStone SDK 的开发者与维护者。项目由 Rust 工作区、C ABI 0 共享库以及 Java、.NET 绑定组成：Rust 部分由 Cargo 构建，CMake 只用于构建固定提交的 libtorrent 和 Java JNI 绑定。模块划分见 [architecture.md](architecture.md)，测试分层见 [testing.md](testing.md)。
+本文面向从源码构建 NodeStone SDK 的开发者与维护者。项目由 Rust 工作区、C ABI 0 共享库以及 Java、.NET 绑定组成：Rust 部分由 Cargo 构建，libtorrent、Boost 与 OpenSSL 的预编译原生包由 `libtorrent-ns-sys` 获取，CMake 只用于重建 libtorrent 原生包和构建 Java JNI 绑定。模块划分见 [architecture.md](architecture.md)，测试分层见 [testing.md](testing.md)。
 
-持续集成与发布当前验证六个目标：Linux x64、Linux arm64、Windows x64（GNU 工具链）、Windows arm64（gnullvm 工具链）、macOS arm64 和 macOS x64。`crates/nodestone-engine/build.rs` 接受 `*-windows-gnu`、`*-windows-gnullvm`、`*-linux-*` 与 `*-apple-darwin` 目标；MSVC 目标会被拒绝。Windows arm64 需要 MSYS2 CLANGARM64、clang 工具链以及显式设置的 `NODESTONE_LIBTORRENT_PREFIX`、`NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`。Linux 发布归档在 Ubuntu 24.04 上构建，运行时需要 glibc 2.39 或更新版本。
+持续集成与发布当前验证六个目标：Linux x64、Linux arm64、Windows x64（GNU 工具链）、Windows arm64（gnullvm 工具链）、macOS arm64 和 macOS x64。`libtorrent-ns-sys` 按目标平台下载并校验对应的预编译原生包，`crates/nodestone-engine/build.rs` 只读取该 crate 导出的元数据；目标不受支持或原生包缺失时构建失败。Windows arm64 使用 MSYS2 CLANGARM64 的 clang 工具链编译引擎垫片。Linux 发布归档在 Ubuntu 24.04 上构建，运行时需要 glibc 2.39 或更新版本。
 
 ## 环境前置
 
@@ -10,16 +10,18 @@
 | --- | --- | --- |
 | Rust | 1.89 或更新，带 `rustfmt` 与 `clippy` | 构建和测试整个工作区 |
 | CMake / Ninja | CMake 3.20 或更新，使用 Ninja 生成器 | 构建 libtorrent 与 Java JNI |
-| C 工具链 | Linux 使用 GCC 或 Clang，Windows 使用 MSYS2 UCRT64 GCC；还需一个 `CXX` 可调用的编译器（默认 `g++`） | 编译 C 冒烟测试与引擎垫片 |
-| libtorrent | 2.x 共享库开发前缀，或由锁文件拉取的源码 | BitTorrent 会话引擎 |
-| Boost / OpenSSL | 开发头文件与库；Linux CI 另装 `libsqlite3-dev`、`zlib1g-dev` | libtorrent 的构建与链接依赖 |
+| C 工具链 | Linux 使用 GCC 或 Clang，Windows 使用 MSYS2 UCRT64 GCC；还需一个 `CXX` 可调用的编译器（Windows GNU 为 `g++`，gnullvm 为 clang） | 编译 C 冒烟测试、C 测试与引擎垫片 |
+| libtorrent | 由 `libtorrent-ns-sys` 原生包提供；仅重建原生包时需要锁定的源码 | BitTorrent 会话引擎 |
+| Boost / OpenSSL | 由 `libtorrent-ns-sys` 原生包提供头文件与运行库；仅重建原生包时需要开发包 | libtorrent 的构建与链接依赖 |
 | JDK | 17，包含 JNI 头文件与导入库 | 构建、测试 Java 绑定 |
 | .NET SDK | 8.0.x（CI 验证版本） | 构建与运行 .NET 绑定和冒烟项目 |
 | 其他工具 | Git、Python 3.8+；Linux 打包时另需 `patchelf` | 拉取脚本写 `.pin.json`；打包脚本生成 SBOM、NOTICES、`native.json` 与归档 |
 
 Linux CI 与发布任务的完整依赖集合为 `build-essential cmake ninja-build git pkg-config libboost-dev libssl-dev libsqlite3-dev zlib1g-dev`；macOS 发布任务使用 Homebrew 的 `cmake`、`ninja`、`boost`、`openssl@3`；Windows x64 CI 在 MSYS2 UCRT64 中安装 GCC、CMake、Ninja、make、Perl、SQLite、zlib、Boost、Python 与 Git，并从锁定源码构建最小静态 OpenSSL；Windows arm64 发布任务在 MSYS2 CLANGARM64 中安装 clang、lld、CMake、Ninja、OpenSSL、SQLite、zlib、Boost、Python 与 Git。Rust 使用 `stable` 工具链并安装 `rustfmt`、`clippy` 组件；Windows x64 使用 `stable-x86_64-pc-windows-gnu`，Windows arm64 使用 `stable` 并安装 `aarch64-pc-windows-gnullvm` 目标。
 
-## 拉取与构建固定提交的 libtorrent
+## 重建固定提交的 libtorrent（发布原生包时）
+
+普通 SDK 构建直接使用 `libtorrent-ns-sys` 从 crates.io 下载的原生包，不需要执行本节。只有更新 libtorrent-ns 版本、裁剪级别或 OpenSSL 配置并重发原生包时，才需要在 `libtorrent-ns` 仓库中拉取并构建锁定源码。
 
 `cmake/libtorrent-ns.lock` 记录 libtorrent 仓库、分支、固定提交与子模块提交。不要直接克隆分支；用 [fetch-libtorrent.sh](../scripts/fetch-libtorrent.sh) 拉取锁定的提交，脚本会核对提交、按文件名顺序应用 `cmake/fork-pending/*.patch`，并把实际输入写入目标目录的 `.pin.json`。没有待应用补丁时，`.pin.json` 中的 `fork_pending_patches` 为空数组。补丁约定见 [fork-pending/README.md](../cmake/fork-pending/README.md)。
 
@@ -49,32 +51,27 @@ CI 使用同一组开关：`MinSizeRel` 构建类型、共享库、关闭 webtor
 
 0.5 提供三级 libtorrent 功能裁剪，由 `scripts/libtorrent-trim.sh` 统一生成 CMake 开关与预处理器宏：级别 0 不裁剪（本地旧工具链兼容），不追加裁剪开关，libtorrent 前缀不要求 stamp；级别 1 为保守裁剪，关闭 streaming、super-seeding、share-mode；级别 2 为完整裁剪集（发布默认），在级别 1 基础上关闭 logging、mutable-torrents、I2P、mmap 磁盘读写。
 
-构建 SDK 时设置 `NODESTONE_TRIM_LEVEL`（0/1/2，未设置时为 0）。级别 1 与 2 要求 libtorrent 前缀存在 `share/nodestone/libtorrent-trim.txt` stamp，且级别与 `NODESTONE_TRIM_LEVEL` 一致；`crates/nodestone-engine/build.rs` 会编译并运行布局探针，把 libtorrent 结构布局与裁剪开关指纹写入生成的 `nse_layout.h`。`nse_session_create` 会再次计算指纹，不一致时返回 `NSE_ERR_ABI_MISMATCH`。修改裁剪级别后必须同时重建 libtorrent 与 SDK。CI 和发布工作流默认使用级别 2；`native.json` 的 `libtorrent_trim` 字段记录级别、标签与宏列表。发布默认关闭 logging、mutable-torrents、I2P 与 mmap 磁盘 I/O；依赖这些能力的下游需要显式使用级别 1 构建。
+重建原生包时用 `NODESTONE_TRIM_LEVEL`（0/1/2，未设置时为 0）选择 libtorrent 裁剪级别；级别 1 与 2 要求前缀写入 `share/nodestone/libtorrent-trim.txt` stamp，预编译平台包在打包时把级别记录到 `build-info.txt`。普通 Cargo 构建使用平台包记录的级别（当前官方平台包为级别 0）；显式设置 `NODESTONE_LIBTORRENT_NS_PREFIX` 时由 `libtorrent-ns-sys` 从该前缀的 stamp 读取级别。`crates/nodestone-engine/build.rs` 会编译并运行布局探针，把 libtorrent 结构布局与裁剪开关指纹写入生成的 `nse_layout.h`；`nse_session_create` 会再次计算指纹，不一致时返回 `NSE_ERR_ABI_MISMATCH`。修改裁剪级别后必须同时重建 libtorrent 与 SDK。CI 和发布工作流的源码构建默认使用级别 2，并通过显式 override 把源构建前缀交给 `libtorrent-ns-sys`；`native.json` 的 `libtorrent_trim` 字段记录级别、标签与宏列表。发布默认关闭 logging、mutable-torrents、I2P 与 mmap 磁盘 I/O；依赖这些能力的下游需要显式使用级别 1 构建。
 
-## 指定依赖前缀
+## 指定原生包
 
-`crates/nodestone-engine/build.rs` 通过环境变量定位本机依赖，不执行联网下载。变量变化会触发重新运行构建脚本：
+`crates/nodestone-engine/build.rs` 不再扫描 `_toolchain` 或读取旧前缀变量。依赖 crate `libtorrent-ns-sys` 默认从 crates.io 下载当前平台的原生包，并用构建脚本导出的 `DEP_LIBTORRENT_NS_SYS_*` 元数据提供前缀、头文件、库目录与裁剪级别：
 
-| 变量 | 适用平台 | 含义 |
-| --- | --- | --- |
-| `NODESTONE_TOOLCHAIN_ROOT` | Windows GNU | 可选的开发工具链根目录。未设置时若仓库根或上一级目录存在 `_toolchain` 则自动使用；从 crates.io 使用源码包时应直接设置下面的前缀变量 |
-| `NODESTONE_LIBTORRENT_PREFIX` | 全部 | NodeStone libtorrent-ns 前缀，包含 `include/libtorrent/session.hpp`；库位于 `lib` 或 `lib64`，Windows 的 DLL 位于 `bin`。Linux 与 macOS 必填；Windows GNU 未设置时仅在发现 `_toolchain` 时回退到其 `libtorrent-856-install` |
-| `NODESTONE_BOOST_PREFIX` | 全部 | Boost 前缀，头文件位于 `include/boost`。默认使用编译器搜索路径；Windows GNU 开发工具链布局下取根目录下 `boost/ucrt64` |
-| `NODESTONE_OPENSSL_PREFIX` | 全部 | OpenSSL 前缀，提供 `include/openssl`；动态链接时还提供库与 Windows DLL，静态模式只需头文件（静态库由 libtorrent 链接）。默认使用编译器搜索路径；Windows GNU 开发工具链布局下取根目录下 `openssl-3.6.2/ucrt64` |
-| `CXX` | 全部 | 覆盖引擎垫片使用的编译器，默认 `g++`。Windows 还从该编译器所在目录收集 MinGW/GCC 运行库 DLL，因此该目录必须包含编译器所需的运行库 |
+| 变量 | 含义 |
+| --- | --- |
+| `NODESTONE_LIBTORRENT_NS_PREFIX` | 可选：改用自行构建并安装的原生前缀，由 `libtorrent-ns-sys` 校验；需包含 `include/libtorrent`、`include/boost`、`include/openssl`、库文件与 Windows 运行时 DLL |
+| `CXX` | 覆盖引擎垫片使用的编译器。Windows GNU 默认 `g++`，gnullvm 目标使用 clang；`build.rs` 从编译器目录暂存对应的标准库运行库 DLL |
 
-Windows 开发根目录的布局是：`libtorrent-856-install/`（libtorrent 安装前缀）、`libtorrent-856/deps`（其依赖头文件，仅在 libtorrent 使用默认前缀时加入包含路径）、`boost/ucrt64/`、`openssl-3.6.2/ucrt64/`。如果本机目录结构不同，或从 crates.io 使用源码包，应分别设置 `NODESTONE_LIBTORRENT_PREFIX`、`NODESTONE_BOOST_PREFIX` 与 `NODESTONE_OPENSSL_PREFIX`，不要假定默认路径存在。
+旧名 `NODESTONE_LIBTORRENT_PREFIX` 仅作为 `NODESTONE_LIBTORRENT_NS_PREFIX` 的别名，同样必须指向包含 Boost 与 OpenSSL 头文件的完整前缀；`NODESTONE_BOOST_PREFIX`、`NODESTONE_OPENSSL_PREFIX` 与 `NODESTONE_TRIM_LEVEL` 不再参与 Cargo 构建。CI 与发布工作流仍从锁定源码构建 libtorrent 以验证引擎，再用 `scripts/stage-sys-prefix.sh` 把 Boost/OpenSSL 头文件及（共享 OpenSSL 时的）库和 DLL 组装进该前缀并导出 `NODESTONE_LIBTORRENT_NS_PREFIX`，因此覆盖了与预编译包消费者相同的 `libtorrent-ns-sys`/引擎构建路径。
 
 ```bash
-export NODESTONE_LIBTORRENT_PREFIX="$LT_PREFIX"
-export RUSTFLAGS="-L native=$NODESTONE_LIBTORRENT_PREFIX/lib -C link-arg=-Wl,-rpath,$NODESTONE_LIBTORRENT_PREFIX/lib"
 cargo build --workspace
 cargo test --workspace
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Linux 与 macOS 上，Rust 测试可执行文件还需要在运行时找到 `libtorrent`；上面用 `RUSTFLAGS` 把 libtorrent 前缀写入 rpath，与 CI 的做法一致。也可以不设 `RUSTFLAGS`，改为在运行时设置加载器搜索路径；代价是每次调用 `cargo` 都要带上环境变量。Windows 不需要 rpath，构建脚本会把 libtorrent 和编译器运行库 DLL 复制到 `target/<profile>`、`target/<profile>/deps` 及构建输出目录；动态链接 OpenSSL 时还会复制 OpenSSL DLL，使用 `NODESTONE_OPENSSL_STATIC=1` 时不会。
+Windows 构建脚本会把 libtorrent、共享链接时的 OpenSSL 以及编译器运行库 DLL 复制到 Cargo 可执行文件旁。Linux 与 macOS 上，测试和绑定加载共享库时仍须让动态加载器找到原生包内的 libtorrent；在开发机上可从构建脚本的 `DEP_LIBTORRENT_NS_SYS_LIB_DIR` 或 Cargo 缓存中的 `libtorrent-ns-sys` 原生包取得该 `lib` 目录，并按需设置 `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` 或在链接最终产物时加入 rpath。
 
 ## C 冒烟测试
 
