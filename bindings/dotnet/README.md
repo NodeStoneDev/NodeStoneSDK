@@ -11,10 +11,10 @@
 ## 2. 构建
 
 ```bash
-dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -p:NodestoneSdkVersion=0.5.2
+dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -p:NodestoneSdkVersion=0.5.3
 ```
 
-`NodestoneSdkVersion` 建议显式传成根 `Cargo.toml` 的 workspace 版本（上例为 `0.5.2`）；不传时构建只发警告，程序集不带版本号。smoke 项目可通过 `-p:NODESTONE_NATIVE_DIR=<目录>`（或同名环境变量）把 `nodestone.dll` 复制到输出目录。
+`NodestoneSdkVersion` 建议显式传成根 `Cargo.toml` 的 workspace 版本（上例为 `0.5.3`）；不传时构建只发警告，程序集不带版本号。smoke 项目可通过 `-p:NODESTONE_NATIVE_DIR=<目录>`（或同名环境变量）把 `nodestone.dll` 复制到输出目录。
 
 ## 3. 公开 API 与 C ABI 对应
 
@@ -46,7 +46,7 @@ C ABI 是基于 JSON 信封的不透明句柄接口：`nodestone_client_open(con
 * `SetOptions` 只修改本次 `NodestoneOptions` 中设置的字段；`OptionsJson()` 返回当前生效的选项 JSON。启动后不可变的字段在运行期修改会被核心拒绝。
 * `NodestoneOptions` 覆盖全部选项字段，所有属性可空，`null` 保持核心默认值：`ManifestTtlSeconds`、`ConnectTimeoutSeconds`、`RequestTimeoutSeconds`、`MaxManifestBytes`、`MaxTorrentBytes`、`MaxSourcesToTry`、`StallTimeoutSeconds`、`MaxParallelTorrents`、`SessionStatePath`、`ListenPortStart`、`ListenPortEnd`、`ExtraTrackers`、`EnableDht`、`EnableLsd`、`MaxWebSeedConnections`（默认 64）、`DownloadRateLimit`（0 不限，只限制 libtorrent peer/web-seed）、`EnablePeers`、`EnableWebSeeds`、`EnableTrackers`、`SourceFilter`、`UploadRateLimit`、`UploadLimits`、`FailFast`、`UserAgent`、`ClientId`、`MetadataVerification`（`VerifyDisabled` … `VerifyAuto`）、`MetadataBaseUrl`、`MetadataTimeoutSeconds`、`VersionMetadataIds`、`WebSeedStallTimeoutSeconds`、`WebSeedStallRateBytes`、`WebSeedDwellSeconds`、`WebSeedStallLimit`、`UploadPolicy`、`ProxyMode`、`ProxyUrl`、`ProxyNoProxy`、`TlsExtraRootCertificates`。
 * `SetDownloadRateLimit(0)` 取消限速；`SetDownloadThreads(0)` 恢复默认 64；`SetPeersEnabled(false)` / `SetWebSeedsEnabled(false)` 断开对应连接但不丢失候选源，重开即重新连接；`SetTrackersEnabled(false)` 停止后续 tracker announce/scrape，不影响 peer、web seed、DHT 或 LSD。直链 HTTP 不受下载限速影响。
-* 每日上传额度按 UTC 日切并跨会话累计，统计 libtorrent 种子上传字节；达到额度后硬阻断种子分片负载上传，直到日切或调高、取消额度。硬阻断仍放行握手、请求、控制消息与元数据扩展，以便下载继续，这些少量非分片字节仍可能计入上传统计。计费网络且 `UploadWhileDownloading=false` 时，仅在该客户端有活动 torrent 下载期间硬阻断分片上传，下载结束后解除该临时阻断，后续是否做种仍由 `seed_on_metered` 与准入控制决定；不改变上传限速或下载速率。额度按轮询采样，达到前最后一个间隔可能少量超出。
+* 每日上传额度按 UTC 日切并跨会话累计，统计 libtorrent 种子上传字节；达到额度后硬阻断种子分片负载上传，直到日切或调高、取消额度。硬阻断仍放行握手、请求、控制消息与元数据扩展，以便下载继续，这些少量非分片字节仍可能计入上传统计。`UploadPolicy.UploadWhileDownloading` 的 SDK 默认值为 `true`（兼容既有接入）；需要下载期不上传时应在 `UploadPolicy` 中显式设为 `false`，SDK 会在任意网络类型的活动下载期间硬阻断分片上传，下载结束后解除该临时阻断，后续是否做种仍由 `SeedOnMetered` 与准入控制决定。此字段不禁止显式做种，也不改变上传限速或下载速率；额度按轮询采样，达到前最后一个间隔可能少量超出，推荐配方见核心文档的启动器接入指南。
 
 ## 4. 进度与取消
 
@@ -79,8 +79,8 @@ C ABI 是基于 JSON 信封的不透明句柄接口：`nodestone_client_open(con
 ```bash
 export NODESTONE_NATIVE_DIR="$PWD/target/debug"
 export PATH="$PWD/target/debug:$PATH"
-dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -p:NodestoneSdkVersion=0.5.2
+dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -p:NodestoneSdkVersion=0.5.3
 dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj --no-build
-dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -p:NodestoneSdkVersion=0.5.2
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -p:NodestoneSdkVersion=0.5.3
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj --no-build -- bindings/test-fixtures/seeding
 ```

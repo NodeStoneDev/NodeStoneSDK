@@ -1150,7 +1150,7 @@ pub struct Client {
     upload_watermarks: Mutex<HashMap<String, u64>>,
     /// Last (rate, hard-block) pair successfully applied to the live session.
     /// This lets periodic quota ticks detect a UTC day rollover and a finished
-    /// metered download without waiting for more billed upload bytes.
+    /// download without waiting for more billed upload bytes.
     applied_upload_state: Mutex<Option<(u64, bool)>>,
     network_cost: Mutex<NetworkCostState>,
     network_probe: Mutex<Option<NetworkCostProbe>>,
@@ -1194,8 +1194,8 @@ impl Drop for DownloadStopGuard<'_> {
                 downloads.remove(&self.hash);
             }
         }
-        // A metered download policy may have blocked uploads for the duration
-        // of this transfer; restore the normal upload state once it ends.
+        // The download policy may have blocked uploads for the duration of
+        // this transfer; restore the normal upload state once it ends.
         let _ = self.client.sync_upload_rate();
     }
 }
@@ -2052,16 +2052,15 @@ impl Client {
     }
 
     /// Suppresses torrent piece payload uploads independently of the rate
-    /// limit when the daily allowance is spent or a metered download forbids
-    /// uploading; peer wire control traffic keeps downloads progressing.
+    /// limit when the daily allowance is spent or the upload policy disables
+    /// uploading while a download is active; peer wire control traffic keeps
+    /// downloads progressing.
     fn upload_blocked(&self) -> bool {
-        self.upload_quota_exhausted() || self.metered_download_upload_blocked()
+        self.upload_quota_exhausted() || self.download_upload_blocked()
     }
 
-    fn metered_download_upload_blocked(&self) -> bool {
-        if self.upload_policy().upload_while_downloading
-            || self.network_cost() != NetworkCost::Metered
-        {
+    fn download_upload_blocked(&self) -> bool {
+        if self.upload_policy().upload_while_downloading {
             return false;
         }
         !self
@@ -3944,7 +3943,7 @@ impl Client {
                 }),
             }
         }
-        // Apply a metered-download upload block before any payload moves.
+        // Apply the download-time upload block before any payload moves.
         let _ = self.sync_upload_rate();
         let base_all = tracker.bytes_done;
         let session = self.engine()?;
@@ -7534,5 +7533,66 @@ mod runtime_settings_tests {
         assert!(client.download_dir().is_absolute());
         drop(client);
         let _ = fs::remove_dir_all(cwd.join(&name));
+    }
+
+    #[test]
+    fn upload_while_downloading_blocks_every_network_during_active_downloads() {
+        let root = std::env::temp_dir().join(format!(
+            "nodestone-upload-policy-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache = root.join("cache");
+        let downloads = root.join("downloads");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&downloads).unwrap();
+        let client = Client::open(Config {
+            providers: vec![Provider::minecraft()],
+            cache_dir: cache,
+            download_dir: downloads,
+            options: Options {
+                enable_dht: Some(false),
+                enable_lsd: Some(false),
+                ..Options::default()
+            },
+        })
+        .unwrap();
+
+        let policy = UploadPolicy {
+            upload_while_downloading: false,
+            ..UploadPolicy::default()
+        };
+        client.set_upload_policy(policy).unwrap();
+        for cost in [
+            NetworkCost::Unmetered,
+            NetworkCost::Metered,
+            NetworkCost::Unknown,
+        ] {
+            client.set_network_cost(cost).unwrap();
+            let (_flag, guard) = client.register_download_stop("upload-policy-test");
+            assert!(
+                client.upload_blocked(),
+                "upload_while_downloading=false must block while downloading on {cost:?}"
+            );
+            drop(guard);
+            assert!(
+                !client.upload_blocked(),
+                "the upload block must lift after the download ends on {cost:?}"
+            );
+        }
+
+        let policy = UploadPolicy {
+            upload_while_downloading: true,
+            ..policy
+        };
+        client.set_upload_policy(policy).unwrap();
+        let (_flag, guard) = client.register_download_stop("upload-policy-test");
+        assert!(!client.upload_blocked());
+        drop(guard);
+        drop(client);
+        let _ = fs::remove_dir_all(&root);
     }
 }

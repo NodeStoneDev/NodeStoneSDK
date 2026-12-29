@@ -6,7 +6,7 @@ NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下�
 
 - **清单分发**：解析签名的 NCP 清单，按命名空间聚合多个清单源，校验 Ed25519 签名并在源不可用时按顺序回退。
 - **直链与种子下载**：通过 libtorrent 2.x 下载磁力链接、`.torrent` 种子与 web seed，支持断点续传、本地缓存和完整性校验。
-- **上传与做种**：按网络计费状态、上传速率与每日配额限制上传，支持种子计划、版本目录就地做种与恢复。
+- **上传与做种**：支持下载期上传开关、网络计费状态、上传速率与每日配额控制，支持种子计划、版本目录就地做种与恢复。
 - **多语言接入**：C ABI 0 动态库 `nodestone`，Java JNI 绑定 `nodestone_jni`，.NET 绑定 `Nodestone.Sdk`。
 
 ## 仓库结构
@@ -27,7 +27,7 @@ NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下�
 
 ## C ABI 0
 
-公开 ABI 的头文件是 `include/nodestone/nodestone.h`，库名为 `nodestone`。SDK 当前稳定版本为 0.5.2，ABI 版本为 0：
+公开 ABI 的头文件是 `include/nodestone/nodestone.h`，库名为 `nodestone`。SDK 当前稳定版本为 0.5.3，ABI 版本为 0：
 
 | 平台 | 共享库 | 说明 |
 | --- | --- | --- |
@@ -85,9 +85,9 @@ ctest --test-dir build/java --output-on-failure
 .NET 绑定构建 `Nodestone.Sdk` 及冒烟测试工程，版本号通过 `-p:NodestoneSdkVersion` 传入：
 
 ```bash
-dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.2
-dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.2
-dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.2
+dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.3
+dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.3
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.3
 dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke --no-build
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bindings/test-fixtures/seeding
 ```

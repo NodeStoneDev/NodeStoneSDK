@@ -54,7 +54,7 @@
 | `ns_enable_peers` | 会话运行期设置；BitTorrent peer 开关，关闭时暂停接入与连出并立即断开现有 peer 连接，默认开启 |
 | `ns_enable_web_seeds` | 会话运行期设置；torrent web seed 与 NS 镜像 web seed 开关，关闭时立即断开并保留候选列表，默认开启 |
 | `ns_enable_trackers` | 由待应用补丁新增；会话运行期设置，控制 tracker announce 与 scrape，关闭时取消定时器并抑制显式重新 announce，重新开启后恢复，默认开启 |
-| `ns_block_upload` | 由待应用补丁新增；会话运行期设置，每日额度耗尽或计费网络下载期间硬阻断种子分片负载上传：保留握手、请求、控制消息与元数据交换，只暂停分片读取和发送，解除后继续处理排队请求，默认关闭 |
+| `ns_block_upload` | 由待应用补丁新增；会话运行期设置，每日额度耗尽或上传策略关闭下载期上传（`upload_while_downloading=false` 且存在活动下载）时硬阻断种子分片负载上传：保留握手、请求、控制消息与元数据交换，只暂停分片读取和发送，解除后继续处理排队请求，默认关闭 |
 
 锁定提交延续了 `d70acb0e8` 在 `add_torrent_params` 中的 `web_seed_mirrors`（归一化源主机到已展开、已校验的 `from` 挂载项列表的映射），供引擎垫片把 manifest 的 WebSeed 镜像表在添加种子时交给 libtorrent。键存在即对该主机生效：空挂载列表或无效挂载会禁止该主机的 legacy `info["ns-mirrors"]` 回退；键缺失的主机保留 legacy 回退。Nodestone 种子忽略顶层 `url-list`，官方源 WebSeed 始终保留，镜像 URL 按最长 `from` 匹配拼接。对应 SDK 接口为 `AddTorrentOptions::web_seed_mirrors`（`WebSeedMirrorHost` / `WebSeedMirrorMount`）。
 

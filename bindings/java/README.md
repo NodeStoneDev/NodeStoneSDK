@@ -217,8 +217,8 @@ Options options = Options.builder()
 * `maxWebSeedConnections` 是吞吐的第一杠杆：Nodestone 的种子是纯 HTTP、暴露大量 URL 种子；默认 64。
 * `downloadRateLimit` 只限制 libtorrent 的 peer/web-seed 流量，直链 HTTP 不受影响；`enablePeers` / `enableWebSeeds` 可独立关闭，关闭后对应连接会被断开，重新开启保留候选源；`enableTrackers` 控制 announce 与 scrape，不改变其他发现和传输开关。
 * `sourceFilter` 的 Java 枚举经绑定映射为 `"mirror"` / `"origin"`，`ALL` 不发送该字段（核心默认 `"both"`）。
-* `uploadPolicy` 对应核心 `upload_policy`（`seed_on_metered`、`upload_while_downloading`、`detect_network_cost`）；`Options.uploadPolicy()` 默认 `UploadPolicy.DEFAULT`（`false/true/true`）。
-* 每日上传额度按 UTC 日切并跨会话累计，统计 libtorrent 种子上传字节；达到额度后硬阻断种子分片负载上传，直到日切或调高、取消额度。硬阻断仍放行握手、请求、控制消息与元数据扩展，以便下载继续，这些少量非分片字节仍可能计入上传统计。计费网络且 `upload_while_downloading=false` 时，仅在该客户端有活动 torrent 下载期间硬阻断分片上传，下载结束后解除该临时阻断，后续是否做种仍由 `seed_on_metered` 与准入控制决定；不改变上传限速或下载速率。额度按轮询采样，达到前最后一个间隔可能少量超出。
+* `uploadPolicy` 对应核心 `upload_policy`（`seed_on_metered`、`upload_while_downloading`、`detect_network_cost`）；`Options.uploadPolicy()` 默认 `UploadPolicy.DEFAULT`（`false/true/true`），该字段的默认值用于兼容既有接入。需要下载期不上传时必须在 `UploadPolicy` 中显式传入 `uploadWhileDownloading=false`；SDK 会在任意网络类型的活动下载期间硬阻断分片上传，此字段不禁止显式做种，两种推荐配方见核心文档的启动器接入指南。
+* 每日上传额度按 UTC 日切并跨会话累计，统计 libtorrent 种子上传字节；达到额度后硬阻断种子分片负载上传，直到日切或调高、取消额度。硬阻断仍放行握手、请求、控制消息与元数据扩展，以便下载继续，这些少量非分片字节仍可能计入上传统计。`upload_while_downloading=false` 时客户端有活动 torrent 下载期间硬阻断分片上传，下载结束后解除该临时阻断，后续是否做种仍由 `seed_on_metered` 与准入控制决定；不改变上传限速或下载速率。额度按轮询采样，达到前最后一个间隔可能少量超出。
 * `setOptions(options)` 只修改本次设置的字段，`optionsJson()` 返回当前生效的选项 JSON；启动后不可变的字段（如监听端口）在运行期修改会被核心拒绝。`metadataVerification` 使用 `Options.VERIFY_*` 常量，`proxy` 的 `explicit` 模式必须提供 URL 且其他模式拒绝 URL/no_proxy。
 
 ## 9. 使用要点与坑

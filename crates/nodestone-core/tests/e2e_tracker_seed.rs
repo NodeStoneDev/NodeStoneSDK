@@ -754,14 +754,15 @@ fn seeds_bytes_to_a_second_client_over_a_tracker() {
         options: downloader_options,
     })
     .unwrap();
-    // A metered download with upload-during-download disabled must suppress
-    // piece payload uploads only; the download itself stays unthrottled.
-    downloader.set_network_cost(NetworkCost::Metered).unwrap();
+    // Disabling upload-during-download blocks piece payload uploads on every
+    // network type; an unmetered peer download must still complete normally.
+    downloader.set_network_cost(NetworkCost::Unmetered).unwrap();
     let mut downloader_policy = downloader.upload_policy();
     assert!(downloader_policy.upload_while_downloading);
     downloader_policy.upload_while_downloading = false;
     downloader_policy.seed_on_metered = true;
     downloader.set_upload_policy(downloader_policy).unwrap();
+    assert!(!downloader.upload_policy().upload_while_downloading);
     // A client without a daily allowance reports "unlimited", not a number.
     assert_eq!(downloader.remaining_daily_upload(), -1);
     assert_eq!(downloader.uploaded_today(), 0);

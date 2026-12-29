@@ -79,9 +79,10 @@ impl NetworkCost {
 pub struct UploadPolicy {
     /// Allow seeding while the link is metered.
     pub seed_on_metered: bool,
-    /// Allow piece uploads while a torrent download is running on a metered
-    /// link. When false, piece payload uploads are hard-blocked for the
+    /// Allow piece uploads while a torrent download is running. When false,
+    /// piece payload uploads are hard-blocked on every network type for the
     /// duration of the download; downloads are never rate-limited by this.
+    /// This does not disable explicit seeding after the download finishes.
     pub upload_while_downloading: bool,
     /// Ask the platform for the link cost when available.
     pub detect_network_cost: bool,

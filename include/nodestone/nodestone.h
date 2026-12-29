@@ -157,9 +157,10 @@
  *   "upload_policy": {"seed_on_metered": false,
  *                     "upload_while_downloading": true,
  *                     "detect_network_cost": true},
- *     // upload_while_downloading=false hard-blocks piece payload uploads only
- *     // while a torrent download runs on a metered link; it never throttles
- *     // downloads. Peer wire control and metadata traffic stay available.
+ *     // upload_while_downloading=false hard-blocks piece payload uploads on
+ *     // every network type while a torrent download runs; it never throttles
+ *     // downloads. Peer wire control and metadata traffic stay available. It
+ *     // does not disable explicit seeding after the download ends.
  *   "proxy": {"mode": "auto" | "disabled" | "explicit", // default "auto"
  *             "url": "http://proxy:8080",  // explicit only; http/https/socks5/socks5h
  *             "no_proxy": "localhost,.example.com"}, // explicit only
@@ -337,7 +338,10 @@
  *   set_upload_policy         args UploadPolicy          -> {}
  *       All three UploadPolicy fields are optional booleans with the defaults
  *       shown in the Options object; unknown fields are rejected. Applies the
- *       policy to the active engine immediately.
+ *       policy to the active engine immediately. Setting
+ *       upload_while_downloading to false hard-blocks piece payload uploads on
+ *       every network type while this client has an active torrent download;
+ *       the block lifts when the download ends and does not reject seed_*.
  *   network_cost              args {}                    -> {"network_cost": string}
  *       string is "unknown", "unmetered" or "metered".
  *   set_network_cost          args {"network_cost": string} -> {}
