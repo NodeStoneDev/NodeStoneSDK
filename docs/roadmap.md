@@ -26,7 +26,7 @@
 
 ### 平台与发布
 
-1. **其他平台**：当前构建与发布矩阵为 Linux x64/arm64、Windows x64、Windows arm64（MSYS2 CLANGARM64、`aarch64-pc-windows-gnullvm`）与 macOS arm64/x64；MSVC 等其他平台仍不支持。
+1. **其他平台**：当前构建与发布矩阵为 Linux x64/arm64、Windows x64、Windows arm64（MSYS2 CLANGARM64、`aarch64-pc-windows-gnullvm`）与 macOS arm64/x64；Rust 的 `*-pc-windows-msvc` 构建目标仍不支持。Windows native 发布包附带 MSVC 导入库 `nodestone.lib`，供 MSVC 程序链接并消费现有 C ABI。
 2. **归档安装冒烟**：`verify` 任务已解包检查布局、动态库标识、运行时依赖闭包与 ABI 标识，但尚未在干净环境实际编译并运行 C/Java/.NET 冒烟；验收步骤已整理在 [real-network-acceptance.md](real-network-acceptance.md)，仍需按平台实际执行并记录结果。
 3. **裁剪体积基线**：Linux、Windows 与 macOS 的库体积基线和回归阈值尚未在固定 runner 上采集，需记录后再设阈值。
 

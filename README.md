@@ -30,7 +30,7 @@ NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下�
 
 | 平台 | 共享库 | 说明 |
 | --- | --- | --- |
-| Windows | `nodestone.dll` | 导入库 `libnodestone.dll.a` |
+| Windows | `nodestone.dll` | MinGW/clang 导入库 `libnodestone.dll.a`、MSVC 导入库 `nodestone.lib` |
 | Linux | `libnodestone.so.0` | SONAME 为 `libnodestone.so.0`，附带 `libnodestone.so` 符号链接 |
 | macOS | `libnodestone.0.dylib` | install name 为 `@rpath/libnodestone.0.dylib`，附带 `libnodestone.dylib` 符号链接 |
 

@@ -8,7 +8,7 @@
 
 | 平台 | 动态库 | 链接方式 |
 | --- | --- | --- |
-| Windows | `nodestone.dll` 与导入库 `libnodestone.dll.a` | 链接导入库，运行时把库目录加入 `PATH` |
+| Windows | `nodestone.dll`、MinGW/clang 导入库 `libnodestone.dll.a` 与 MSVC 导入库 `nodestone.lib` | 按工具链链接对应导入库，运行时把库目录加入 `PATH` |
 | Linux | `libnodestone.so.0` 与符号链接 `libnodestone.so` | `-lnodestone`，必要时设置 `LD_LIBRARY_PATH` |
 | macOS | `libnodestone.0.dylib` 与符号链接 `libnodestone.dylib` | `-lnodestone`，必要时设置 `DYLD_LIBRARY_PATH` |
 

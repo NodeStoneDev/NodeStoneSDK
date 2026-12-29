@@ -13,6 +13,9 @@
 # Environment:
 #   CC      override the C compiler used to build the smoke test
 #   PYTHON  python executable used for .zip extraction when unzip is absent
+#   NODESTONE_SMOKE_MSVC  auto (default), 1, or 0: also build and run the
+#                         Windows package smoke test with MSVC when available
+#                         (1 requires MSVC, 0 skips it)
 #
 # Exit codes: 0 on success, 1 on failure, 2 on usage error.
 set -euo pipefail
@@ -88,6 +91,32 @@ if [ -f "$stage/bin/nodestone.dll" ]; then
         export PATH="$PWD/bin:${MINGW_PREFIX:-/ucrt64}/bin:$PATH" &&
         bash "$root/scripts/check-exports.sh" "$PWD/bin/nodestone.dll" "$PWD/include/nodestone/nodestone.h" &&
         ./c-smoke.exe smoke-root )
+    msvc_mode="${NODESTONE_SMOKE_MSVC:-auto}"
+    msvc_available=0
+    if [ -n "${NODESTONE_VSDEVCMD:-}" ] ||
+        [ -f "/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" ] ||
+        [ -f "/c/Program Files/Microsoft Visual Studio/Installer/vswhere.exe" ] ||
+        command -v vswhere.exe >/dev/null 2>&1; then
+        msvc_available=1
+    fi
+    case "$msvc_mode" in
+        0|no|false|off)
+            echo "smoke-package: MSVC smoke disabled (NODESTONE_SMOKE_MSVC=$msvc_mode)" >&2
+            ;;
+        1|yes|true|on|auto)
+            if [ "$msvc_available" -eq 1 ]; then
+                [ -f "$stage/lib/nodestone.lib" ] || die "missing lib/nodestone.lib in package"
+                bash "$root/scripts/smoke-msvc-package.sh" "$stage" "$work/smoke.c" "$work/smoke-root-msvc"
+            elif [ "$msvc_mode" = auto ]; then
+                echo "smoke-package: MSVC not detected; skipping MSVC clean-directory smoke" >&2
+            else
+                die "NODESTONE_SMOKE_MSVC=$msvc_mode but MSVC/vswhere was not found"
+            fi
+            ;;
+        *)
+            die "invalid NODESTONE_SMOKE_MSVC value: $msvc_mode (expected auto, 1 or 0)"
+            ;;
+    esac
 elif [ -f "$stage/lib/libnodestone.so.0" ]; then
     platform=linux
     ( cd "$stage" &&

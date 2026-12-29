@@ -355,6 +355,14 @@ jobs:
           export PATH="$(cygpath -u "$CARGO_HOME")/bin:$PATH"
           cargo build --workspace --release --locked
 
+      - name: MSVC import library
+        run: |
+          set -euo pipefail
+          export PATH="/ucrt64/bin:$PATH"
+          msvc_lib="$(cygpath -m "$RUNNER_TEMP")/nodestone.lib"
+          bash scripts/make-msvc-import-lib.sh target/release/nodestone.dll x64 "$msvc_lib"
+          echo "NODESTONE_MSVC_IMPORT_LIB=$msvc_lib" >> "$GITHUB_ENV"
+
       - name: Package native artifacts
         run: |
           set -euo pipefail
@@ -366,6 +374,7 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="/ucrt64/bin:$PATH"
+          export NODESTONE_SMOKE_MSVC=1
           archive="$(ls dist/nodestone-sdk-native-*.zip | head -n1)"
           test -n "$archive"
           bash scripts/smoke-package.sh "$archive"
@@ -474,6 +483,19 @@ jobs:
           set -euo pipefail
           export PATH="$(cygpath -u "$CARGO_HOME")/bin:/ucrt64/bin:$PATH"
           bash scripts/check-exports.sh target/debug/nodestone.dll
+
+      - name: MSVC import library and C ABI smoke
+        run: |
+          set -euo pipefail
+          export PATH="/ucrt64/bin:$PATH"
+          stage="$RUNNER_TEMP/nodestone-msvc-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/bin" "$stage/lib" "$stage/include/nodestone"
+          cp target/debug/*.dll "$stage/bin/"
+          cp include/nodestone/nodestone.h "$stage/include/nodestone/"
+          bash scripts/make-msvc-import-lib.sh \
+            "$stage/bin/nodestone.dll" x64 "$stage/lib/nodestone.lib"
+          bash scripts/smoke-msvc-package.sh "$stage"
 
       - name: Java binding smoke
         run: |

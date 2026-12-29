@@ -451,6 +451,14 @@ jobs:
           "$DOTNET" build "$OFFLINE" -c Release -p:NodestoneSdkVersion="$VERSION"
           "$DOTNET" run --project "$OFFLINE" -c Release --no-build
 
+      - name: MSVC import library
+        run: |
+          set -euo pipefail
+          export PATH="/ucrt64/bin:$PATH"
+          msvc_lib="$(cygpath -m "$RUNNER_TEMP")/nodestone.lib"
+          bash scripts/make-msvc-import-lib.sh target/release/nodestone.dll x64 "$msvc_lib"
+          echo "NODESTONE_MSVC_IMPORT_LIB=$msvc_lib" >> "$GITHUB_ENV"
+
       - name: Package artifacts
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -464,6 +472,15 @@ jobs:
             bash scripts/package-050.sh java "$VERSION" "$PWD/dist"
           DOTNET_DLL="$PWD/bindings/dotnet/Nodestone.Sdk/bin/Release/netstandard2.0/Nodestone.Sdk.dll" \
             bash scripts/package-050.sh dotnet "$VERSION" "$PWD/dist"
+
+      - name: Clean-directory extraction and C ABI smoke
+        run: |
+          set -euo pipefail
+          export PATH="/ucrt64/bin:$PATH"
+          export NODESTONE_SMOKE_MSVC=1
+          archive="$(ls dist/nodestone-sdk-native-*.zip | head -n1)"
+          test -n "$archive"
+          bash scripts/smoke-package.sh "$archive"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -614,6 +631,15 @@ jobs:
           "$DOTNET" build "$OFFLINE" -c Release -p:NodestoneSdkVersion="$VERSION"
           "$DOTNET" run --project "$OFFLINE" -c Release --no-build
 
+      - name: MSVC import library
+        run: |
+          set -euo pipefail
+          export PATH="/clangarm64/bin:$PATH"
+          msvc_lib="$(cygpath -m "$RUNNER_TEMP")/nodestone-arm64.lib"
+          bash scripts/make-msvc-import-lib.sh \
+            target/aarch64-pc-windows-gnullvm/release/nodestone.dll arm64 "$msvc_lib"
+          echo "NODESTONE_MSVC_IMPORT_LIB=$msvc_lib" >> "$GITHUB_ENV"
+
       - name: Package artifacts
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -628,6 +654,18 @@ jobs:
             bash scripts/package-050.sh java "$VERSION" "$PWD/dist"
           DOTNET_DLL="$PWD/bindings/dotnet/Nodestone.Sdk/bin/Release/netstandard2.0/Nodestone.Sdk.dll" \
             bash scripts/package-050.sh dotnet "$VERSION" "$PWD/dist"
+
+      - name: Clean-directory MSVC C ABI smoke
+        run: |
+          set -euo pipefail
+          export PATH="/clangarm64/bin:$PATH"
+          archive="$(ls dist/nodestone-sdk-native-*.zip | head -n1)"
+          test -n "$archive"
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work" 2>/dev/null || true' EXIT
+          python_cmd="$(command -v python3 || command -v python)"
+          "$python_cmd" -m zipfile -e "$archive" "$work"
+          bash scripts/smoke-msvc-package.sh "$work"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -855,7 +893,7 @@ jobs:
           此为 NodeStoneClient 预构建的原生层（预发布）
 
           本预发布仅提供 Linux x64 与 Windows x64 平台包：
-          - Windows x64：nodestone.dll、导入库 libnodestone.dll.a 与头文件 include/nodestone/nodestone.h
+          - Windows x64：nodestone.dll、MinGW 导入库 libnodestone.dll.a、MSVC 导入库 nodestone.lib 与头文件 include/nodestone/nodestone.h
           - Linux x64：libnodestone.so.0（SONAME libnodestone.so.0）及符号链接 libnodestone.so，与头文件 include/nodestone/nodestone.h
           - Java 绑定：nodestone-sdk-${VERSION}.jar、libnodestone_jni 与 nodestone 原生库及其运行时依赖
           - .NET 绑定：Nodestone.Sdk.dll 与 nodestone 原生库及其运行时依赖
@@ -874,8 +912,8 @@ jobs:
             cat > "$NOTES" <<EOF
           此为 NodeStoneClient 预构建的原生层
 
-          - Windows x64：nodestone.dll、导入库 libnodestone.dll.a 与头文件 include/nodestone/nodestone.h
-          - Windows arm64：nodestone.dll、导入库 libnodestone.dll.a 与头文件 include/nodestone/nodestone.h
+          - Windows x64：nodestone.dll、MinGW 导入库 libnodestone.dll.a、MSVC 导入库 nodestone.lib 与头文件 include/nodestone/nodestone.h
+          - Windows arm64：nodestone.dll、MinGW 导入库 libnodestone.dll.a、MSVC 导入库 nodestone.lib 与头文件 include/nodestone/nodestone.h
           - Linux x64 / arm64：libnodestone.so.0（SONAME libnodestone.so.0）及符号链接 libnodestone.so，与头文件 include/nodestone/nodestone.h
           - macOS arm64 / x64：libnodestone.0.dylib（install name @rpath/libnodestone.0.dylib）及符号链接 libnodestone.dylib，与头文件 include/nodestone/nodestone.h
           - Java 绑定：nodestone-sdk-${VERSION}.jar、libnodestone_jni 与 nodestone 原生库及其运行时依赖
