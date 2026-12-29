@@ -26,8 +26,11 @@ NS_LIBTORRENT_BRANCH=NS
 # default, and the read-only torrent diagnostics snapshot used by the engine
 # shim. 60498515a clears the piece picker's reference before freeing an idle
 # NS web-seed lane, preventing a dangling peer pointer after connection resets.
+# 614d077cb merges 84e5ec66b (retry the next queued web-seed endpoint immediately
+# after an endpoint fails, including TLS handshake failures) and dd4674716 (open
+# Windows ROOT stores read-only and import both machine and current-user CAs).
 # Older libtorrent headers fail the engine shim's build.
-NS_LIBTORRENT_COMMIT=60498515ac0ad98369f79a1880b6218bfb13923f
+NS_LIBTORRENT_COMMIT=614d077cb0b74886e6b854441a770323b839d813
 
 # Only deps/try_signal is initialised (webtorrent is off, and OpenSSL is used
 # instead of GnuTLS). The gitlink recorded by the pinned commit above governs

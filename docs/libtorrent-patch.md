@@ -10,10 +10,10 @@
 | --- | --- |
 | 仓库 | `https://github.com/NodeStoneDev/libtorrent-ns` |
 | 分支 | `NS` |
-| 固定提交 | `60498515ac0ad98369f79a1880b6218bfb13923f` |
+| 固定提交 | `614d077cb0b74886e6b854441a770323b839d813` |
 | 子模块 `deps/try_signal` 提交 | `105cce59972f925a33aa6b1c3109e4cd3caf583d` |
 
-选择固定 fork 与固定提交，是因为 SDK 依赖 fork 在 `NS` 分支提供的设置项、`add_torrent_params` 扩展和诊断快照接口，而不是跟随分支顶端。锁文件注释说明，提交 `fc9e4963c` 引入了 SDK 需要的 `ns_web_seed_stall_*` 设置，提交 `d0c3489f0` 合入 NS HTTP web seed 调度器（动态 lane、速率感知在途上限与组级停滞处理，见 [design/download-scheduler.md](design/download-scheduler.md)），提交 `49bf469bb` 让调度器使用全局 lane 预算并优化尾部重试，提交 `d70acb0e8` 加入 `ns_enable_peers`、`ns_enable_web_seeds`、默认 64 的 web-seed 连接数以及 `torrent_handle::ns_diagnostics` 快照接口，当前提交 `60498515a` 修复下载连接被重置后清理空闲 web seed lane 导致的崩溃；早于包含这些改动的提交无法通过构建。当前引擎垫片还会无条件引用 `ns_source_filter` 与 `ns_no_proxy`（见下文清单）。拉取脚本只把 `deps/try_signal` 作为必需子模块初始化，因为构建关闭了 webtorrent 并改用 OpenSSL。该子模块的 gitlink 由固定提交的源码树决定，锁文件中的对应记录用于审核；若两者不一致，脚本打印警告并以源码树内的 gitlink 为准。
+选择固定 fork 与固定提交，是因为 SDK 依赖 fork 在 `NS` 分支提供的设置项、`add_torrent_params` 扩展和诊断快照接口，而不是跟随分支顶端。锁文件注释说明，提交 `fc9e4963c` 引入了 SDK 需要的 `ns_web_seed_stall_*` 设置，提交 `d0c3489f0` 合入 NS HTTP web seed 调度器（动态 lane、速率感知在途上限与组级停滞处理，见 [design/download-scheduler.md](design/download-scheduler.md)），提交 `49bf469bb` 让调度器使用全局 lane 预算并优化尾部重试，提交 `d70acb0e8` 加入 `ns_enable_peers`、`ns_enable_web_seeds`、默认 64 的 web-seed 连接数以及 `torrent_handle::ns_diagnostics` 快照接口，提交 `60498515a` 修复下载连接被重置后清理空闲 web seed lane 导致的崩溃；当前提交 `614d077cb` 合入两笔修复：一个 web-seed 端点失败时，若还有排队端点则跳过 30 秒重试退避并立即调度，同时覆盖 TLS 握手失败；Windows 上以只读方式打开机器和当前用户的 ROOT 证书存储并导入现有 OpenSSL 存储；早于包含这些改动的提交无法通过构建。当前引擎垫片还会无条件引用 `ns_source_filter` 与 `ns_no_proxy`（见下文清单）。拉取脚本只把 `deps/try_signal` 作为必需子模块初始化，因为构建关闭了 webtorrent 并改用 OpenSSL。该子模块的 gitlink 由固定提交的源码树决定，锁文件中的对应记录用于审核；若两者不一致，脚本打印警告并以源码树内的 gitlink 为准。
 
 ## 拉取与校验流程
 
@@ -37,7 +37,7 @@
 - 应用顺序固定为文件名字节序，结果与运行机器区域设置无关；补丁与固定提交必须匹配，升级固定提交时需同步重做或删除补丁。
 - 已有补丁进入 fork 的 `NS` 分支后，应删除对应文件并移动固定提交，避免锁文件与补丁文件形成两份事实来源。
 
-当前事实：固定提交为 `60498515ac0ad98369f79a1880b6218bfb13923f`，`cmake/fork-pending/` 中有且仅有一个补丁 `0001-tracker-switch-and-upload-hard-block.patch`（7582 字节，SHA-256 `dfe1dc743315aa359682309bb247f76709591fe873c84b5abe138bf397644205`）。拉取脚本应输出 `fork_pending_patches_count=1`，并在 `.pin.json` 的 `fork_pending_patches` 中记录该文件的名称、摘要与字节数。该补丁已对固定提交执行 `git apply --check --whitespace=nowarn` 通过；合入 fork 的 `NS` 分支后应删除补丁并更新固定提交。清理空闲 lane 时改走 `remove_web_seed_iter()` 的修复已随该提交进入 fork 的 `NS` 分支：它在释放 `web_seed_t` 前先通过 `picker().clear_peer()` 清除分片选择器中的 peer 引用，避免下载连接被重置后 `torrent::piece_passed()` 解引用已释放的内存（SDK issue #19）。
+当前事实：固定提交为 `614d077cb0b74886e6b854441a770323b839d813`，`cmake/fork-pending/` 中有且仅有一个补丁 `0001-tracker-switch-and-upload-hard-block.patch`（7582 字节，SHA-256 `dfe1dc743315aa359682309bb247f76709591fe873c84b5abe138bf397644205`）。拉取脚本应输出 `fork_pending_patches_count=1`，并在 `.pin.json` 的 `fork_pending_patches` 中记录该文件的名称、摘要与字节数。该补丁已对固定提交执行 `git apply --check --whitespace=nowarn` 通过；合入 fork 的 `NS` 分支后应删除补丁并更新固定提交。清理空闲 lane 时改走 `remove_web_seed_iter()` 的修复已随该提交进入 fork 的 `NS` 分支：它在释放 `web_seed_t` 前先通过 `picker().clear_peer()` 清除分片选择器中的 peer 引用，避免下载连接被重置后 `torrent::piece_passed()` 解引用已释放的内存（SDK issue #19）。当前固定提交还包含 web-seed 失败端点立即切换与 Windows ROOT 证书存储只读遍历修复。
 
 ## 当前 SDK 依赖的 fork 能力
 
@@ -62,7 +62,7 @@
 
 锁定提交还提供 `torrent_handle::ns_diagnostics(ns_torrent_diagnostic&)`（头文件 `include/libtorrent/ns_diagnostics.hpp`）：返回 torrent 的 web-seed 状态、NS scheduler 组/条目、lane 目标、peer 优先级与停滞次数，供引擎垫片的 `nse_session_diagnostics_json` 组装只读快照。该接口是同步调用，不改变 torrent 行为。默认 `max_web_seed_connections` 改为 64，SDK 的 ABI 线协议也保持 0 映射到 64。peer 与 web seed 开关由会话级布尔设置控制，切换时立即断开对应连接；重新打开不会重新创建 peer，但会保留 web-seed 候选并允许再次连接。
 
-可核实范围：本仓库不包含 fork 的源码树，本文对锁定提交行为的描述以当前锁定的 `60498515a` 及引擎测试为准；待应用补丁中的 `ns_enable_trackers` 与 `ns_block_upload` 由 `0001-tracker-switch-and-upload-hard-block.patch` 提供，未打补丁的固定提交不含这两个设置项。当前可核实的事实还包括锁文件记录、拉取脚本行为、补丁目录内容与上述校验摘要、垫片引用的设置项，以及持续集成与发布工作流从固定提交加补丁构建。
+可核实范围：本仓库不包含 fork 的源码树，本文对锁定提交行为的描述以当前锁定的 `614d077cb` 及引擎测试为准；待应用补丁中的 `ns_enable_trackers` 与 `ns_block_upload` 由 `0001-tracker-switch-and-upload-hard-block.patch` 提供，未打补丁的固定提交不含这两个设置项。当前可核实的事实还包括锁文件记录、拉取脚本行为、补丁目录内容与上述校验摘要、垫片引用的设置项，以及持续集成与发布工作流从固定提交加补丁构建。
 
 ## 本地复现拉取与构建
 
