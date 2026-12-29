@@ -84,6 +84,9 @@ jobs:
           cmake --build "$LT_BUILD"
           cmake --install "$LT_BUILD"
           scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${NODESTONE_TRIM_LEVEL:-2}"
+          SYS_PREFIX="$RUNNER_TEMP/lt-sys-prefix"
+          scripts/stage-sys-prefix.sh "$LT_PREFIX" "$SYS_PREFIX" /usr/include /usr/include
+          echo "NODESTONE_LIBTORRENT_NS_PREFIX=$SYS_PREFIX" >> "$GITHUB_ENV"
           echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX" >> "$GITHUB_ENV"
           echo "NODESTONE_LIBTORRENT_PIN=$LT_SRC/.pin.json" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-L native=$LT_PREFIX/lib -C link-arg=-Wl,-rpath,$LT_PREFIX/lib" >> "$GITHUB_ENV"
@@ -220,6 +223,9 @@ jobs:
           cmake --build "$LT_BUILD"
           cmake --install "$LT_BUILD"
           scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${NODESTONE_TRIM_LEVEL:-2}"
+          SYS_PREFIX="$RUNNER_TEMP/lt-sys-prefix"
+          scripts/stage-sys-prefix.sh "$LT_PREFIX" "$SYS_PREFIX" /usr/include /usr/include
+          echo "NODESTONE_LIBTORRENT_NS_PREFIX=$SYS_PREFIX" >> "$GITHUB_ENV"
           echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX" >> "$GITHUB_ENV"
           echo "NODESTONE_LIBTORRENT_PIN=$LT_SRC/.pin.json" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-L native=$LT_PREFIX/lib -C link-arg=-Wl,-rpath,$LT_PREFIX/lib" >> "$GITHUB_ENV"
@@ -387,6 +393,11 @@ jobs:
           cmake --build "$(cygpath -m "$LT_BUILD")"
           cmake --install "$(cygpath -m "$LT_BUILD")"
           scripts/libtorrent-trim.sh stamp "$LT_PREFIX_WIN" "${NODESTONE_TRIM_LEVEL:-2}"
+          SYS_PREFIX_WIN="$(cygpath -m "$RUNNER_TEMP")/lt-sys-prefix"
+          SYS_PREFIX="$(cygpath -u "$SYS_PREFIX_WIN")"
+          scripts/stage-sys-prefix.sh "$(cygpath -u "$LT_PREFIX_WIN")" "$SYS_PREFIX" \
+            "$MINGW_PREFIX" "$(cygpath -u "$NODESTONE_OPENSSL_PREFIX")"
+          echo "NODESTONE_LIBTORRENT_NS_PREFIX=$SYS_PREFIX_WIN" >> "$GITHUB_ENV"
           echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
           echo "NODESTONE_LIBTORRENT_PIN=$(cygpath -m "$LT_SRC")/.pin.json" >> "$GITHUB_ENV"
           echo "NODESTONE_BOOST_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
@@ -567,6 +578,11 @@ jobs:
           cmake --build "$(cygpath -m "$LT_BUILD")"
           cmake --install "$(cygpath -m "$LT_BUILD")"
           scripts/libtorrent-trim.sh stamp "$LT_PREFIX_WIN" "${NODESTONE_TRIM_LEVEL:-2}"
+          SYS_PREFIX_WIN="$(cygpath -m "$RUNNER_TEMP")/lt-sys-prefix"
+          SYS_PREFIX="$(cygpath -u "$SYS_PREFIX_WIN")"
+          scripts/stage-sys-prefix.sh "$(cygpath -u "$LT_PREFIX_WIN")" "$SYS_PREFIX" \
+            "$MINGW_PREFIX" "$MINGW_PREFIX" --copy-libs "$MINGW_PREFIX/lib" --copy-dlls "$MINGW_PREFIX/bin"
+          echo "NODESTONE_LIBTORRENT_NS_PREFIX=$SYS_PREFIX_WIN" >> "$GITHUB_ENV"
           echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX_WIN" >> "$GITHUB_ENV"
           echo "NODESTONE_LIBTORRENT_PIN=$(cygpath -m "$LT_SRC")/.pin.json" >> "$GITHUB_ENV"
           echo "NODESTONE_BOOST_PREFIX=$(cygpath -m "$MINGW_PREFIX")" >> "$GITHUB_ENV"
@@ -741,6 +757,9 @@ jobs:
           cmake --build "$LT_BUILD"
           cmake --install "$LT_BUILD"
           scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${NODESTONE_TRIM_LEVEL:-2}"
+          SYS_PREFIX="$RUNNER_TEMP/lt-sys-prefix"
+          scripts/stage-sys-prefix.sh "$LT_PREFIX" "$SYS_PREFIX" "$BOOST_PREFIX" "$OPENSSL_PREFIX"
+          echo "NODESTONE_LIBTORRENT_NS_PREFIX=$SYS_PREFIX" >> "$GITHUB_ENV"
           echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX" >> "$GITHUB_ENV"
           echo "NODESTONE_LIBTORRENT_PIN=$LT_SRC/.pin.json" >> "$GITHUB_ENV"
           echo "NODESTONE_BOOST_PREFIX=$BOOST_PREFIX" >> "$GITHUB_ENV"
@@ -978,6 +997,9 @@ jobs:
           cmake --build "$LT_BUILD"
           cmake --install "$LT_BUILD"
           scripts/libtorrent-trim.sh stamp "$LT_PREFIX" "${NODESTONE_TRIM_LEVEL:-2}"
+          SYS_PREFIX="$RUNNER_TEMP/lt-sys-prefix"
+          scripts/stage-sys-prefix.sh "$LT_PREFIX" "$SYS_PREFIX" /usr/include /usr/include
+          echo "NODESTONE_LIBTORRENT_NS_PREFIX=$SYS_PREFIX" >> "$GITHUB_ENV"
           echo "NODESTONE_LIBTORRENT_PREFIX=$LT_PREFIX" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-L native=$LT_PREFIX/lib -C link-arg=-Wl,-rpath,$LT_PREFIX/lib" >> "$GITHUB_ENV"
 
