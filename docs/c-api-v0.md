@@ -220,7 +220,7 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 
 `enable_peers=false` 只关闭 peer 传输，不会自动关闭 tracker、DHT 或 LSD；需要纯 HTTP 下载时应在打开客户端时同时配置 `enable_trackers=false`、`enable_dht=false`、`enable_lsd=false` 与 `nat_traversal="off"`，并保留 `enable_web_seeds=true`。运行期可用 `set_peers_enabled`、`set_web_seeds_enabled` 与 `set_trackers_enabled` 切换对应开关。
 
-`upload_limits.rate_limit` 是 libtorrent 上传通道的速率上限，`daily_limit` 是每日上传字节上限，两者均为 0 时表示不限。每日用量按 UTC 日切，持久化保存且跨会话累计；统计口径是 libtorrent 各种子的上传字节之和，不含 DHT、tracker 等控制流量。达到 `daily_limit` 后，SDK 硬阻断种子分片负载上传，不再读取并发送分片数据，并保持到 UTC 日切、调高额度或取消额度；不是把上传速率降到 1 B/s。硬阻断仍放行握手、请求、控制消息与元数据扩展，以便下载继续进行，这些少量非分片字节仍可能计入 libtorrent 上传统计，因此不能把该状态理解成所有链路字节严格为 0。额度在下载进度与做种服务的轮询采样点累计，达到额度前的最后一个采样间隔可能略有超出，不能当作严格的实时上限。计费网络且 `upload_while_downloading=false` 时，客户端存在活动 torrent 下载期间同样硬阻断种子分片上传，下载结束后解除该临时阻断，后续是否做种仍由 `seed_on_metered` 与准入控制决定；它不改变 `rate_limit` 或下载速率，也不再使用 1 B/s 软降速，且不替代每日额度的硬阻断。具体推荐值见[启动器接入指南](launcher-integration.md)。
+`upload_limits.rate_limit` 是 libtorrent 上传通道的速率上限，`daily_limit` 是每日上传字节上限，两者均为 0 时表示不限。每日用量按 UTC 日切，持久化保存且跨会话累计；统计口径是 libtorrent 各种子的上传字节之和，不含 DHT、tracker 等控制流量。达到 `daily_limit` 后，SDK 硬阻断种子分片负载上传，停止读取和发送分片数据，并保持到 UTC 日切、调高额度或取消额度。硬阻断仍放行握手、请求、控制消息与元数据扩展，以便下载继续进行，这些少量非分片字节仍可能计入 libtorrent 上传统计，因此不能把该状态理解成所有链路字节严格为 0。额度在下载进度与做种服务的轮询采样点累计，达到额度前的最后一个采样间隔可能略有超出，不能当作严格的实时上限。计费网络且 `upload_while_downloading=false` 时，客户端存在活动 torrent 下载期间同样硬阻断种子分片上传，下载结束后解除该临时阻断，后续是否做种仍由 `seed_on_metered` 与准入控制决定；该阻断不改变 `rate_limit` 或下载速率，与每日额度的硬阻断独立生效。具体推荐值见[启动器接入指南](launcher-integration.md)。
 
 四个 `web_seed_*` 数值遵循旧 C ABI 约定：`0` 保留当前值（打开客户端时为默认值），正数按上限 `3600` 秒、`1048576` 字节、`3600` 秒、`256` 次钳制；`web_seed_stall_timeout_seconds` 为负数时关闭停滞切换，其余三个字段的负数忽略。
 

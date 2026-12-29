@@ -60,7 +60,7 @@
 
 固定提交 `d0c3489f0` 合入的调度器仅对 Nodestone 元数据种子启用。它不增加 SDK 设置项，但会按连接速率限制在途请求、为同一来源增加最多 8 条 HTTP lane，并按来源组聚合停滞检测。普通 BitTorrent peer 与非 NS web seed 不受影响；实现说明与模拟器结果见 [design/download-scheduler.md](design/download-scheduler.md)。
 
-锁定提交还提供 `torrent_handle::ns_diagnostics(ns_torrent_diagnostic&)`（头文件 `include/libtorrent/ns_diagnostics.hpp`）：返回 torrent 的 web-seed 状态、NS scheduler 组/条目、lane 目标、peer 优先级与停滞次数，供引擎垫片的 `nse_session_diagnostics_json` 组装只读快照。该接口是同步调用，不改变 torrent 行为。默认 `max_web_seed_connections` 改为 64，SDK 的 ABI 线协议也保持 0 映射到 64。peer 与 web seed 开关由会话级布尔设置控制，切换时立即断开对应连接；重新打开不会重新创建 peer，但会保留 web-seed 候选并允许再次连接。
+锁定提交还提供 `torrent_handle::ns_diagnostics(ns_torrent_diagnostic&)`（头文件 `include/libtorrent/ns_diagnostics.hpp`）：返回 torrent 的 web-seed 状态、NS scheduler 组/条目、lane 目标、peer 优先级与停滞次数，供引擎垫片的 `nse_session_diagnostics_json` 组装只读快照。该接口是同步调用，不改变 torrent 行为。默认 `max_web_seed_connections` 为 64，SDK 的 ABI 线协议同样把 0 映射到 64。peer 与 web seed 开关由会话级布尔设置控制，切换时立即断开对应连接；重新打开不会重新创建 peer，但会保留 web-seed 候选并允许再次连接。
 
 可核实范围：本仓库不包含 fork 的源码树，本文对锁定提交行为的描述以当前锁定的 `614d077cb` 及引擎测试为准；待应用补丁中的 `ns_enable_trackers` 与 `ns_block_upload` 由 `0001-tracker-switch-and-upload-hard-block.patch` 提供，未打补丁的固定提交不含这两个设置项。当前可核实的事实还包括锁文件记录、拉取脚本行为、补丁目录内容与上述校验摘要、垫片引用的设置项，以及持续集成与发布工作流从固定提交加补丁构建。
 

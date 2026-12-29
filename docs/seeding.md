@@ -67,7 +67,7 @@
 
 ## 6. 上传限速、每日额度与策略
 
-`set_upload_limits` 同时设置 `rate_limit` 与 `daily_limit`，两者均须为非负整数，0 表示不限制。`upload_limits` 读取当前设置，`uploaded_today` 返回当日已上传字节数，`remaining_daily_upload` 返回当日剩余额度。每日用量按 UTC 日切，统计 libtorrent 各种子的上传字节之和（不含 DHT、tracker 等控制流量），保存在状态数据库中并跨会话累计。若设置了每日额度且当日上传已达到额度，SDK 会硬阻断种子分片负载上传，不再读取并发送分片数据，直到 UTC 日切或调高、取消额度；额度由轮询采样结算，最后一个采样间隔可能少量超出。硬阻断仍允许握手、请求、控制消息与元数据扩展，以保证下载能继续，这些少量非分片字节仍可能计入 libtorrent 上传统计。若网络为计费网络且 `upload_while_downloading` 为 `false`，客户端存在活动 torrent 下载期间也只硬阻断分片上传，下载结束后解除该临时阻断，后续是否做种仍由 `seed_on_metered` 与准入控制决定；它不改变 `rate_limit` 或下载速率，不再把上传软降速到 1 B/s，也不替代每日额度的硬阻断。其余情况按 `rate_limit` 上传，0 表示不限。
+`set_upload_limits` 同时设置 `rate_limit` 与 `daily_limit`，两者均须为非负整数，0 表示不限制。`upload_limits` 读取当前设置，`uploaded_today` 返回当日已上传字节数，`remaining_daily_upload` 返回当日剩余额度。每日用量按 UTC 日切，统计 libtorrent 各种子的上传字节之和（不含 DHT、tracker 等控制流量），保存在状态数据库中并跨会话累计。若设置了每日额度且当日上传已达到额度，SDK 会硬阻断种子分片负载上传，停止读取和发送分片数据，直到 UTC 日切或调高、取消额度；额度由轮询采样结算，最后一个采样间隔可能少量超出。硬阻断仍允许握手、请求、控制消息与元数据扩展，以保证下载能继续，这些少量非分片字节仍可能计入 libtorrent 上传统计。若网络为计费网络且 `upload_while_downloading` 为 `false`，客户端存在活动 torrent 下载期间也只硬阻断分片上传，下载结束后解除该临时阻断，后续是否做种仍由 `seed_on_metered` 与准入控制决定；它不改变 `rate_limit` 或下载速率，与每日额度的硬阻断独立生效。其余情况按 `rate_limit` 上传，0 表示不限。
 
 `upload_policy` 读取策略，`set_upload_policy` 设置策略，三个布尔字段为 `seed_on_metered`（默认 `false`）、`upload_while_downloading`（默认 `true`）与 `detect_network_cost`（默认 `true`）。策略修改立即生效：当策略拒绝在计费网络做种时，正在运行的种子会被策略暂停；策略恢复允许后，被策略暂停的种子会自动恢复，但显式暂停的种子保持暂停。`network_cost` 返回 `unknown`、`unmetered` 或 `metered`；`set_network_cost` 可以声明当前网络类型，传 `unknown` 会清除声明并交回自动探测。探测仅在未声明且启用 `detect_network_cost` 时进行，且最多每 30 秒一次；网络类型变化会立即重新计算准入与上传速率。
 

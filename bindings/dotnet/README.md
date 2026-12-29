@@ -46,7 +46,7 @@ C ABI 是基于 JSON 信封的不透明句柄接口：`nodestone_client_open(con
 * `SetOptions` 只修改本次 `NodestoneOptions` 中设置的字段；`OptionsJson()` 返回当前生效的选项 JSON。启动后不可变的字段在运行期修改会被核心拒绝。
 * `NodestoneOptions` 覆盖全部选项字段，所有属性可空，`null` 保持核心默认值：`ManifestTtlSeconds`、`ConnectTimeoutSeconds`、`RequestTimeoutSeconds`、`MaxManifestBytes`、`MaxTorrentBytes`、`MaxSourcesToTry`、`StallTimeoutSeconds`、`MaxParallelTorrents`、`SessionStatePath`、`ListenPortStart`、`ListenPortEnd`、`ExtraTrackers`、`EnableDht`、`EnableLsd`、`MaxWebSeedConnections`（默认 64）、`DownloadRateLimit`（0 不限，只限制 libtorrent peer/web-seed）、`EnablePeers`、`EnableWebSeeds`、`EnableTrackers`、`SourceFilter`、`UploadRateLimit`、`UploadLimits`、`FailFast`、`UserAgent`、`ClientId`、`MetadataVerification`（`VerifyDisabled` … `VerifyAuto`）、`MetadataBaseUrl`、`MetadataTimeoutSeconds`、`VersionMetadataIds`、`WebSeedStallTimeoutSeconds`、`WebSeedStallRateBytes`、`WebSeedDwellSeconds`、`WebSeedStallLimit`、`UploadPolicy`、`ProxyMode`、`ProxyUrl`、`ProxyNoProxy`、`TlsExtraRootCertificates`。
 * `SetDownloadRateLimit(0)` 取消限速；`SetDownloadThreads(0)` 恢复默认 64；`SetPeersEnabled(false)` / `SetWebSeedsEnabled(false)` 断开对应连接但不丢失候选源，重开即重新连接；`SetTrackersEnabled(false)` 停止后续 tracker announce/scrape，不影响 peer、web seed、DHT 或 LSD。直链 HTTP 不受下载限速影响。
-* 每日上传额度按 UTC 日切并跨会话累计，统计 libtorrent 种子上传字节；达到额度后硬阻断种子分片负载上传，直到日切或调高、取消额度。硬阻断仍放行握手、请求、控制消息与元数据扩展，以便下载继续，这些少量非分片字节仍可能计入上传统计。计费网络且 `UploadWhileDownloading=false` 时，仅在该客户端有活动 torrent 下载期间硬阻断分片上传，下载结束后解除该临时阻断，后续是否做种仍由 `seed_on_metered` 与准入控制决定；不改变上传限速或下载速率，不再使用 1 B/s 软降速。额度按轮询采样，达到前最后一个间隔可能少量超出。
+* 每日上传额度按 UTC 日切并跨会话累计，统计 libtorrent 种子上传字节；达到额度后硬阻断种子分片负载上传，直到日切或调高、取消额度。硬阻断仍放行握手、请求、控制消息与元数据扩展，以便下载继续，这些少量非分片字节仍可能计入上传统计。计费网络且 `UploadWhileDownloading=false` 时，仅在该客户端有活动 torrent 下载期间硬阻断分片上传，下载结束后解除该临时阻断，后续是否做种仍由 `seed_on_metered` 与准入控制决定；不改变上传限速或下载速率。额度按轮询采样，达到前最后一个间隔可能少量超出。
 
 ## 4. 进度与取消
 
@@ -60,7 +60,7 @@ C ABI 是基于 JSON 信封的不透明句柄接口：`nodestone_client_open(con
 
 `SeedTorrent(path, savePath?, contentPath?)` 返回 v2 info-hash。新 hash 的 `savePath` 与 `contentPath` 至少提供一个；两个都为空（包括只传 `path`）会以 `InvalidArgument` 失败；已在本会话中做种的 hash 直接返回，不检查目标路径。`PlanSeed(hash)` 返回 `SeedPlan`，`SeedDownloaded(hash)` 直接对已下载缓存做种。
 
-`ServiceSeed(hash, runForMs = 1000)` 调用 `service_seed` 并返回 `SeedStatus` 快照：最多推进 `runForMs` 毫秒（负值按 0），遇到 `seeding`/`finished` 可提前返回，`error`/`stalled` 也通过状态的 `State` 返回；未知 hash 抛 `TorrentUnavailable`。它直接传递 `run_for_ms`，不再通过定时器取消来模拟。`SeedStatus(hash)` 通过 `seed_status` 列表查找，未知 hash 抛 `TorrentUnavailable`。`SeedState(hash)` 直接调用 `seed_state`。
+`ServiceSeed(hash, runForMs = 1000)` 调用 `service_seed` 并返回 `SeedStatus` 快照：最多推进 `runForMs` 毫秒（负值按 0），遇到 `seeding`/`finished` 可提前返回，`error`/`stalled` 也通过状态的 `State` 返回；未知 hash 抛 `TorrentUnavailable`。它把 `runForMs` 直接传给 `service_seed` 的 `run_for_ms`。`SeedStatus(hash)` 通过 `seed_status` 列表查找，未知 hash 抛 `TorrentUnavailable`。`SeedState(hash)` 直接调用 `seed_state`。
 
 `SeedVersion(versionJson, seedDir = null, fetchMissingMetadata = false)` 保留原有默认行为；`SeedVersion(versionJson, seedDir, assetsDir, librariesDir, fetchMissingMetadata = false)` 可显式传入资源与库目录，`null` 时由核心按默认目录查找。两个重载在未显式指定时都传 `fetch_missing_metadata = false`，而 C ABI 省略该字段时为 `true`，需要抓取缺失元数据时要显式传 `true`。
 
