@@ -36,7 +36,7 @@ cc -std=c11 -Wall -Wextra -Werror c/tests/smoke.c -Iinclude -Ltarget/debug -lnod
 ./c-smoke /tmp/nodestone-smoke-root
 ```
 
-在 Windows（MSYS2）中同样使用 `cc` 编译，需要把 `target/debug` 与 libtorrent 依赖 DLL 所在目录加入 `PATH`；链接目标为 `libnodestone.dll.a`。Linux 与 macOS 运行时需让 `target/debug` 中的动态库可被加载，例如设置 `LD_LIBRARY_PATH` 或 `DYLD_LIBRARY_PATH`。
+在 Windows（MSYS2）中同样使用 `cc` 编译，需要把 `target/debug` 与 libtorrent 依赖 DLL 所在目录加入 `PATH`；MinGW/GCC 链接 `libnodestone.dll.a`。`scripts/smoke-package.sh` 在检测到 MSVC 时还会用 `nodestone.lib` 与打包的头文件、DLL 编译并运行同一份 C 冒烟测试；[smoke-msvc-package.sh](../scripts/smoke-msvc-package.sh) 也可单独对一个解包目录执行该检查。Linux 与 macOS 运行时需让 `target/debug` 中的动态库可被加载，例如设置 `LD_LIBRARY_PATH` 或 `DYLD_LIBRARY_PATH`。
 
 ### Java 绑定测试
 
@@ -87,9 +87,9 @@ scripts/benchmark.sh -o baseline.json -- --http-iterations 3 --loopback-iteratio
 | 任务 | 运行内容 |
 | --- | --- |
 | `linux-x64`、`linux-arm64` | 拉取并构建锁定版本 libtorrent；`cargo fmt`、`cargo clippy`、`cargo test --workspace`；C 冒烟测试；Java 绑定构建与 ctest；.NET 绑定构建、冒烟与离线一致性测试 |
-| `windows-x64` | MSYS2 UCRT64 环境执行与 Linux 相同的 Rust、C、Java、.NET 步骤 |
+| `windows-x64` | MSYS2 UCRT64 环境执行与 Linux 相同的 Rust、C、Java、.NET 步骤；另用生成的 `nodestone.lib` 做 MSVC C 冒烟测试 |
 
-推送到 `main` 或手动触发 `workflow_dispatch` 时，工作流额外运行 Linux x64 的 ASan/UBSan sanitizers 任务与 Linux/Windows 打包布局冒烟任务。只改动 Markdown 或 `docs/` 的 push 与 pull request 会跳过 CI。
+推送到 `main` 或手动触发 `workflow_dispatch` 时，工作流额外运行 Linux x64 的 ASan/UBSan sanitizers 任务与 Linux/Windows 打包布局冒烟任务；Windows 打包冒烟会同时用 MinGW 与 MSVC 链接解包后的原生包。只改动 Markdown 或 `docs/` 的 push 与 pull request 会跳过 CI。
 
 发布工作流 `.github/workflows/native-release.yml` 在 `native-v*` 标签上执行六个平台的构建、测试与打包，随后由 `verify` 任务解包校验每个平台的归档，全部通过后才发布。详见 [release-playbook.md](release-playbook.md)。
 

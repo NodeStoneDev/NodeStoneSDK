@@ -13,6 +13,9 @@
 #   NODESTONE_TRIM_LEVEL         libtorrent trim level recorded in native.json (default 0)
 #   NODESTONE_LIBTORRENT_PIN     libtorrent .pin.json (default: prefix/.pin.json,
 #                                fallback: cmake/libtorrent-ns.lock)
+#   NODESTONE_MSVC_IMPORT_LIB    Windows MSVC import library (.lib) to include
+#                                as lib/nodestone.lib (required for Windows
+#                                native packages)
 #   NODESTONE_PACKAGE_LIB_DIRS   additional colon-separated library directories
 #   VERSION                      release version when the positional arg is omitted
 #   GITHUB_SHA / GITHUB_REF_NAME / GITHUB_WORKFLOW_REF / ImageOS
@@ -779,13 +782,13 @@ write_native_readme() {
 本包包含 ABI 0 的 C 库 \`nodestone\` 与头文件：
 
 - 头文件：\`include/nodestone/nodestone.h\`
-- Windows：\`bin/nodestone.dll\`、运行时依赖 DLL、导入库 \`lib/libnodestone.dll.a\`
+- Windows：\`bin/nodestone.dll\`、运行时依赖 DLL、MinGW/clang 导入库 \`lib/libnodestone.dll.a\`、MSVC 导入库 \`lib/nodestone.lib\`
 - Linux：\`lib/libnodestone.so.0\`（SONAME \`libnodestone.so.0\`）、符号链接 \`lib/libnodestone.so\` 及其运行时依赖
 - macOS：\`lib/libnodestone.0.dylib\`（install name \`@rpath/libnodestone.0.dylib\`）、符号链接 \`lib/libnodestone.dylib\` 及其运行时依赖
 
 使用方式：
 
-- Windows：把 \`bin\` 加入 \`PATH\`，编译时包含 \`include\` 并链接 \`lib/libnodestone.dll.a\`。
+- Windows：把 \`bin\` 加入 \`PATH\`，编译时包含 \`include\`；MinGW/clang 链接 \`lib/libnodestone.dll.a\`，MSVC 链接 \`lib/nodestone.lib\`。
 - Linux：直接链接 \`-Llib -lnodestone\`；库已设置 \`\$ORIGIN\` RPATH，加载其同目录依赖。
 - macOS：链接 \`lib/libnodestone.dylib\`；库使用 \`@loader_path\` 引用同目录依赖。
 - 其他语言：Java 绑定使用 JNI 库 \`nodestone_jni\`，.NET 绑定按 P/Invoke 名 \`nodestone\` 加载原生库。
@@ -827,6 +830,15 @@ case "$kind" in
                 exit 1
             fi
             cp "$profile_dir/$import_lib" "$stage/lib/$import_lib"
+            if [ -z "${NODESTONE_MSVC_IMPORT_LIB:-}" ]; then
+                echo "NODESTONE_MSVC_IMPORT_LIB is required for Windows native packages" >&2
+                exit 1
+            fi
+            if [ ! -f "$NODESTONE_MSVC_IMPORT_LIB" ]; then
+                echo "missing MSVC import library: $NODESTONE_MSVC_IMPORT_LIB" >&2
+                exit 1
+            fi
+            cp "$NODESTONE_MSVC_IMPORT_LIB" "$stage/lib/nodestone.lib"
             finalize_runtime_libs "$stage/bin"
         else
             mkdir -p "$stage/lib" "$stage/include"

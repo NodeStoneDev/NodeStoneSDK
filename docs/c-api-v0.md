@@ -6,11 +6,13 @@
 
 | 平台 | 共享库 | 链接与安装信息 |
 | --- | --- | --- |
-| Windows | `nodestone.dll` | 导入库 `libnodestone.dll.a` |
+| Windows | `nodestone.dll` | MinGW/clang 导入库 `libnodestone.dll.a`、MSVC 导入库 `nodestone.lib` |
 | Linux | `libnodestone.so.0` | SONAME 为 `libnodestone.so.0`，附带 `libnodestone.so` 符号链接 |
 | macOS | `libnodestone.0.dylib` | install name 为 `@rpath/libnodestone.0.dylib`，附带 `libnodestone.dylib` 符号链接 |
 
 调用方包含头文件后链接 `nodestone`：
+
+Windows 的 MinGW/clang 工具链链接 `lib/libnodestone.dll.a`，MSVC 工具链把 `lib` 加入链接器搜索路径并链接 `nodestone.lib`；两者都加载同一个 `bin/nodestone.dll`。
 
 ```c
 #include <nodestone/nodestone.h>

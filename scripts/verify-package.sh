@@ -517,7 +517,10 @@ check_native_common() {
         windows)
             [ -f "$dir/bin/nodestone.dll" ] || fail "missing bin/nodestone.dll"
             [ -f "$dir/lib/libnodestone.dll.a" ] || fail "missing lib/libnodestone.dll.a"
+            [ -f "$dir/lib/nodestone.lib" ] || fail "missing lib/nodestone.lib"
             [ "$(head -c2 "$dir/bin/nodestone.dll")" = "MZ" ] || fail "nodestone.dll is not a PE file"
+            [ "$(head -c7 "$dir/lib/nodestone.lib" 2>/dev/null || true)" = "!<arch>" ] ||
+                fail "nodestone.lib is not a COFF archive"
             ls "$dir"/bin/libtorrent-rasterbar*.dll >/dev/null 2>&1 ||
                 fail "missing libtorrent runtime DLL"
             ;;
