@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Nodestone Client SDK — .NET binding minimal example.
+    Copyright (c) Nodestone contributors
+    SPDX-License-Identifier: Apache-2.0
+
+    A net8.0 console program that downloads one Mojang file through the SDK and
+    prints the per-file results. It needs a network connection and a working
+    native library; see the quick start in the website docs.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Nodestone.Sdk.Example</RootNamespace>
+    <AssemblyName>Nodestone.Sdk.Example</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <!-- Roll forward so a machine with only .NET 10 installed can still run it. -->
+    <RollForward>LatestMajor</RollForward>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Nodestone.Sdk\Nodestone.Sdk.csproj" />
+  </ItemGroup>
+
+  <!-- Optional: a directory containing nodestone.dll and the libtorrent runtime. -->
+  <ItemGroup Condition="'$(NODESTONE_NATIVE_DIR)' != ''">
+    <None Include="$(NODESTONE_NATIVE_DIR)\*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>
