@@ -6,6 +6,7 @@
 package io.nodestone.sdk.android;
 
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 import android.content.Context;
@@ -36,7 +37,9 @@ public class ClientSmokeTest {
         Path cache = new File(root, "cache").toPath();
         Path downloads = new File(root, "downloads").toPath();
 
-        assertTrue("ABI version must be positive", Nodestone.abiVersion() > 0);
+        assertEquals("ABI version must match the header", 0, Nodestone.abiVersion());
+        assertTrue("SDK version must be reported",
+                Nodestone.sdkVersion() != null && !Nodestone.sdkVersion().isEmpty());
         assertTrue("libtorrent version must be reported",
                 Nodestone.libtorrentVersion() != null
                         && !Nodestone.libtorrentVersion().isEmpty());
