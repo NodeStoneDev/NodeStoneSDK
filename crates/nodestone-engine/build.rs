@@ -162,6 +162,10 @@ fn main() {
     // Windows thread backend, matching the prebuilt MSVC payload.
     if !is_windows_msvc {
         build.define("BOOST_ASIO_HAS_PTHREADS", "1");
+    } else {
+        // Boost disables its exception templates without /EHsc, which leaves
+        // inline libtorrent code requiring an undefined throw_exception.
+        build.flag("/EHsc");
     }
     for (name, value) in trim_defines(trim_level) {
         build.define(name, value);
@@ -558,6 +562,9 @@ fn run_layout_probe(
     }
     if tool.is_like_msvc() {
         cmd.arg("/nologo").arg("/std:c++17").arg("/w");
+        if is_windows_msvc {
+            cmd.arg("/EHsc");
+        }
         for include in &includes {
             cmd.arg(format!("/I{}", include.display()));
         }
