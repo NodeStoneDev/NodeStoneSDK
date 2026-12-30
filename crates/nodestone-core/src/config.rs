@@ -258,7 +258,11 @@ pub struct Options {
     /// Optional client id string forwarded to the SDK.
     pub client_id: Option<String>,
     /// Max concurrent HTTP web-seed connections per torrent. Values <= 0 select
-    /// the documented default of 64.
+    /// the documented default of 64. In a download batch with more than one
+    /// wanted torrent, a tiny torrent (known total 1 B..=8 MiB) is capped at 2
+    /// total per-torrent connections (HTTP web seeds, ordinary peers and
+    /// seeding alike) when this effective limit is at least 2; a lower user
+    /// limit is never raised.
     pub max_web_seed_connections: i32,
     /// Session-wide download rate limit in bytes per second for libtorrent
     /// peer and web-seed transfers. 0 means unlimited. Direct HTTP downloads
