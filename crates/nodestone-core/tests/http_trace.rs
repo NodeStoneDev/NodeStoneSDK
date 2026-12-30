@@ -39,6 +39,10 @@ fn handle<F>(mut stream: TcpStream, handler: &F)
 where
     F: Fn(&str) -> Vec<u8>,
 {
+    // Windows accepts sockets with the listener's non-blocking mode; switch
+    // back to blocking so a client that has not sent its request yet waits
+    // instead of being closed as a transport error.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut request = Vec::new();
     let mut chunk = [0_u8; 1024];

@@ -25,6 +25,8 @@
 
 `ci.yml` 另有 `windows-x64-msvc` 任务，在 MSVC 工具链上使用 `libtorrent-ns-sys` 的 `windows-x64-msvc` 预编译原生包运行 Rust 格式、Clippy 与工作区测试。
 
+`ci.yml` 另有 `windows-x64-msvc` 任务，在 MSVC 工具链上使用 `libtorrent-ns-sys` 的 `windows-x64-msvc` 预编译原生包运行 Rust 格式、Clippy 与工作区测试。
+
 ## 待办与缺口
 
 ### 平台与发布

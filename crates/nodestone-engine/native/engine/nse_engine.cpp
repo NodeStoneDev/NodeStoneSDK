@@ -1273,6 +1273,17 @@ bool cost_is_metered(DWORD cost)
     return (cost & expensive) != 0;
 }
 
+HRESULT windows_internet_connected(INetworkListManager* manager, VARIANT_BOOL* connected)
+{
+    // The Windows SDK exposes the IDispatch property getter with its get_
+    // prefix, while MinGW declares the same vtable slot without it.
+#if defined(_MSC_VER)
+    return manager->get_IsConnectedToInternet(connected);
+#else
+    return manager->IsConnectedToInternet(connected);
+#endif
+}
+
 uint32_t probe_windows_network_cost()
 {
     // A library must not assume it owns the thread's COM apartment. Ask for an
@@ -1292,7 +1303,8 @@ uint32_t probe_windows_network_cost()
     if (SUCCEEDED(hr) && manager != nullptr)
     {
         VARIANT_BOOL connected = VARIANT_FALSE;
-        if (SUCCEEDED(manager->IsConnectedToInternet(&connected)) && connected == VARIANT_FALSE)
+        if (SUCCEEDED(windows_internet_connected(manager, &connected)) &&
+            connected == VARIANT_FALSE)
         {
             // No link can upload, so an offline machine must never look metered.
             result = NSE_NETWORK_COST_UNMETERED;

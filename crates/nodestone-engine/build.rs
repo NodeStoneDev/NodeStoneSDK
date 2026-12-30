@@ -40,7 +40,6 @@ const BASE_DEFINES: &[(&str, Option<&str>)] = &[
     ("TORRENT_USE_RTC", Some("0")),
     ("BOOST_ASIO_NO_DEPRECATED", None),
     ("BOOST_EXCEPTION_DISABLE", None),
-    ("BOOST_ASIO_HAS_PTHREADS", Some("1")),
     ("OPENSSL_NO_SSL2", None),
     ("OPENSSL_NO_SSL3", None),
     ("OPENSSL_NO_TLS1", None),
@@ -129,6 +128,7 @@ fn main() {
         &native_dir,
         &include_dir,
         is_windows,
+        is_windows_msvc,
         trim_level,
         cxx.as_deref(),
     );
@@ -149,7 +149,6 @@ fn main() {
         .define("TORRENT_USE_RTC", "0")
         .define("BOOST_ASIO_NO_DEPRECATED", None)
         .define("BOOST_EXCEPTION_DISABLE", None)
-        .define("BOOST_ASIO_HAS_PTHREADS", "1")
         .define("OPENSSL_NO_SSL2", None)
         .define("OPENSSL_NO_SSL3", None)
         .define("OPENSSL_NO_TLS1", None)
@@ -157,6 +156,15 @@ fn main() {
         .define("OPENSSL_NO_DTLS1", None)
         .define("NSE_TRIM_LEVEL", trim_level_text.as_str())
         .warnings(false);
+    // MinGW/Clang on Windows use the pthread backend; MSVC uses the native
+    // Windows thread backend, matching the prebuilt MSVC payload.
+    if !is_windows_msvc {
+        build.define("BOOST_ASIO_HAS_PTHREADS", "1");
+    } else {
+        // Boost disables its exception templates without /EHsc, which leaves
+        // inline libtorrent code requiring an undefined throw_exception.
+        build.flag("/EHsc");
+    }
     for (name, value) in trim_defines(trim_level) {
         build.define(name, value);
     }
@@ -437,10 +445,17 @@ fn arch_of(triple: &str) -> &str {
     triple.split('-').next().unwrap_or(triple)
 }
 
-fn probe_defines(level: u32, is_windows: bool) -> Vec<(&'static str, Option<&'static str>)> {
+fn probe_defines(
+    level: u32,
+    is_windows: bool,
+    is_windows_msvc: bool,
+) -> Vec<(&'static str, Option<&'static str>)> {
     let mut out = BASE_DEFINES.to_vec();
     if is_windows {
         out.push(("BOOST_ASIO_ENABLE_CANCELIO", None));
+    }
+    if !is_windows_msvc {
+        out.push(("BOOST_ASIO_HAS_PTHREADS", Some("1")));
     }
     out.extend(trim_defines(level));
     out
@@ -458,6 +473,7 @@ fn write_layout_header(
     native_dir: &Path,
     include_dir: &Path,
     is_windows: bool,
+    is_windows_msvc: bool,
     level: u32,
     cxx: Option<&str>,
 ) {
@@ -467,7 +483,15 @@ fn write_layout_header(
     let allow_unverified = env::var_os("NODESTONE_ALLOW_UNVERIFIED_LAYOUT").is_some();
     let (fingerprint, verified) = if same_arch {
         (
-            run_layout_probe(out_dir, native_dir, include_dir, is_windows, level, cxx),
+            run_layout_probe(
+                out_dir,
+                native_dir,
+                include_dir,
+                is_windows,
+                is_windows_msvc,
+                level,
+                cxx,
+            ),
             true,
         )
     } else if allow_unverified {
@@ -497,6 +521,7 @@ fn run_layout_probe(
     native_dir: &Path,
     include_dir: &Path,
     is_windows: bool,
+    is_windows_msvc: bool,
     level: u32,
     cxx: Option<&str>,
 ) -> u64 {
@@ -506,7 +531,7 @@ fn run_layout_probe(
         compiler.compiler(cxx.trim());
     }
     let includes = vec![native_dir.to_path_buf(), include_dir.to_path_buf()];
-    let defines = probe_defines(level, is_windows);
+    let defines = probe_defines(level, is_windows, is_windows_msvc);
     for include in &includes {
         compiler.include(include);
     }
@@ -529,6 +554,9 @@ fn run_layout_probe(
     }
     if tool.is_like_msvc() {
         cmd.arg("/nologo").arg("/std:c++17").arg("/w");
+        if is_windows_msvc {
+            cmd.arg("/EHsc");
+        }
         for include in &includes {
             cmd.arg(format!("/I{}", include.display()));
         }
@@ -564,7 +592,11 @@ fn run_layout_probe(
         .unwrap_or_else(|e| panic!("nodestone-engine: cannot run the layout probe compiler: {e}"));
     if !output.status.success() {
         panic!(
-            "nodestone-engine: layout probe compilation failed:\n{}",
+            "nodestone-engine: layout probe compilation failed ({}, `{}` arguments {:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            cmd.get_program().to_string_lossy(),
+            cmd.get_args().collect::<Vec<_>>(),
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -584,7 +616,9 @@ fn run_layout_probe(
         .unwrap_or_else(|e| panic!("nodestone-engine: cannot execute the layout probe: {e}"));
     if !output.status.success() {
         panic!(
-            "nodestone-engine: layout probe execution failed:\n{}",
+            "nodestone-engine: layout probe execution failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
     }
