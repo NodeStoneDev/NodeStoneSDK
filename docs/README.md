@@ -7,9 +7,10 @@
 | 文档 | 内容 |
 | --- | --- |
 | [../README.md](../README.md) | 项目概览、仓库结构与快速命令 |
+| [quickstart.md](quickstart.md) | 五分钟快速开始：Rust、Java、.NET、C ABI 的最小下载示例 |
 | [building.md](building.md) | 环境前置、固定提交 libtorrent、Rust/C/Java/.NET 构建与测试 |
 | [client-guide.md](client-guide.md) | C ABI 0 客户端配置、操作信封、错误处理、回调、取消与完整示例 |
-| [launcher-integration.md](launcher-integration.md) | 启动器调用顺序、清单刷新、下载接口选型、缓存清理与做种准备 |
+| [launcher-integration.md](launcher-integration.md) | 启动器调用顺序、清单刷新、下载接口选型、缓存清理、做种准备、生命周期、打包、两种推荐上传配置与自查清单 |
 | [seeding.md](seeding.md) | 做种准入、本地校验、版本目录做种、上传限速与每日额度 |
 
 ## 参考与维护
