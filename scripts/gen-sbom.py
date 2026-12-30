@@ -118,6 +118,17 @@ CARGO_LICENSES = {
     'itoa@1.0.19': 'MIT OR Apache-2.0',
     'js-sys@0.3.107': 'MIT OR Apache-2.0',
     'libc@0.2.191': 'MIT OR Apache-2.0',
+    # Platform crates are target-specific and usually absent from the local
+    # registry when packaging another platform. They all declare the same
+    # combined license; the parent crate itself is BSD-3-Clause.
+    'libtorrent-ns-sys@2.1.3-ns.3': 'BSD-3-Clause',
+    'libtorrent-ns-sys-linux-arm64@2.1.3-ns.3': 'BSD-3-Clause AND BSL-1.0 AND Apache-2.0',
+    'libtorrent-ns-sys-linux-x64@2.1.3-ns.3': 'BSD-3-Clause AND BSL-1.0 AND Apache-2.0',
+    'libtorrent-ns-sys-macos-arm64@2.1.3-ns.3': 'BSD-3-Clause AND BSL-1.0 AND Apache-2.0',
+    'libtorrent-ns-sys-macos-x64@2.1.3-ns.3': 'BSD-3-Clause AND BSL-1.0 AND Apache-2.0',
+    'libtorrent-ns-sys-windows-arm64@2.1.3-ns.3': 'BSD-3-Clause AND BSL-1.0 AND Apache-2.0',
+    'libtorrent-ns-sys-windows-x64@2.1.3-ns.3': 'BSD-3-Clause AND BSL-1.0 AND Apache-2.0',
+    'libtorrent-ns-sys-windows-x64-msvc@2.1.3-ns.3': 'BSD-3-Clause AND BSL-1.0 AND Apache-2.0',
     'libsqlite3-sys@0.30.1': 'MIT',
     'libsqlite3-sys@0.39.1': 'MIT',
     'linux-raw-sys@0.12.1': 'Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT',
