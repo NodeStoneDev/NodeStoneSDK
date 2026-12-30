@@ -6,7 +6,7 @@
 
 * native 库：`nodestone.dll`（Windows）、`libnodestone.so`（Linux）、`libnodestone.dylib`（macOS），由 `crates/nodestone-capi` 构建。
 * 托管代码按裸名 P/Invoke（`[DllImport("nodestone")]`），由运行时套用各平台前缀/后缀；`NodestoneSdk.AbiVersion` 应返回 `0`。调用 `NodestoneSdk.NsfidForUrl` 或创建 `NodestoneClient` 时会校验 `nodestone_abi_version() == 0`，不匹配抛出 `NodestoneException`（`ErrorCode.Internal`）。
-* OS 必须能找到 native 库及其依赖（libtorrent 等）。构建或测试时设置 `NODESTONE_NATIVE_DIR` 可让 smoke 的 csproj 把 `nodestone.dll` 复制到输出目录；也可使用 `NATIVE_DLL_SEARCH_DIRECTORIES` 或 `PATH` / `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`。找不到库抛 `DllNotFoundException`，缺符号抛 `EntryPointNotFoundException`。
+* OS 必须能找到 native 库及其依赖（libtorrent 等）。构建或测试时设置 `NODESTONE_NATIVE_DIR` 可让 smoke 的 csproj 把该目录下平台对应的原生库（Windows `nodestone.dll`，Linux/macOS `libnodestone.so*` 或 `libnodestone.dylib`）复制到输出目录；依赖库（libtorrent、OpenSSL 等）仍要另外能被加载器找到。运行时的加载器搜索路径：应用输出目录（`NATIVE_DLL_SEARCH_DIRECTORIES`）、Linux 的 `LD_LIBRARY_PATH`、macOS 的 `DYLD_LIBRARY_PATH`、Windows 的 `PATH`；`PATH` 在 Linux/macOS 上对 .NET 的 P/Invoke 查找不生效。找不到库抛 `DllNotFoundException`，缺符号抛 `EntryPointNotFoundException`。
 
 ## 2. 构建
 
@@ -14,7 +14,7 @@
 dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -p:NodestoneSdkVersion=0.5.3
 ```
 
-`NodestoneSdkVersion` 建议显式传成根 `Cargo.toml` 的 workspace 版本（上例为 `0.5.3`）；不传时构建只发警告，程序集不带版本号。smoke 项目可通过 `-p:NODESTONE_NATIVE_DIR=<目录>`（或同名环境变量）把 `nodestone.dll` 复制到输出目录。
+`NodestoneSdkVersion` 建议显式传成根 `Cargo.toml` 的 workspace 版本（上例为 `0.5.3`）；不传时构建只发警告，程序集不带版本号。smoke 项目可通过 `-p:NODESTONE_NATIVE_DIR=<目录>`（或同名环境变量）把该目录下平台对应的原生库复制到输出目录；这个变量只在构建时由 csproj 读取，运行时不会查找它。
 
 ## 3. 公开 API 与 C ABI 对应
 
@@ -74,11 +74,11 @@ C ABI 是基于 JSON 信封的不透明句柄接口：`nodestone_client_open(con
 
 2026-12-19 在 Windows 本地使用 .NET SDK 10.0.405 验证：托管绑定编译通过（0 错误）；`Nodestone.Sdk.Smoke` 报告 ABI version 0 并输出 `All smoke checks passed.`，`Nodestone.Sdk.SeedingSmoke` 使用仓库内的 `bindings/test-fixtures/seeding` 夹具做种并输出 `== seeding smoke test passed ==`，两者均以退出码 0 通过。`.github/workflows/ci.yml` 在 Linux 与 Windows 上构建并运行这两个 smoke；`native-release.yml` 在 Linux/Windows/macOS 上构建、测试并打包（CI 使用 .NET 8.0.x）。
 
-示例命令（需先构建 `nodestone.dll` 及其 libtorrent/OpenSSL 依赖；`NODESTONE_NATIVE_DIR` 让 smoke 项目复制 `nodestone.dll`，`PATH` 让运行时找到它的依赖）：
+示例命令（需先构建 `nodestone` 及其 libtorrent/OpenSSL 依赖；`NODESTONE_NATIVE_DIR` 让 smoke 项目复制平台对应的原生库，依赖库放在 `LD_LIBRARY_PATH`、`DYLD_LIBRARY_PATH` 或 Windows 的 `PATH` 里）：
 
 ```bash
 export NODESTONE_NATIVE_DIR="$PWD/target/debug"
-export PATH="$PWD/target/debug:$PATH"
+export LD_LIBRARY_PATH="$PWD/target/debug:$LD_LIBRARY_PATH"   # Windows 改用 PATH，macOS 改用 DYLD_LIBRARY_PATH
 dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -p:NodestoneSdkVersion=0.5.3
 dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj --no-build
 dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -p:NodestoneSdkVersion=0.5.3
