@@ -51,7 +51,7 @@ CI 使用同一组开关：`MinSizeRel` 构建类型、共享库、关闭 webtor
 
 0.5 提供三级 libtorrent 功能裁剪，由 `scripts/libtorrent-trim.sh` 统一生成 CMake 开关与预处理器宏：级别 0 不裁剪（本地旧工具链兼容），不追加裁剪开关，libtorrent 前缀不要求 stamp；级别 1 为保守裁剪，关闭 streaming、super-seeding、share-mode；级别 2 为完整裁剪集（发布默认），在级别 1 基础上关闭 logging、mutable-torrents、I2P、mmap 磁盘读写。
 
-重建原生包时用 `NODESTONE_TRIM_LEVEL`（0/1/2，未设置时为 0）选择 libtorrent 裁剪级别；级别 1 与 2 要求前缀写入 `share/nodestone/libtorrent-trim.txt` stamp，预编译平台包在打包时把级别记录到 `build-info.txt`。普通 Cargo 构建使用平台包记录的级别（当前官方平台包为级别 0）；显式设置 `NODESTONE_LIBTORRENT_NS_PREFIX` 时由 `libtorrent-ns-sys` 从该前缀的 stamp 读取级别。`crates/nodestone-engine/build.rs` 会编译并运行布局探针，把 libtorrent 结构布局与裁剪开关指纹写入生成的 `nse_layout.h`；`nse_session_create` 会再次计算指纹，不一致时返回 `NSE_ERR_ABI_MISMATCH`。修改裁剪级别后必须同时重建 libtorrent 与 SDK。CI 和发布工作流的源码构建默认使用级别 2，并通过显式 override 把源构建前缀交给 `libtorrent-ns-sys`；`native.json` 的 `libtorrent_trim` 字段记录级别、标签与宏列表。发布默认关闭 logging、mutable-torrents、I2P 与 mmap 磁盘 I/O；依赖这些能力的下游需要显式使用级别 1 构建。
+重建原生包时用 `NODESTONE_TRIM_LEVEL`（0/1/2，未设置时为 0）选择 libtorrent 裁剪级别；级别 1 与 2 要求前缀写入 `share/nodestone/libtorrent-trim.txt` stamp，预编译平台包在打包时把级别记录到 `native.json` 的 `libtorrent_trim` 字段。普通 Cargo 构建使用平台包记录的级别（0.5.3 官方平台包为级别 2）；显式设置 `NODESTONE_LIBTORRENT_NS_PREFIX` 时由 `libtorrent-ns-sys` 从该前缀的 stamp 读取级别。`crates/nodestone-engine/build.rs` 会编译并运行布局探针，把 libtorrent 结构布局与裁剪开关指纹写入生成的 `nse_layout.h`；`nse_session_create` 会再次计算指纹，不一致时返回 `NSE_ERR_ABI_MISMATCH`。修改裁剪级别后必须同时重建 libtorrent 与 SDK。CI 和发布工作流的源码构建默认使用级别 2，并通过显式 override 把源构建前缀交给 `libtorrent-ns-sys`；`native.json` 的 `libtorrent_trim` 字段记录级别、标签与宏列表。发布默认关闭 logging、mutable-torrents、I2P 与 mmap 磁盘 I/O；依赖这些能力的下游需要显式使用级别 1 构建。
 
 ## 指定原生包
 
