@@ -179,10 +179,12 @@ else
 fi
 
 note "building nodestone-capi for $RUST_TARGET"
-export "CC_${TARGET_UNDERSCORE}=$CLANG" "CC_${RUST_TARGET}=$CLANG"
-export "CXX_${TARGET_UNDERSCORE}=$CLANGXX" "CXX_${RUST_TARGET}=$CLANGXX"
-export "AR_${TARGET_UNDERSCORE}=$AR_BIN" "AR_${RUST_TARGET}=$AR_BIN"
-export "RANLIB_${TARGET_UNDERSCORE}=$RANLIB_BIN" "RANLIB_${RUST_TARGET}=$RANLIB_BIN"
+# Bash cannot export names containing hyphens, so only the underscore form of
+# the target is used; cc-rs and openssl-sys look it up first.
+export "CC_${TARGET_UNDERSCORE}=$CLANG"
+export "CXX_${TARGET_UNDERSCORE}=$CLANGXX"
+export "AR_${TARGET_UNDERSCORE}=$AR_BIN"
+export "RANLIB_${TARGET_UNDERSCORE}=$RANLIB_BIN"
 export "CARGO_TARGET_${TARGET_KEY}_LINKER=$CLANG"
 export "CARGO_TARGET_${TARGET_KEY}_AR=$AR_BIN"
 export CXXSTDLIB=c++_shared
