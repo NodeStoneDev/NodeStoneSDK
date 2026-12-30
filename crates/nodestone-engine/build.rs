@@ -6,18 +6,21 @@
 //! already contains the matching Boost and OpenSSL headers, so developers no
 //! longer point this script at a `_toolchain` directory.
 //!
-//! On Windows GNU targets the script also stages the runtime DLLs (libtorrent,
-//! shared OpenSSL, and the C++ runtime matching `CXX`) into
+//! On Windows targets the script also stages the runtime DLLs (libtorrent,
+//! shared OpenSSL, and either the C++ runtime matching `CXX` or the MSVC CRT
+//! shipped in the payload) into
 //! `<target>/<profile>` and `<target>/<profile>/deps`, where Cargo places this
 //! crate's test binaries and the workspace test binaries. Whether OpenSSL is
 //! shared is inferred from the payload's import libraries.
 //!
-//! Compiler: `CXX` when set, otherwise `g++` for windows-gnu and `clang++` for
-//! windows-gnullvm (what `cc` itself uses). The MinGW or clang runtime DLLs are
-//! taken from the directory of the compiler that was actually used.
+//! Compiler: `CXX` when set, otherwise `g++` for windows-gnu, `clang++` for
+//! windows-gnullvm, and MSVC `cl` for windows-msvc (what `cc` itself uses).
+//! The MinGW or clang runtime DLLs are taken from the directory of the compiler
+//! that was actually used; MSVC builds stage the CRT DLLs from the payload bin.
 //!
 //! Supported targets: `*-windows-gnu`, `*-windows-gnullvm` (for example
-//! `aarch64-pc-windows-gnullvm`), `*-linux-*`, and `*-apple-darwin`.
+//! `aarch64-pc-windows-gnullvm`), `*-windows-msvc`, `*-linux-*`, and
+//! `*-apple-darwin`.
 
 use std::env;
 use std::fs;
@@ -68,12 +71,13 @@ fn main() {
     let target = env::var("TARGET").expect("TARGET is set by cargo");
     let is_windows_gnu = target.ends_with("-windows-gnu");
     let is_windows_gnullvm = target.ends_with("-windows-gnullvm");
-    let is_windows = is_windows_gnu || is_windows_gnullvm;
+    let is_windows_msvc = target.ends_with("-windows-msvc");
+    let is_windows = is_windows_gnu || is_windows_gnullvm || is_windows_msvc;
     let is_unix = target.contains("-linux-") || target.ends_with("-apple-darwin");
     if !is_windows && !is_unix {
         panic!(
             "nodestone-engine: unsupported target `{target}`; supported targets are \
-             *-windows-gnu, *-windows-gnullvm, *-linux-* and *-apple-darwin"
+             *-windows-gnu, *-windows-gnullvm, *-windows-msvc, *-linux-* and *-apple-darwin"
         );
     }
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -83,7 +87,7 @@ fn main() {
         env::var(format!("DEP_LIBTORRENT_NS_SYS_{key}")).unwrap_or_else(|_| {
             panic!(
                 "nodestone-engine: libtorrent-ns-sys did not provide DEP_LIBTORRENT_NS_SYS_{key}; \
-                 add libtorrent-ns-sys 2.1.3-ns.1 or newer to [dependencies]"
+                 add libtorrent-ns-sys 2.1.3-ns.3 or newer to [dependencies]"
             )
         })
     };
@@ -223,8 +227,11 @@ fn main() {
         "libtorrent-rasterbar",
     ));
     if dlls.is_empty() {
+        dlls.extend(dlls_matching(&lt_prefix.join("bin"), "torrent-rasterbar"));
+    }
+    if dlls.is_empty() {
         panic!(
-            "nodestone-engine: no libtorrent-rasterbar*.dll under {}",
+            "nodestone-engine: no libtorrent-rasterbar*.dll or torrent-rasterbar*.dll under {}",
             lt_prefix.join("bin").display()
         );
     }
@@ -244,67 +251,87 @@ fn main() {
             dlls.extend(found);
         }
     }
-    // C++ runtime matching the compiler cc actually used: MinGW's g++ runtime
-    // for *-windows-gnu, or clang's libc++/libunwind for *-windows-gnullvm.
-    let compiler = cxx.clone().unwrap_or_else(|| {
-        if is_windows_gnullvm {
-            "clang++".to_string()
-        } else {
-            "g++".to_string()
+    if is_windows_msvc {
+        // MSVC payloads ship the libtorrent DLL and the app-local CRT runtime
+        // (for example msvcp140.dll and vcruntime140.dll) together in bin.
+        // Stage every DLL the payload carries; nothing comes from the compiler
+        // installation directory.
+        if let Ok(entries) = fs::read_dir(lt_prefix.join("bin")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let is_dll = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case("dll"))
+                    .unwrap_or(false);
+                if is_dll && !dlls.contains(&path) {
+                    dlls.push(path);
+                }
+            }
         }
-    });
-    let compiler_path = resolve_program(compiler.trim()).unwrap_or_else(|| {
-        panic!(
-            "nodestone-engine: cannot locate compiler `{}` on PATH; set CXX to the full \
-             path of the g++ that built the shim",
-            compiler.trim()
-        )
-    });
-    let compiler_dir = compiler_path
-        .parent()
-        .unwrap_or_else(|| {
-            panic!(
-                "compiler path has no directory: {}",
-                compiler_path.display()
-            )
-        })
-        .to_path_buf();
-    if is_windows_gnullvm {
-        let libcxx = dlls_matching(&compiler_dir, "libc++");
-        if libcxx.is_empty() {
-            panic!(
-                "nodestone-engine: no libc++*.dll next to the compiler {}; set CXX to the \
-                 clang++ whose bin directory holds the C++ runtime DLLs",
-                compiler_path.display()
-            );
-        }
-        dlls.extend(libcxx);
-        dlls.extend(dlls_matching(&compiler_dir, "libunwind"));
     } else {
-        let stdcpp = compiler_dir.join("libstdc++-6.dll");
-        if !stdcpp.is_file() {
-            panic!(
-                "nodestone-engine: {} not found next to the compiler {}; set CXX to the \
-                 MinGW g++ whose bin directory holds the runtime DLLs",
-                stdcpp.display(),
-                compiler_path.display()
-            );
-        }
-        dlls.push(stdcpp);
-    }
-    // Put the compiler's `bin` directory on the test process's DLL search path.
-    println!("cargo:rustc-link-search=native={}", compiler_dir.display());
-    if !is_windows_gnullvm {
-        for runtime in ["libgcc_s_seh-1.dll", "libwinpthread-1.dll"] {
-            let candidate = compiler_dir.join(runtime);
-            if candidate.is_file() {
-                dlls.push(candidate);
+        // C++ runtime matching the compiler cc actually used: MinGW's g++ runtime
+        // for *-windows-gnu, or clang's libc++/libunwind for *-windows-gnullvm.
+        let compiler = cxx.clone().unwrap_or_else(|| {
+            if is_windows_gnullvm {
+                "clang++".to_string()
             } else {
-                println!(
-                    "cargo:warning=nodestone-engine: {runtime} not found in {}; the test binary \
-                     will need it on PATH",
-                    compiler_dir.display()
+                "g++".to_string()
+            }
+        });
+        let compiler_path = resolve_program(compiler.trim()).unwrap_or_else(|| {
+            panic!(
+                "nodestone-engine: cannot locate compiler `{}` on PATH; set CXX to the full \
+                 path of the g++ that built the shim",
+                compiler.trim()
+            )
+        });
+        let compiler_dir = compiler_path
+            .parent()
+            .unwrap_or_else(|| {
+                panic!(
+                    "compiler path has no directory: {}",
+                    compiler_path.display()
+                )
+            })
+            .to_path_buf();
+        if is_windows_gnullvm {
+            let libcxx = dlls_matching(&compiler_dir, "libc++");
+            if libcxx.is_empty() {
+                panic!(
+                    "nodestone-engine: no libc++*.dll next to the compiler {}; set CXX to the \
+                     clang++ whose bin directory holds the C++ runtime DLLs",
+                    compiler_path.display()
                 );
+            }
+            dlls.extend(libcxx);
+            dlls.extend(dlls_matching(&compiler_dir, "libunwind"));
+        } else {
+            let stdcpp = compiler_dir.join("libstdc++-6.dll");
+            if !stdcpp.is_file() {
+                panic!(
+                    "nodestone-engine: {} not found next to the compiler {}; set CXX to the \
+                     MinGW g++ whose bin directory holds the runtime DLLs",
+                    stdcpp.display(),
+                    compiler_path.display()
+                );
+            }
+            dlls.push(stdcpp);
+        }
+        // Put the compiler's `bin` directory on the test process's DLL search path.
+        println!("cargo:rustc-link-search=native={}", compiler_dir.display());
+        if !is_windows_gnullvm {
+            for runtime in ["libgcc_s_seh-1.dll", "libwinpthread-1.dll"] {
+                let candidate = compiler_dir.join(runtime);
+                if candidate.is_file() {
+                    dlls.push(candidate);
+                } else {
+                    println!(
+                        "cargo:warning=nodestone-engine: {runtime} not found in {}; the test binary \
+                         will need it on PATH",
+                        compiler_dir.display()
+                    );
+                }
             }
         }
     }
@@ -500,18 +527,37 @@ fn run_layout_probe(
             cmd.env(key, out_dir);
         }
     }
-    cmd.arg("-std=c++17").arg("-w");
-    for include in &includes {
-        cmd.arg(format!("-I{}", include.display()));
-    }
-    for (name, value) in &defines {
-        cmd.arg(define_flag(name, *value));
-    }
-    cmd.arg(native_dir.join("nse_layout_probe.cpp"))
-        .arg("-o")
-        .arg(&exe);
-    if is_windows {
-        cmd.arg("-lws2_32");
+    if tool.is_like_msvc() {
+        cmd.arg("/nologo").arg("/std:c++17").arg("/w");
+        for include in &includes {
+            cmd.arg(format!("/I{}", include.display()));
+        }
+        for (name, value) in &defines {
+            match value {
+                Some(v) => cmd.arg(format!("/D{name}={v}")),
+                None => cmd.arg(format!("/D{name}")),
+            };
+        }
+        cmd.arg(format!("/Fo{}\\", out_dir.display()))
+            .arg(format!("/Fe{}", exe.display()))
+            .arg(native_dir.join("nse_layout_probe.cpp"));
+        if is_windows {
+            cmd.arg("/link").arg("ws2_32.lib");
+        }
+    } else {
+        cmd.arg("-std=c++17").arg("-w");
+        for include in &includes {
+            cmd.arg(format!("-I{}", include.display()));
+        }
+        for (name, value) in &defines {
+            cmd.arg(define_flag(name, *value));
+        }
+        cmd.arg(native_dir.join("nse_layout_probe.cpp"))
+            .arg("-o")
+            .arg(&exe);
+        if is_windows {
+            cmd.arg("-lws2_32");
+        }
     }
     let output = cmd
         .output()
