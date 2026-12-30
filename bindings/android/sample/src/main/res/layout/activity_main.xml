@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp">
+
+        <TextView
+            android:id="@+id/status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingBottom="16dp"
+            android:text="NodeStone Android sample"
+            android:textIsSelectable="true"
+            android:textSize="15sp" />
+
+        <Button
+            android:id="@+id/create_client"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Create client" />
+
+        <Button
+            android:id="@+id/download"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Download version manifest" />
+
+        <Button
+            android:id="@+id/seed_cached"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Seed up to 5 cached torrents" />
+
+        <Button
+            android:id="@+id/toggle_service"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Toggle seeding foreground service" />
+
+        <Button
+            android:id="@+id/close_client"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Close client" />
+
+    </LinearLayout>
+</ScrollView>

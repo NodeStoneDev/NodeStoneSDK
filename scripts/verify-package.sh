@@ -15,6 +15,7 @@ if [ -z "$dist" ] || [ ! -d "$dist" ]; then
     exit 2
 fi
 dist="$(cd "$dist" && pwd)"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/nodestone-verify.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
@@ -610,6 +611,16 @@ for archive in "$dist"/nodestone-sdk-*; do
     base="$(basename "$archive")"
     case "$base" in
         *.sha256) continue ;;
+        nodestone-sdk-android-*.aar)
+            [ -f "$archive.sha256" ] || fail "missing checksum file for $base"
+            sha256_check "$base.sha256" >/dev/null || fail "checksum mismatch for $base"
+            "$python_cmd" "$script_dir/verify-android.py" --aar "$archive" >/dev/null ||
+                fail "Android AAR verification failed: $base"
+            if [[ ! "$base" =~ ^nodestone-sdk-android-[0-9][^/]*-arm64-v8a\.aar$ ]]; then
+                fail "unexpected Android archive name: $base"
+            fi
+            continue
+            ;;
         *.tar.gz) stem="${base%.tar.gz}" ;;
         *.zip) stem="${base%.zip}" ;;
         *) fail "unexpected file in dist: $base" ;;

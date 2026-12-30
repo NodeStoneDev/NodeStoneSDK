@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "nodestone-capi"
-version = "0.5.4"
+version = "0.6.0-pre.1"
 dependencies = [
  "nodestone-core",
  "serde",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "nodestone-core"
-version = "0.5.4"
+version = "0.6.0-pre.1"
 dependencies = [
  "base64 0.22.1",
  "blake2",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "nodestone-engine"
-version = "0.5.4"
+version = "0.6.0-pre.1"
 dependencies = [
  "cc",
  "libtorrent-ns-sys",

@@ -479,7 +479,10 @@ fn write_layout_header(
 ) {
     let host = env::var("HOST").unwrap_or_default();
     let target = env::var("TARGET").unwrap_or_default();
-    let same_arch = arch_of(&host) == arch_of(&target);
+    // The layout probe is a host executable. A cross-compiled target cannot
+    // run it even when host and target share the same architecture (for
+    // example x86_64 Linux -> x86_64 Android).
+    let same_arch = host == target && arch_of(&host) == arch_of(&target);
     let allow_unverified = env::var_os("NODESTONE_ALLOW_UNVERIFIED_LAYOUT").is_some();
     let (fingerprint, verified) = if same_arch {
         (

@@ -23,43 +23,69 @@ enable_testing()
 # ---------------------------------------------------------------------------
 #
 # JNI headers and the JVM library come from the installed JDK.
-find_package(JNI REQUIRED)
-
-# JAVA_HOME, when set, is where `javac` and `jar` are looked for below.
-if(DEFINED ENV{JAVA_HOME})
-    file(TO_CMAKE_PATH "$ENV{JAVA_HOME}" NODESTONE_JAVA_HOME_HINT)
-else()
-    set(NODESTONE_JAVA_HOME_HINT "")
-endif()
-
-message(STATUS "Java JNI includes : ${JNI_INCLUDE_DIRS}")
-message(STATUS "Java JNI libraries: ${JNI_LIBRARIES}")
-
-# ---------------------------------------------------------------------------
-# The JVM import library
-# ---------------------------------------------------------------------------
-
-# Newer CMake exports JNI::JVM; older ones only provide JNI_LIBRARIES, in which
-# the jvm library is listed alongside jawt. Prefer the imported target and fall
-# back to picking the AWT-free member, because a JNI library has no reason to
-# depend on the AWT.
-if(TARGET JNI::JVM)
-    set(NODESTONE_JVM_LIBRARY JNI::JVM)
-else()
-    set(NODESTONE_JVM_LIBRARY "")
-    foreach(_jni_library IN LISTS JNI_LIBRARIES)
-        get_filename_component(_jni_name "${_jni_library}" NAME_WE)
-        string(TOLOWER "${_jni_name}" _jni_name)
-        if(_jni_name MATCHES "^jvm$")
-            set(NODESTONE_JVM_LIBRARY "${_jni_library}")
-        endif()
-    endforeach()
-    if(NOT NODESTONE_JVM_LIBRARY)
-        # Last resort: the first entry, so the configure still succeeds with a
-        # useful link error later rather than failing here with none.
-        list(GET JNI_LIBRARIES 0 NODESTONE_JVM_LIBRARY)
+#
+# Android is different: jni.h ships in the NDK sysroot, the app process already
+# provides the JVM, and the JNI library must not link libjvm. The AAR's Java
+# classes are built by Gradle, so the javac/jar section at the bottom is
+# skipped for Android as well.
+if(ANDROID)
+    if(NOT DEFINED ENV{ANDROID_NDK_ROOT} AND NOT DEFINED ENV{ANDROID_NDK_HOME})
+        message(FATAL_ERROR "ANDROID_NDK_ROOT must point at the NDK used for this build")
     endif()
-    message(STATUS "Java JVM library  : ${NODESTONE_JVM_LIBRARY}")
+    if(DEFINED ENV{ANDROID_NDK_ROOT})
+        file(TO_CMAKE_PATH "$ENV{ANDROID_NDK_ROOT}" _nodestone_android_ndk)
+    else()
+        file(TO_CMAKE_PATH "$ENV{ANDROID_NDK_HOME}" _nodestone_android_ndk)
+    endif()
+    file(GLOB _nodestone_jni_include_dirs
+        "${_nodestone_android_ndk}/toolchains/llvm/prebuilt/*/sysroot/usr/include")
+    if(NOT _nodestone_jni_include_dirs)
+        message(FATAL_ERROR
+            "jni.h not found under ${_nodestone_android_ndk}/toolchains/llvm/prebuilt/*/sysroot/usr/include")
+    endif()
+    set(JNI_INCLUDE_DIRS "${_nodestone_jni_include_dirs}")
+    set(NODESTONE_JVM_LIBRARY "")
+    set(NODESTONE_JAVA_HOME_HINT "")
+    message(STATUS "Java JNI includes (Android NDK): ${JNI_INCLUDE_DIRS}")
+else()
+    find_package(JNI REQUIRED)
+
+    # JAVA_HOME, when set, is where `javac` and `jar` are looked for below.
+    if(DEFINED ENV{JAVA_HOME})
+        file(TO_CMAKE_PATH "$ENV{JAVA_HOME}" NODESTONE_JAVA_HOME_HINT)
+    else()
+        set(NODESTONE_JAVA_HOME_HINT "")
+    endif()
+
+    message(STATUS "Java JNI includes : ${JNI_INCLUDE_DIRS}")
+    message(STATUS "Java JNI libraries: ${JNI_LIBRARIES}")
+
+    # -----------------------------------------------------------------------
+    # The JVM import library
+    # -----------------------------------------------------------------------
+
+    # Newer CMake exports JNI::JVM; older ones only provide JNI_LIBRARIES, in
+    # which the jvm library is listed alongside jawt. Prefer the imported target
+    # and fall back to picking the AWT-free member, because a JNI library has
+    # no reason to depend on the AWT.
+    if(TARGET JNI::JVM)
+        set(NODESTONE_JVM_LIBRARY JNI::JVM)
+    else()
+        set(NODESTONE_JVM_LIBRARY "")
+        foreach(_jni_library IN LISTS JNI_LIBRARIES)
+            get_filename_component(_jni_name "${_jni_library}" NAME_WE)
+            string(TOLOWER "${_jni_name}" _jni_name)
+            if(_jni_name MATCHES "^jvm$")
+                set(NODESTONE_JVM_LIBRARY "${_jni_library}")
+            endif()
+        endforeach()
+        if(NOT NODESTONE_JVM_LIBRARY)
+            # Last resort: the first entry, so the configure still succeeds with
+            # a useful link error later rather than failing here with none.
+            list(GET JNI_LIBRARIES 0 NODESTONE_JVM_LIBRARY)
+        endif()
+        message(STATUS "Java JVM library  : ${NODESTONE_JVM_LIBRARY}")
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -83,6 +109,7 @@ find_library(NODESTONE_LIBRARY
     HINTS
         "${NODESTONE_ROOT}/target/debug"
         "${NODESTONE_ROOT}/target/release"
+        "${NODESTONE_ROOT}/target/aarch64-linux-android/release"
         "${NODESTONE_ROOT}/build"
     DOC "The nodestone C ABI import library (built by cargo)")
 if(NOT NODESTONE_LIBRARY)
@@ -109,9 +136,11 @@ if(NODESTONE_RUNTIME_LIBRARY)
         "${NODESTONE_RUNTIME_LIBRARY}" DIRECTORY)
 endif()
 
-target_link_libraries(nodestone_jni PRIVATE
-    "${NODESTONE_LIBRARY}"
-    ${NODESTONE_JVM_LIBRARY})
+set(NODESTONE_JNI_LINK_LIBRARIES "${NODESTONE_LIBRARY}")
+if(NOT ANDROID)
+    list(APPEND NODESTONE_JNI_LINK_LIBRARIES ${NODESTONE_JVM_LIBRARY})
+endif()
+target_link_libraries(nodestone_jni PRIVATE ${NODESTONE_JNI_LINK_LIBRARIES})
 
 target_include_directories(nodestone_jni PRIVATE
     ${JNI_INCLUDE_DIRS}
@@ -169,6 +198,7 @@ endif()
 # The Java sources (optional: only when a JDK toolchain is present)
 # ---------------------------------------------------------------------------
 
+if(NOT ANDROID)
 find_package(Java COMPONENTS Development QUIET)
 
 if(Java_JAVAC_EXECUTABLE)
@@ -291,4 +321,5 @@ if(Java_JAVAC_EXECUTABLE)
 else()
     message(STATUS "javac not found — the Java sources will not be compiled "
                    "(the native library can still be built)")
+endif()
 endif()

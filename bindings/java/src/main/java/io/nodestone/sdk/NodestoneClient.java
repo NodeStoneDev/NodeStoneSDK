@@ -250,7 +250,7 @@ public final class NodestoneClient implements AutoCloseable {
     public List<TorrentListing> listTorrents() {
         long h = acquire();
         try {
-            return List.of(nativeListTorrents(h));
+            return Collections.unmodifiableList(Arrays.asList(nativeListTorrents(h)));
         } finally {
             release();
         }

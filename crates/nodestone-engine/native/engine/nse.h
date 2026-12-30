@@ -207,6 +207,10 @@ typedef struct nse_session_config
     /* Non-zero suppresses torrent piece payload uploads. Peer wire control,
      * requests and metadata traffic remain available so downloads progress. */
     int32_t block_upload;
+    /* Optional: PEM bundle with extra CA certificates for libtorrent's TLS
+     * connections (trackers and web seeds). NULL or empty keeps the default
+     * system trust store only. */
+    const char *tls_ca_bundle;
 } nse_session_config;
 
 typedef struct nse_file_rename

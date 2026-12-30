@@ -192,13 +192,16 @@ impl Default for ProxyConfig {
     }
 }
 
-/// TLS trust configuration for outgoing HTTPS requests.
+/// TLS trust configuration for outgoing HTTPS requests and libtorrent's TLS
+/// connections (trackers and web seeds).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TlsConfig {
     /// Extra PEM-encoded root certificate files trusted in addition to the
     /// native root store. Each path must exist and contain at least one
-    /// valid PEM certificate; client construction fails with
-    /// `InvalidArgument` otherwise. Compatibility CA sources —
+    /// valid PEM certificate; a file may hold several certificate blocks and
+    /// every one of them is trusted. Client construction fails with
+    /// `InvalidArgument` otherwise, and the list is fixed when the client is
+    /// created (`set_options` cannot change it). Compatibility CA sources —
     /// `NODESTONE_CA_BUNDLE`, `nodestone-ca.pem` beside the Windows SDK
     /// module, and `SSL_CERT_FILE` — are also loaded additively and
     /// best-effort, without affecting this strict validation.
