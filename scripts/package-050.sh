@@ -923,7 +923,7 @@ EOF
 - \`bin/\`：C ABI 原生库 \`nodestone\`（${native_layout}），以及运行时依赖库
 
 引用 \`Nodestone.Sdk.dll\`。原生库按 P/Invoke 名 \`nodestone\` 解析：
-把所有 \`bin/\` 中的文件复制到应用输出目录，或者把 \`bin\` 加入 \`PATH\`。
+把所有 \`bin/\` 中的文件复制到应用输出目录，或者设置 \`NATIVE_DLL_SEARCH_DIRECTORIES\` 指向 \`bin/\`（Linux 也可用 \`LD_LIBRARY_PATH\`，macOS 用 \`DYLD_LIBRARY_PATH\`，Windows 用 \`PATH\`）。
 需要 .NET Framework 4.7.2+ 或 .NET 6+。
 接口声明与 ABI 版本见仓库 \`include/nodestone/nodestone.h\`（ABI 0）和 \`bindings/dotnet/README.md\`。
 EOF
