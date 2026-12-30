@@ -4242,6 +4242,7 @@ impl Client {
         }
         // Apply the download-time upload block before any payload moves.
         let _ = self.sync_upload_rate();
+        let pending_buckets = buckets.iter().filter(|bucket| bucket.pending > 0).count();
         let base_all = tracker.bytes_done;
         let session = self.engine()?;
         let web_seed_mirrors = self.prepared_web_seed_mirrors();
@@ -4311,6 +4312,12 @@ impl Client {
                 add.force_recheck = true;
                 add.renames = std::mem::take(&mut bucket.renames);
                 add.web_seed_mirrors = web_seed_mirrors.clone();
+                add.max_connections = torrent_connection_cap_for_batch(
+                    pending_buckets,
+                    bucket.expected_total,
+                    bucket.pending > 0,
+                    current_options.effective_max_web_seed_connections(),
+                );
                 match session.add_torrent(&bytes, &add) {
                     Ok(id) => {
                         bucket.id = Some(id);
@@ -6795,6 +6802,32 @@ fn remove_wrong_sized_target(destination: &Path, expected_size: i64) -> std::io:
     Ok(true)
 }
 
+const TINY_TORRENT_MAX_CONNECTIONS: i32 = 2;
+const TINY_TORRENT_MAX_BYTES: i64 = 8 * 1024 * 1024;
+
+/// Per-torrent connection cap for a tiny torrent sharing a batch with at
+/// least one other wanted torrent. A tiny snapshot bucket must not open the
+/// full web-seed connection budget alongside the main torrent. This is
+/// libtorrent's total torrent connection cap, so it also bounds ordinary peer
+/// and seeding connections for that tiny torrent.
+fn torrent_connection_cap_for_batch(
+    pending_buckets: usize,
+    expected_total: i64,
+    has_wanted: bool,
+    effective_max_web_seed_connections: i32,
+) -> Option<i32> {
+    if pending_buckets > 1
+        && has_wanted
+        && expected_total > 0
+        && expected_total <= TINY_TORRENT_MAX_BYTES
+        && effective_max_web_seed_connections >= TINY_TORRENT_MAX_CONNECTIONS
+    {
+        Some(TINY_TORRENT_MAX_CONNECTIONS)
+    } else {
+        None
+    }
+}
+
 fn runtime_settings_for(options: &Options) -> RuntimeSettings {
     let web_seeds = options.effective_max_web_seed_connections() as i64;
     let parallel = match options.effective_max_parallel_torrents() {
@@ -7728,6 +7761,78 @@ mod fastresume_tests {
         assert_eq!(tracker.bytes_done, 75);
         let frame = tracker.progress(Some(0), ProgressScope::File, false);
         assert_eq!(frame.bytes_done, 75);
+    }
+}
+
+#[cfg(test)]
+mod torrent_batch_connection_cap_tests {
+    use super::*;
+
+    const MAIN_TOTAL: i64 = 171_549_723;
+    const SNAPSHOT_TOTAL: i64 = 121_400;
+
+    #[test]
+    fn caps_tiny_bucket_sharing_a_batch_with_a_large_torrent() {
+        assert_eq!(
+            torrent_connection_cap_for_batch(2, MAIN_TOTAL, true, 64),
+            None
+        );
+        assert_eq!(
+            torrent_connection_cap_for_batch(2, SNAPSHOT_TOTAL, true, 64),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn caps_tiny_buckets_up_to_and_including_eight_mib() {
+        assert_eq!(torrent_connection_cap_for_batch(2, 1, true, 64), Some(2));
+        assert_eq!(
+            torrent_connection_cap_for_batch(2, TINY_TORRENT_MAX_BYTES, true, 64),
+            Some(2)
+        );
+        assert_eq!(
+            torrent_connection_cap_for_batch(2, TINY_TORRENT_MAX_BYTES + 1, true, 64),
+            None
+        );
+    }
+
+    #[test]
+    fn ignores_single_bucket_or_bucket_without_wanted_payload() {
+        assert_eq!(
+            torrent_connection_cap_for_batch(1, SNAPSHOT_TOTAL, true, 64),
+            None
+        );
+        assert_eq!(
+            torrent_connection_cap_for_batch(2, SNAPSHOT_TOTAL, false, 64),
+            None
+        );
+        assert_eq!(torrent_connection_cap_for_batch(2, 0, true, 64), None);
+        assert_eq!(torrent_connection_cap_for_batch(2, 0, false, 64), None);
+    }
+
+    #[test]
+    fn does_not_raise_a_lower_user_connection_limit() {
+        assert_eq!(
+            torrent_connection_cap_for_batch(2, SNAPSHOT_TOTAL, true, 0),
+            None
+        );
+        assert_eq!(
+            torrent_connection_cap_for_batch(2, SNAPSHOT_TOTAL, true, 1),
+            None
+        );
+        assert_eq!(
+            torrent_connection_cap_for_batch(2, SNAPSHOT_TOTAL, true, 2),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn caps_each_tiny_bucket_in_a_multi_tiny_batch() {
+        let caps: Vec<Option<i32>> = [121_400, 1_048_576, TINY_TORRENT_MAX_BYTES]
+            .into_iter()
+            .map(|total| torrent_connection_cap_for_batch(3, total, true, 64))
+            .collect();
+        assert_eq!(caps, vec![Some(2), Some(2), Some(2)]);
     }
 }
 

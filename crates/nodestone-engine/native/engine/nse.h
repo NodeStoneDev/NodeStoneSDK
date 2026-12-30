@@ -279,6 +279,12 @@ typedef struct nse_add_torrent_params
      * requires torrent_bytes. NULL/0 means the table was absent. */
     const nse_web_seed_mirror_host *web_seed_mirror_hosts;
     int32_t web_seed_mirror_host_count;
+    /* Per-torrent connection limit. Positive values are written to
+     * libtorrent's add_torrent_params::max_connections; <= 0 leaves the
+     * libtorrent default (session-wide limits apply). This is the total
+     * torrent connection cap, covering HTTP web seeds, ordinary peers and
+     * seeding connections alike. */
+    int32_t max_connections;
 } nse_add_torrent_params;
 
 typedef struct nse_file_entry
@@ -441,7 +447,9 @@ int32_t nse_session_totals(nse_session *session, nse_totals *out_totals);
  * and NUL-terminates. Pass buffer = NULL and capacity = 0 to query the size. */
 int64_t nse_session_diagnostics_json(nse_session *session, char *buffer, int64_t capacity);
 /* Enable or disable engine diagnostic event capture (default disabled). While
- * enabled, libtorrent alerts are queued for nse_session_diagnostics_events_json. */
+ * enabled, libtorrent alerts are queued for nse_session_diagnostics_events_json.
+ * Diagnostic capture uses a reduced alert mask (no debug/log chatter) and a
+ * larger alert queue; disabling restores the default mask and clears events. */
 int32_t nse_session_set_diagnostics_enabled(nse_session *session, int32_t enabled);
 /* Drain queued diagnostic alerts as a JSON array of {"type","message"}.
  * Returns the total byte count including NUL, or negative NSE_ERR_*.

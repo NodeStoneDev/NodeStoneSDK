@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -190,27 +190,42 @@ fn read_content(dir: &Path) {
 struct MirrorServer {
     addr: SocketAddr,
     requests: Arc<Mutex<Vec<String>>>,
+    peak_connections: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl MirrorServer {
     fn start() -> MirrorServer {
+        MirrorServer::start_with_delay(Duration::ZERO)
+    }
+
+    fn start_with_delay(response_delay: Duration) -> MirrorServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mirror server");
         listener
             .set_nonblocking(true)
             .expect("nonblocking listener");
         let addr = listener.local_addr().expect("mirror server address");
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let active_connections = Arc::new(AtomicUsize::new(0));
+        let peak_connections = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_requests = Arc::clone(&requests);
+        let thread_active = Arc::clone(&active_connections);
+        let thread_peak = Arc::clone(&peak_connections);
         let thread_stop = Arc::clone(&stop);
         let thread = thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let requests = Arc::clone(&thread_requests);
-                        thread::spawn(move || handle_mirror_request(stream, &requests));
+                        let active = Arc::clone(&thread_active);
+                        let peak = Arc::clone(&thread_peak);
+                        let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(current, Ordering::SeqCst);
+                        thread::spawn(move || {
+                            handle_mirror_request(stream, &requests, response_delay, &active);
+                        });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -222,6 +237,7 @@ impl MirrorServer {
         MirrorServer {
             addr,
             requests,
+            peak_connections,
             stop,
             thread: Some(thread),
         }
@@ -234,6 +250,10 @@ impl MirrorServer {
     fn requests(&self) -> Vec<String> {
         self.requests.lock().unwrap().clone()
     }
+
+    fn peak_connections(&self) -> usize {
+        self.peak_connections.load(Ordering::SeqCst)
+    }
 }
 
 impl Drop for MirrorServer {
@@ -245,7 +265,12 @@ impl Drop for MirrorServer {
     }
 }
 
-fn handle_mirror_request(mut stream: TcpStream, requests: &Mutex<Vec<String>>) {
+fn handle_mirror_request(
+    mut stream: TcpStream,
+    requests: &Mutex<Vec<String>>,
+    response_delay: Duration,
+    active: &AtomicUsize,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut request = Vec::new();
     let mut buffer = [0u8; 4096];
@@ -271,6 +296,7 @@ fn handle_mirror_request(mut stream: TcpStream, requests: &Mutex<Vec<String>>) {
         .and_then(|line| line.split_whitespace().nth(1))
         .map(str::to_owned)
     else {
+        active.fetch_sub(1, Ordering::SeqCst);
         return;
     };
     requests.lock().unwrap().push(target.clone());
@@ -281,6 +307,7 @@ fn handle_mirror_request(mut stream: TcpStream, requests: &Mutex<Vec<String>>) {
         // the mirror URL keeps only the tail below the mount point.
         "/mirror-beta/beta.txt" => NS_BETA,
         _ => {
+            active.fetch_sub(1, Ordering::SeqCst);
             let response =
                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
             let _ = stream.write_all(response);
@@ -304,6 +331,7 @@ fn handle_mirror_request(mut stream: TcpStream, requests: &Mutex<Vec<String>>) {
 
     let response = if let Some((start, end)) = requested_range {
         if start >= body.len() || start > end {
+            active.fetch_sub(1, Ordering::SeqCst);
             let response = format!(
                 "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 body.len()
@@ -331,6 +359,13 @@ fn handle_mirror_request(mut stream: TcpStream, requests: &Mutex<Vec<String>>) {
         response.extend_from_slice(body);
         response
     };
+    if !response_delay.is_zero() {
+        thread::sleep(response_delay);
+    }
+    // Release the occupancy before the client can observe the response and
+    // open its next connection, so cleanup lag is not counted as an extra
+    // concurrent connection.
+    active.fetch_sub(1, Ordering::SeqCst);
     let _ = stream.write_all(&response);
     let _ = stream.flush();
 }
@@ -1249,6 +1284,98 @@ fn diagnostics_events_capture_libtorrent_alerts_and_session_stats() {
 }
 
 #[test]
+fn diagnostics_loopback_download_keeps_progress_alerts_without_chatter() {
+    let temp = TempDir::new("diag-loopback");
+    let root = temp.path();
+    let seed_dir = root.join("seed");
+    let leech_dir = root.join("leech");
+    fs::create_dir_all(&seed_dir).unwrap();
+    write_content(&seed_dir);
+
+    let mut seed_config = base_config(root);
+    seed_config.download_dir = seed_dir.clone();
+    let seeder = Session::new(&seed_config).expect("seeder session");
+    let mut seed_options = AddTorrentOptions::new(&seed_dir);
+    seed_options.force_recheck = true;
+    let seed_id = seeder
+        .add_torrent(TORRENT, &seed_options)
+        .expect("seed add");
+    let seed_port = seeder.listen_port().expect("seeder listen port");
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            let s = seeder.torrent_status(&seed_id).unwrap();
+            s.is_seeding && s.total_done == s.total_wanted && s.total_wanted == 20_041
+        }),
+        "seeder never reached seeding: {:?}",
+        seeder.torrent_status(&seed_id).map(|s| describe(&s))
+    );
+
+    let mut leech_config = base_config(root);
+    leech_config.download_dir = leech_dir.clone();
+    let leecher = Session::new(&leech_config).expect("leecher session");
+    leecher
+        .set_diagnostics_enabled(true)
+        .expect("enable diagnostics");
+    let mut leech_options = AddTorrentOptions::new(&leech_dir);
+    leech_options.initial_peers = vec![format!("{}:{}", Ipv4Addr::LOCALHOST, seed_port)];
+    let leech_id = leecher
+        .add_torrent(TORRENT, &leech_options)
+        .expect("leech add");
+    let downloaded = wait_until(Duration::from_secs(30), || {
+        let s = leecher.torrent_status(&leech_id).unwrap();
+        s.is_finished && s.total_wanted_done == s.total_wanted && s.total_wanted == 20_041
+    });
+    assert!(
+        downloaded,
+        "leecher never finished: {:?}",
+        leecher.torrent_status(&leech_id).map(|s| describe(&s))
+    );
+
+    let events = leecher
+        .diagnostics_events_json()
+        .expect("diagnostics events");
+    for kind in ["piece_finished", "file_completed"] {
+        let needle = format!("\"type\":\"{kind}\"");
+        assert!(
+            events.contains(&needle),
+            "diagnostics missing {kind}: {events}"
+        );
+    }
+    assert!(
+        events.contains("\"type\":\"block_finished\"")
+            || events.contains("\"type\":\"block_downloading\""),
+        "diagnostics missing block progress: {events}"
+    );
+    for chatter in [
+        "peer_log",
+        "torrent_log",
+        "picker_log",
+        "session_log",
+        "dht_log",
+        "port_mapping_log",
+        "incoming_request",
+    ] {
+        let needle = format!("\"type\":\"{chatter}\"");
+        assert!(
+            !events.contains(&needle),
+            "diagnostics must not capture chatter {chatter}: {events}"
+        );
+    }
+
+    leecher
+        .set_diagnostics_enabled(false)
+        .expect("disable diagnostics");
+    assert_eq!(
+        leecher
+            .diagnostics_events_json()
+            .expect("events after disabling"),
+        "[]"
+    );
+    seeder.shutdown().expect("shutdown seeder");
+    leecher.shutdown().expect("shutdown leecher");
+}
+
+#[test]
 fn runtime_web_seed_switch_blocks_and_resumes_mirror_download() {
     let server = MirrorServer::start();
     let temp = TempDir::new("web-seed-switch");
@@ -1436,6 +1563,68 @@ fn web_seed_mirrors_supply_mirror_urls_for_download() {
     assert!(
         requests.iter().all(|path| path.starts_with("/mirror-")),
         "unexpected non-mirror requests: {requests:?}"
+    );
+    session.shutdown().expect("shutdown");
+}
+
+#[test]
+fn max_connections_option_caps_torrent_connections() {
+    // Holding mirror responses open gives libtorrent's web-seed lanes time to
+    // ramp up. Without a per-torrent cap this fixture opens many speculative
+    // connections (observed peaks well above 2); with max_connections = 2
+    // both the HTTP mirror and the torrent status must stay within the cap.
+    const CAP: usize = 2;
+    let server = MirrorServer::start_with_delay(Duration::from_millis(1500));
+    let temp = TempDir::new("max-connections");
+    let mut config = base_config(temp.path());
+    config.source_filter = 1;
+    config.enable_peers = false;
+    let session = Session::new(&config).expect("session");
+    let save = temp.path().join("download");
+    let alpha_base = format!("http://{}/mirror-alpha", server.addr());
+    let beta_base = format!("http://{}/mirror-beta", server.addr());
+    let mut options = AddTorrentOptions::new(&save);
+    options.max_connections = Some(CAP as i32);
+    options.web_seed_mirrors = vec![
+        WebSeedMirrorHost {
+            host: "libraries.minecraft.net".to_owned(),
+            mounts: vec![WebSeedMirrorMount {
+                from: String::new(),
+                to: vec![alpha_base],
+            }],
+        },
+        WebSeedMirrorHost {
+            host: "piston-meta.mojang.com".to_owned(),
+            mounts: vec![WebSeedMirrorMount {
+                from: "fixture/".to_owned(),
+                to: vec![beta_base],
+            }],
+        },
+    ];
+    let id = session
+        .add_torrent(NS_FIXTURE_TORRENT, &options)
+        .expect("add NCP torrent with connection cap");
+
+    let mut max_status_peers = 0u32;
+    let finished = wait_until(Duration::from_secs(20), || {
+        let status = session.torrent_status(&id).expect("status");
+        max_status_peers = max_status_peers.max(status.num_peers);
+        status.is_finished || status.progress > 0.999
+    });
+    assert!(
+        finished,
+        "capped mirror download never finished: {:?}",
+        session.torrent_status(&id).map(|s| describe(&s))
+    );
+
+    let peak_connections = server.peak_connections();
+    assert!(
+        (1..=CAP).contains(&peak_connections),
+        "mirror observed {peak_connections} concurrent connections under cap {CAP}"
+    );
+    assert!(
+        max_status_peers <= CAP as u32,
+        "torrent status reported {max_status_peers} peers under cap {CAP}"
     );
     session.shutdown().expect("shutdown");
 }

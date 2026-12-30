@@ -897,6 +897,7 @@ impl Session {
                 mirrors.hosts.as_ptr()
             },
             web_seed_mirror_host_count: mirrors.hosts.len() as i32,
+            max_connections: options.max_connections.unwrap_or(-1),
         };
         let result = self.add_raw(&raw);
         // keep the mirror buffers (pointed to by raw) alive across the call.
@@ -940,6 +941,7 @@ impl Session {
                 .map_err(|_| EngineError::InvalidArgument("too many initial peers".to_owned()))?,
             web_seed_mirror_hosts: ptr::null(),
             web_seed_mirror_host_count: 0,
+            max_connections: -1,
         };
         self.add_raw(&raw)
     }
@@ -1398,6 +1400,12 @@ pub struct AddTorrentOptions {
     /// `info["ns-mirrors"]` fallback applies normally. Ignored for magnet
     /// additions (which reject a non-empty table).
     pub web_seed_mirrors: Vec<WebSeedMirrorHost>,
+    /// Per-torrent connection limit written to libtorrent's
+    /// `add_torrent_params::max_connections`. `None` (or a non-positive
+    /// value) leaves the libtorrent default so session-wide limits apply.
+    /// This is libtorrent's total torrent connection cap, so it applies to
+    /// HTTP web seeds, ordinary peers and seeding connections alike.
+    pub max_connections: Option<i32>,
 }
 
 impl AddTorrentOptions {
@@ -1412,6 +1420,7 @@ impl AddTorrentOptions {
             initial_peers: Vec::new(),
             resume_data: None,
             web_seed_mirrors: Vec::new(),
+            max_connections: None,
         }
     }
 }

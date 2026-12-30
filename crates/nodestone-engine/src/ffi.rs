@@ -183,6 +183,7 @@ pub struct NseAddTorrentParams {
     pub initial_peer_count: i32,
     pub web_seed_mirror_hosts: *const NseWebSeedMirrorHost,
     pub web_seed_mirror_host_count: i32,
+    pub max_connections: i32,
 }
 
 impl Default for NseAddTorrentParams {
@@ -203,6 +204,7 @@ impl Default for NseAddTorrentParams {
             initial_peer_count: 0,
             web_seed_mirror_hosts: std::ptr::null(),
             web_seed_mirror_host_count: 0,
+            max_connections: -1,
         }
     }
 }
