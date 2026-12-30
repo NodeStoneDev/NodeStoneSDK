@@ -22,10 +22,10 @@ cargo test --workspace
 ```
 
 - **核心单元测试**：位于 `crates/nodestone-core/src` 各模块内，覆盖 URL 规范化与 NSFID、清单解析与签名、种子元数据、存储事务、配置合并、HTTP 重试与取消、上传策略等。
-- **核心集成测试**：位于 `crates/nodestone-core/tests/`，包括 `client_direct`、`client_parity`、`client_seed`、`client_torrent`、`config_parity`、`cache_layout`、`http_config`、`http_parity`、`metadata_parity`、`torrent_protocol`；使用本地夹具与回环 HTTP 服务模拟清单源、直链与种子下载。
-- **离线端到端测试**：`e2e_offline_matrix`、`e2e_recovery`、`e2e_http_codec`、`e2e_manifest_lifecycle`、`e2e_proxy_paths`、`e2e_tracker_seed` 与 `e2e_transfer_failure` 组合多个提供方、gzip/deflate 解码、HTTP 重定向与代理路径、清单刷新清理与未展开种子恢复、损坏的 `.resume`、指纹不匹配重检、跨进程重启、反复创建销毁、传输中断与磁盘空间不足预检；`e2e_recovery` 通过子进程 helper 模拟重启。
+- **核心集成测试**：位于 `crates/nodestone-core/tests/`，包括 `async_api`、`client_direct`、`client_parity`、`client_seed`、`client_torrent`、`config_parity`、`cache_layout`、`http_config`、`http_parity`、`http_trace`、`metadata_parity`、`torrent_protocol`；使用本地夹具与回环 HTTP 服务模拟清单源、直链与种子下载，`async_api` 覆盖不依赖异步运行时的 future 封装。
+- **离线端到端测试**：`e2e_offline_matrix`、`e2e_recovery`、`e2e_http_codec`、`e2e_manifest_lifecycle`、`e2e_proxy_paths`、`e2e_tracker_seed`、`e2e_transfer_failure` 与 `e2e_resume` 组合多个提供方、gzip/deflate 解码、HTTP 重定向与代理路径、清单刷新清理与未展开种子恢复、损坏的 `.resume`、指纹不匹配重检、跨进程重启、反复创建销毁、传输中断与磁盘空间不足预检；`e2e_recovery` 通过子进程 helper 模拟重启；`e2e_resume` 覆盖直链断点续传（Range/If-Range、200/416 回退与单次完整性重试）。
 - **引擎测试**：`crates/nodestone-engine/tests/engine.rs` 使用真实 libtorrent 会话与本地构造的种子文件，覆盖会话生命周期、文件选择、代理配置、统计与状态轮询。
-- **C ABI 测试**：`crates/nodestone-capi/src/tests.rs` 直接调用导出函数，覆盖 ABI 与版本字符串、错误对象结构、批量结果顺序、进度终态帧、取消、回调内关闭句柄、并发句柄、同步日志回调以及代理与 TLS 选项校验；`crates/nodestone-capi/tests/` 下的集成测试编译真实的 C 调用入口并覆盖离线一致性、字符串释放与重复调用。
+- **C ABI 测试**：`crates/nodestone-capi/src/tests.rs` 直接调用导出函数，覆盖 ABI 与版本字符串、错误对象结构、批量结果顺序、进度终态帧、取消、回调内关闭句柄、并发句柄、同步日志回调以及代理与 TLS 选项校验；`crates/nodestone-capi/tests/` 下的集成测试编译真实的 C 调用入口并覆盖离线一致性、字符串释放与重复调用，`async_jobs` 覆盖异步任务句柄的一致性。
 
 ### C 冒烟测试
 
