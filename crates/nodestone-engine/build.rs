@@ -564,7 +564,11 @@ fn run_layout_probe(
         .unwrap_or_else(|e| panic!("nodestone-engine: cannot run the layout probe compiler: {e}"));
     if !output.status.success() {
         panic!(
-            "nodestone-engine: layout probe compilation failed:\n{}",
+            "nodestone-engine: layout probe compilation failed ({}, `{}` arguments {:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            cmd.get_program().to_string_lossy(),
+            cmd.get_args().collect::<Vec<_>>(),
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -584,7 +588,9 @@ fn run_layout_probe(
         .unwrap_or_else(|e| panic!("nodestone-engine: cannot execute the layout probe: {e}"));
     if !output.status.success() {
         panic!(
-            "nodestone-engine: layout probe execution failed:\n{}",
+            "nodestone-engine: layout probe execution failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
     }
