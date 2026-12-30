@@ -28,7 +28,11 @@ public class MinimalDownload {
         String url = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
         try (NodestoneClient client = NodestoneClient.create(
-                Provider.minecraft(), cacheDir, downloadDir, Options.builder().build())) {
+                Provider.minecraft(), cacheDir, downloadDir,
+                Options.builder()
+                        .enableLsd(Options.TriState.ENABLED)
+                        .uploadPolicy(UploadPolicy.of(false, false, true))
+                        .build())) {
             BatchResult batch = client.downloadFiles(
                     List.of(FileRequest.of(url)),
                     progress -> {

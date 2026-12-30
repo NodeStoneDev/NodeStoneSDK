@@ -21,7 +21,17 @@ using NodestoneClient client = NodestoneClient.Create(
     Provider.Minecraft(),
     cacheDir,
     downloadDir,
-    new NodestoneOptions { MaxWebSeedConnections = 64 });
+    new NodestoneOptions
+    {
+        MaxWebSeedConnections = 64,
+        EnableLsd = true,
+        UploadPolicy = new UploadPolicy
+        {
+            SeedOnMetered = false,
+            UploadWhileDownloading = false,
+            DetectNetworkCost = true
+        }
+    });
 
 BatchResult batch = client.DownloadFiles(
     new[] { new FileRequest(url) },

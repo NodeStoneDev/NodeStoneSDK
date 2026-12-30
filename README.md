@@ -103,7 +103,7 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bi
 
 完整索引与编写约定见 [docs/README.md](docs/README.md)。常用入口按主题分组：
 
-- 接入与使用：[客户端指南](docs/client-guide.md)、[启动器集成](docs/launcher-integration.md)、[做种与上传控制](docs/seeding.md)
+- 接入与使用：[五分钟快速开始](docs/quickstart.md)、[客户端指南](docs/client-guide.md)、[启动器集成](docs/launcher-integration.md)、[做种与上传控制](docs/seeding.md)
 - 构建与维护：[构建指南](docs/building.md)、[测试说明](docs/testing.md)、[发布流程](docs/release-playbook.md)、[可复现构建](docs/reproducible-build.md)、[维护路线](docs/roadmap.md)
 - 架构与协议：[架构说明](docs/architecture.md)、[C ABI 0 参考](docs/c-api-v0.md)、[协议映射](docs/design/protocol-mapping.md)、[libtorrent 补丁](docs/libtorrent-patch.md)
 
