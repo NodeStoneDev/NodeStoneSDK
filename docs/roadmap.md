@@ -10,17 +10,18 @@
 - **C ABI 0**：`include/nodestone/nodestone.h` 与 `crates/nodestone-capi` 导出 `nodestone_*` 符号，以 JSON 信封传递请求与结果；句柄、取消、同步回调、进度终态帧与错误映射已有自动化测试，C 冒烟测试可在三平台独立编译运行。
 - **语言绑定**：Java JNI 绑定与 .NET `Nodestone.Sdk` 绑定均已构建，并提供跨调用持久日志监听、做种控制面、冒烟、离线一致性、压力与做种冒烟测试工程。
 - **离线测试与基线**：`crates/nodestone-core/tests/` 下的离线矩阵、恢复、HTTP 编解码、清单生命周期、代理路径、做种回取与传输失败测试覆盖多提供方、缓存、修订回滚、代理、限速、计费、批量并发、取消、重启恢复与磁盘空间预检；`crates/nodestone-capi/tests/` 与 `scripts/benchmark.sh` 提供 C ABI 集成测试和回环性能基线。
-- **发布与打包**：`scripts/package-050.sh` 负责把已构建产物整理为 native、java、dotnet 三类发布包，收集运行时依赖并生成 `sbom.cdx.json`、`THIRD-PARTY-NOTICES.txt`、`licenses/`、`native.json` 与 `sha256sums.txt`；发布工作流覆盖 Linux x64/arm64、Windows x64 与 macOS arm64/x64，用规范化 `pack.py` 生成归档，由 `verify` 任务解包校验后再创建预发布或正式发布。
+- **发布与打包**：`scripts/package-050.sh` 负责把已构建产物整理为 native、java、dotnet 三类发布包，收集运行时依赖并生成 `sbom.cdx.json`、`THIRD-PARTY-NOTICES.txt`、`licenses/`、`native.json` 与 `sha256sums.txt`；发布工作流覆盖 Linux x64/arm64、Windows x64/arm64、macOS arm64/x64 与 Android arm64，用规范化 `pack.py` 生成归档，由 `verify` 任务解包校验后再创建预发布或正式发布。
+- **Android（arm64-v8a AAR）**：`bindings/android` Gradle 工程与 `scripts/build-android.sh` 产出 `nodestone-sdk-android-<version>-arm64-v8a.aar`（`minSdk 26`），内含 Java 绑定、静态 OpenSSL 3.6.2 的 `libnodestone.so`/`libnodestone_jni.so`/`libtorrent-rasterbar.so` 与 NDK `libc++_shared.so`。`AndroidTrust` 从默认 `TrustManager` 导出 PEM 信任锚，经 `tlsExtraRootCertificates` 同时供 HTTP 与 libtorrent（`ns_tls_ca_bundle` 会话设置）使用；`NodestoneSeedService` 提供可选的 `dataSync` 做种前台服务。`verify-android.py` 校验 ELF ABI、16KB 对齐、SONAME、`DT_NEEDED`、OpenSSL 符号隐藏与 AAR 内容。
 
 ## 平台与验证现状
 
-| 范围 | Linux x64 / arm64 | Windows x64 | Windows arm64 | macOS arm64 / x64 |
-| --- | --- | --- | --- | --- |
-| 持续集成 `ci.yml` | Rust 格式、Clippy 与工作区测试；C 冒烟；Java 与 .NET 绑定构建及冒烟 | 与 Linux 相同的 Rust、C 与绑定步骤 | 不在默认门槛（发布工作流构建） | 不在默认门槛（发布工作流构建） |
-| 发布 `native-release.yml` | release 构建与测试；C 冒烟；Java 与 .NET 构建测试；打包 | 同左 | 同左 | 同左 |
-| 发布产物 | native、java、dotnet 三类归档及校验文件 | 同左 | 同左 | 同左 |
+| 范围 | Linux x64 / arm64 | Windows x64 | Windows arm64 | macOS arm64 / x64 | Android arm64 |
+| --- | --- | --- | --- | --- | --- |
+| 持续集成 `ci.yml` | Rust 格式、Clippy 与工作区测试；C 冒烟；Java 与 .NET 绑定构建及冒烟 | 与 Linux 相同的 Rust、C 与绑定步骤 | 不在默认门槛（发布工作流构建） | 不在默认门槛（发布工作流构建） | `android-arm64`：构建 AAR 与示例、lint、仪器测试编译；设备测试不在默认门槛 |
+| 发布 `native-release.yml` | release 构建与测试；C 冒烟；Java 与 .NET 构建测试；打包 | 同左 | 同左 | 同左 | `android-arm64`：构建 AAR 与示例、校验静态约束并随包发布 |
+| 发布产物 | native、java、dotnet 三类归档及校验文件 | 同左 | 同左 | 同左 | `nodestone-sdk-android-<version>-arm64-v8a.aar` 与 `.sha256` |
 
-发布工作流在推送 `native-v*` 标签时执行打包、逐平台归档校验并发布；手动触发只构建、校验并上传工作流产物，不创建发布。带后缀的版本号会自动标记为预发布。持续集成和发布工作流当前都在 Linux x64/arm64、Windows x64、Windows arm64 与 macOS arm64/x64 上执行。
+发布工作流在推送 `native-v*` 标签时执行打包、逐平台归档校验并发布；手动触发只构建、校验并上传工作流产物，不创建发布。带后缀的版本号会自动标记为预发布。持续集成和发布工作流当前都在 Linux x64/arm64、Windows x64、Windows arm64、macOS arm64/x64 与 Android arm64 上执行；Android 的仪器测试与真机/模拟器验收需 arm64 设备，ARM 运行环境尚未接入默认 CI 门槛。
 
 `ci.yml` 另有 `windows-x64-msvc` 任务，在 MSVC 工具链上使用 `libtorrent-ns-sys` 的 `windows-x64-msvc` 预编译原生包运行 Rust 格式、Clippy 与工作区测试。
 
@@ -28,7 +29,7 @@
 
 ### 平台与发布
 
-1. **其他平台**：发布构建与打包矩阵为 Linux x64/arm64、Windows x64、Windows arm64（MSYS2 CLANGARM64、`aarch64-pc-windows-gnullvm`）与 macOS arm64/x64；Rust 引擎在 0.5.4 起额外支持 Windows x64 MSVC，由 `libtorrent-ns-sys` 原生包与 `ci.yml` 的 `windows-msvc` 任务覆盖。Windows native 发布包附带 MSVC 导入库 `nodestone.lib`，供 MSVC 程序链接并消费现有 C ABI。
+1. **其他平台**：发布构建与打包矩阵为 Linux x64/arm64、Windows x64、Windows arm64（MSYS2 CLANGARM64、`aarch64-pc-windows-gnullvm`）、macOS arm64/x64 与 Android arm64（仅 AAR、`minSdk 26`，不含 x86_64/armv7）；Rust 引擎在 0.5.4 起额外支持 Windows x64 MSVC，由 `libtorrent-ns-sys` 原生包与 `ci.yml` 的 `windows-msvc` 任务覆盖。Windows native 发布包附带 MSVC 导入库 `nodestone.lib`，供 MSVC 程序链接并消费现有 C ABI。
 2. **归档安装冒烟**：`verify` 任务已解包检查布局、动态库标识、运行时依赖闭包与 ABI 标识，但尚未在干净环境实际编译并运行 C/Java/.NET 冒烟；验收步骤已整理在 [real-network-acceptance.md](real-network-acceptance.md)，仍需按平台实际执行并记录结果。
 3. **裁剪体积基线**：Linux、Windows 与 macOS 的库体积基线和回归阈值尚未在固定 runner 上采集，需记录后再设阈值。
 
@@ -41,3 +42,4 @@
 5. **沉淀人工真实网络验收**：真实清单刷新、完整下载、回环做种回取、长时间做种与跨公网对等节点仍主要靠人工验收，自动化测试保持离线。检查项、命令与记录模板见 [real-network-acceptance.md](real-network-acceptance.md)；Linux 与 macOS 的真实网络验证仍待按清单执行并归档结果，如需定期运行，应使用独立于常规持续集成的任务并显式允许公网访问。
 6. **建立性能回归门槛**：`scripts/benchmark.sh` 已提供回环 HTTP 与 libtorrent 的 JSON 基线；后续应在固定硬件与参数下采集各平台数据，确定吞吐、进度帧频率、回调开销与做种上传速率的可接受波动范围，再决定是否纳入发布前检查。
 7. **稳定版本后的维护**：0.5.x 为当前稳定版本线（最新 0.5.4）；后续仍需按 [real-network-acceptance.md](real-network-acceptance.md) 完成尚未记录的真实网络验收，补充安装冒烟与裁剪/性能基线。若需要不兼容调整，必须提升 ABI 版本并同步更新库名与文档。
+8. **Android 设备验收**：`android-arm64` CI 与发布任务目前只做交叉构建、静态校验、lint 与仪器测试编译，尚未在 arm64 真机/模拟器上运行 `connectedDebugAndroidTest`、16KB 页设备验证、HTTPS 下载、`AndroidTrust` 正反例、`NodestoneSeedService` 前台通知/`onTimeout()` 停止与 release 混淆示例冒烟；首次设备运行结果需补记到 [bindings/android/README.md](../bindings/android/README.md)。

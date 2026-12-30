@@ -17,6 +17,7 @@
 | Boost / OpenSSL | 由 `libtorrent-ns-sys` 原生包提供头文件与运行库；仅重建原生包时需要开发包 | libtorrent 的构建与链接依赖 |
 | JDK | 17，包含 JNI 头文件与导入库 | 构建、测试 Java 绑定 |
 | .NET SDK | 8.0.x（CI 验证版本） | 构建与运行 .NET 绑定和冒烟项目 |
+| Android 工具链 | 仅构建 Android AAR 时需要：JDK 17、Gradle 8.9+、Android SDK platform 35 / build-tools 35.0.0、NDK r28c（`28.2.13676358`）、Rust `aarch64-linux-android` 目标、Perl、`patchelf` 与 Boost 头文件 | 构建 arm64-v8a AAR、示例应用与仪器测试编译 |
 | 其他工具 | Git、Python 3.8+；Linux 打包时另需 `patchelf` | 拉取脚本写 `.pin.json`；打包脚本生成 SBOM、NOTICES、`native.json` 与归档 |
 
 Linux CI 与发布任务的完整依赖集合为 `build-essential cmake ninja-build git pkg-config libboost-dev libssl-dev libsqlite3-dev zlib1g-dev`；macOS 发布任务使用 Homebrew 的 `cmake`、`ninja`、`boost`、`openssl@3`；Windows x64 CI 在 MSYS2 UCRT64 中安装 GCC、CMake、Ninja、make、Perl、SQLite、zlib、Boost、Python 与 Git，并从锁定源码构建最小静态 OpenSSL；Windows arm64 发布任务在 MSYS2 CLANGARM64 中安装 clang、lld、CMake、Ninja、OpenSSL、SQLite、zlib、Boost、Python 与 Git。Rust 使用 `stable` 工具链并安装 `rustfmt`、`clippy` 组件；Windows x64 使用 `stable-x86_64-pc-windows-gnu`，Windows arm64 使用 `stable` 并安装 `aarch64-pc-windows-gnullvm` 目标。
@@ -113,6 +114,9 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke -c Release --no-
 ```
 
 运行冒烟项目前，需要让动态加载器找到 `nodestone` 及其依赖。Windows 可设置 `NODESTONE_NATIVE_DIR=target\debug`，冒烟项目的 csproj 会把 `nodestone.dll` 复制到输出目录；其余依赖库仍要出现在 `PATH` 中。Linux 与 macOS 使用 `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`，或使用运行时的 `NATIVE_DLL_SEARCH_DIRECTORIES`。找不到库会得到 `DllNotFoundException`，缺少导出符号会得到 `EntryPointNotFoundException`；细节与 API 对照见 [bindings/dotnet/README.md](../bindings/dotnet/README.md)。
+
+## Android arm64 AAR
+仅发布 `arm64-v8a` AAR（`minSdk 26`），需 Linux、JDK 17、Gradle 8.9+、Android SDK 35、NDK r28c 与 `aarch64-linux-android` Rust 目标。运行 `scripts/build-android.sh --with-sample` 产出 `build-android/dist/nodestone-sdk-android-<version>-arm64-v8a.aar(.sha256)`：脚本构建静态 OpenSSL 3.6.2、锁定 libtorrent（`ns_tls_ca_bundle` 已包含在固定提交中）、`libnodestone.so` 与 `libnodestone_jni.so`，再由 Gradle 组装 AAR 并由 `verify-android.py` 静态校验 ABI、16KB 对齐、SONAME、`DT_NEEDED`、OpenSSL 符号隐藏与 AAR 内容。交叉编译设置 `NODESTONE_ALLOW_UNVERIFIED_LAYOUT=1`，只关闭布局探针运行期校验，裁剪 stamp 仍校验；x86_64 仅由 CI 仪器测试以 `--jni-only` 使用。CI 的 `android-arm64`、`android-instrumented` 与发布任务及真机验收见 [bindings/android/README.md](../bindings/android/README.md)。
 
 ## 发布打包与元数据
 

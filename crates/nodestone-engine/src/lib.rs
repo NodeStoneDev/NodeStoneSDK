@@ -377,6 +377,10 @@ pub struct SessionConfig {
     pub no_proxy: Option<String>,
     /// Router port-mapping mode (default [`NatTraversal::Auto`]).
     pub nat_traversal: NatTraversal,
+    /// Optional PEM bundle with extra CA certificates for libtorrent's TLS
+    /// connections (trackers and web seeds). `None` keeps the default system
+    /// trust store only.
+    pub tls_ca_bundle: Option<PathBuf>,
 }
 
 /// Session tuning knobs that may be changed while the session is running.
@@ -428,6 +432,7 @@ impl Default for SessionConfig {
             proxy_url: None,
             no_proxy: None,
             nat_traversal: NatTraversal::Auto,
+            tls_ca_bundle: None,
         }
     }
 }
@@ -559,6 +564,17 @@ impl Session {
             (None, None)
         };
 
+        let tls_ca_bundle = config
+            .tls_ca_bundle
+            .as_deref()
+            .map(|path| {
+                let text = path.to_str().ok_or_else(|| {
+                    EngineError::InvalidArgument("tls_ca_bundle path is not valid UTF-8".to_owned())
+                })?;
+                string_cstring("tls_ca_bundle", text)
+            })
+            .transpose()?;
+
         let raw = NseSessionConfig {
             download_dir: download_dir.as_ptr(),
             state_dir: state_dir.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
@@ -590,6 +606,7 @@ impl Session {
             enable_web_seeds: i32::from(config.enable_web_seeds),
             enable_trackers: i32::from(config.enable_trackers),
             block_upload: i32::from(config.upload_blocked),
+            tls_ca_bundle: tls_ca_bundle.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
         };
 
         let mut handle: *mut ffi::NseSession = ptr::null_mut();

@@ -234,3 +234,7 @@ NodeStone 基于 BitTorrent，上传能帮助其他用户更快下载。下载�
 - [ ] 只有用户明确同意后才启用配置 2；界面写清上传内容、限额、随时可关且关闭不影响下载速度
 - [ ] 包里带了 libtorrent 运行时依赖、`native.json`，Java/.NET 绑定与核心库同版本
 - [ ] 清单刷新失败不会阻止启动；启动器诊断信息里记录了 SDK 版本
+
+## 13. Android 宿主要点
+- 产物是 `arm64-v8a` AAR（`minSdk 26`），带 `AndroidTrust` 与 `NodestoneSeedService`；`create()` 阻塞需放工作线程，存储用 `Context.getFilesDir()`/`getExternalFilesDir()` 下的绝对路径，接入与权限见 [bindings/android/README.md](../bindings/android/README.md)。信任根由 `AndroidTrust.exportTrustBundle(context)` 从默认 `TrustManager` 导出 PEM 后经 `Options.tlsExtraRootCertificates` 传入（只桥接信任锚，不执行 `pin-set`/自定义 `TrustManager`/明文策略；`setOptions` 不接受修改 `tls`，信任变化需重建客户端）。
+- 做种仍需用户同意后走配置 2；后台保持在前台启动 `NodestoneSeedService.start(context, ...)`（`dataSync` 前台服务，持 `PARTIAL_WAKE_LOCK` 与已授权的 Wi-Fi `MulticastLock`），Android 15 的 `dataSync` 每 24 小时最多 6 小时，超时回调 `onTimeout()` 自行停止；服务不创建或关闭客户端、不在后台自启，网络切换不自动重建会话。Android 宿主用 `ConnectivityManager.NetworkCallback` 的 `NET_CAPABILITY_NOT_METERED` 驱动 `client.setNetworkCost(...)`。

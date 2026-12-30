@@ -104,6 +104,7 @@ pub struct NseSessionConfig {
     pub enable_web_seeds: i32,
     pub enable_trackers: i32,
     pub block_upload: i32,
+    pub tls_ca_bundle: *const c_char,
 }
 
 impl Default for NseSessionConfig {
@@ -134,6 +135,7 @@ impl Default for NseSessionConfig {
             enable_web_seeds: 1,
             enable_trackers: 1,
             block_upload: 0,
+            tls_ca_bundle: std::ptr::null(),
         }
     }
 }

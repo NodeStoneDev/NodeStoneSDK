@@ -18,6 +18,7 @@ NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下�
 | `crates/nodestone-capi/` | 公开 C ABI 0，导出 `nodestone_*` 符号与 JSON 接口 |
 | `c/` | C 语言冒烟测试 `c/tests/smoke.c` |
 | `bindings/java/` | Java JNI 绑定与 `SmokeTest`、`SeedingSmokeTest` |
+| `bindings/android/` | Android arm64 AAR 的 Gradle 工程、信任锚桥接与做种前台服务辅助类 |
 | `bindings/dotnet/` | .NET 绑定 `Nodestone.Sdk` 与冒烟测试工程 |
 | `bindings/test-fixtures/` | 绑定测试使用的离线夹具 |
 | `include/nodestone/nodestone.h` | 公开 C ABI 头文件 |

@@ -4,7 +4,8 @@ name: native-release
 # every supported release platform. A `native-v*` tag publishes the artifacts
 # as a GitHub release (pre-releases get the pre-release flag); a manual
 # workflow_dispatch run only builds and uploads workflow artifacts, so the
-# packaging path can be exercised before tagging.
+# packaging path can be exercised before tagging. crates.io publishing only
+# runs for stable tags: a pre-release version (one containing '-') skips it.
 
 on:
   push:
@@ -29,6 +30,27 @@ env:
   NODESTONE_TRIM_LEVEL: "2"
 
 jobs:
+  release-meta:
+    name: resolve-release
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Resolve version
+        id: version
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#native-v}"
+          else
+            version="${{ inputs.version }}"
+          fi
+          test -n "$version"
+          case "$version" in *-*) prerelease=true ;; *) prerelease=false ;; esac
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
+
   linux-x64:
     name: linux-x64
     runs-on: ubuntu-24.04
@@ -844,9 +866,74 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  android-arm64:
+    name: android-arm64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Resolve release version
+        id: version
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#native-v}"
+          else
+            version="${{ inputs.version }}"
+          fi
+          test -n "$version"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build git perl patchelf \
+            libboost-dev zlib1g-dev
+          (yes || true) | sdkmanager --licenses >/dev/null
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          curl -fsSL -o /tmp/gradle-8.9-bin.zip https://services.gradle.org/distributions/gradle-8.9-bin.zip
+          sudo unzip -q /tmp/gradle-8.9-bin.zip -d /opt
+          echo "/opt/gradle-8.9/bin" >> "$GITHUB_PATH"
+
+      - name: Build AAR and sample
+        env:
+          NODESTONE_RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: scripts/build-android.sh --with-sample
+
+      - name: Stage release artifacts
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          mkdir -p dist
+          cp -f "build-android/dist/nodestone-sdk-android-${VERSION}-arm64-v8a.aar" dist/
+          cp -f "build-android/dist/nodestone-sdk-android-${VERSION}-arm64-v8a.aar.sha256" dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android-arm64
+          path: dist/*
+          if-no-files-found: error
+
   verify:
     name: verify-packages
-    needs: [linux-x64, linux-arm64, windows, windows-arm64, macos]
+    needs: [linux-x64, linux-arm64, windows, windows-arm64, macos, android-arm64]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
@@ -880,6 +967,8 @@ jobs:
                 { echo "ERROR: missing $kind package for $platform"; exit 1; }
             done
           done
+          ls dist/nodestone-sdk-android-*-arm64-v8a.aar >/dev/null 2>&1 ||
+            { echo "ERROR: missing Android arm64 AAR"; exit 1; }
           bash scripts/verify-package.sh dist
 
   publish:
@@ -911,9 +1000,10 @@ jobs:
             cat > "$NOTES" <<EOF
           此为 NodeStoneClient 预构建的原生层（预发布）
 
-          本预发布仅提供 Linux x64 与 Windows x64 平台包：
+          本预发布提供 Linux x64、Windows x64 平台包与 Android arm64 AAR：
           - Windows x64：nodestone.dll、MinGW 导入库 libnodestone.dll.a、MSVC 导入库 nodestone.lib 与头文件 include/nodestone/nodestone.h
           - Linux x64：libnodestone.so.0（SONAME libnodestone.so.0）及符号链接 libnodestone.so，与头文件 include/nodestone/nodestone.h
+          - Android arm64：nodestone-sdk-android-${VERSION}-arm64-v8a.aar（内含 arm64-v8a 原生库、Java 绑定与可选的做种前台服务辅助类，minSdk 26）
           - Java 绑定：nodestone-sdk-${VERSION}.jar、libnodestone_jni 与 nodestone 原生库及其运行时依赖
           - .NET 绑定：Nodestone.Sdk.dll 与 nodestone 原生库及其运行时依赖
 
@@ -935,6 +1025,7 @@ jobs:
           - Windows arm64：nodestone.dll、MinGW 导入库 libnodestone.dll.a、MSVC 导入库 nodestone.lib 与头文件 include/nodestone/nodestone.h
           - Linux x64 / arm64：libnodestone.so.0（SONAME libnodestone.so.0）及符号链接 libnodestone.so，与头文件 include/nodestone/nodestone.h
           - macOS arm64 / x64：libnodestone.0.dylib（install name @rpath/libnodestone.0.dylib）及符号链接 libnodestone.dylib，与头文件 include/nodestone/nodestone.h
+          - Android arm64：nodestone-sdk-android-${VERSION}-arm64-v8a.aar（内含 arm64-v8a 原生库、Java 绑定与可选的做种前台服务辅助类，minSdk 26）；校验文件为同名 .sha256
           - Java 绑定：nodestone-sdk-${VERSION}.jar、libnodestone_jni 与 nodestone 原生库及其运行时依赖
           - .NET 绑定：Nodestone.Sdk.dll 与 nodestone 原生库及其运行时依赖
 
@@ -962,8 +1053,10 @@ jobs:
 
   publish-crates:
     name: publish-crates-io
-    if: ${{ github.event_name == 'push' }}
-    needs: [publish]
+    # crates.io versions are immutable and only stable releases are published
+    # there; pre-release versions (containing '-') must skip this job entirely.
+    if: ${{ github.event_name == 'push' && needs.release-meta.outputs.prerelease == 'false' }}
+    needs: [publish, release-meta]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -1013,6 +1106,12 @@ jobs:
         run: |
           set -euo pipefail
           TAG_VERSION="${GITHUB_REF_NAME#native-v}"
+          case "$TAG_VERSION" in
+            *-*)
+              echo "ERROR: $TAG_VERSION is a pre-release; crates.io only accepts stable releases" >&2
+              exit 1
+              ;;
+          esac
           CRATE_VERSION="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="nodestone-core"))')"
           test "$TAG_VERSION" = "$CRATE_VERSION"
           crate_exists() {

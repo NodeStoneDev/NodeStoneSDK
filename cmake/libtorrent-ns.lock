@@ -37,9 +37,13 @@ NS_LIBTORRENT_BRANCH=NS
 # libtorrent-ns-sys workspace and its release pipeline on top of the same
 # engine sources; b66ac37d7 fixes shared-library archive modes and documents
 # the C/C++ compile definitions. 91af897e0 adds the Windows x64 MSVC payload
-# and bumps the NS identity and crates to 2.1.3-ns.3.
+# and bumps the NS identity and crates to 2.1.3-ns.3. 1cb35d70d shares endpoint
+# health and converges web-seed lane scheduling. c5ac27fc2 adds the
+# ns_tls_ca_bundle session setting for the Android trust bridge; it sits on
+# 91af897e0 and was merged into NS by 612abd0b9, so pinning it keeps the
+# libtorrent sources otherwise identical to the 0.5.4 pin.
 # Older libtorrent headers fail the engine shim's build.
-NS_LIBTORRENT_COMMIT=91af897e0697809daea9de2e0dde461485490c2e
+NS_LIBTORRENT_COMMIT=c5ac27fc2cfc510530b317e30a4cddd147d464dd
 
 # Only deps/try_signal is initialised (webtorrent is off, and OpenSSL is used
 # instead of GnuTLS). The gitlink recorded by the pinned commit above governs
