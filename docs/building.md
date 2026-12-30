@@ -110,7 +110,7 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke -c Release --no-build
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke -c Release --no-build -- bindings/test-fixtures/seeding
 ```
 
-运行冒烟项目前，需要让动态加载器找到 `nodestone` 及其依赖。Windows 可设置 `NODESTONE_NATIVE_DIR=target\debug`，冒烟项目的 csproj 会把 `nodestone.dll` 复制到输出目录；其余依赖库仍要出现在 `PATH` 中。Linux 与 macOS 使用 `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`，或使用运行时的 `NATIVE_DLL_SEARCH_DIRECTORIES`。找不到库会得到 `DllNotFoundException`，缺少导出符号会得到 `EntryPointNotFoundException`；细节与 API 对照见 [bindings/dotnet/README.md](../bindings/dotnet/README.md)。
+运行冒烟项目前，需要让动态加载器找到 `nodestone` 及其依赖。设置 `NODESTONE_NATIVE_DIR` 后，冒烟项目的 csproj 会把该目录下平台对应的原生库（Windows `nodestone.dll`，Linux/macOS `libnodestone.so*` 或 `libnodestone.dylib`）复制到输出目录；其余依赖库仍要出现在加载器搜索路径中：Linux 用 `LD_LIBRARY_PATH`，macOS 用 `DYLD_LIBRARY_PATH`，Windows 用 `PATH`，或使用运行时的 `NATIVE_DLL_SEARCH_DIRECTORIES`。找不到库会得到 `DllNotFoundException`，缺少导出符号会得到 `EntryPointNotFoundException`；细节与 API 对照见 [bindings/dotnet/README.md](../bindings/dotnet/README.md)。
 
 ## 发布打包与元数据
 

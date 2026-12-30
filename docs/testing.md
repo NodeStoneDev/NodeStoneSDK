@@ -68,7 +68,7 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bi
 dotnet run --project bindings/dotnet/Nodestone.Sdk.OfflineTests --no-build
 ```
 
-`Nodestone.Sdk.Smoke` 验证 ABI 版本为 0、基本调用与错误映射；`Nodestone.Sdk.SeedingSmoke` 使用做种夹具验证做种控制面；`Nodestone.Sdk.OfflineTests` 是不依赖测试框架的离线一致性与压力测试程序，退出码为 0 表示全部用例通过，覆盖 ABI/静态信息、离线错误矩阵、设置项、Unicode 大批量、回调隔离、持久日志回调与关闭重入、并发、取消与关闭竞态，以及 `SeedVersion` 重载。运行前需让 `nodestone` 动态库位于加载器搜索路径；Windows 上可设置 `NODESTONE_NATIVE_DIR=target/debug`，构建时会把 `nodestone.dll` 复制到输出目录。
+`Nodestone.Sdk.Smoke` 验证 ABI 版本为 0、基本调用与错误映射；`Nodestone.Sdk.SeedingSmoke` 使用做种夹具验证做种控制面；`Nodestone.Sdk.OfflineTests` 是不依赖测试框架的离线一致性与压力测试程序，退出码为 0 表示全部用例通过，覆盖 ABI/静态信息、离线错误矩阵、设置项、Unicode 大批量、回调隔离、持久日志回调与关闭重入、并发、取消与关闭竞态，以及 `SeedVersion` 重载。运行前需让 `nodestone` 动态库位于加载器搜索路径；设置 `NODESTONE_NATIVE_DIR=target/debug` 后，构建时会把该目录下平台对应的原生库（Windows `nodestone.dll`，Linux/macOS `libnodestone.so*` 或 `libnodestone.dylib`）复制到输出目录。
 
 ### 性能基线
 
