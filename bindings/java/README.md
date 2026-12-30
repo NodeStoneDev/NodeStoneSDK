@@ -20,7 +20,7 @@ cmake -S bindings/java -B build-binding-java -G Ninja
 cmake --build build-binding-java --target nodestone_jni
 ```
 
-需要 JDK 11 或更新（CI 使用 17；含 JNI 头文件与导入库）。`find_package(JNI REQUIRED)` 找不到 JDK 时配置直接失败；找到 JNI 但没有 `javac`/`jar` 时只构建 native `nodestone_jni`，跳过 Java 类与测试目标。CMake 在 `target/debug`、`target/release`、`build` 下查找 `nodestone` 导入库，也可用 `-DNODESTONE_LIBRARY=<路径>` 指定。
+需要 JDK 17 或更新（CI 使用 17；含 JNI 头文件与导入库；生成的 Java 类文件目标版本为 17）。`find_package(JNI REQUIRED)` 找不到 JDK 时配置直接失败；找到 JNI 但没有 `javac`/`jar` 时只构建 native `nodestone_jni`，跳过 Java 类与测试目标。CMake 在 `target/debug`、`target/release`、`build` 下查找 `nodestone` 导入库，也可用 `-DNODESTONE_LIBRARY=<路径>` 指定。
 
 ## 2. 最小可运行示例
 
@@ -235,7 +235,7 @@ Options options = Options.builder()
 
 ## 10. 平台与架构
 
-* JDK 11+；`nodestone_jni` 的位数必须与 JVM 一致（x64 JVM 配 x64 DLL）。
+* JDK 17+；`nodestone_jni` 的位数必须与 JVM 一致（x64 JVM 配 x64 DLL）。
 * Windows 产物是 `nodestone_jni.dll`，Linux 是 `libnodestone_jni.so`，macOS 是 `libnodestone_jni.dylib`。
 * Windows 上还要能加载 `nodestone.dll`、`libtorrent-rasterbar.dll`、`libcrypto-*-x64.dll`、`libssl-*-x64.dll` 及其依赖。
 * `System.loadLibrary` 依赖 `java.library.path`；Windows 上优先用 `-Dnodestone.jni.path` 指定绝对路径。
