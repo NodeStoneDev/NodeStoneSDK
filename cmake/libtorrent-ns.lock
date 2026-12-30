@@ -34,10 +34,12 @@ NS_LIBTORRENT_BRANCH=NS
 # upstream RC_2_1 at a6e765b6d (libtorrent 2.1.3) into NS, keeping the NS
 # scheduler and transport switches while taking upstream's proxy-auth, Windows
 # certificate-store, URL, piece-picker and hardening fixes. f249f93d7 adds the
-# libtorrent-ns-sys 2.1.3-ns.1 workspace and its release pipeline on top of the
-# same engine sources.
+# libtorrent-ns-sys workspace and its release pipeline on top of the same
+# engine sources; b66ac37d7 fixes shared-library archive modes and documents
+# the C/C++ compile definitions. 91af897e0 adds the Windows x64 MSVC payload
+# and bumps the NS identity and crates to 2.1.3-ns.3.
 # Older libtorrent headers fail the engine shim's build.
-NS_LIBTORRENT_COMMIT=f249f93d76637d512959e4a165a1ae91692b8c18
+NS_LIBTORRENT_COMMIT=91af897e0697809daea9de2e0dde461485490c2e
 
 # Only deps/try_signal is initialised (webtorrent is off, and OpenSSL is used
 # instead of GnuTLS). The gitlink recorded by the pinned commit above governs

@@ -59,10 +59,10 @@ ctest --test-dir build/java --output-on-failure
 ### .NET 绑定测试
 
 ```bash
-dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.3
-dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.3
-dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.3
-dotnet build bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj -c Release -p:NodestoneSdkVersion=0.5.3
+dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.4
+dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.4
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.4
+dotnet build bindings/dotnet/Nodestone.Sdk.OfflineTests/Nodestone.Sdk.OfflineTests.csproj -c Release -p:NodestoneSdkVersion=0.5.4
 dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke --no-build
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bindings/test-fixtures/seeding
 dotnet run --project bindings/dotnet/Nodestone.Sdk.OfflineTests --no-build
@@ -88,6 +88,7 @@ scripts/benchmark.sh -o baseline.json -- --http-iterations 3 --loopback-iteratio
 | --- | --- |
 | `linux-x64`、`linux-arm64` | 拉取并构建锁定版本 libtorrent；`cargo fmt`、`cargo clippy`、`cargo test --workspace`；C 冒烟测试；Java 绑定构建与 ctest；.NET 绑定构建、冒烟与离线一致性测试 |
 | `windows-x64` | MSYS2 UCRT64 环境执行与 Linux 相同的 Rust、C、Java、.NET 步骤；另用生成的 `nodestone.lib` 做 MSVC C 冒烟测试 |
+| `windows-x64-msvc` | 在默认 `stable-x86_64-pc-windows-msvc` 工具链上使用 crates.io 发布的 `libtorrent-ns-sys` 预编译原生包，运行 `cargo fmt`、`cargo clippy` 与 `cargo test --workspace --locked` |
 
 推送到 `main` 或手动触发 `workflow_dispatch` 时，工作流额外运行 Linux x64 的 ASan/UBSan sanitizers 任务与 Linux/Windows 打包布局冒烟任务；Windows 打包冒烟会同时用 MinGW 与 MSVC 链接解包后的原生包。只改动 Markdown 或 `docs/` 的 push 与 pull request 会跳过 CI。
 

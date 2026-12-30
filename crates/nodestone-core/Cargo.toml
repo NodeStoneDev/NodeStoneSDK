@@ -18,7 +18,7 @@ crc32fast = { workspace = true }
 ed25519-dalek = { workspace = true }
 flate2 = { workspace = true }
 # Keep this version in lockstep with [workspace.package].version when releasing.
-nodestone-engine = { version = "=0.5.3", path = "../nodestone-engine" }
+nodestone-engine = { version = "=0.5.4", path = "../nodestone-engine" }
 reqwest = { workspace = true }
 rustls-native-certs = "0.8"
 rusqlite = { workspace = true }

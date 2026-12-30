@@ -11,10 +11,10 @@
 ## 2. 构建
 
 ```bash
-dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -p:NodestoneSdkVersion=0.5.3
+dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -p:NodestoneSdkVersion=0.5.4
 ```
 
-`NodestoneSdkVersion` 建议显式传成根 `Cargo.toml` 的 workspace 版本（上例为 `0.5.3`）；不传时构建只发警告，程序集不带版本号。smoke 项目可通过 `-p:NODESTONE_NATIVE_DIR=<目录>`（或同名环境变量）把该目录下平台对应的原生库复制到输出目录；这个变量只在构建时由 csproj 读取，运行时不会查找它。
+`NodestoneSdkVersion` 建议显式传成根 `Cargo.toml` 的 workspace 版本（上例为 `0.5.4`）；不传时构建只发警告，程序集不带版本号。smoke 项目可通过 `-p:NODESTONE_NATIVE_DIR=<目录>`（或同名环境变量）把 `nodestone.dll` 复制到输出目录。
 
 ## 3. 公开 API 与 C ABI 对应
 
@@ -78,9 +78,9 @@ C ABI 是基于 JSON 信封的不透明句柄接口：`nodestone_client_open(con
 
 ```bash
 export NODESTONE_NATIVE_DIR="$PWD/target/debug"
-export LD_LIBRARY_PATH="$PWD/target/debug:$LD_LIBRARY_PATH"   # Windows 改用 PATH，macOS 改用 DYLD_LIBRARY_PATH
-dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -p:NodestoneSdkVersion=0.5.3
+export PATH="$PWD/target/debug:$PATH"
+dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -p:NodestoneSdkVersion=0.5.4
 dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj --no-build
-dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -p:NodestoneSdkVersion=0.5.3
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -p:NodestoneSdkVersion=0.5.4
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj --no-build -- bindings/test-fixtures/seeding
 ```

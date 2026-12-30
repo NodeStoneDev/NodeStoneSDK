@@ -26,7 +26,7 @@ NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下�
 
 ## C ABI 0
 
-公开 ABI 的头文件是 `include/nodestone/nodestone.h`，库名为 `nodestone`。SDK 当前稳定版本为 0.5.3，ABI 版本为 0：
+公开 ABI 的头文件是 `include/nodestone/nodestone.h`，库名为 `nodestone`。SDK 当前稳定版本为 0.5.4，ABI 版本为 0：
 
 | 平台 | 共享库 | 说明 |
 | --- | --- | --- |
@@ -52,7 +52,7 @@ scripts/fetch-libtorrent.sh /path/to/libtorrent-src
 
 ### Rust 工作区
 
-`crates/nodestone-engine` 的构建脚本读取 `libtorrent-ns-sys` 导出的 `DEP_LIBTORRENT_NS_SYS_*` 元数据，不再扫描 `_toolchain`。`libtorrent-ns-sys` 会按目标平台下载并校验包含 libtorrent、Boost 与 OpenSSL 的原生包；可用 `NODESTONE_LIBTORRENT_NS_PREFIX` 指向自行构建的原生前缀。详见 [docs/building.md](docs/building.md)。
+`crates/nodestone-engine` 的构建脚本读取 `libtorrent-ns-sys` 导出的 `DEP_LIBTORRENT_NS_SYS_*` 元数据，不再扫描 `_toolchain`。`libtorrent-ns-sys` 会按目标平台下载并校验包含 libtorrent、Boost 与 OpenSSL 的原生包；可用 `NODESTONE_LIBTORRENT_NS_PREFIX` 指向自行构建的原生前缀。Windows 上构建脚本会把 libtorrent 与编译器运行库 DLL 暂存到 Cargo 可执行文件旁，便于 `cargo run`/`cargo test`；发布程序时需把这些 DLL 随 exe 一起分发。详见 [docs/building.md](docs/building.md)。
 
 ```bash
 cargo build --workspace
@@ -84,9 +84,9 @@ ctest --test-dir build/java --output-on-failure
 .NET 绑定构建 `Nodestone.Sdk` 及冒烟测试工程，版本号通过 `-p:NodestoneSdkVersion` 传入：
 
 ```bash
-dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.3
-dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.3
-dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.3
+dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.4
+dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.4
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.4
 dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke --no-build
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bindings/test-fixtures/seeding
 ```
@@ -103,7 +103,7 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bi
 
 完整索引与编写约定见 [docs/README.md](docs/README.md)。常用入口按主题分组：
 
-- 接入与使用：[客户端指南](docs/client-guide.md)、[启动器集成](docs/launcher-integration.md)、[做种与上传控制](docs/seeding.md)
+- 接入与使用：[五分钟快速开始](docs/quickstart.md)、[客户端指南](docs/client-guide.md)、[启动器集成](docs/launcher-integration.md)、[做种与上传控制](docs/seeding.md)
 - 构建与维护：[构建指南](docs/building.md)、[测试说明](docs/testing.md)、[发布流程](docs/release-playbook.md)、[可复现构建](docs/reproducible-build.md)、[维护路线](docs/roadmap.md)
 - 架构与协议：[架构说明](docs/architecture.md)、[C ABI 0 参考](docs/c-api-v0.md)、[协议映射](docs/design/protocol-mapping.md)、[libtorrent 补丁](docs/libtorrent-patch.md)
 

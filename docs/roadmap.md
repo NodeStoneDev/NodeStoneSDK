@@ -22,11 +22,13 @@
 
 发布工作流在推送 `native-v*` 标签时执行打包、逐平台归档校验并发布；手动触发只构建、校验并上传工作流产物，不创建发布。带后缀的版本号会自动标记为预发布。持续集成和发布工作流当前都在 Linux x64/arm64、Windows x64、Windows arm64 与 macOS arm64/x64 上执行。
 
+`ci.yml` 另有 `windows-x64-msvc` 任务，在 MSVC 工具链上使用 `libtorrent-ns-sys` 的 `windows-x64-msvc` 预编译原生包运行 Rust 格式、Clippy 与工作区测试。
+
 ## 待办与缺口
 
 ### 平台与发布
 
-1. **其他平台**：当前构建与发布矩阵为 Linux x64/arm64、Windows x64、Windows arm64（MSYS2 CLANGARM64、`aarch64-pc-windows-gnullvm`）与 macOS arm64/x64；Rust 的 `*-pc-windows-msvc` 构建目标仍不支持。Windows native 发布包附带 MSVC 导入库 `nodestone.lib`，供 MSVC 程序链接并消费现有 C ABI。
+1. **其他平台**：发布构建与打包矩阵为 Linux x64/arm64、Windows x64、Windows arm64（MSYS2 CLANGARM64、`aarch64-pc-windows-gnullvm`）与 macOS arm64/x64；Rust 引擎在 0.5.4 起额外支持 Windows x64 MSVC，由 `libtorrent-ns-sys` 原生包与 `ci.yml` 的 `windows-msvc` 任务覆盖。Windows native 发布包附带 MSVC 导入库 `nodestone.lib`，供 MSVC 程序链接并消费现有 C ABI。
 2. **归档安装冒烟**：`verify` 任务已解包检查布局、动态库标识、运行时依赖闭包与 ABI 标识，但尚未在干净环境实际编译并运行 C/Java/.NET 冒烟；验收步骤已整理在 [real-network-acceptance.md](real-network-acceptance.md)，仍需按平台实际执行并记录结果。
 3. **裁剪体积基线**：Linux、Windows 与 macOS 的库体积基线和回归阈值尚未在固定 runner 上采集，需记录后再设阈值。
 
@@ -38,4 +40,4 @@
 
 5. **沉淀人工真实网络验收**：真实清单刷新、完整下载、回环做种回取、长时间做种与跨公网对等节点仍主要靠人工验收，自动化测试保持离线。检查项、命令与记录模板见 [real-network-acceptance.md](real-network-acceptance.md)；Linux 与 macOS 的真实网络验证仍待按清单执行并归档结果，如需定期运行，应使用独立于常规持续集成的任务并显式允许公网访问。
 6. **建立性能回归门槛**：`scripts/benchmark.sh` 已提供回环 HTTP 与 libtorrent 的 JSON 基线；后续应在固定硬件与参数下采集各平台数据，确定吞吐、进度帧频率、回调开销与做种上传速率的可接受波动范围，再决定是否纳入发布前检查。
-7. **稳定版本后的维护**：0.5.x 为当前稳定版本线（最新 0.5.3）；后续仍需按 [real-network-acceptance.md](real-network-acceptance.md) 完成尚未记录的真实网络验收，补充安装冒烟与裁剪/性能基线。若需要不兼容调整，必须提升 ABI 版本并同步更新库名与文档。
+7. **稳定版本后的维护**：0.5.x 为当前稳定版本线（最新 0.5.4）；后续仍需按 [real-network-acceptance.md](real-network-acceptance.md) 完成尚未记录的真实网络验收，补充安装冒烟与裁剪/性能基线。若需要不兼容调整，必须提升 ABI 版本并同步更新库名与文档。

@@ -20,9 +20,9 @@ Windows 的 MinGW/clang 工具链链接 `lib/libnodestone.dll.a`，MSVC 工具�
 
 ## 版本与 ABI 策略
 
-SDK 当前稳定版本为 0.5.3，ABI 版本为 0：宏 `NODESTONE_ABI_VERSION` 的值为 `0u`，`nodestone_abi_version()` 返回同一数值。ABI 0 是稳定契约，同一 ABI 版本内的导出符号与 JSON 结构保持兼容；任何不兼容的调整都必须提升 ABI 版本，并同步更新各平台的库名、SONAME、install name 与 Windows DLL 命名规则。
+SDK 当前稳定版本为 0.5.4，ABI 版本为 0：宏 `NODESTONE_ABI_VERSION` 的值为 `0u`，`nodestone_abi_version()` 返回同一数值。ABI 0 是稳定契约，同一 ABI 版本内的导出符号与 JSON 结构保持兼容；任何不兼容的调整都必须提升 ABI 版本，并同步更新各平台的库名、SONAME、install name 与 Windows DLL 命名规则。
 
-`nodestone_version()` 返回产品版本字符串（如 `0.5.3`），它是软件版本而非 ABI 版本；集成方判断二进制兼容性时应检查 `nodestone_abi_version()` 是否等于编译期宏 `NODESTONE_ABI_VERSION`。
+`nodestone_version()` 返回产品版本字符串（如 `0.5.4`），它是软件版本而非 ABI 版本；集成方判断二进制兼容性时应检查 `nodestone_abi_version()` 是否等于编译期宏 `NODESTONE_ABI_VERSION`。
 
 ## 类型与回调
 
@@ -286,7 +286,7 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 
 补充说明：
 
-- `download_files` 与 `fetch_files` 是带进度的批量操作，进度先以 `scope: "file"` 逐项上报，再以 `scope: "batch"` 结束。单次调用的 `version_metadata_ids` 追加到客户端选项列表并去重，仅对本次调用生效。批量调用在核心产生批量结果时返回 0，即使个别条目失败；此时失败项以 `BatchItem` 失败对象表示。仅当整个操作失败时返回非零错误码。
+- `download_files` 与 `fetch_files` 是带进度的批量操作，单项进度是 `scope: "file"` 帧，另有穿插的非终态 `scope: "batch"` 批次帧，最后以带 `"terminal": true` 的 `batch` 终态帧结束。单次调用的 `version_metadata_ids` 追加到客户端选项列表并去重，仅对本次调用生效。批量调用在核心产生批量结果时返回 0，即使个别条目失败；此时失败项以 `BatchItem` 失败对象表示。仅当整个操作失败时返回非零错误码。
 - `fetch_files` 接受任意 HTTP(S) URL：URL 若映射到清单/NSCL 中声明了哈希的直链或种子文件（层级 1），默认按声明的哈希或种子元数据校验；若无法在清单中找到声明哈希的条目（层级 2），则直接下载并在存在同名目标时覆盖写入，不做哈希校验，成功项的 `torrenthash` 为 `null`、`orig_url` 为请求的 URL、`nsfid` 为 `url:` 标识。`download_files` 的输入若是合法 HTTP(S) URL 但解析不到清单条目，也按此层级 2 处理；非法非 URL 输入仍返回 `InvalidArgument`。层级 2 不写入直链清单状态，也不参与元数据哈希校验的 `files_verified`/`files_unverifiable` 计数；暂不支持断点续传。
 - `get_file` 与 `get_files` 只解析本地路径，不下载文件负载；`get_torrent` 对种子交付只物化元数据并返回文件树，对直链交付则会下载并校验文件后返回 `local_path`。`get_files` 的单项失败放在 `BatchItem` 中，取消则以顶层 `Cancelled` 返回。
 - `get_torrent` 的 `target_path` 只对直链文件有效，对种子被忽略；非 64 位十六进制哈希会被拒绝。`get_torrent_for_url` 通过清单将原始 URL 映射到交付对象，直链交付同样会下载并校验文件。

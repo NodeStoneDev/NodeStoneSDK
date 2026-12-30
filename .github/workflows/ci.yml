@@ -6,6 +6,11 @@ name: ci
 # language bindings. Architecture-specific release builds and macOS live in
 # native-release.yml; Windows arm64 and macOS are not part of the default gate.
 #
+# windows-msvc runs the Rust workspace on the default MSVC toolchain against
+# the published libtorrent-ns-sys prebuilt payload; it does not build
+# libtorrent from source. The GNU jobs keep covering the shared-library C ABI
+# and the language bindings.
+#
 # Two extra checks run on pushes to main (and workflow_dispatch):
 #   - sanitizers: Linux x64 ASan/UBSan on the C ABI crate and C smoke test
 #   - package smoke: Linux x64 and Windows x64 packaged native layouts
@@ -550,3 +555,20 @@ jobs:
 
       - name: Packaging and metadata script tests
         run: python scripts/test_packaging.py
+
+  windows-msvc:
+    name: windows-x64-msvc
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Rust fmt / clippy / tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
