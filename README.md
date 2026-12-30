@@ -91,7 +91,7 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke --no-build
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bindings/test-fixtures/seeding
 ```
 
-在 Windows 上运行冒烟测试时设置 `NODESTONE_NATIVE_DIR=target/debug`，构建过程会把 `nodestone.dll` 复制到输出目录。
+运行冒烟测试时设置 `NODESTONE_NATIVE_DIR=target/debug`，构建过程会把该目录下平台对应的原生库（Windows `nodestone.dll`，Linux/macOS `libnodestone.so*` 或 `libnodestone.dylib`）复制到输出目录。
 
 ## 打包与发布
 
