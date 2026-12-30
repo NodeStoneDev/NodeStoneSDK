@@ -127,8 +127,6 @@ fn main() {
         &out_dir,
         &native_dir,
         &include_dir,
-        &lib_dir,
-        &lt_prefix.join("bin"),
         is_windows,
         is_windows_msvc,
         trim_level,
@@ -474,8 +472,6 @@ fn write_layout_header(
     out_dir: &Path,
     native_dir: &Path,
     include_dir: &Path,
-    lib_dir: &Path,
-    runtime_bin: &Path,
     is_windows: bool,
     is_windows_msvc: bool,
     level: u32,
@@ -491,8 +487,6 @@ fn write_layout_header(
                 out_dir,
                 native_dir,
                 include_dir,
-                lib_dir,
-                runtime_bin,
                 is_windows,
                 is_windows_msvc,
                 level,
@@ -526,8 +520,6 @@ fn run_layout_probe(
     out_dir: &Path,
     native_dir: &Path,
     include_dir: &Path,
-    lib_dir: &Path,
-    runtime_bin: &Path,
     is_windows: bool,
     is_windows_msvc: bool,
     level: u32,
@@ -577,14 +569,7 @@ fn run_layout_probe(
         cmd.arg(format!("/Fo{}\\", out_dir.display()))
             .arg(format!("/Fe{}", exe.display()))
             .arg(native_dir.join("nse_layout_probe.cpp"));
-        if is_windows_msvc {
-            // MSVC's Boost.Asio headers reference boost::throw_exception,
-            // which the payload's import library resolves from libtorrent.
-            cmd.arg("/link")
-                .arg(format!("/LIBPATH:{}", lib_dir.display()))
-                .arg("torrent-rasterbar.lib")
-                .arg("ws2_32.lib");
-        } else if is_windows {
+        if is_windows {
             cmd.arg("/link").arg("ws2_32.lib");
         }
     } else {
@@ -619,11 +604,6 @@ fn run_layout_probe(
     let mut run = Command::new(&exe);
     if let Some(dir) = tool.path().parent() {
         let mut paths = vec![dir.to_path_buf()];
-        if is_windows_msvc {
-            // The probe resolves boost::throw_exception from libtorrent, so
-            // load the payload's DLLs (and CRT) from its bin directory.
-            paths.insert(0, runtime_bin.to_path_buf());
-        }
         if let Some(path) = env::var_os("PATH") {
             paths.extend(env::split_paths(&path));
         }
