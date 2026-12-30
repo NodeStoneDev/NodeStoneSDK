@@ -20,7 +20,7 @@ cmake -S bindings/java -B build-binding-java -G Ninja
 cmake --build build-binding-java --target nodestone_jni
 ```
 
-需要 JDK 17 或更新（CI 使用 17；含 JNI 头文件与导入库；生成的 Java 类文件目标版本为 17）。`find_package(JNI REQUIRED)` 找不到 JDK 时配置直接失败；找到 JNI 但没有 `javac`/`jar` 时只构建 native `nodestone_jni`，跳过 Java 类与测试目标。CMake 在 `target/debug`、`target/release`、`build` 下查找 `nodestone` 导入库，也可用 `-DNODESTONE_LIBRARY=<路径>` 指定。构建 `nodestone` 本身所需的前缀与裁剪级别变量（`NODESTONE_LIBTORRENT_PREFIX`、`NODESTONE_BOOST_PREFIX`、`NODESTONE_OPENSSL_PREFIX`、`NODESTONE_TRIM_LEVEL` 等）见仓库的 [docs/building.md](../../docs/building.md)；其中 `NODESTONE_TRIM_LEVEL` 必须与 libtorrent 前缀里的 `share/nodestone/libtorrent-trim.txt` 一致，否则 `cargo build` 会直接报错。
+需要 JDK 17 或更新（CI 使用 17；含 JNI 头文件与导入库；生成的 Java 类文件目标版本为 17）。`find_package(JNI REQUIRED)` 找不到 JDK 时配置直接失败；找到 JNI 但没有 `javac`/`jar` 时只构建 native `nodestone_jni`，跳过 Java 类与测试目标。CMake 在 `target/debug`、`target/release`、`build` 下查找 `nodestone` 导入库，也可用 `-DNODESTONE_LIBRARY=<路径>` 指定。普通 Cargo 构建会从 crates.io 获取 `libtorrent-ns-sys` 的预编译原生包，不需要手工设置 libtorrent/Boost/OpenSSL 前缀，也不需要 `NODESTONE_TRIM_LEVEL`；裁剪级别由原生包记录。需要自建原生包或指定自定义前缀（`NODESTONE_LIBTORRENT_NS_PREFIX` 等）时见仓库的 [docs/building.md](../../docs/building.md)。
 
 ## 2. 最小可运行示例
 
