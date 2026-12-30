@@ -86,6 +86,9 @@ cmake -S "$SRC" -B "$BUILD" -G Ninja \
     -Dbuild_tools=OFF -Dpython-bindings=OFF \
     "${TRIM_CMAKE[@]}" \
     -DOPENSSL_ROOT_DIR="$OPENSSL" \
+    -DOPENSSL_INCLUDE_DIR="$OPENSSL/include" \
+    -DOPENSSL_CRYPTO_LIBRARY="$OPENSSL/lib/libcrypto.a" \
+    -DOPENSSL_SSL_LIBRARY="$OPENSSL/lib/libssl.a" \
     -DOPENSSL_USE_STATIC_LIBS=ON \
     -DBOOST_ROOT="$(dirname "$BOOST_INC")" \
     -DBoost_NO_SYSTEM_PATHS=ON \

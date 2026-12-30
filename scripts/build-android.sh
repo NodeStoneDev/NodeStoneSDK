@@ -144,13 +144,20 @@ if [[ "$SKIP_NATIVE" == 0 ]]; then
 
     note "fetching pinned libtorrent"
     bash "$ROOT/scripts/fetch-libtorrent.sh" "$LT_SRC"
+    # CMake treats /usr/include as an implicit host include directory and omits
+    # it from cross-compile command lines, so the NDK compiler never finds
+    # Boost there. Stage the headers under a non-system prefix instead.
+    BOOST_STAGE="$WORK/boost-headers"
+    rm -rf "$BOOST_STAGE"
+    mkdir -p "$BOOST_STAGE"
+    cp -a "$BC/boost" "$BOOST_STAGE/boost"
     note "building libtorrent for Android $ABI"
     ANDROID_API="$ANDROID_API" NODESTONE_ANDROID_ABI="$ABI" NODESTONE_TRIM_LEVEL="$TRIM_LEVEL" \
         bash "$ROOT/scripts/build-libtorrent-android.sh" \
-        "$LT_SRC" "$LT_BUILD" "$LT_PREFIX" "$OPENSSL_PREFIX" "$BC"
+        "$LT_SRC" "$LT_BUILD" "$LT_PREFIX" "$OPENSSL_PREFIX" "$BOOST_STAGE"
 
     note "staging the complete libtorrent-ns sys prefix"
-    bash "$ROOT/scripts/stage-sys-prefix.sh" "$LT_PREFIX" "$SYS_PREFIX" "$BC" "$OPENSSL_PREFIX" >/dev/null
+    bash "$ROOT/scripts/stage-sys-prefix.sh" "$LT_PREFIX" "$SYS_PREFIX" "$BOOST_STAGE" "$OPENSSL_PREFIX" >/dev/null
     export NODESTONE_LIBTORRENT_NS_PREFIX="$SYS_PREFIX"
     export NODESTONE_LIBTORRENT_PREFIX="$LT_PREFIX"
 else
