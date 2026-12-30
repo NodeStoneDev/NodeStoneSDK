@@ -50,23 +50,18 @@ case "${NODESTONE_MSVC_ARCH:-}" in
     *) die "NODESTONE_MSVC_ARCH must be x64 or arm64" ;;
 esac
 if [ -z "$arch" ]; then
+    case "${MSYSTEM:-}" in
+        CLANGARM64|MINGWARM64) arch=arm64 ;;
+        CLANG64|MINGW64|UCRT64) arch=x64 ;;
+        *) arch="" ;;
+    esac
+fi
+if [ -z "$arch" ]; then
     case "$(uname -m)" in
         x86_64|amd64) arch=x64 ;;
         aarch64|arm64) arch=arm64 ;;
         *) die "cannot infer MSVC target architecture from $(uname -m); set NODESTONE_MSVC_ARCH" ;;
     esac
-fi
-case "$arch" in
-    x64) host_arch=x64 ;;
-    arm64) host_arch=arm64 ;;
-esac
-
-msvc_cc="${NODESTONE_CC:-cl.exe}"
-if [ "$msvc_cc" != "cl" ] && [ "$msvc_cc" != "cl.exe" ]; then
-    cc_base="$(basename "$msvc_cc")"
-    if [ "$cc_base" != "cl" ] && [ "$cc_base" != "cl.exe" ]; then
-        die "NODESTONE_CC must name cl/cl.exe for the MSVC smoke test"
-    fi
 fi
 
 find_vsdevcmd() {
@@ -104,6 +99,49 @@ find_vsdevcmd() {
 
 vsdevcmd_posix="$(find_vsdevcmd)"
 vsdevcmd_win="$(cygpath -w "$vsdevcmd_posix")"
+vs_install_posix="$(cd "$(dirname "$vsdevcmd_posix")/../.." && pwd)"
+
+# VsDevCmd may silently fall back to an installed host toolset, so pick a host
+# architecture whose cross/native cl.exe for the requested target actually exists.
+find_msvc_cl() {
+    local host="$1" candidate best=""
+    for candidate in "$vs_install_posix"/VC/Tools/MSVC/*/bin/Host"$host"/"$arch"/cl.exe; do
+        [ -f "$candidate" ] || continue
+        if [ -z "$best" ] || [ "$candidate" \> "$best" ]; then
+            best="$candidate"
+        fi
+    done
+    printf '%s\n' "$best"
+}
+
+preferred_host=""
+case "$(uname -m)" in
+    aarch64|arm64) preferred_host=arm64 ;;
+    x86_64|amd64) preferred_host=x64 ;;
+esac
+host_arch=""
+msvc_cl_posix=""
+for candidate_host in $preferred_host x64 arm64 x86; do
+    [ -n "$candidate_host" ] || continue
+    [ "$candidate_host" != "$host_arch" ] || continue
+    found_cl="$(find_msvc_cl "$candidate_host")"
+    if [ -n "$found_cl" ] && [ -f "$found_cl" ]; then
+        host_arch="$candidate_host"
+        msvc_cl_posix="$found_cl"
+        break
+    fi
+done
+[ -n "$host_arch" ] || die "MSVC cl.exe for $arch not found under $vs_install_posix/VC/Tools/MSVC"
+
+msvc_cc="${NODESTONE_CC:-$(cygpath -w "$msvc_cl_posix")}"
+if [ "$msvc_cc" != "cl" ] && [ "$msvc_cc" != "cl.exe" ]; then
+    cc_base="$(basename "$msvc_cc")"
+    if [ "$cc_base" != "cl" ] && [ "$cc_base" != "cl.exe" ]; then
+        die "NODESTONE_CC must name cl/cl.exe for the MSVC smoke test"
+    fi
+fi
+echo "smoke-msvc-package: target $arch with Host$host_arch $msvc_cc"
+
 stage_win="$(cygpath -w "$stage")"
 smoke_c_win="$(cygpath -w "$smoke_c")"
 root_win="$(cygpath -w "$smoke_root")"
