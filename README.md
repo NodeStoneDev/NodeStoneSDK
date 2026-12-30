@@ -26,7 +26,7 @@ NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下�
 
 ## C ABI 0
 
-公开 ABI 的头文件是 `include/nodestone/nodestone.h`，库名为 `nodestone`。SDK 当前稳定版本为 0.5.3，ABI 版本为 0：
+公开 ABI 的头文件是 `include/nodestone/nodestone.h`，库名为 `nodestone`。SDK 当前稳定版本为 0.5.4，ABI 版本为 0：
 
 | 平台 | 共享库 | 说明 |
 | --- | --- | --- |
@@ -42,7 +42,7 @@ NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下�
 
 ## 构建
 
-环境要求：Rust 1.89 及以上、支持编译引擎垫片的 C 编译器（Windows GNU 使用 MSYS2 UCRT64 的 GCC，gnullvm 使用 clang，Linux/macOS 使用系统编译器），Java 绑定需要 JDK 17，.NET 绑定需要 .NET SDK 8 及以上。libtorrent、Boost 与 OpenSSL 的预编译原生包由 `libtorrent-ns-sys` 获取，普通构建无需手工准备前缀。
+环境要求：Rust 1.89 及以上、支持 C++17 的 C 编译器（Windows 支持 MSVC 与 GNU/gnullvm：MSVC 使用 Visual Studio Build Tools 的 `cl`，GNU 使用 MSYS2 UCRT64 的 GCC，gnullvm 使用 clang；Linux/macOS 使用系统编译器），Java 绑定需要 JDK 17，.NET 绑定需要 .NET SDK 8 及以上。libtorrent、Boost 与 OpenSSL 的预编译原生包由 `libtorrent-ns-sys` 获取（2.1.3-ns.3 起包含 Windows x64 MSVC 平台包），普通构建无需手工准备前缀。
 
 拉取固定提交的 libtorrent 源码并按 `cmake/fork-pending/` 应用补丁：
 
@@ -52,7 +52,7 @@ scripts/fetch-libtorrent.sh /path/to/libtorrent-src
 
 ### Rust 工作区
 
-`crates/nodestone-engine` 的构建脚本读取 `libtorrent-ns-sys` 导出的 `DEP_LIBTORRENT_NS_SYS_*` 元数据，不再扫描 `_toolchain`。`libtorrent-ns-sys` 会按目标平台下载并校验包含 libtorrent、Boost 与 OpenSSL 的原生包；可用 `NODESTONE_LIBTORRENT_NS_PREFIX` 指向自行构建的原生前缀。详见 [docs/building.md](docs/building.md)。
+`crates/nodestone-engine` 的构建脚本读取 `libtorrent-ns-sys` 导出的 `DEP_LIBTORRENT_NS_SYS_*` 元数据，不再扫描 `_toolchain`。`libtorrent-ns-sys` 会按目标平台下载并校验包含 libtorrent、Boost 与 OpenSSL 的原生包；可用 `NODESTONE_LIBTORRENT_NS_PREFIX` 指向自行构建的原生前缀。Windows 上构建脚本会把 libtorrent 与编译器运行库 DLL 暂存到 Cargo 可执行文件旁，便于 `cargo run`/`cargo test`；发布程序时需把这些 DLL 随 exe 一起分发。详见 [docs/building.md](docs/building.md)。
 
 ```bash
 cargo build --workspace
@@ -84,9 +84,9 @@ ctest --test-dir build/java --output-on-failure
 .NET 绑定构建 `Nodestone.Sdk` 及冒烟测试工程，版本号通过 `-p:NodestoneSdkVersion` 传入：
 
 ```bash
-dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.3
-dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.3
-dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.3
+dotnet build bindings/dotnet/Nodestone.Sdk/Nodestone.Sdk.csproj -c Release -p:NodestoneSdkVersion=0.5.4
+dotnet build bindings/dotnet/Nodestone.Sdk.Smoke/Nodestone.Sdk.Smoke.csproj -c Release -p:NodestoneSdkVersion=0.5.4
+dotnet build bindings/dotnet/Nodestone.Sdk.SeedingSmoke/Nodestone.Sdk.SeedingSmoke.csproj -c Release -p:NodestoneSdkVersion=0.5.4
 dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke --no-build
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bindings/test-fixtures/seeding
 ```

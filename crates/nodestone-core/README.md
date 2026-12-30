@@ -4,19 +4,13 @@ NodeStone SDK 的 Rust 核心：NCP 清单与资源协议、HTTP 下载、libtor
 
 ## 构建依赖
 
-`nodestone-core` 依赖同版本的 [`nodestone-engine`](https://crates.io/crates/nodestone-engine)，后者构建时需要 NodeStone 自有的 [libtorrent-ns](https://github.com/NodeStoneDev/libtorrent-ns) 开发前缀、Boost 与 OpenSSL：
+`nodestone-core` 依赖同版本的 [`nodestone-engine`](https://crates.io/crates/nodestone-engine)，后者通过 `libtorrent-ns-sys` 从 crates.io 获取当前平台的预编译原生包（libtorrent-ns、Boost 与 OpenSSL 的头文件、库和运行时 DLL），不需要手工准备前缀，也不需要本机安装 libtorrent：
 
 ```bash
-export NODESTONE_LIBTORRENT_PREFIX=/path/to/libtorrent-ns-prefix
-# 按实际安装位置补充：
-# export NODESTONE_BOOST_PREFIX=/path/to/boost-prefix
-# export NODESTONE_OPENSSL_PREFIX=/path/to/openssl-prefix
-# export NODESTONE_OPENSSL_STATIC=1   # libtorrent 静态链接 OpenSSL 时
-
 cargo build -p nodestone-core
 ```
 
-`nodestone-engine` 的 README 列出了全部构建变量及裁剪级别要求。crates.io 上的 crate 只包含源码，不附带 libtorrent、Boost、OpenSSL 的预编译库。
+只需要 Rust 1.89 及以上和一个支持 C++17 标准的 C 系编译器：Windows 支持 MSVC（安装 Visual Studio Build Tools 的 MSVC 桌面开发工作负载与 Windows SDK，使用 `x86_64-pc-windows-msvc` 目标）以及 GNU/gnullvm 工具链；Linux 与 macOS 使用系统编译器。Windows 上构建脚本会把 libtorrent 与运行库 DLL 暂存到 Cargo 可执行文件旁，发布程序时需随可执行文件一起分发。支持的目标平台、运行时 DLL 与可覆盖的构建变量见 [`nodestone-engine`](https://crates.io/crates/nodestone-engine) 的说明。
 
 本 crate 为纯 Rust 库；稳定的跨语言入口在 `nodestone-capi`（C ABI 0），Java 与 .NET 绑定位于 NodeStoneSDK 仓库。
 

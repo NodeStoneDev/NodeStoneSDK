@@ -4,13 +4,15 @@
 
 持续集成与发布当前验证六个目标：Linux x64、Linux arm64、Windows x64（GNU 工具链）、Windows arm64（gnullvm 工具链）、macOS arm64 和 macOS x64。`libtorrent-ns-sys` 按目标平台下载并校验对应的预编译原生包，`crates/nodestone-engine/build.rs` 只读取该 crate 导出的元数据；目标不受支持或原生包缺失时构建失败。Windows arm64 使用 MSYS2 CLANGARM64 的 clang 工具链编译引擎垫片。Linux 发布归档在 Ubuntu 24.04 上构建，运行时需要 glibc 2.39 或更新版本。
 
+从 SDK 0.5.4（`libtorrent-ns-sys` 2.1.3-ns.3）起，Rust 工作区额外支持 **Windows x64 MSVC**：原生包 `libtorrent-ns-sys-windows-x64-msvc` 提供 MSVC 导入库 `torrent-rasterbar.lib`、DLL `torrent-rasterbar.dll` 与 VC++ 运行库，Rust 默认的 `x86_64-pc-windows-msvc` 工具链可直接 `cargo build`/`cargo test`，不需要 MSYS2。该平台包由 libtorrent-ns 仓库的 `sys-release.yml`（`windows-x64-msvc` 任务）用 MSVC 构建和验证；SDK 的 C ABI/Java/.NET 发布归档仍在上述六个平台构建。
+
 ## 环境前置
 
 | 组件 | 要求 | 用途 |
 | --- | --- | --- |
 | Rust | 1.89 或更新，带 `rustfmt` 与 `clippy` | 构建和测试整个工作区 |
 | CMake / Ninja | CMake 3.20 或更新，使用 Ninja 生成器 | 构建 libtorrent 与 Java JNI |
-| C 工具链 | Linux 使用 GCC 或 Clang，Windows 使用 MSYS2 UCRT64 GCC；还需一个 `CXX` 可调用的编译器（Windows GNU 为 `g++`，gnullvm 为 clang） | 编译 C 冒烟测试、C 测试与引擎垫片 |
+| C 工具链 | Linux 使用 GCC 或 Clang；Windows x64 可用 MSVC（Visual Studio Build Tools 的 MSVC 桌面开发工作负载，含 Windows SDK，`cl.exe` 目标架构 x64）或 MSYS2 UCRT64 GCC；arm64 使用 MSYS2 CLANGARM64 clang。引擎垫片需要 `CXX` 可调用的编译器（MSVC 为 `cl`，Windows GNU 为 `g++`，gnullvm 为 clang） | 编译 C 冒烟测试、C 测试与引擎垫片 |
 | libtorrent | 由 `libtorrent-ns-sys` 原生包提供；仅重建原生包时需要锁定的源码 | BitTorrent 会话引擎 |
 | Boost / OpenSSL | 由 `libtorrent-ns-sys` 原生包提供头文件与运行库；仅重建原生包时需要开发包 | libtorrent 的构建与链接依赖 |
 | JDK | 17，包含 JNI 头文件与导入库 | 构建、测试 Java 绑定 |
@@ -59,8 +61,8 @@ CI 使用同一组开关：`MinSizeRel` 构建类型、共享库、关闭 webtor
 
 | 变量 | 含义 |
 | --- | --- |
-| `NODESTONE_LIBTORRENT_NS_PREFIX` | 可选：改用自行构建并安装的原生前缀，由 `libtorrent-ns-sys` 校验；需包含 `include/libtorrent`、`include/boost`、`include/openssl`、库文件与 Windows 运行时 DLL |
-| `CXX` | 覆盖引擎垫片使用的编译器。Windows GNU 默认 `g++`，gnullvm 目标使用 clang；`build.rs` 从编译器目录暂存对应的标准库运行库 DLL |
+| `NODESTONE_LIBTORRENT_NS_PREFIX` | 可选：改用自行构建并安装的原生前缀，由 `libtorrent-ns-sys` 校验；需包含 `include/libtorrent`、`include/boost`、`include/openssl`、库文件与 Windows 运行时 DLL。MSVC 前缀的库文件为 `lib/torrent-rasterbar.lib`，`bin/` 需含 `torrent-rasterbar.dll` 与 VC++ 运行库 |
+| `CXX` | 覆盖引擎垫片使用的编译器。MSVC 目标默认 `cl`，Windows GNU 默认 `g++`，gnullvm 目标使用 clang；MSVC 下 `build.rs` 从原生包 `bin/` 暂存 libtorrent 与 VC++ 运行库 DLL，GNU/gnullvm 下从编译器目录暂存对应的标准库运行库 DLL |
 
 旧名 `NODESTONE_LIBTORRENT_PREFIX` 仅作为 `NODESTONE_LIBTORRENT_NS_PREFIX` 的别名，同样必须指向包含 Boost 与 OpenSSL 头文件的完整前缀；`NODESTONE_BOOST_PREFIX`、`NODESTONE_OPENSSL_PREFIX` 与 `NODESTONE_TRIM_LEVEL` 不再参与 Cargo 构建。CI 与发布工作流仍从锁定源码构建 libtorrent 以验证引擎，再用 `scripts/stage-sys-prefix.sh` 把 Boost/OpenSSL 头文件及（共享 OpenSSL 时的）库和 DLL 组装进该前缀并导出 `NODESTONE_LIBTORRENT_NS_PREFIX`，因此覆盖了与预编译包消费者相同的 `libtorrent-ns-sys`/引擎构建路径。
 
@@ -71,7 +73,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Windows 构建脚本会把 libtorrent、共享链接时的 OpenSSL 以及编译器运行库 DLL 复制到 Cargo 可执行文件旁。Linux 与 macOS 上，测试和绑定加载共享库时仍须让动态加载器找到原生包内的 libtorrent；在开发机上可从构建脚本的 `DEP_LIBTORRENT_NS_SYS_LIB_DIR` 或 Cargo 缓存中的 `libtorrent-ns-sys` 原生包取得该 `lib` 目录，并按需设置 `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` 或在链接最终产物时加入 rpath。
+Windows 构建脚本会把 libtorrent、共享链接时的 OpenSSL 以及编译器运行库 DLL 复制到 Cargo 可执行文件旁。MSVC 工具链复制的是 `torrent-rasterbar.dll` 与 `msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll` 等 VC++ 运行库；GNU/gnullvm 复制 `libtorrent-rasterbar.dll` 与 MinGW 运行库。发布自己的程序时需要把这批 DLL 放在 exe 同目录（或安装对应运行库）。Linux 与 macOS 上，测试和绑定加载共享库时仍须让动态加载器找到原生包内的 libtorrent；在开发机上可从构建脚本的 `DEP_LIBTORRENT_NS_SYS_LIB_DIR` 或 Cargo 缓存中的 `libtorrent-ns-sys` 原生包取得该 `lib` 目录，并按需设置 `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` 或在链接最终产物时加入 rpath。
 
 ## C 冒烟测试
 
