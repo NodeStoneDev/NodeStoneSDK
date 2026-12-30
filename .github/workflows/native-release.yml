@@ -976,11 +976,11 @@ jobs:
 
   publish:
     name: publish-github-release
-    # The workflow triggers only for `native-v*` tag pushes and
-    # workflow_dispatch. Gate publishing on the event alone; relying on
-    # github.ref/ref_type/ref_name in a job-level conditional has been observed
-    # to skip publishing for tags created through the GitHub API.
-    if: ${{ github.event_name == 'push' }}
+    # Pre-releases skip platform jobs, and GitHub also skips a dependent job
+    # when its dependency chain contains skipped jobs unless the condition uses
+    # a status function. Check verify's result explicitly instead of relying on
+    # the implicit success() gate.
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.verify.result == 'success' }}
     needs: [verify]
     runs-on: ubuntu-latest
     permissions:
@@ -1058,7 +1058,7 @@ jobs:
     name: publish-crates-io
     # crates.io versions are immutable and only stable releases are published
     # there; pre-release versions (containing '-') must skip this job entirely.
-    if: ${{ github.event_name == 'push' && needs.release-meta.outputs.prerelease == 'false' }}
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.release-meta.outputs.prerelease == 'false' && needs.publish.result == 'success' }}
     needs: [publish, release-meta]
     runs-on: ubuntu-24.04
     permissions:
