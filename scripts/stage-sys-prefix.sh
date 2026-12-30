@@ -33,16 +33,20 @@ openssl_root="$4"
 shift 4
 copy_libs=()
 copy_dlls=()
+copy_libs_count=0
+copy_dlls_count=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --copy-libs)
             [ "$#" -ge 2 ] || usage
             copy_libs+=("$2")
+            copy_libs_count=$((copy_libs_count + 1))
             shift 2
             ;;
         --copy-dlls)
             [ "$#" -ge 2 ] || usage
             copy_dlls+=("$2")
+            copy_dlls_count=$((copy_dlls_count + 1))
             shift 2
             ;;
         *) usage ;;
@@ -97,11 +101,15 @@ copy_patterns() {
     done
 }
 
-for dir in "${copy_libs[@]}"; do
-    copy_patterns "$dir" "$out/lib" 'libssl*' 'libcrypto*'
-done
-for dir in "${copy_dlls[@]}"; do
-    copy_patterns "$dir" "$out/bin" 'libssl*.dll' 'libcrypto*.dll'
-done
+if [ "$copy_libs_count" -gt 0 ]; then
+    for dir in "${copy_libs[@]}"; do
+        copy_patterns "$dir" "$out/lib" 'libssl*' 'libcrypto*'
+    done
+fi
+if [ "$copy_dlls_count" -gt 0 ]; then
+    for dir in "${copy_dlls[@]}"; do
+        copy_patterns "$dir" "$out/bin" 'libssl*.dll' 'libcrypto*.dll'
+    done
+fi
 
 printf '%s\n' "$out"
