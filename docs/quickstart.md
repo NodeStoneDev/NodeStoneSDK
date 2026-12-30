@@ -6,7 +6,7 @@
 
 1. **一份发行件**。两种来源二选一：
 
-   - **Rust**：用 crates.io 上的源码包，`cargo add nodestone-core`（引擎垫片 `nodestone-engine` 会作为依赖一并拉取）。crate 只含源码：已发布的 0.5.3 需要按 [nodestone-engine](https://crates.io/crates/nodestone-engine) 的说明自行准备 libtorrent-ns、Boost 与 OpenSSL；仓库 main 起改由 `libtorrent-ns-sys` 从 crates.io 取预编译原生包，只需支持 C++17 的编译器（Windows 限 GNU/gnullvm 工具链），随下一个版本发布。
+   - **Rust**：`cargo add nodestone-core`（`nodestone-engine` 会作为依赖一并拉取）。libtorrent-ns、Boost 与 OpenSSL 的头文件和库由 `nodestone-engine` 依赖的 `libtorrent-ns-sys` 按目标平台从 crates.io 自动获取，无需手工准备前缀，也不需要本机安装 libtorrent。只需要 Rust 工具链和一个支持 C++17 标准的 C 系编译器：Windows 支持 MSVC（Visual Studio Build Tools 的 MSVC 桌面开发工作负载，含 Windows SDK）以及 GNU/gnullvm 工具链，Rust 目标要与工具链匹配（MSVC 用 `x86_64-pc-windows-msvc`，MinGW 用 `x86_64-pc-windows-gnu`）；Linux 与 macOS 使用系统编译器。
    - **C ABI、Java、.NET**：到 [NodeStoneSDK 的 Releases](https://github.com/NodeStoneDev/NodeStoneSDK/releases) 下载对应平台的压缩包，每种用法的包名如下。
 
      | 用法 | 包名 |
@@ -60,7 +60,7 @@ Java、.NET 与 C 最终都是同一份 JSON 配置；Rust 用字段含义相同
 }
 ```
 
-`upload_while_downloading` 的出厂默认是 `true`，为的是兼容早期接入；示例里显式写 `false`，表示下载时不上传分片。这是配置 1 的 `options` 部分：配置 1 还要求启动器全程不调用任何 `seed_*`，而且这个开关不是全局上传总开关。完整要求与原因见[默认推荐配置](launcher-integration.md#配置-1只下载不上传文件分片推荐默认)。
+`upload_while_downloading` 的出厂默认是 `true`，为的是兼容早期接入；示例里显式写 `false`，表示下载时不上传分片。这是配置 1 的 `options` 部分：配置 1 还要求启动器全程不调用任何 `seed_*`，而且这个开关不是全局上传总开关。完整要求与原因见[两种推荐配置与责任边界](launcher-integration.md)（第 11 节）。
 
 ## Rust
 
@@ -107,6 +107,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 完整的 Rust 接口见 `cargo doc -p nodestone-core --open` 生成的文档。需要异步调用时，`nodestone-core` 提供不依赖异步运行时的 `AsyncTask` 与 `Client::*_async` 封装，见[异步任务](async-api.md)的“各语言绑定”一节；不想引入异步运行时的调用方直接用上面的阻塞接口即可。
+
+**取消**：`CancelHandle::new()` 创建句柄，把 `clone()` 交给其他线程调用 `cancel()`，再把句柄作为 `download_files` 的第三个参数传入（示例传 `None` 表示不取消）。取消后调用返回 `Err`，`error.code` 为 `ErrorCode::Cancelled`，已经写完的文件不会回滚。`download_files_async` 与 `download_files_async_with_progress` 提供同语义的异步封装。
+
+**重试**：顶层 `Error` 带 `retryable` 字段与 `is_transient()` 方法（只有 `SourceUnreachable`、`NoUsableSource` 且 `retryable` 为真时才返回 `true`）；批量结果里的 `BatchItem::Failure(FileFailure)` 只带 `code`、`code_name`、`phase`、`message`，按错误码判断是否重试。`StorageFailure`、`DiskFull` 这类本地错误不要重试，`Cancelled` 也不应自动重试。
+
+**Windows 运行时 DLL**：`cargo run`、`cargo test` 可以直接运行，`nodestone-engine` 的构建脚本会把 libtorrent 与编译器运行库 DLL 暂存到 `target/<profile>` 及其 `deps`。发布自己的 exe 时，要把同一批 DLL 放到 exe 同目录：GNU 工具链需要 `libtorrent-rasterbar.dll` 和 MinGW 运行库（`libstdc++-6.dll`、`libgcc_s_seh-1.dll`、`libwinpthread-1.dll`）；MSVC 需要 `torrent-rasterbar.dll` 和 VC++ 运行库（`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`，目标机已安装 VC++ Redistributable 时可不再自带运行库）。DLL 来自 `libtorrent-ns-sys` 原生包的 `bin/`，也就是构建后 `target/<profile>` 里暂存的那一份。
 
 ## Java
 
@@ -157,7 +163,7 @@ public class MinimalDownload {
 编译和运行（路径换成自己解压出来的位置）：
 
 ```bash
-VERSION=0.5.3   # 换成解压出来的版本号
+VERSION=0.5.4   # 换成解压出来的版本号
 javac -encoding UTF-8 -cp "nodestone-sdk-$VERSION.jar" MinimalDownload.java
 java -Dnodestone.jni.path=/path/to/libnodestone_jni.so \
      -cp "nodestone-sdk-$VERSION.jar:." MinimalDownload
@@ -321,9 +327,9 @@ Linux 上运行时靠 rpath（或 `LD_LIBRARY_PATH`）找 `libnodestone.so.0` �
 | 校验 | 直链按清单哈希核对，种子按 BitTorrent v2 分块校验 | 校验失败的文件看 `files_verified` 与失败列表 |
 | 拿结果 | 批量结果逐项给出本地路径、来源和错误码 | 顶层成功也要逐项看 `ok` |
 
-**取消**：界面上的取消按钮调 `nodestone_cancel_cancel()`（Java 让进度回调返回 `false`，.NET 设 `e.Cancel = true`）。当前调用以 `Cancelled`（33）返回，已经写完的文件不会回滚。取消句柄要在调用返回后再释放。
+**取消**：Rust 用 `CancelHandle`（见上）；C ABI 调 `nodestone_cancel_cancel()`（Java 让进度回调返回 `false`，.NET 设 `e.Cancel = true`）。当前调用以 `Cancelled`（33）返回，已经写完的文件不会回滚。取消句柄要在调用返回后再释放。
 
-**重试**：是否重试看错误码与错误对象里的 `retryable`（.NET 用 `NodestoneException.Retryable`；Java 绑定只暴露 `errorCode()`，按错误码判断）。网络类错误一般可重试；`StorageFailure`（40）、`DiskFull`（45）这类本地问题再试也没用。分类细节见[启动器接入指南](launcher-integration.md)。
+**重试**：是否重试看错误码与错误对象里的可重试标记：Rust 顶层 `Error` 用 `retryable`（或 `is_transient()`），.NET 用 `NodestoneException.Retryable`，Java 绑定只暴露 `errorCode()`；批量结果里的单项失败（Rust `FileFailure`、C/Java/.NET 的失败项）不带重试标记，统一按错误码判断。网络类错误一般可重试；`StorageFailure`（40）、`DiskFull`（45）这类本地问题再试也没用，`Cancelled` 也不要自动重试。分类细节见[启动器接入指南](launcher-integration.md)。
 
 ## 接下来
 

@@ -73,7 +73,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Windows 构建脚本会把 libtorrent、共享链接时的 OpenSSL 以及编译器运行库 DLL 复制到 Cargo 可执行文件旁。MSVC 工具链复制的是 `torrent-rasterbar.dll` 与 `msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll` 等 VC++ 运行库；GNU/gnullvm 复制 `libtorrent-rasterbar.dll` 与 MinGW 运行库。发布自己的程序时需要把这批 DLL 放在 exe 同目录（或安装对应运行库）。Linux 与 macOS 上，测试和绑定加载共享库时仍须让动态加载器找到原生包内的 libtorrent；在开发机上可从构建脚本的 `DEP_LIBTORRENT_NS_SYS_LIB_DIR` 或 Cargo 缓存中的 `libtorrent-ns-sys` 原生包取得该 `lib` 目录，并按需设置 `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` 或在链接最终产物时加入 rpath。
+Windows 构建脚本会把 libtorrent、共享链接时的 OpenSSL 以及编译器运行库 DLL 复制到 Cargo 可执行文件旁。MSVC 工具链复制的是 `torrent-rasterbar.dll` 与 `msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll` 等 VC++ 运行库；GNU/gnullvm 复制 `libtorrent-rasterbar.dll` 与 MinGW 运行库。发布自己的程序时需要把这批 DLL 放在 exe 同目录（或安装对应运行库），详见 [quickstart.md](quickstart.md) 的 Rust 一节。Linux 与 macOS 上，测试和绑定加载共享库时仍须让动态加载器找到原生包内的 libtorrent；在开发机上可从构建脚本的 `DEP_LIBTORRENT_NS_SYS_LIB_DIR` 或 Cargo 缓存中的 `libtorrent-ns-sys` 原生包取得该 `lib` 目录，并按需设置 `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` 或在链接最终产物时加入 rpath。
 
 ## C 冒烟测试
 

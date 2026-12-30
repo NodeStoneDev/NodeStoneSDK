@@ -89,6 +89,8 @@
 
 取消通过 `nodestone_cancel_new()` 创建的句柄完成，可在任意线程或进度回调中设置，`NULL` 表示不取消。批量取消时当前调用以顶层 `Cancelled`（33）返回，已完成的条目已经写盘但不会回滚。若启动器需要“关闭窗口立即停止”的体验，应把取消句柄与工作线程一一对应，先设置取消并等待调用返回，再释放句柄与客户端。日志可接到本地日志文件：用 `nodestone_client_set_log_callback()` 注册的持久回调会收到跨调用以及引擎、后台线程产生的日志，可能在任意线程触发，`user` 需保持有效到替换、清除或关闭；进度与单次 `log_cb` 仍在调用线程同步触发。回调中不要执行长时间阻塞工作，持久回调可以重入注册、取消或关闭，但应避免递归操作同一客户端。
 
+Rust 直接用 `nodestone-core` 时语义相同：`CancelHandle::new()` 创建句柄，`clone()` 后可交给其他线程或在进度回调里调用 `cancel()`（`combined_with` 可把多个句柄合成父子取消），再把句柄作为 `download_files`、`download_files_with_ids` 或 `fetch_files` 的 `cancel` 参数传入；取消后返回 `Err(Error)`，`error.code` 为 `ErrorCode::Cancelled`。顶层 `Error` 带 `retryable` 字段与 `is_transient()` 方法；批量结果里的 `BatchItem::Failure(FileFailure)` 只带 `code`、`code_name`、`phase`、`message`，按错误码判断是否可重试。`StorageFailure`、`DiskFull` 不应重试，`Cancelled` 不应自动重试。`Client::*_async` 与 `AsyncTask` 见[异步任务](async-api.md)。
+
 ## 6. 缓存、存储与清理
 
 SDK 自己的缓存状态都位于 `<cache_dir>/.nodestone/`：`.torrent` 在 `torrents/`，校验数据库 `nsci.db` 在 `cache/`，版本元数据在 `metadata/`，会话恢复数据与指纹在 `session/`（可用 `session_state_path` 覆盖）。`cache_size` 只统计该 `.nodestone/` 目录；`prune` 只删除不再属于当前已发布状态的 `.torrent` 缓存文件，不清理校验数据库、版本元数据或 `download_dir` 中已交付的文件，也不会删除仍被当前状态引用的 `.torrent` 文件。删除整个缓存目录应只在客户端关闭后手工进行；运行期间清空会破坏状态数据库。
@@ -149,6 +151,7 @@ static int32_t run_download(nodestone_client *client, const char *op_json, char 
 
 | 方式 | 怎么找库 |
 | --- | --- |
+| Rust | `nodestone-engine` 通过 `libtorrent-ns-sys` 取预编译原生包并静态链接到 Rust 库；Windows 构建脚本把 libtorrent 与编译器运行库 DLL 暂存到 `target/<profile>`，发布程序时放在 exe 同目录；Linux/macOS 让加载器找到原生包 `lib/` 里的 libtorrent（`LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` 或 rpath） |
 | C ABI | 链接 `-lnodestone`；运行时把核心库与 libtorrent 运行时放在可执行文件旁（Windows/macOS）或 rpath、`LD_LIBRARY_PATH`、系统库路径（Linux） |
 | Java | 设 `nodestone.jni.path` 指向 JNI 库（`nodestone_jni.dll` / `libnodestone_jni.so` / `libnodestone_jni.dylib`）；不设则走 `java.library.path` 与默认位置 |
 | .NET | 把核心库和运行时依赖放进输出目录，或设置 `NATIVE_DLL_SEARCH_DIRECTORIES` / `PATH`（示例与测试工程可用 `NODESTONE_NATIVE_DIR` 在构建时复制） |
@@ -166,7 +169,7 @@ NodeStone 基于 BitTorrent，上传能帮助其他用户更快下载。下载�
 
 ### 配置 1：只下载，不上传文件分片（推荐默认）
 
-启用 peer、web seed、tracker、DHT、LSD 与自动端口映射，可以从其他 peer 获取数据。这是推荐默认配置：只从网络下载，不向其他节点提供文件分片，因此不存在经本客户端分发文件的 P2P 上传风险，也不存在由此产生的运营商风控或 Mojang EULA 风险。前提是启动器依照[默认推荐配置](#配置-1只下载不上传文件分片推荐默认)接入，打开客户端时在 `options` 中一并传入：
+启用 peer、web seed、tracker、DHT、LSD 与自动端口映射，可以从其他 peer 获取数据，但不向其他节点提供文件分片。这是推荐默认配置，不主动上传文件分片；硬阻断下握手、控制消息等极少量字节仍可能计入上传统计。打开客户端时在 `options` 中一并传入：
 
 ```json
 {
