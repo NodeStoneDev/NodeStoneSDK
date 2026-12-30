@@ -280,12 +280,7 @@ jobs:
           disable-animations: true
           emulator-options: -no-snapshot -no-window -no-boot-anim -gpu swiftshader_indirect -camera-back none
           script: |
-            set -euo pipefail
-            VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
-            gradle -p bindings/android --no-daemon \
-              -PnodestoneVersion="$VERSION" \
-              -PnodestoneJniLibsDir="$GITHUB_WORKSPACE/build-android/jniLibs" \
-              :nodestone:connectedDebugAndroidTest
+            gradle -p bindings/android --no-daemon -PnodestoneVersion="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n1)" -PnodestoneJniLibsDir="$GITHUB_WORKSPACE/build-android/jniLibs" :nodestone:connectedDebugAndroidTest
 
   sanitizers:
     name: linux-x64 ASan/UBSan (observational)

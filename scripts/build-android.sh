@@ -199,6 +199,9 @@ export "$TARGET_RUSTFLAGS_VAR=$TARGET_RUSTFLAGS"
 (cd "$ROOT" && cargo build --release --target "$RUST_TARGET" -p nodestone-capi)
 NODESTONE_SO="$ROOT/target/$RUST_TARGET/release/libnodestone.so"
 [[ -f "$NODESTONE_SO" ]] || die "cargo did not produce $NODESTONE_SO"
+# rustc's Android cdylib target omits DT_SONAME; the JNI library and the AAR
+# static checks expect the dependency name to be libnodestone.so.
+patchelf --set-soname libnodestone.so "$NODESTONE_SO"
 
 note "building the JNI library"
 JNI_BUILD="$WORK/jni-build-$ABI"
