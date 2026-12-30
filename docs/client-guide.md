@@ -154,34 +154,7 @@ int main(void) {
 
 ## 6. Java 与 .NET 最短示例
 
-Java 绑定 `io.nodestone.sdk` 与 .NET 绑定 `Nodestone` 都是 C ABI 的薄封装，负责拼装 JSON 与解码结果。下面只保留打开客户端、解析路径、下载一个文件、关闭客户端的最短路径；完整 API 见 [Java 绑定说明](<../bindings/java/README.md>) 与 [.NET 绑定说明](<../bindings/dotnet/README.md>)。
-
-```java
-import io.nodestone.sdk.*;
-import java.nio.file.Paths;
-import java.util.List;
-
-Provider provider = Provider.minecraft();
-try (NodestoneClient client = NodestoneClient.create(
-        provider, Paths.get("./cache"), Paths.get("./downloads"))) {
-    String localPath = client.getFile("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json");
-    BatchResult batch = client.downloadFiles(List.of(FileRequest.to(
-            "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json", localPath)));
-    System.out.println(batch.files().get(0).localPath());
-}
-```
-
-```csharp
-using System;
-using Nodestone;
-
-var provider = Provider.Minecraft();
-using var client = NodestoneClient.Create(provider, "./cache", "./downloads");
-string localPath = client.GetFile("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json");
-BatchResult batch = client.DownloadFiles(
-    new[] { new FileRequest("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json", localPath) });
-Console.WriteLine(batch.Files[0].LocalPath);
-```
+Java 绑定 `io.nodestone.sdk` 与 .NET 绑定 `Nodestone` 都是 C ABI 的薄封装，负责拼装 JSON 与解码结果。打开客户端、解析路径、下载一个文件并关闭客户端的最小代码见 [quickstart.md](quickstart.md)；完整 API 见 [Java 绑定说明](<../bindings/java/README.md>) 与 [.NET 绑定说明](<../bindings/dotnet/README.md>)。
 
 Java 的 `Provider.minecraft()` 与 .NET 的 `Provider.Minecraft()` 使用内置的官方清单源与公钥。两个绑定都把单次操作失败转换为各自的异常类型，批量调用的逐项失败保留在结果对象中而不抛异常；进度监听器返回 `false` 或者请求取消时，调用以 `Cancelled` 结束，终态回调仍会出现。
 
