@@ -36,7 +36,7 @@ scripts/build-android.sh --with-sample
 - **静态 OpenSSL 符号**：libtorrent 的 CMake 共享链接标志和 Rust 目标链接参数都加 `-Wl,--exclude-libs,ALL`，`libnodestone.so` 与 `libtorrent-rasterbar.so` 都静态包含 OpenSSL，但导出表不得出现 `SSL_`/`OPENSSL_`/`ossl_` 符号（`verify-android.py` 校验）。
 - **C++ 运行时**：JNI、引擎垫片、libtorrent 统一使用 NDK r28c 的 `c++_shared`，AAR 带该 NDK 的 `libc++_shared.so`，避免应用同时带两份 libc++。
 - **fork 补丁**：`ns_tls_ca_bundle` 已并入 `NodeStoneDev/libtorrent-ns` 的 `NS` 分支（`c5ac27fc2`，`612abd0b9` 合并），`cmake/fork-pending/` 当前为空；后续补丁仍按 `fetch-libtorrent.sh` 的流程处理。
-- **NDK 模块**：Gradle 不配置 `externalNativeBuild`，原生库由脚本预先放入 `jniLibs`；`nodestoneJniLibsDir` 可指向外部目录。需要本机已有可用 NDK 仅用于脚本构建，Gradle 本身不需要 AGP 下载 NDK。
+- **NDK 模块**：Gradle 不配置 `externalNativeBuild`，原生库由脚本预先放入 `jniLibs`；`nodestoneJniLibsDir` 可指向外部目录，其下按 `<abi>/<name>.so` 组织（即脚本产出的 `build-android/jniLibs`）。需要本机已有可用 NDK 仅用于脚本构建，Gradle 本身不需要 AGP 下载 NDK。
 
 ## 2. 接入 AAR
 
@@ -138,7 +138,7 @@ NodestoneSeedService.stop(context); // 或客户端 close() 前由宿主自行�
 ```bash
 cd bindings/android
 gradle --no-daemon -PnodestoneVersion=0.6.0-pre.1 \
-  -PnodestoneJniLibsDir="$PWD/../../build-android/jniLibs/arm64-v8a" \
+  -PnodestoneJniLibsDir="$PWD/../../build-android/jniLibs" \
   :nodestone:connectedDebugAndroidTest
 ```
 

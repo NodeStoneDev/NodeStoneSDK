@@ -213,7 +213,7 @@ jobs:
           cd bindings/android
           gradle --no-daemon \
             -PnodestoneVersion="$VERSION" \
-            -PnodestoneJniLibsDir="$GITHUB_WORKSPACE/build-android/jniLibs/arm64-v8a" \
+            -PnodestoneJniLibsDir="$GITHUB_WORKSPACE/build-android/jniLibs" \
             :nodestone:lintRelease :nodestone:assembleDebugAndroidTest
 
       - uses: actions/upload-artifact@v4
@@ -282,10 +282,9 @@ jobs:
           script: |
             set -euo pipefail
             VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
-            cd bindings/android
-            gradle --no-daemon \
+            gradle -p bindings/android --no-daemon \
               -PnodestoneVersion="$VERSION" \
-              -PnodestoneJniLibsDir="$GITHUB_WORKSPACE/build-android/jniLibs/x86_64" \
+              -PnodestoneJniLibsDir="$GITHUB_WORKSPACE/build-android/jniLibs" \
               :nodestone:connectedDebugAndroidTest
 
   sanitizers:

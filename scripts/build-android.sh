@@ -241,7 +241,7 @@ if [[ "$WITH_SAMPLE" == 1 ]]; then
 fi
 (cd "$ROOT/bindings/android" && "$GRADLE" --no-daemon \
     -PnodestoneVersion="$VERSION" \
-    -PnodestoneJniLibsDir="$JNILIBS" \
+    -PnodestoneJniLibsDir="$WORK/jniLibs" \
     "${GRADLE_TASKS[@]}")
 
 AAR_SRC="$ROOT/bindings/android/nodestone/build/outputs/aar/nodestone-release.aar"
