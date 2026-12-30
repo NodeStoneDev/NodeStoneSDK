@@ -9,7 +9,7 @@ Java 绑定由 CI 在 Linux 和 Windows 上构建 JNI 并运行 smoke 测试（`
 构建产物位于所选构建目录（例如 `build-binding-java`）：
 
 * `nodestone_jni.dll`（Windows；目标名特意不带 `lib` 前缀，好让 `System.loadLibrary("nodestone_jni")` 能找到）；CMake 会把 `nodestone.dll` 复制到它旁边。
-* `nodestone-sdk.jar`（只有找到 `jar` 工具时才生成这个目标）。
+* `nodestone-sdk.jar`（由 `cmake --build <构建目录> --target jar` 生成；只有找到 `jar` 工具时才有这个目标）。
 * `classes` 与 `test-classes`。
 
 native 库加载顺序：`-Dnodestone.jni.path=/绝对路径/nodestone_jni.dll`（Linux 为 `libnodestone_jni.so`，macOS 为 `libnodestone_jni.dylib`）→ `System.loadLibrary("nodestone_jni")`（即 `java.library.path`）→ jar 所在目录。三条都失败时 `UnsatisfiedLinkError` 会列出试过的每个位置。
@@ -20,7 +20,7 @@ cmake -S bindings/java -B build-binding-java -G Ninja
 cmake --build build-binding-java --target nodestone_jni
 ```
 
-需要 JDK 17 或更新（CI 使用 17；含 JNI 头文件与导入库；生成的 Java 类文件目标版本为 17）。`find_package(JNI REQUIRED)` 找不到 JDK 时配置直接失败；找到 JNI 但没有 `javac`/`jar` 时只构建 native `nodestone_jni`，跳过 Java 类与测试目标。CMake 在 `target/debug`、`target/release`、`build` 下查找 `nodestone` 导入库，也可用 `-DNODESTONE_LIBRARY=<路径>` 指定。
+需要 JDK 17 或更新（CI 使用 17；含 JNI 头文件与导入库；生成的 Java 类文件目标版本为 17）。`find_package(JNI REQUIRED)` 找不到 JDK 时配置直接失败；找到 JNI 但没有 `javac`/`jar` 时只构建 native `nodestone_jni`，跳过 Java 类与测试目标。CMake 在 `target/debug`、`target/release`、`build` 下查找 `nodestone` 导入库，也可用 `-DNODESTONE_LIBRARY=<路径>` 指定。构建 `nodestone` 本身所需的前缀与裁剪级别变量（`NODESTONE_LIBTORRENT_PREFIX`、`NODESTONE_BOOST_PREFIX`、`NODESTONE_OPENSSL_PREFIX`、`NODESTONE_TRIM_LEVEL` 等）见仓库的 [docs/building.md](../../docs/building.md)；其中 `NODESTONE_TRIM_LEVEL` 必须与 libtorrent 前缀里的 `share/nodestone/libtorrent-trim.txt` 一致，否则 `cargo build` 会直接报错。
 
 ## 2. 最小可运行示例
 
