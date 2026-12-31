@@ -17,11 +17,11 @@
 
 | 范围 | Linux x64 / arm64 | Windows x64 | Windows arm64 | macOS arm64 / x64 | Android arm64 |
 | --- | --- | --- | --- | --- | --- |
-| 持续集成 `ci.yml` | Rust 格式、Clippy 与工作区测试；C 冒烟；Java 与 .NET 绑定构建及冒烟 | 与 Linux 相同的 Rust、C 与绑定步骤 | 不在默认门槛（发布工作流构建） | 不在默认门槛（发布工作流构建） | `android-arm64`：构建 AAR 与示例、lint、仪器测试编译；设备测试不在默认门槛 |
+| 持续集成 `ci.yml` | Rust 格式、Clippy 与工作区测试；C 冒烟；Java 与 .NET 绑定构建及冒烟 | 与 Linux 相同的 Rust、C 与绑定步骤 | 不在默认门槛（发布工作流构建） | 不在默认门槛（发布工作流构建） | `android-arm64`：构建 AAR 与示例、lint、仪器测试编译（每个 PR）；`android-instrumented`：x86_64 模拟器仪器测试（仅 main 推送与手动触发） |
 | 发布 `native-release.yml` | release 构建与测试；C 冒烟；Java 与 .NET 构建测试；打包 | 同左 | 同左 | 同左 | `android-arm64`：构建 AAR 与示例、校验静态约束并随包发布 |
 | 发布产物 | native、java、dotnet 三类归档及校验文件 | 同左 | 同左 | 同左 | `nodestone-sdk-android-<version>-arm64-v8a.aar` 与 `.sha256` |
 
-发布工作流在推送 `native-v*` 标签时执行打包、逐平台归档校验并发布；手动触发只构建、校验并上传工作流产物，不创建发布。带后缀的版本号会自动标记为预发布。持续集成和发布工作流当前都在 Linux x64/arm64、Windows x64、Windows arm64、macOS arm64/x64 与 Android arm64 上执行；Android 的仪器测试与真机/模拟器验收需 arm64 设备，ARM 运行环境尚未接入默认 CI 门槛。
+发布工作流在推送 `native-v*` 标签时执行打包、逐平台归档校验并发布；手动触发只构建、校验并上传工作流产物，不创建发布。带后缀的版本号会自动标记为预发布。持续集成和发布工作流当前都在 Linux x64/arm64、Windows x64、Windows arm64、macOS arm64/x64 与 Android arm64 上执行；Android 的仪器测试只在 main 推送与手动触发的 `android-instrumented` 任务里用 x86_64 模拟器运行，arm64 真机/16KB 页设备验收仍需单独执行。
 
 `ci.yml` 另有 `windows-x64-msvc` 任务，在 MSVC 工具链上使用 `libtorrent-ns-sys` 的 `windows-x64-msvc` 预编译原生包运行 Rust 格式、Clippy 与工作区测试。
 
@@ -44,4 +44,4 @@
 5. **沉淀人工真实网络验收**：真实清单刷新、完整下载、回环做种回取、长时间做种与跨公网对等节点仍主要靠人工验收，自动化测试保持离线。检查项、命令与记录模板见 [real-network-acceptance.md](real-network-acceptance.md)；Linux 与 macOS 的真实网络验证仍待按清单执行并归档结果，如需定期运行，应使用独立于常规持续集成的任务并显式允许公网访问。
 6. **建立性能回归门槛**：`scripts/benchmark.sh` 已提供回环 HTTP 与 libtorrent 的 JSON 基线；后续应在固定硬件与参数下采集各平台数据，确定吞吐、进度帧频率、回调开销与做种上传速率的可接受波动范围，再决定是否纳入发布前检查。
 7. **稳定版本后的维护**：0.5.x 为当前稳定版本线（最新 0.5.4）；后续仍需按 [real-network-acceptance.md](real-network-acceptance.md) 完成尚未记录的真实网络验收，补充安装冒烟与裁剪/性能基线。若需要不兼容调整，必须提升 ABI 版本并同步更新库名与文档。
-8. **Android 设备验收**：`android-arm64` CI 与发布任务目前只做交叉构建、静态校验、lint 与仪器测试编译，尚未在 arm64 真机/模拟器上运行 `connectedDebugAndroidTest`、16KB 页设备验证、HTTPS 下载、`AndroidTrust` 正反例、`NodestoneSeedService` 前台通知/`onTimeout()` 停止与 release 混淆示例冒烟；首次设备运行结果需补记到 [bindings/android/README.md](../bindings/android/README.md)。
+8. **Android 设备验收**：`android-arm64` CI 与发布任务只做交叉构建、静态校验、lint 与仪器测试编译；`android-instrumented`（仅 main 推送与手动触发）在 x86_64 API 35 模拟器上运行 `AndroidTrustTest` 与 `ClientSmokeTest`。arm64 真机/16KB 页设备验证、HTTPS 下载、`AndroidTrust` 正反例、`NodestoneSeedService` 前台通知/`onTimeout()` 停止与 release 混淆示例冒烟仍待补记到 [bindings/android/README.md](../bindings/android/README.md)。
