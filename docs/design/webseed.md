@@ -52,6 +52,8 @@ NCP v0.12 起，核心在清单模型中解析顶层 `web_seed_mirrors`（`Manif
 
 `ns_web_seed_stall_timeout`、`ns_web_seed_stall_rate`、`ns_web_seed_dwell`、`ns_web_seed_stall_limit` 均在会话创建与运行期设置中下发。`max_web_seed_connections` 为 0 或负数时，核心在生成引擎配置前就替换为 64；诊断 JSON 与 `options_json` 反映归一化后的连接上限。`web_seed_stall_limit` 只限制停滞导致的切换次数，不是连接数上限；`max_web_seed_connections` 才是并发连接上限。
 
+上表的边界是引擎层的要求。经 C ABI `options_json` 设置这四个字段时先按旧约定换算再交给核心：`0` 保留当前值（打开客户端时为默认值），正数按上限钳制，`web_seed_stall_timeout_seconds` 传负数表示关闭停滞切换（换算为 0），其余三个字段传负数被忽略；只有直接调用引擎垫片传负数才会得到参数错误。完整约定见 [C ABI 0 参考](../c-api-v0.md)。
+
 ## 代理豁免与作用范围
 
 当代理模式为 `explicit` 时，`proxy.no_proxy` 同时保存在核心的 Rust HTTP 客户端配置中并经 `ns_no_proxy` 传给引擎会话，供 web seed 请求逐条判断代理豁免；`auto` 与 `disabled` 模式拒绝配置级的 `no_proxy`。引擎自身解析源站、镜像、tracker 与 web seed 连接，因此 Rust HTTP 客户端的连接超时、请求超时与 TLS 额外根证书不覆盖 libtorrent 内部 web seed 请求；这些选项只影响 SDK 自身的 HTTP 调用。

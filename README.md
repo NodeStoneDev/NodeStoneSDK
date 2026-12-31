@@ -40,11 +40,11 @@ NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下�
 
 下载控制沿用 ABI 0 的 JSON 增量扩展：`download_rate_limit` 限制 libtorrent 的 peer/web-seed 流量（直链 HTTP 不受影响）；`enable_peers` 与 `enable_web_seeds` 可独立开关，关闭后断开对应连接并保留 web-seed 候选源；默认 `max_web_seed_connections` 为 64。运行期可用 `set_download_rate_limit`、`set_download_threads`、`set_peers_enabled`、`set_web_seeds_enabled` 调整，参数与行为见 [docs/c-api-v0.md](docs/c-api-v0.md)。
 
-诊断只通过 Rust `nodestone-core` 的 `Client` 提供，不进入公开 C ABI：`set_diagnostic_sink` 接收直链 HTTP 的 hop、重定向、响应与重试事件；`live_diagnostics` 返回会话、torrent、peer、web seed 与 NS 调度器快照；`set_engine_diagnostics`、`take_engine_diagnostics_events` 与 `active_http_requests` 分别用于 libtorrent 事件队列、增量事件和进行中的直链请求。诊断关闭时不启动采样、不保留事件；Client 的日志格式与持久化由上层负责。
+公开 C ABI 只提供 `diagnostics` 操作返回快照（字段见 [docs/c-api-v0.md](docs/c-api-v0.md)）。更细的诊断只通过 Rust `nodestone-core` 的 `Client` 提供，不进入公开 C ABI：`set_diagnostic_sink` 接收直链 HTTP 的 hop、重定向、响应与重试事件；`live_diagnostics` 返回会话、torrent、peer、web seed 与 NS 调度器快照；`set_engine_diagnostics`、`take_engine_diagnostics_events` 与 `active_http_requests` 分别用于 libtorrent 事件队列、增量事件和进行中的直链请求。诊断关闭时不启动采样、不保留事件；Client 的日志格式与持久化由上层负责。
 
 ## 构建
 
-环境要求：Rust 1.89 及以上、支持 C++17 的 C 编译器（Windows 支持 MSVC 与 GNU/gnullvm：MSVC 使用 Visual Studio Build Tools 的 `cl`，GNU 使用 MSYS2 UCRT64 的 GCC，gnullvm 使用 clang；Linux/macOS 使用系统编译器），Java 绑定需要 JDK 17，.NET 绑定需要 .NET SDK 8 及以上。libtorrent、Boost 与 OpenSSL 的预编译原生包由 `libtorrent-ns-sys` 获取（2.1.3-ns.3 起包含 Windows x64 MSVC 平台包），普通构建无需手工准备前缀。
+环境要求：Rust 1.89 及以上、支持编译引擎垫片的 C 编译器（Windows GNU 使用 MSYS2 UCRT64 的 GCC，gnullvm 使用 clang，Linux/macOS 使用系统编译器），Java 绑定需要 JDK 17；.NET 绑定构建仓库里的示例与测试需要 .NET SDK 8 及以上（`Nodestone.Sdk` 程序集本身为 `netstandard2.0`，可被 .NET Framework 4.7.2+ 与 .NET 6+ 引用）。libtorrent、Boost 与 OpenSSL 的预编译原生包由 `libtorrent-ns-sys` 获取，普通构建无需手工准备前缀。
 
 拉取固定提交的 libtorrent 源码并按 `cmake/fork-pending/` 应用补丁：
 
@@ -93,7 +93,7 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke --no-build
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bindings/test-fixtures/seeding
 ```
 
-在 Windows 上运行冒烟测试时设置 `NODESTONE_NATIVE_DIR=target/debug`，构建过程会把 `nodestone.dll` 复制到输出目录。
+运行冒烟测试时设置 `NODESTONE_NATIVE_DIR=target/debug`，构建过程会把该目录下平台对应的原生库（Windows `nodestone.dll`，Linux/macOS `libnodestone.so*` 或 `libnodestone.dylib`）复制到输出目录。
 
 ## 打包与发布
 

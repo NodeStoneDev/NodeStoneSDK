@@ -9,7 +9,7 @@ Java 绑定由 CI 在 Linux 和 Windows 上构建 JNI 并运行 smoke 测试（`
 构建产物位于所选构建目录（例如 `build-binding-java`）：
 
 * `nodestone_jni.dll`（Windows；目标名特意不带 `lib` 前缀，好让 `System.loadLibrary("nodestone_jni")` 能找到）；CMake 会把 `nodestone.dll` 复制到它旁边。
-* `nodestone-sdk.jar`（只有找到 `jar` 工具时才生成这个目标）。
+* `nodestone-sdk.jar`（由 `cmake --build <构建目录> --target jar` 生成；只有找到 `jar` 工具时才有这个目标）。
 * `classes` 与 `test-classes`。
 
 native 库加载顺序：`-Dnodestone.jni.path=/绝对路径/nodestone_jni.dll`（Linux 为 `libnodestone_jni.so`，macOS 为 `libnodestone_jni.dylib`）→ `System.loadLibrary("nodestone_jni")`（即 `java.library.path`）→ jar 所在目录。三条都失败时 `UnsatisfiedLinkError` 会列出试过的每个位置。
@@ -20,7 +20,7 @@ cmake -S bindings/java -B build-binding-java -G Ninja
 cmake --build build-binding-java --target nodestone_jni
 ```
 
-需要 JDK 11 或更新（CI 使用 17；含 JNI 头文件与导入库）。`find_package(JNI REQUIRED)` 找不到 JDK 时配置直接失败；找到 JNI 但没有 `javac`/`jar` 时只构建 native `nodestone_jni`，跳过 Java 类与测试目标。CMake 在 `target/debug`、`target/release`、`build` 下查找 `nodestone` 导入库，也可用 `-DNODESTONE_LIBRARY=<路径>` 指定。
+需要 JDK 17 或更新（CI 使用 17；含 JNI 头文件与导入库；生成的 Java 类文件目标版本为 17）。`find_package(JNI REQUIRED)` 找不到 JDK 时配置直接失败；找到 JNI 但没有 `javac`/`jar` 时只构建 native `nodestone_jni`，跳过 Java 类与测试目标。CMake 在 `target/debug`、`target/release`、`build` 下查找 `nodestone` 导入库，也可用 `-DNODESTONE_LIBRARY=<路径>` 指定。普通 Cargo 构建会从 crates.io 获取 `libtorrent-ns-sys` 的预编译原生包，不需要手工设置 libtorrent/Boost/OpenSSL 前缀，也不需要 `NODESTONE_TRIM_LEVEL`；裁剪级别由原生包记录。需要自建原生包或指定自定义前缀（`NODESTONE_LIBTORRENT_NS_PREFIX` 等）时见仓库的 [docs/building.md](../../docs/building.md)。
 
 ## 2. 最小可运行示例
 
@@ -237,7 +237,7 @@ Options options = Options.builder()
 
 ## 10. 平台与架构
 
-* JDK 11+；`nodestone_jni` 的位数必须与 JVM 一致（x64 JVM 配 x64 DLL）。
+* JDK 17+；`nodestone_jni` 的位数必须与 JVM 一致（x64 JVM 配 x64 DLL）。
 * Windows 产物是 `nodestone_jni.dll`，Linux 是 `libnodestone_jni.so`，macOS 是 `libnodestone_jni.dylib`。
 * Windows 上还要能加载 `nodestone.dll`、`libtorrent-rasterbar.dll`、`libcrypto-*-x64.dll`、`libssl-*-x64.dll` 及其依赖。
 * `System.loadLibrary` 依赖 `java.library.path`；Windows 上优先用 `-Dnodestone.jni.path` 指定绝对路径。

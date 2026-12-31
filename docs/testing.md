@@ -22,10 +22,10 @@ cargo test --workspace
 ```
 
 - **核心单元测试**：位于 `crates/nodestone-core/src` 各模块内，覆盖 URL 规范化与 NSFID、清单解析与签名、种子元数据、存储事务、配置合并、HTTP 重试与取消、上传策略等。
-- **核心集成测试**：位于 `crates/nodestone-core/tests/`，包括 `client_direct`、`client_parity`、`client_seed`、`client_torrent`、`config_parity`、`cache_layout`、`http_config`、`http_parity`、`metadata_parity`、`torrent_protocol`；使用本地夹具与回环 HTTP 服务模拟清单源、直链与种子下载。
-- **离线端到端测试**：`e2e_offline_matrix`、`e2e_recovery`、`e2e_http_codec`、`e2e_manifest_lifecycle`、`e2e_proxy_paths`、`e2e_tracker_seed` 与 `e2e_transfer_failure` 组合多个提供方、gzip/deflate 解码、HTTP 重定向与代理路径、清单刷新清理与未展开种子恢复、损坏的 `.resume`、指纹不匹配重检、跨进程重启、反复创建销毁、传输中断与磁盘空间不足预检；`e2e_recovery` 通过子进程 helper 模拟重启。
+- **核心集成测试**：位于 `crates/nodestone-core/tests/`，包括 `async_api`、`client_direct`、`client_parity`、`client_seed`、`client_torrent`、`config_parity`、`cache_layout`、`http_config`、`http_parity`、`http_trace`、`metadata_parity`、`torrent_protocol`；使用本地夹具与回环 HTTP 服务模拟清单源、直链与种子下载，`async_api` 覆盖不依赖异步运行时的 future 封装。
+- **离线端到端测试**：`e2e_offline_matrix`、`e2e_recovery`、`e2e_http_codec`、`e2e_manifest_lifecycle`、`e2e_proxy_paths`、`e2e_tracker_seed`、`e2e_transfer_failure` 与 `e2e_resume` 组合多个提供方、gzip/deflate 解码、HTTP 重定向与代理路径、清单刷新清理与未展开种子恢复、损坏的 `.resume`、指纹不匹配重检、跨进程重启、反复创建销毁、传输中断与磁盘空间不足预检；`e2e_recovery` 通过子进程 helper 模拟重启；`e2e_resume` 覆盖直链断点续传（Range/If-Range、200/416 回退与单次完整性重试）。
 - **引擎测试**：`crates/nodestone-engine/tests/engine.rs` 使用真实 libtorrent 会话与本地构造的种子文件，覆盖会话生命周期、文件选择、代理配置、统计与状态轮询。
-- **C ABI 测试**：`crates/nodestone-capi/src/tests.rs` 直接调用导出函数，覆盖 ABI 与版本字符串、错误对象结构、批量结果顺序、进度终态帧、取消、回调内关闭句柄、并发句柄、同步日志回调以及代理与 TLS 选项校验；`crates/nodestone-capi/tests/` 下的集成测试编译真实的 C 调用入口并覆盖离线一致性、字符串释放与重复调用。
+- **C ABI 测试**：`crates/nodestone-capi/src/tests.rs` 直接调用导出函数，覆盖 ABI 与版本字符串、错误对象结构、批量结果顺序、进度终态帧、取消、回调内关闭句柄、并发句柄、同步日志回调以及代理与 TLS 选项校验；`crates/nodestone-capi/tests/` 下的集成测试编译真实的 C 调用入口并覆盖离线一致性、字符串释放与重复调用，`async_jobs` 覆盖异步任务句柄的一致性。
 
 ### C 冒烟测试
 
@@ -68,7 +68,7 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke --no-build -- bi
 dotnet run --project bindings/dotnet/Nodestone.Sdk.OfflineTests --no-build
 ```
 
-`Nodestone.Sdk.Smoke` 验证 ABI 版本为 0、基本调用与错误映射；`Nodestone.Sdk.SeedingSmoke` 使用做种夹具验证做种控制面；`Nodestone.Sdk.OfflineTests` 是不依赖测试框架的离线一致性与压力测试程序，退出码为 0 表示全部用例通过，覆盖 ABI/静态信息、离线错误矩阵、设置项、Unicode 大批量、回调隔离、持久日志回调与关闭重入、并发、取消与关闭竞态，以及 `SeedVersion` 重载。运行前需让 `nodestone` 动态库位于加载器搜索路径；Windows 上可设置 `NODESTONE_NATIVE_DIR=target/debug`，构建时会把 `nodestone.dll` 复制到输出目录。
+`Nodestone.Sdk.Smoke` 验证 ABI 版本为 0、基本调用与错误映射；`Nodestone.Sdk.SeedingSmoke` 使用做种夹具验证做种控制面；`Nodestone.Sdk.OfflineTests` 是不依赖测试框架的离线一致性与压力测试程序，退出码为 0 表示全部用例通过，覆盖 ABI/静态信息、离线错误矩阵、设置项、Unicode 大批量、回调隔离、持久日志回调与关闭重入、并发、取消与关闭竞态，以及 `SeedVersion` 重载。运行前需让 `nodestone` 动态库位于加载器搜索路径；设置 `NODESTONE_NATIVE_DIR=target/debug` 后，构建时会把该目录下平台对应的原生库（Windows `nodestone.dll`，Linux/macOS `libnodestone.so*` 或 `libnodestone.dylib`）复制到输出目录。
 
 ### 性能基线
 

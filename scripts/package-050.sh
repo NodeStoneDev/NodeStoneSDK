@@ -791,6 +791,7 @@ write_native_readme() {
 - Windows：把 \`bin\` 加入 \`PATH\`，编译时包含 \`include\`；MinGW/clang 链接 \`lib/libnodestone.dll.a\`，MSVC 链接 \`lib/nodestone.lib\`。
 - Linux：直接链接 \`-Llib -lnodestone\`；库已设置 \`\$ORIGIN\` RPATH，加载其同目录依赖。
 - macOS：链接 \`lib/libnodestone.dylib\`；库使用 \`@loader_path\` 引用同目录依赖。
+- 运行时让加载器找到核心库：Linux 设置 \`LD_LIBRARY_PATH\` 指向 \`lib/\`（或在链接可执行文件时加 \`-Wl,-rpath,<lib 目录>\`），macOS 用 \`DYLD_LIBRARY_PATH\`，Windows 把 \`bin\` 加入 \`PATH\`。核心库自己用 RPATH/\`@loader_path\` 找同目录依赖。
 - 其他语言：Java 绑定使用 JNI 库 \`nodestone_jni\`，.NET 绑定按 P/Invoke 名 \`nodestone\` 加载原生库。
 
 验证：用 C11 编译器编译并运行一个调用 \`nodestone_*\` 的小程序；接口声明与 ABI 版本见
@@ -923,7 +924,7 @@ EOF
 - \`bin/\`：C ABI 原生库 \`nodestone\`（${native_layout}），以及运行时依赖库
 
 引用 \`Nodestone.Sdk.dll\`。原生库按 P/Invoke 名 \`nodestone\` 解析：
-把所有 \`bin/\` 中的文件复制到应用输出目录，或者把 \`bin\` 加入 \`PATH\`。
+把所有 \`bin/\` 中的文件复制到应用输出目录，或者设置 \`NATIVE_DLL_SEARCH_DIRECTORIES\` 指向 \`bin/\`（Linux 也可用 \`LD_LIBRARY_PATH\`，macOS 用 \`DYLD_LIBRARY_PATH\`，Windows 用 \`PATH\`）。
 需要 .NET Framework 4.7.2+ 或 .NET 6+。
 接口声明与 ABI 版本见仓库 \`include/nodestone/nodestone.h\`（ABI 0）和 \`bindings/dotnet/README.md\`。
 EOF
