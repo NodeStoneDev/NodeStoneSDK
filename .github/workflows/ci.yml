@@ -15,7 +15,8 @@ name: ci
 # every pull request:
 #   - sanitizers: Linux x64 ASan/UBSan on the C ABI crate and C smoke test
 #   - package smoke: Linux x64 and Windows x64 packaged native layouts
-#   - android-instrumented: x86_64 API 35 emulator instrumentation tests
+#   - android-arm64: the shipped arm64-v8a AAR, sample app, lint and the
+#     instrumentation-test APK
 #
 # libtorrent trim level 2 is the release default used by every job; level 2
 # must match the libtorrent prefix stamp and the probe-generated layout
@@ -23,11 +24,11 @@ name: ci
 # in docs/openssl-minimal.md; the other platforms use their system OpenSSL.
 # Trim levels 0 and 1 are developer compatibility profiles, not CI gates.
 #
+# android-instrumented builds test-only x86_64 JNI libraries and runs
+# AndroidTrustTest and ClientSmokeTest on an x86_64 API 35 emulator; it is the
+# one Android job in the default gate (every pull request and main push).
 # android-arm64 builds the shipped arm64-v8a AAR, sample app, lint and the
-# instrumentation-test APK on every pull request and main push; it is the one
-# Android job in the default gate. android-instrumented additionally builds
-# test-only x86_64 JNI libraries and runs AndroidTrustTest and ClientSmokeTest
-# on an x86_64 API 35 emulator, but only on main pushes and workflow_dispatch.
+# instrumentation-test APK, but only on main pushes and workflow_dispatch.
 # x86_64 is never assembled into a released AAR.
 
 on:
@@ -172,6 +173,7 @@ jobs:
 
   android-arm64:
     name: android-arm64 AAR
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -228,7 +230,6 @@ jobs:
 
   android-instrumented:
     name: android x86_64 instrumentation (test-only)
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

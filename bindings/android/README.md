@@ -133,7 +133,7 @@ NodestoneSeedService.stop(context); // 或客户端 close() 前由宿主自行�
 - 产物只含 `arm64-v8a`，最低 Android 8.0（API 26）；示例 `targetSdk` 为 35。
 - 依赖：无第三方运行时 Java 依赖；示例应用只依赖 Android 平台 API 与 SDK AAR。
 - `scripts/verify-android.py --jni-dir <dir> --aar <aar> --toolbin <NDK bin>` 可单独重复构建后的静态校验（16KB 对齐、SONAME、`DT_NEEDED`、OpenSSL 符号隐藏、AAR 内容）。
-- 仪器测试在 `nodestone/src/androidTest/java`：`AndroidTrustTest` 校验从平台导出的 PEM 多证书与原子替换，`ClientSmokeTest` 校验 JNI 库加载、创建客户端与网络计费设置。`ci.yml` 的 `android-instrumented` 任务用仅测试的 x86_64 JNI 库在 API 35 x86_64 模拟器上运行它们，只在推送到 `main` 和手动 `workflow_dispatch` 时运行，pull request 不跑；在 arm64 设备上运行：
+- 仪器测试在 `nodestone/src/androidTest/java`：`AndroidTrustTest` 校验从平台导出的 PEM 多证书与原子替换，`ClientSmokeTest` 校验 JNI 库加载、创建客户端与网络计费设置。`ci.yml` 的 `android-instrumented` 任务用仅测试的 x86_64 JNI 库在 API 35 x86_64 模拟器上运行它们，每次 pull request 与推送到 `main` 都运行；在 arm64 设备上运行：
 
 ```bash
 cd bindings/android
@@ -142,7 +142,7 @@ gradle --no-daemon -PnodestoneVersion=0.6.0-pre.1 \
   :nodestone:connectedDebugAndroidTest
 ```
 
-- 当前 Windows 开发机没有 JDK、Gradle、Android SDK/NDK 或 adb，未能在本机运行上述脚本、Gradle、仪器测试或设备冒烟；已加入 `ci.yml` 的 `android-arm64` 任务（每个 PR 构建 AAR、示例、lint 与仪器测试编译）、`android-instrumented` 任务（仅 main 推送与手动触发的 x86_64 模拟器仪器测试）与 `native-release.yml` 的 `android-arm64` 发布任务。首次 CI 运行后的结果（包括 lint 与 Gradle 插件版本兼容性、真机 16KB 页与做种前台服务验证）需补记到本节。
+- 当前 Windows 开发机没有 JDK、Gradle、Android SDK/NDK 或 adb，未能在本机运行上述脚本、Gradle、仪器测试或设备冒烟；已加入 `ci.yml` 的 `android-instrumented` 任务（每个 PR 与 main 推送的 x86_64 模拟器仪器测试）、`android-arm64` 任务（仅 main 推送与手动触发构建 AAR、示例、lint 与仪器测试编译）与 `native-release.yml` 的 `android-arm64` 发布任务。首次 CI 运行后的结果（包括 lint 与 Gradle 插件版本兼容性、真机 16KB 页与做种前台服务验证）需补记到本节。
 - 真机/模拟器验收还需覆盖：API 35 的 16KB 页设备（`adb shell getconf PAGE_SIZE` 输出 16384）、下载官方 HTTPS 文件、AndroidTrust 导出的信任锚用于 HTTP 与 libtorrent HTTPS web seed、系统/用户 CA 正反例、`NodestoneSeedService` 的前台通知与 `onTimeout()` 停止、minify 后的示例 release 包。
 
 ## 7. 相关文件
