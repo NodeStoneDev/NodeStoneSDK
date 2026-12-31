@@ -21,8 +21,48 @@ pub struct Provider {
 impl Provider {
     /// The canonical Minecraft provider served by the public Compass endpoint.
     pub fn minecraft() -> Self {
+        Self::official_provider("minecraft")
+    }
+
+    /// The Fabric loader provider served by the public Compass endpoint.
+    ///
+    /// The namespace is `modloader_fabric`; its seeds are the Fabric loader
+    /// profile, libraries and intermediary for the current stable loader of
+    /// each stable Minecraft version.
+    pub fn modloader_fabric() -> Self {
+        Self::official_provider("modloader_fabric")
+    }
+
+    /// The Forge provider served by the public Compass endpoint.
+    ///
+    /// The namespace is `modloader_forge`; its seeds hold the Forge installer
+    /// and the libraries that version needs.
+    pub fn modloader_forge() -> Self {
+        Self::official_provider("modloader_forge")
+    }
+
+    /// The NeoForge provider served by the public Compass endpoint.
+    ///
+    /// The namespace is `modloader_neoforge`; its seeds hold the NeoForge
+    /// installer and the libraries that version needs.
+    pub fn modloader_neoforge() -> Self {
+        Self::official_provider("modloader_neoforge")
+    }
+
+    /// All providers served by the public Compass endpoint: `minecraft` and
+    /// the three modloader namespaces, in that order.
+    pub fn official() -> Vec<Provider> {
+        vec![
+            Provider::minecraft(),
+            Provider::modloader_fabric(),
+            Provider::modloader_forge(),
+            Provider::modloader_neoforge(),
+        ]
+    }
+
+    fn official_provider(namespace: &str) -> Self {
         Provider {
-            namespace: "minecraft".to_string(),
+            namespace: namespace.to_string(),
             urls: vec!["https://compass.nodest.one".to_string()],
             keys: vec!["RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk".to_string()],
             allow_legacy_signatures: false,
@@ -495,7 +535,80 @@ impl Config {
         }
     }
 
+    /// A config for every public Compass provider: `minecraft` and the three
+    /// modloader namespaces (`modloader_fabric`, `modloader_forge`,
+    /// `modloader_neoforge`).
+    ///
+    /// One [`Client`](crate::Client) opened with this config serves original
+    /// game files and modloader files alike; listings carry the namespace
+    /// they came from.
+    pub fn official(cache_dir: impl Into<PathBuf>, download_dir: impl Into<PathBuf>) -> Self {
+        Config {
+            providers: Provider::official(),
+            cache_dir: cache_dir.into(),
+            download_dir: download_dir.into(),
+            options: Options::default(),
+        }
+    }
+
     pub fn primary_provider(&self) -> Option<&Provider> {
         self.providers.first()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_providers_cover_minecraft_and_the_modloader_namespaces() {
+        let providers = Provider::official();
+        let namespaces: Vec<&str> = providers.iter().map(|p| p.namespace.as_str()).collect();
+        assert_eq!(
+            namespaces,
+            vec![
+                "minecraft",
+                "modloader_fabric",
+                "modloader_forge",
+                "modloader_neoforge"
+            ]
+        );
+        for provider in &providers {
+            assert_eq!(provider.urls, vec!["https://compass.nodest.one"]);
+            assert_eq!(
+                provider.keys,
+                vec!["RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk"]
+            );
+            assert!(!provider.allow_legacy_signatures);
+        }
+    }
+
+    #[test]
+    fn modloader_presets_match_the_official_namespaces() {
+        assert_eq!(Provider::modloader_fabric().namespace, "modloader_fabric");
+        assert_eq!(Provider::modloader_forge().namespace, "modloader_forge");
+        assert_eq!(
+            Provider::modloader_neoforge().namespace,
+            "modloader_neoforge"
+        );
+        assert_eq!(Provider::modloader_fabric(), Provider::official()[1]);
+        assert_eq!(Provider::modloader_forge(), Provider::official()[2]);
+        assert_eq!(Provider::modloader_neoforge(), Provider::official()[3]);
+    }
+
+    #[test]
+    fn official_config_registers_all_four_providers() {
+        let config = Config::official("/tmp/nodestone-cache", "/tmp/nodestone-downloads");
+        assert_eq!(config.providers, Provider::official());
+        assert_eq!(
+            config.primary_provider().map(|p| p.namespace.as_str()),
+            Some("minecraft")
+        );
+    }
+
+    #[test]
+    fn minecraft_config_still_registers_only_minecraft() {
+        let config = Config::minecraft("/tmp/nodestone-cache", "/tmp/nodestone-downloads");
+        assert_eq!(config.providers, vec![Provider::minecraft()]);
     }
 }

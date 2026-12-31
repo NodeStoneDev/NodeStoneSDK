@@ -5,6 +5,7 @@ NodeStone SDK 是一套以 Rust 为核心的 Minecraft 内容分发与种子下�
 ## 能力概览
 
 - **清单分发**：解析签名的 NCP 清单，按命名空间聚合多个清单源，校验 Ed25519 签名并在源不可用时按顺序回退。
+- **命名空间与 modloader**：内置官方 `minecraft` 与 `modloader_fabric`、`modloader_forge`、`modloader_neoforge` 四个提供方预设（`Provider::official()`、`Config::official()`），一个客户端可同时服务原版与 modloader 文件；`list_torrents` 的每条 `TorrentListing` 带 `namespace` 字段。
 - **直链与种子下载**：通过 libtorrent 2.x 下载磁力链接、`.torrent` 种子与 web seed，支持断点续传、本地缓存和完整性校验。
 - **上传与做种**：支持下载期上传开关、网络计费状态、上传速率与每日配额控制，支持种子计划、版本目录就地做种与恢复。
 - **多语言接入**：C ABI 0 动态库 `nodestone`，Java JNI 绑定 `nodestone_jni`，.NET 绑定 `Nodestone.Sdk`。

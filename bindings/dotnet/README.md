@@ -42,6 +42,7 @@ C ABI 是基于 JSON 信封的不透明句柄接口：`nodestone_client_open(con
 补充约定：
 
 * `GetTorrent(..., targetPath)` 把 `targetPath` 映射到 `get_torrent` 的可选 `target_path`（仅用于 direct-file 投递）；`GetTorrentForUrl` 没有目标路径参数。
+* `Provider.ModloaderFabric()`、`Provider.ModloaderForge()`、`Provider.ModloaderNeoforge()` 对应官方三个 modloader 命名空间，可与 `Provider.Minecraft()` 一起传给 `NodestoneClient.Create(IEnumerable<Provider>, ...)`；`TorrentListing.Namespace` 标出每条种子来自哪个命名空间。
 * `GetFile(url, targetPath)` 与 `GetFiles` 只调用 `get_file` / `get_files` 解析本地路径，不下载或校验文件内容；`targetPath` 只用于选择解析得到的目标路径。
 * `SetOptions` 只修改本次 `NodestoneOptions` 中设置的字段；`OptionsJson()` 返回当前生效的选项 JSON。启动后不可变的字段在运行期修改会被核心拒绝。
 * `NodestoneOptions` 覆盖全部选项字段，所有属性可空，`null` 保持核心默认值：`ManifestTtlSeconds`、`ConnectTimeoutSeconds`、`RequestTimeoutSeconds`、`MaxManifestBytes`、`MaxTorrentBytes`、`MaxSourcesToTry`、`StallTimeoutSeconds`、`MaxParallelTorrents`、`SessionStatePath`、`ListenPortStart`、`ListenPortEnd`、`ExtraTrackers`、`EnableDht`、`EnableLsd`、`MaxWebSeedConnections`（默认 64）、`DownloadRateLimit`（0 不限，只限制 libtorrent peer/web-seed）、`EnablePeers`、`EnableWebSeeds`、`EnableTrackers`、`SourceFilter`、`UploadRateLimit`、`UploadLimits`、`FailFast`、`UserAgent`、`ClientId`、`MetadataVerification`（`VerifyDisabled` … `VerifyAuto`）、`MetadataBaseUrl`、`MetadataTimeoutSeconds`、`VersionMetadataIds`、`WebSeedStallTimeoutSeconds`、`WebSeedStallRateBytes`、`WebSeedDwellSeconds`、`WebSeedStallLimit`、`UploadPolicy`、`ProxyMode`、`ProxyUrl`、`ProxyNoProxy`、`TlsExtraRootCertificates`。

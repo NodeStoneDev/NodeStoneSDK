@@ -39,6 +39,8 @@ cc -std=c11 -Wall -Wextra app.c -Iinclude -Ltarget/debug -lnodestone -o app
 
 打开客户端不要求网络可达：核心会加载并校验本地已缓存的清单，刷新由后续的 `refresh_manifest` 触发。配置中的未知字段会被拒绝，路径以 UTF-8 字符串传递，Windows 反斜杠需要在 JSON 中转义，示例统一使用正斜杠。
 
+官方清单源 `https://compass.nodest.one` 同时提供原版和三个 modloader 命名空间：`modloader_fabric`、`modloader_forge`、`modloader_neoforge`。每个命名空间一份清单，配置时各写一个提供方，共用一个客户端。只需原版文件时保留上面的 `minecraft` 一项即可；需要 Fabric、Forge、NeoForge 文件时再追加对应项，`urls` 与 `keys` 与 `minecraft` 相同。Rust 的 `Provider::modloader_fabric()` 等预设、Java 的 `Provider.modloaderFabric()` 与 .NET 的 `Provider.ModloaderFabric()` 已经写好这组值。`list_torrents` 返回的每条 `TorrentListing` 带 `namespace` 字段，标明它由哪个命名空间发布。
+
 ## 3. 操作信封与结果
 
 打开之后，功能都通过 `nodestone_client_call()` 发送操作信封来执行。信封用 `op` 指定操作名，`args` 放参数，两者之外可以有可选的 `schema_version`；它出现时必须是 `1`。`args` 可以省略或写成 `null`，都等价于 `{}`；操作名长度为 1 到 128 字节，配置、参数与选项对象都拒绝未知字段。例如 `{"schema_version": 1, "op": "local_revision", "args": {}}` 是合法的信封。每次调用都必须提供非空的 `out_json`，无论成功还是失败，返回前都会把一段由库分配的 JSON 写入 `*out_json`。成功时函数返回 `0`，结果形如 `{"revision": 42}`；失败时返回非零错误码，`*out_json` 中是错误对象：
@@ -156,7 +158,7 @@ int main(void) {
 
 Java 绑定 `io.nodestone.sdk` 与 .NET 绑定 `Nodestone` 都是 C ABI 的薄封装，负责拼装 JSON 与解码结果。打开客户端、解析路径、下载一个文件并关闭客户端的最小代码见 [quickstart.md](quickstart.md)；完整 API 见 [Java 绑定说明](<../bindings/java/README.md>) 与 [.NET 绑定说明](<../bindings/dotnet/README.md>)。
 
-Java 的 `Provider.minecraft()` 与 .NET 的 `Provider.Minecraft()` 使用内置的官方清单源与公钥。两个绑定都把单次操作失败转换为各自的异常类型，批量调用的逐项失败保留在结果对象中而不抛异常；进度监听器返回 `false` 或者请求取消时，调用以 `Cancelled` 结束，终态回调仍会出现。
+Java 的 `Provider.minecraft()` 与 .NET 的 `Provider.Minecraft()` 使用内置的官方清单源与公钥；三个 modloader 命名空间各有一组同样的预设：Java 的 `Provider.modloaderFabric()`、`Provider.modloaderForge()`、`Provider.modloaderNeoforge()`，.NET 的 `Provider.ModloaderFabric()`、`Provider.ModloaderForge()`、`Provider.ModloaderNeoforge()`。两个绑定都把单次操作失败转换为各自的异常类型，批量调用的逐项失败保留在结果对象中而不抛异常；进度监听器返回 `false` 或者请求取消时，调用以 `Cancelled` 结束，终态回调仍会出现。
 
 ## 7. 常见接入步骤与文档分工
 

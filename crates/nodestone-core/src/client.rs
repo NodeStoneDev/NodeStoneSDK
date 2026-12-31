@@ -2557,47 +2557,66 @@ impl Client {
 
     /// Lists torrents after refreshing a stale manifest; cancellation stops
     /// the refresh before any listing is returned.
+    ///
+    /// Every configured provider is listed, in configuration order. A torrent
+    /// published by more than one namespace appears once, under the first
+    /// namespace that carries it; [`TorrentListing::namespace`] names that
+    /// namespace.
     pub fn list_torrents_with_cancel(&self, cancel: &CancelHandle) -> Result<Vec<TorrentListing>> {
         let _operation = self.begin_operation();
         self.require_running()?;
         let cancel = self.with_shutdown_cancel(cancel);
         let cancel = &cancel;
         self.ensure_manifest_fresh(cancel)?;
-        let manifest = self
-            .registry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .manifest
-            .clone();
-        let Some(manifest) = manifest else {
-            return Ok(Vec::new());
+        let providers: Vec<(String, Manifest)> = {
+            let registry = self
+                .registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry
+                .providers
+                .iter()
+                .filter_map(|state| {
+                    state
+                        .manifest
+                        .clone()
+                        .map(|manifest| (state.provider.namespace.clone(), manifest))
+                })
+                .collect()
         };
-        let mut listings = Vec::with_capacity(manifest.torrents.len());
-        for (hash, entry) in &manifest.torrents {
-            let delivery = &entry.delivery;
-            let delivery_kind = if delivery.kind == ManifestDeliveryKind::Integrated
-                && delivery.integrated_type == "raw_file"
-            {
-                "raw_file"
-            } else {
-                match delivery.kind {
-                    ManifestDeliveryKind::Integrated => "integrated",
-                    ManifestDeliveryKind::Url => "url",
-                    ManifestDeliveryKind::Magnetic => "magnetic",
+        let mut seen = HashSet::new();
+        let mut listings = Vec::new();
+        for (namespace, manifest) in providers {
+            for (hash, entry) in &manifest.torrents {
+                if !seen.insert(hash.clone()) {
+                    continue;
                 }
-            };
-            listings.push(TorrentListing {
-                torrenthash: hash.clone(),
-                name: magnet_display_name(&delivery.magnet),
-                delivery_kind: delivery_kind.to_string(),
-                torrent_url: delivery.urls.first().cloned(),
-                magnet: if delivery.magnet.is_empty() {
-                    None
+                let delivery = &entry.delivery;
+                let delivery_kind = if delivery.kind == ManifestDeliveryKind::Integrated
+                    && delivery.integrated_type == "raw_file"
+                {
+                    "raw_file"
                 } else {
-                    Some(delivery.magnet.clone())
-                },
-                total_size: -1,
-            });
+                    match delivery.kind {
+                        ManifestDeliveryKind::Integrated => "integrated",
+                        ManifestDeliveryKind::Url => "url",
+                        ManifestDeliveryKind::Magnetic => "magnetic",
+                    }
+                };
+                listings.push(TorrentListing {
+                    namespace: namespace.clone(),
+                    torrenthash: hash.clone(),
+                    name: magnet_display_name(&delivery.magnet),
+                    delivery_kind: delivery_kind.to_string(),
+                    torrent_url: delivery.urls.first().cloned(),
+                    magnet: if delivery.magnet.is_empty() {
+                        None
+                    } else {
+                        Some(delivery.magnet.clone())
+                    },
+                    total_size: -1,
+                });
+            }
         }
         Ok(listings)
     }

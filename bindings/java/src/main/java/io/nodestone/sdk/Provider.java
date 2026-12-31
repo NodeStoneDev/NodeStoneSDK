@@ -76,7 +76,39 @@ public final class Provider {
      * in sync, since a key rotation must ship in both.
      */
     public static Provider minecraft() {
-        return new Provider("minecraft",
+        return official("minecraft");
+    }
+
+    /**
+     * The provider for the official Fabric namespace ({@code modloader_fabric}).
+     *
+     * <p>Mirrors {@code nodestone::Provider::modloader_fabric()}.
+     */
+    public static Provider modloaderFabric() {
+        return official("modloader_fabric");
+    }
+
+    /**
+     * The provider for the official Forge namespace ({@code modloader_forge}).
+     *
+     * <p>Mirrors {@code nodestone::Provider::modloader_forge()}.
+     */
+    public static Provider modloaderForge() {
+        return official("modloader_forge");
+    }
+
+    /**
+     * The provider for the official NeoForge namespace
+     * ({@code modloader_neoforge}).
+     *
+     * <p>Mirrors {@code nodestone::Provider::modloader_neoforge()}.
+     */
+    public static Provider modloaderNeoforge() {
+        return official("modloader_neoforge");
+    }
+
+    private static Provider official(String namespaceId) {
+        return new Provider(namespaceId,
                 Collections.singletonList("https://compass.nodest.one"),
                 Collections.singletonList("RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk"));
     }

@@ -224,9 +224,13 @@
  *   refresh_manifest          args {}                     -> {"revision": i64}
  *       Explicitly refreshes every provider manifest. Honors cancel.
  *   list_torrents             args {}                     -> {"torrents": [TorrentListing]}
- *       TorrentListing: {"torrenthash": string, "name": string,
- *         "delivery_kind": string, "torrent_url": string|null,
- *         "magnet": string|null, "total_size": i64}
+ *       TorrentListing: {"namespace": string, "torrenthash": string,
+ *         "name": string, "delivery_kind": string,
+ *         "torrent_url": string|null, "magnet": string|null, "total_size": i64}
+ *       "namespace" is the provider that published the torrent, e.g.
+ *       "minecraft" or "modloader_fabric". Torrents from every configured
+ *       provider are listed in provider order; a torrent carried by more
+ *       than one namespace appears once, under the first.
  *   download_files            args {"requests": [FileRequest],
  *                                   "version_metadata_ids": [string] (optional)}
  *                                                            -> {"results": [BatchItem],

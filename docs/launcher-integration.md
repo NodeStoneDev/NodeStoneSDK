@@ -28,7 +28,7 @@
 }
 ```
 
-上面的示例采用第 11 节的配置 1，必须显式写入 `"upload_while_downloading": false`。SDK 为兼容既有接入仍将该字段的出厂默认保留为 `true`，启动器不能靠省略字段来表达默认不上传。
+上面的示例采用第 11 节的配置 1，必须显式写入 `"upload_while_downloading": false`。SDK 为兼容既有接入仍将该字段的出厂默认保留为 `true`，启动器不能靠省略字段来表达默认不上传。官方清单源 `https://compass.nodest.one` 除了 `minecraft`，还提供 `modloader_fabric`、`modloader_forge`、`modloader_neoforge` 三个 modloader 命名空间。配置时各写一个 Provider，`urls` 与 `keys` 与 `minecraft` 相同，共用一个客户端即可。按需注册：只需要原版文件就不必添加，启动器要提供 Fabric、Forge、NeoForge 的加载器文件时再追加对应项。`list_torrents` 返回的每条 `TorrentListing` 带 `namespace` 字段，据此区分原版与 modloader 种子；`get_file`、`download_files` 等按 NSFID 或 URL 解析的操作不受命名空间影响。
 
 加载动态库后先核对 `nodestone_abi_version()` 与 `NODESTONE_ABI_VERSION`，再调用 `nodestone_client_open()`。打开过程会加载本地已有的缓存清单与状态数据库，但不要求网络立即可达；若配置非法、目录不可用或额外根证书无法读取，打开失败并通过 `error_json` 返回错误对象。打开后可用 `provider_count`、`providers` 与 `options_json` 核对生效配置。各语言如何让加载器找到动态库、怎么打包与做版本兼容，见第 10 节。
 

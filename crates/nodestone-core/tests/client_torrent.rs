@@ -295,6 +295,7 @@ fn get_torrent_and_engine_download_rechecks_an_existing_file() {
     assert_eq!(client.refresh_manifest().unwrap(), 1);
     let listed = client.list_torrents().unwrap();
     assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].namespace, namespace);
     assert_eq!(listed[0].torrenthash, TORRENT_HASH);
 
     let delivery = client.get_torrent(TORRENT_HASH).unwrap();
@@ -346,6 +347,94 @@ fn get_torrent_and_engine_download_rechecks_an_existing_file() {
     assert!(last.terminal);
     assert_eq!(last.files_done, 1);
     assert_eq!(last.bytes_done, 33);
+}
+
+#[test]
+fn list_torrents_attributes_each_torrent_to_its_namespace() {
+    let server = TestServer::start();
+    let base = server.base();
+    let fabric_hash = "b".repeat(64);
+    let alpha_nsfid = nsfid_from_url(ALPHA_URL).unwrap();
+    let minecraft_manifest = json!({
+        "filetype": "nscl",
+        "namespace": "minecraft",
+        "revision": 1,
+        "generatedBy": "nodestone-test",
+        "generateDate": "2026-01-01T00:00:00Z",
+        "nsci": { "raw_kv": { alpha_nsfid.clone(): TORRENT_HASH } },
+        "assets": {
+            "torrents": {
+                TORRENT_HASH: { "delivery": { "url": [format!("{base}/fixtures/shared.torrent")] } }
+            },
+            "direct_file": {}
+        }
+    });
+    let mut fabric_manifest = json!({
+        "filetype": "nscl",
+        "namespace": "modloader_fabric",
+        "revision": 1,
+        "generatedBy": "nodestone-test",
+        "generateDate": "2026-01-01T00:00:00Z",
+        "nsci": { "raw_kv": { alpha_nsfid: fabric_hash.as_str() } },
+        "assets": {
+            "torrents": {
+                // The same torrent in both namespaces: it must be listed once,
+                // under the first namespace that carries it.
+                TORRENT_HASH: { "delivery": { "url": [format!("{base}/fixtures/shared.torrent")] } }
+            },
+            "direct_file": {}
+        }
+    });
+    fabric_manifest["assets"]["torrents"][fabric_hash.as_str()] =
+        json!({ "delivery": { "url": [format!("{base}/fixtures/fabric.torrent")] } });
+
+    let minecraft_bytes = serde_json::to_vec(&minecraft_manifest).unwrap();
+    let fabric_bytes = serde_json::to_vec(&fabric_manifest).unwrap();
+    let (minecraft_sig, public_key) = sign_manifest(&minecraft_bytes, "minecraft");
+    let (fabric_sig, fabric_key) = sign_manifest(&fabric_bytes, "modloader_fabric");
+    assert_eq!(public_key, fabric_key);
+    server.route("/v012/minecraft/latest.json", 200, minecraft_bytes);
+    server.route(
+        "/v012/minecraft/latest.json.1.minisig",
+        200,
+        minecraft_sig.into_bytes(),
+    );
+    server.route("/v012/modloader_fabric/latest.json", 200, fabric_bytes);
+    server.route(
+        "/v012/modloader_fabric/latest.json.1.minisig",
+        200,
+        fabric_sig.into_bytes(),
+    );
+
+    let temp = TempRoot::new("namespaces");
+    let config = Config {
+        providers: vec![
+            Provider {
+                namespace: "minecraft".to_string(),
+                urls: vec![base.clone()],
+                keys: vec![public_key.clone()],
+                allow_legacy_signatures: false,
+            },
+            Provider {
+                namespace: "modloader_fabric".to_string(),
+                urls: vec![base],
+                keys: vec![public_key],
+                allow_legacy_signatures: false,
+            },
+        ],
+        cache_dir: temp.cache(),
+        download_dir: temp.downloads(),
+        options: Options::default(),
+    };
+    let client = Client::open(config).unwrap();
+    assert_eq!(client.refresh_manifest().unwrap(), 1);
+
+    let listed = client.list_torrents().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].namespace, "minecraft");
+    assert_eq!(listed[0].torrenthash, TORRENT_HASH);
+    assert_eq!(listed[1].namespace, "modloader_fabric");
+    assert_eq!(listed[1].torrenthash, fabric_hash);
 }
 
 #[test]

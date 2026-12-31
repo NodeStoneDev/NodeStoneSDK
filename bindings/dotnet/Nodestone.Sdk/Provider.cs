@@ -100,8 +100,43 @@ namespace Nodestone
         /// </remarks>
         public static Provider Minecraft()
         {
+            return Official("minecraft");
+        }
+
+        /// <summary>
+        /// The provider used for the official Fabric namespace
+        /// (<c>modloader_fabric</c>) — the managed equivalent of
+        /// <c>Provider::modloader_fabric()</c>.
+        /// </summary>
+        public static Provider ModloaderFabric()
+        {
+            return Official("modloader_fabric");
+        }
+
+        /// <summary>
+        /// The provider used for the official Forge namespace
+        /// (<c>modloader_forge</c>) — the managed equivalent of
+        /// <c>Provider::modloader_forge()</c>.
+        /// </summary>
+        public static Provider ModloaderForge()
+        {
+            return Official("modloader_forge");
+        }
+
+        /// <summary>
+        /// The provider used for the official NeoForge namespace
+        /// (<c>modloader_neoforge</c>) — the managed equivalent of
+        /// <c>Provider::modloader_neoforge()</c>.
+        /// </summary>
+        public static Provider ModloaderNeoforge()
+        {
+            return Official("modloader_neoforge");
+        }
+
+        private static Provider Official(string namespaceId)
+        {
             return new Provider(
-                "minecraft",
+                namespaceId,
                 new[] { "https://compass.nodest.one" },
                 new[] { "RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk" });
         }

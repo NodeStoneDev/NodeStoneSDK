@@ -404,7 +404,7 @@ bool init_cache(JNIEnv* env) {
     g_cache.torrent_listing_ctor = method(
             g_cache.torrent_listing_class, "<init>",
             "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
-            "Ljava/lang/String;J)V");
+            "Ljava/lang/String;Ljava/lang/String;J)V");
     g_cache.batch_result_from_native = method(
             g_cache.batch_result_class, "fromNative",
             "([Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;"
@@ -1551,6 +1551,7 @@ Java_io_nodestone_sdk_NodestoneClient_nativeListTorrents(JNIEnv* env, jclass, jl
         }
         for (jsize i = 0; i < count; ++i) {
             const auto& listing = (*torrents)[static_cast<size_t>(i)];
+            jstring namespace_name = utf8_to_jstring(env, json_str(listing, "namespace"));
             jstring torrenthash = utf8_to_jstring(env, json_str(listing, "torrenthash"));
             jstring name = utf8_to_jstring(env, json_str(listing, "name"));
             jstring delivery_kind = utf8_to_jstring(env, json_str(listing, "delivery_kind"));
@@ -1560,8 +1561,9 @@ Java_io_nodestone_sdk_NodestoneClient_nativeListTorrents(JNIEnv* env, jclass, jl
                     ? utf8_to_jstring(env, json_str(listing, "magnet")) : nullptr;
             jobject item = env->NewObject(
                     g_cache.torrent_listing_class, g_cache.torrent_listing_ctor,
-                    torrenthash, name, delivery_kind, torrent_url, magnet,
+                    namespace_name, torrenthash, name, delivery_kind, torrent_url, magnet,
                     static_cast<jlong>(json_i64(listing, "total_size")));
+            if (namespace_name != nullptr) env->DeleteLocalRef(namespace_name);
             if (torrenthash != nullptr) env->DeleteLocalRef(torrenthash);
             if (name != nullptr) env->DeleteLocalRef(name);
             if (delivery_kind != nullptr) env->DeleteLocalRef(delivery_kind);
