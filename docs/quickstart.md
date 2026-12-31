@@ -106,7 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-完整的 Rust 接口见 `cargo doc -p nodestone-core --open` 生成的文档。需要异步调用时，`nodestone-core` 提供不依赖异步运行时的 `AsyncTask` 与 `Client::*_async` 封装，见[异步任务](async-api.md)的“各语言绑定”一节；不想引入异步运行时的调用方直接用上面的阻塞接口即可。
+完整的 Rust 接口见 `cargo doc -p nodestone-core --open` 生成的文档。需要异步调用时，`nodestone-core` 提供不依赖异步运行时的 `AsyncTask` 与 `Client::*_async` 封装，见[异步任务](async-api.md)的“各语言绑定”一节；不想引入异步运行时的调用方直接用上面的阻塞接口即可。**Fabric、Forge、NeoForge**：`Config::minecraft` 只注册原版命名空间。需要 modloader 文件时改用 `Config::official`，它同时注册 `minecraft`、`modloader_fabric`、`modloader_forge`、`modloader_neoforge` 四个官方提供方；只接其中一个加载器时，用 `Provider::modloader_fabric()`、`Provider::modloader_forge()`、`Provider::modloader_neoforge()` 自行组装 `config.providers`。一个 `Client` 就能同时服务原版与 modloader，`list_torrents` 返回的每条 `TorrentListing` 带 `namespace` 字段，指明种子由哪个命名空间发布；`download_files`、`get_file` 等按 NSFID 或 URL 解析的操作不需要关心命名空间。各命名空间的种子粒度与命名规则见 [Compass 的命名空间文档](https://github.com/NodeStoneDev/Compass/blob/main/docs/NAMESPACES.md)。
 
 **取消**：`CancelHandle::new()` 创建句柄，把 `clone()` 交给其他线程调用 `cancel()`，再把句柄作为 `download_files` 的第三个参数传入（示例传 `None` 表示不取消）。取消后调用返回 `Err`，`error.code` 为 `ErrorCode::Cancelled`，已经写完的文件不会回滚。`download_files_async` 与 `download_files_async_with_progress` 提供同语义的异步封装。
 

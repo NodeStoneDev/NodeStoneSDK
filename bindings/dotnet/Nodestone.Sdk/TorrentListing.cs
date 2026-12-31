@@ -33,6 +33,10 @@ namespace Nodestone
     public sealed class TorrentListing
     {
         /// <summary>Creates a listing entry.</summary>
+        /// <param name="namespaceId">
+        /// The provider namespace that published the torrent, e.g.
+        /// <c>minecraft</c> or <c>modloader_fabric</c>.
+        /// </param>
         /// <param name="torrentHash">The torrent's info-hash, 64 lowercase hex characters.</param>
         /// <param name="name">The display name (the magnet <c>dn</c>), or an empty string.</param>
         /// <param name="deliveryKind">
@@ -45,9 +49,10 @@ namespace Nodestone
         /// Payload size in bytes, or <c>-1</c> when the torrent has not been
         /// expanded yet.
         /// </param>
-        public TorrentListing(string torrentHash, string name, string deliveryKind,
+        public TorrentListing(string namespaceId, string torrentHash, string name, string deliveryKind,
             string torrentUrl, string magnet, long totalSize)
         {
+            Namespace = namespaceId ?? "";
             TorrentHash = torrentHash;
             Name = name;
             DeliveryKind = deliveryKind;
@@ -55,6 +60,20 @@ namespace Nodestone
             Magnet = magnet;
             TotalSize = totalSize;
         }
+
+        /// <summary>Creates a listing entry without a namespace.</summary>
+        public TorrentListing(string torrentHash, string name, string deliveryKind,
+            string torrentUrl, string magnet, long totalSize)
+            : this("", torrentHash, name, deliveryKind, torrentUrl, magnet, totalSize)
+        {
+        }
+
+        /// <summary>
+        /// The provider namespace that published the torrent, e.g. <c>minecraft</c>
+        /// or <c>modloader_fabric</c>; an empty string when the listing was built
+        /// without one.
+        /// </summary>
+        public string Namespace { get; }
 
         /// <summary>
         /// The torrent's info-hash: 64 lowercase hex characters, the BT v2 form the

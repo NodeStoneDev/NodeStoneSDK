@@ -62,6 +62,8 @@ try (NodestoneClient client = NodestoneClient.create(provider, cacheDir, downloa
 
 `FileRequest.of(url)` 让 SDK 从 URL 推导目标路径，`FileRequest.to(url, path)` 用你给的绝对路径；两者可以混在同一个列表里。
 
+需要 Fabric、Forge、NeoForge 文件时，用 `Provider.modloaderFabric()`、`Provider.modloaderForge()`、`Provider.modloaderNeoforge()` 取代 `Provider.minecraft()`，或把多个 Provider 一起传给 `NodestoneClient.create(List<Provider>, ...)`；`TorrentListing.namespace()` 标出每条种子来自哪个命名空间。
+
 `BatchResult.filesVerified()` / `filesUnverifiable()` 来自 ABI 批量结果顶层的 `files_verified` / `files_unverifiable`；未启用元数据校验时两者均为 0。
 
 ## 3. API 表
@@ -167,7 +169,7 @@ for (TorrentListing listing : client.listTorrents()) {
 }
 ```
 
-每条给出 info-hash、磁力显示名、投递方式（`integrated` / `url` / `magnetic`）、第一个 `.torrent` 地址与磁力链接。它是“清单”，不是 `TorrentMeta`：**不展开文件树**；`totalSize()` 在 `getTorrent(...)` 展开该种子之前可能是 `-1`。数据来自已验签的清单（缓存里没有时先刷新并验签），因此列出来的东西此刻都能被 `getTorrent()` 解析。
+每条给出所属命名空间（`namespace()`）、info-hash、磁力显示名、投递方式（`integrated` / `url` / `magnetic`）、第一个 `.torrent` 地址与磁力链接；多个 Provider 的种子按 Provider 顺序列出，同一哈希只出现一次。它是“清单”，不是 `TorrentMeta`：**不展开文件树**；`totalSize()` 在 `getTorrent(...)` 展开该种子之前可能是 `-1`。数据来自已验签的清单（缓存里没有时先刷新并验签），因此列出来的东西此刻都能被 `getTorrent()` 解析。
 
 `Nodestone.defaultCompassUrl()` 与 `Nodestone.defaultMetadataBaseUrl()` 返回 SDK 内置默认地址；`Nodestone.nsfidForUrl(url)` 可直接计算 NSFID。
 

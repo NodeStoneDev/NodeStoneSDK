@@ -201,6 +201,9 @@ pub struct SeedStatus {
 /// A torrent advertised by the manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TorrentListing {
+    /// The provider namespace that published the torrent, e.g. `minecraft`
+    /// or `modloader_fabric`.
+    pub namespace: String,
     pub torrenthash: String,
     pub name: String,
     pub delivery_kind: String,

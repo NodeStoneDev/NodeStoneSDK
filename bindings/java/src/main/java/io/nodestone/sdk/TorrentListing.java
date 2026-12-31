@@ -18,6 +18,7 @@ package io.nodestone.sdk;
  */
 public final class TorrentListing {
 
+    private final String namespace;
     private final String torrenthash;
     private final String name;
     private final String deliveryKind;
@@ -25,14 +26,28 @@ public final class TorrentListing {
     private final String magnet;
     private final long totalSize;
 
-    public TorrentListing(String torrenthash, String name, String deliveryKind, String torrentUrl,
-                          String magnet, long totalSize) {
+    public TorrentListing(String namespace, String torrenthash, String name, String deliveryKind,
+                          String torrentUrl, String magnet, long totalSize) {
+        this.namespace = namespace == null ? "" : namespace;
         this.torrenthash = torrenthash == null ? "" : torrenthash;
         this.name = name == null ? "" : name;
         this.deliveryKind = deliveryKind == null ? "" : deliveryKind;
         this.torrentUrl = torrentUrl == null ? "" : torrentUrl;
         this.magnet = magnet == null ? "" : magnet;
         this.totalSize = totalSize;
+    }
+
+    public TorrentListing(String torrenthash, String name, String deliveryKind, String torrentUrl,
+                          String magnet, long totalSize) {
+        this("", torrenthash, name, deliveryKind, torrentUrl, magnet, totalSize);
+    }
+
+    /**
+     * The provider namespace that published the torrent, e.g. {@code "minecraft"}
+     * or {@code "modloader_fabric"}; empty when the listing was built without one.
+     */
+    public String namespace() {
+        return namespace;
     }
 
     /** 64 lowercase hex characters: the BitTorrent v2 info-hash. */
@@ -70,7 +85,7 @@ public final class TorrentListing {
 
     @Override
     public String toString() {
-        return "TorrentListing[" + torrenthash + ", " + name + ", " + deliveryKind + ", "
-                + totalSize + " bytes]";
+        return "TorrentListing[" + namespace + ", " + torrenthash + ", " + name + ", "
+                + deliveryKind + ", " + totalSize + " bytes]";
     }
 }

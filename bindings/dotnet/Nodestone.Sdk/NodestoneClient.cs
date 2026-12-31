@@ -175,6 +175,7 @@ namespace Nodestone
             {
                 Dictionary<string, object?> obj = Json.ExpectObject(item, "torrent listing");
                 result.Add(new TorrentListing(
+                    Json.GetStringOrEmpty(obj, "namespace"),
                     Json.GetString(obj, "torrenthash"),
                     Json.GetString(obj, "name"),
                     Json.GetString(obj, "delivery_kind"),

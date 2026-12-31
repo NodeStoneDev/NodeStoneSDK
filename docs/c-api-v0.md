@@ -243,7 +243,7 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 | 操作 | 参数 | 结果 |
 | --- | --- | --- |
 | `refresh_manifest` | `{}` | `{"revision": i64}`，强制刷新全部提供方，响应取消 |
-| `list_torrents` | `{}` | `{"torrents": [TorrentListing]}` |
+| `list_torrents` | `{}` | `{"torrents": [TorrentListing]}`，按提供方配置顺序列出全部命名空间，同一哈希只出现一次 |
 | `download_files` | `{"requests": [FileRequest], "version_metadata_ids"?: [string]}` | `{"results": [BatchItem], "files_verified": i32, "files_unverifiable": i32}` |
 | `fetch_files` | `{"urls": [string], "version_metadata_ids"?: [string]}` | 同 `download_files` |
 | `get_file` | `{"nsfid_or_url": string, "target_path"?: string}` | `{"local_path": string}`，只解析路径不下载内容，无进度事件 |
@@ -300,7 +300,7 @@ void nodestone_cancel_free(nodestone_cancel *cancel);
 | `FileRequest` | `nsfid_or_url`、可选 `target_path` |
 | `BatchItem`（成功） | `ok: true`、`nsfid`、`local_path`、`orig_url`、`torrenthash` |
 | `BatchItem`（失败） | `ok: false`、`input`、`nsfid_or_url`、`code`、`code_name`、`message`、`phase` |
-| `TorrentListing` | `torrenthash`、`name`、`delivery_kind`、`torrent_url`、`magnet`、`total_size` |
+| `TorrentListing` | `namespace`、`torrenthash`、`name`、`delivery_kind`、`torrent_url`、`magnet`、`total_size`；`namespace` 是发布该种子的提供方命名空间 |
 | `Delivery` | `kind`（`"direct_file"` 或 `"torrent"`）、`meta`（`TorrentMeta`）与 `local_path` |
 | `TorrentMeta` | `torrenthash`、`name`、`torrent_file`、`delivery_kind`、`file_count`、`real_file_count`、`total_size`、`from_cache`、`files` 数组 |
 | `SeedStatus` | `torrenthash`、`name`、`state`、`progress`、`total_size`、`total_done`、`total_upload`、`total_download`、`upload_rate`、`download_rate`、`num_peers`、`num_seeds`、`num_complete` |
