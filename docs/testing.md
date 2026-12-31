@@ -89,8 +89,9 @@ scripts/benchmark.sh -o baseline.json -- --http-iterations 3 --loopback-iteratio
 | `linux-x64`、`linux-arm64` | 拉取并构建锁定版本 libtorrent；`cargo fmt`、`cargo clippy`、`cargo test --workspace`；C 冒烟测试；Java 绑定构建与 ctest；.NET 绑定构建、冒烟与离线一致性测试 |
 | `windows-x64` | MSYS2 UCRT64 环境执行与 Linux 相同的 Rust、C、Java、.NET 步骤；另用生成的 `nodestone.lib` 做 MSVC C 冒烟测试 |
 | `windows-x64-msvc` | 在默认 `stable-x86_64-pc-windows-msvc` 工具链上使用 crates.io 发布的 `libtorrent-ns-sys` 预编译原生包，运行 `cargo fmt`、`cargo clippy` 与 `cargo test --workspace --locked` |
+| `android-arm64` | 交叉构建 arm64-v8a AAR 与示例应用，运行 `verify-android.py` 静态校验、lint 与仪器测试编译（不运行设备测试） |
 
-推送到 `main` 或手动触发 `workflow_dispatch` 时，工作流额外运行 Linux x64 的 ASan/UBSan sanitizers 任务与 Linux/Windows 打包布局冒烟任务；Windows 打包冒烟会同时用 MinGW 与 MSVC 链接解包后的原生包。只改动 Markdown 或 `docs/` 的 push 与 pull request 会跳过 CI。
+推送到 `main` 或手动触发 `workflow_dispatch` 时，工作流额外运行 Linux x64 的 ASan/UBSan sanitizers 任务、Linux/Windows 打包布局冒烟任务与 `android-instrumented`（仅测试的 x86_64 JNI 库，在 API 35 x86_64 模拟器上运行 `AndroidTrustTest` 与 `ClientSmokeTest`）；Windows 打包冒烟会同时用 MinGW 与 MSVC 链接解包后的原生包。只改动 Markdown 或 `docs/` 的 push 与 pull request 会跳过 CI。
 
 发布工作流 `.github/workflows/native-release.yml` 在 `native-v*` 标签上执行六个平台的构建、测试与打包，随后由 `verify` 任务解包校验每个平台的归档，全部通过后才发布。详见 [release-playbook.md](release-playbook.md)。
 
