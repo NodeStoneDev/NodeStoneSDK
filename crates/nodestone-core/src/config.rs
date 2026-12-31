@@ -192,13 +192,16 @@ impl Default for ProxyConfig {
     }
 }
 
-/// TLS trust configuration for outgoing HTTPS requests.
+/// TLS trust configuration for outgoing HTTPS requests and libtorrent's TLS
+/// connections (trackers and web seeds).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TlsConfig {
     /// Extra PEM-encoded root certificate files trusted in addition to the
     /// native root store. Each path must exist and contain at least one
-    /// valid PEM certificate; client construction fails with
-    /// `InvalidArgument` otherwise. Compatibility CA sources —
+    /// valid PEM certificate; a file may hold several certificate blocks and
+    /// every one of them is trusted. Client construction fails with
+    /// `InvalidArgument` otherwise, and the list is fixed when the client is
+    /// created (`set_options` cannot change it). Compatibility CA sources —
     /// `NODESTONE_CA_BUNDLE`, `nodestone-ca.pem` beside the Windows SDK
     /// module, and `SSL_CERT_FILE` — are also loaded additively and
     /// best-effort, without affecting this strict validation.
@@ -258,7 +261,11 @@ pub struct Options {
     /// Optional client id string forwarded to the SDK.
     pub client_id: Option<String>,
     /// Max concurrent HTTP web-seed connections per torrent. Values <= 0 select
-    /// the documented default of 64.
+    /// the documented default of 64. In a download batch with more than one
+    /// wanted torrent, a tiny torrent (known total 1 B..=8 MiB) is capped at 2
+    /// total per-torrent connections (HTTP web seeds, ordinary peers and
+    /// seeding alike) when this effective limit is at least 2; a lower user
+    /// limit is never raised.
     pub max_web_seed_connections: i32,
     /// Session-wide download rate limit in bytes per second for libtorrent
     /// peer and web-seed transfers. 0 means unlimited. Direct HTTP downloads

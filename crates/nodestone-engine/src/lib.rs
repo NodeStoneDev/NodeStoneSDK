@@ -377,6 +377,10 @@ pub struct SessionConfig {
     pub no_proxy: Option<String>,
     /// Router port-mapping mode (default [`NatTraversal::Auto`]).
     pub nat_traversal: NatTraversal,
+    /// Optional PEM bundle with extra CA certificates for libtorrent's TLS
+    /// connections (trackers and web seeds). `None` keeps the default system
+    /// trust store only.
+    pub tls_ca_bundle: Option<PathBuf>,
 }
 
 /// Session tuning knobs that may be changed while the session is running.
@@ -428,6 +432,7 @@ impl Default for SessionConfig {
             proxy_url: None,
             no_proxy: None,
             nat_traversal: NatTraversal::Auto,
+            tls_ca_bundle: None,
         }
     }
 }
@@ -559,6 +564,17 @@ impl Session {
             (None, None)
         };
 
+        let tls_ca_bundle = config
+            .tls_ca_bundle
+            .as_deref()
+            .map(|path| {
+                let text = path.to_str().ok_or_else(|| {
+                    EngineError::InvalidArgument("tls_ca_bundle path is not valid UTF-8".to_owned())
+                })?;
+                string_cstring("tls_ca_bundle", text)
+            })
+            .transpose()?;
+
         let raw = NseSessionConfig {
             download_dir: download_dir.as_ptr(),
             state_dir: state_dir.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
@@ -590,6 +606,7 @@ impl Session {
             enable_web_seeds: i32::from(config.enable_web_seeds),
             enable_trackers: i32::from(config.enable_trackers),
             block_upload: i32::from(config.upload_blocked),
+            tls_ca_bundle: tls_ca_bundle.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
         };
 
         let mut handle: *mut ffi::NseSession = ptr::null_mut();
@@ -880,6 +897,7 @@ impl Session {
                 mirrors.hosts.as_ptr()
             },
             web_seed_mirror_host_count: mirrors.hosts.len() as i32,
+            max_connections: options.max_connections.unwrap_or(-1),
         };
         let result = self.add_raw(&raw);
         // keep the mirror buffers (pointed to by raw) alive across the call.
@@ -923,6 +941,7 @@ impl Session {
                 .map_err(|_| EngineError::InvalidArgument("too many initial peers".to_owned()))?,
             web_seed_mirror_hosts: ptr::null(),
             web_seed_mirror_host_count: 0,
+            max_connections: -1,
         };
         self.add_raw(&raw)
     }
@@ -1381,6 +1400,12 @@ pub struct AddTorrentOptions {
     /// `info["ns-mirrors"]` fallback applies normally. Ignored for magnet
     /// additions (which reject a non-empty table).
     pub web_seed_mirrors: Vec<WebSeedMirrorHost>,
+    /// Per-torrent connection limit written to libtorrent's
+    /// `add_torrent_params::max_connections`. `None` (or a non-positive
+    /// value) leaves the libtorrent default so session-wide limits apply.
+    /// This is libtorrent's total torrent connection cap, so it applies to
+    /// HTTP web seeds, ordinary peers and seeding connections alike.
+    pub max_connections: Option<i32>,
 }
 
 impl AddTorrentOptions {
@@ -1395,6 +1420,7 @@ impl AddTorrentOptions {
             initial_peers: Vec::new(),
             resume_data: None,
             web_seed_mirrors: Vec::new(),
+            max_connections: None,
         }
     }
 }

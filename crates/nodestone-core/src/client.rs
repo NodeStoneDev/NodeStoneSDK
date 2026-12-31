@@ -525,6 +525,104 @@ fn storage_error(context: &str, error: std::io::Error) -> Error {
     Error::new(code, format!("{context}: {error}")).with_phase(ErrorPhase::Io)
 }
 
+/// Writes all configured extra root certificate files into one PEM bundle for
+/// libtorrent's session-wide TLS context. Returns `None` and removes a stale
+/// bundle when no extra roots are configured.
+fn prepare_extra_root_bundle(
+    certificates: &[PathBuf],
+    state_dir: &Path,
+) -> Result<Option<PathBuf>> {
+    let bundle_path = state_dir.join("extra-root-cas.pem");
+    if certificates.is_empty() {
+        match fs::remove_file(&bundle_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::new(
+                    ErrorCode::StorageFailure,
+                    format!(
+                        "cannot remove stale extra root bundle {}: {error}",
+                        bundle_path.display()
+                    ),
+                ))
+            }
+        }
+        return Ok(None);
+    }
+
+    let mut bundle = Vec::new();
+    for path in certificates {
+        let bytes = fs::read(path).map_err(|error| {
+            Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "cannot read extra root certificate {}: {error}",
+                    path.display()
+                ),
+            )
+        })?;
+        if !bundle.is_empty() && !bundle.ends_with(b"\n") {
+            bundle.push(b'\n');
+        }
+        bundle.extend_from_slice(&bytes);
+        if !bundle.ends_with(b"\n") {
+            bundle.push(b'\n');
+        }
+    }
+
+    fs::create_dir_all(state_dir).map_err(|error| {
+        Error::new(
+            ErrorCode::StorageFailure,
+            format!(
+                "cannot create session state directory {}: {error}",
+                state_dir.display()
+            ),
+        )
+    })?;
+    static NEXT_BUNDLE_TEMP: AtomicU64 = AtomicU64::new(0);
+    let temp_path = state_dir.join(format!(
+        ".extra-root-cas.{}.{}.tmp",
+        std::process::id(),
+        NEXT_BUNDLE_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&temp_path)?;
+        file.write_all(&bundle)?;
+        file.flush()
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(Error::new(
+            ErrorCode::StorageFailure,
+            format!(
+                "cannot write extra root bundle {}: {error}",
+                bundle_path.display()
+            ),
+        ));
+    }
+    if let Err(rename_error) = fs::rename(&temp_path, &bundle_path) {
+        // Windows cannot replace an existing file with rename; remove the old
+        // bundle and retry once. The new bundle is already complete on disk.
+        let remove_result = match fs::remove_file(&bundle_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+        if let Err(final_error) = remove_result.and_then(|()| fs::rename(&temp_path, &bundle_path))
+        {
+            let _ = fs::remove_file(&temp_path);
+            return Err(Error::new(
+                ErrorCode::StorageFailure,
+                format!(
+                    "cannot replace extra root bundle {}: {rename_error} / {final_error}",
+                    bundle_path.display()
+                ),
+            ));
+        }
+    }
+    Ok(Some(bundle_path))
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -1505,6 +1603,9 @@ impl Client {
         }
         if options.extra_trackers != current.extra_trackers {
             return Err(immutable("extra_trackers"));
+        }
+        if options.tls != current.tls {
+            return Err(immutable("tls"));
         }
         if options.upload_limits.rate_limit < 0 || options.upload_limits.daily_limit < 0 {
             return Err(Error::new(
@@ -4141,6 +4242,7 @@ impl Client {
         }
         // Apply the download-time upload block before any payload moves.
         let _ = self.sync_upload_rate();
+        let pending_buckets = buckets.iter().filter(|bucket| bucket.pending > 0).count();
         let base_all = tracker.bytes_done;
         let session = self.engine()?;
         let web_seed_mirrors = self.prepared_web_seed_mirrors();
@@ -4210,6 +4312,12 @@ impl Client {
                 add.force_recheck = true;
                 add.renames = std::mem::take(&mut bucket.renames);
                 add.web_seed_mirrors = web_seed_mirrors.clone();
+                add.max_connections = torrent_connection_cap_for_batch(
+                    pending_buckets,
+                    bucket.expected_total,
+                    bucket.pending > 0,
+                    current_options.effective_max_web_seed_connections(),
+                );
                 match session.add_torrent(&bytes, &add) {
                     Ok(id) => {
                         bucket.id = Some(id);
@@ -4805,6 +4913,10 @@ impl Client {
             return Err(Error::new(ErrorCode::NotInitialised, "client is shut down"));
         }
         let options = self.current_options();
+        let tls_ca_bundle = prepare_extra_root_bundle(
+            &options.tls.extra_root_certificates,
+            &self.session_state_dir(),
+        )?;
         let config = SessionConfig {
             download_dir: self.config.download_dir.clone(),
             state_dir: Some(self.session_state_dir()),
@@ -4843,6 +4955,7 @@ impl Client {
             },
             proxy_url: options.proxy.url.clone(),
             no_proxy: options.proxy.no_proxy.clone(),
+            tls_ca_bundle,
         };
         let session = Session::new(&config)
             .map_err(|error| Error::new(ErrorCode::InternalError, error.to_string()))?;
@@ -6689,6 +6802,32 @@ fn remove_wrong_sized_target(destination: &Path, expected_size: i64) -> std::io:
     Ok(true)
 }
 
+const TINY_TORRENT_MAX_CONNECTIONS: i32 = 2;
+const TINY_TORRENT_MAX_BYTES: i64 = 8 * 1024 * 1024;
+
+/// Per-torrent connection cap for a tiny torrent sharing a batch with at
+/// least one other wanted torrent. A tiny snapshot bucket must not open the
+/// full web-seed connection budget alongside the main torrent. This is
+/// libtorrent's total torrent connection cap, so it also bounds ordinary peer
+/// and seeding connections for that tiny torrent.
+fn torrent_connection_cap_for_batch(
+    pending_buckets: usize,
+    expected_total: i64,
+    has_wanted: bool,
+    effective_max_web_seed_connections: i32,
+) -> Option<i32> {
+    if pending_buckets > 1
+        && has_wanted
+        && expected_total > 0
+        && expected_total <= TINY_TORRENT_MAX_BYTES
+        && effective_max_web_seed_connections >= TINY_TORRENT_MAX_CONNECTIONS
+    {
+        Some(TINY_TORRENT_MAX_CONNECTIONS)
+    } else {
+        None
+    }
+}
+
 fn runtime_settings_for(options: &Options) -> RuntimeSettings {
     let web_seeds = options.effective_max_web_seed_connections() as i64;
     let parallel = match options.effective_max_parallel_torrents() {
@@ -7626,6 +7765,78 @@ mod fastresume_tests {
 }
 
 #[cfg(test)]
+mod torrent_batch_connection_cap_tests {
+    use super::*;
+
+    const MAIN_TOTAL: i64 = 171_549_723;
+    const SNAPSHOT_TOTAL: i64 = 121_400;
+
+    #[test]
+    fn caps_tiny_bucket_sharing_a_batch_with_a_large_torrent() {
+        assert_eq!(
+            torrent_connection_cap_for_batch(2, MAIN_TOTAL, true, 64),
+            None
+        );
+        assert_eq!(
+            torrent_connection_cap_for_batch(2, SNAPSHOT_TOTAL, true, 64),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn caps_tiny_buckets_up_to_and_including_eight_mib() {
+        assert_eq!(torrent_connection_cap_for_batch(2, 1, true, 64), Some(2));
+        assert_eq!(
+            torrent_connection_cap_for_batch(2, TINY_TORRENT_MAX_BYTES, true, 64),
+            Some(2)
+        );
+        assert_eq!(
+            torrent_connection_cap_for_batch(2, TINY_TORRENT_MAX_BYTES + 1, true, 64),
+            None
+        );
+    }
+
+    #[test]
+    fn ignores_single_bucket_or_bucket_without_wanted_payload() {
+        assert_eq!(
+            torrent_connection_cap_for_batch(1, SNAPSHOT_TOTAL, true, 64),
+            None
+        );
+        assert_eq!(
+            torrent_connection_cap_for_batch(2, SNAPSHOT_TOTAL, false, 64),
+            None
+        );
+        assert_eq!(torrent_connection_cap_for_batch(2, 0, true, 64), None);
+        assert_eq!(torrent_connection_cap_for_batch(2, 0, false, 64), None);
+    }
+
+    #[test]
+    fn does_not_raise_a_lower_user_connection_limit() {
+        assert_eq!(
+            torrent_connection_cap_for_batch(2, SNAPSHOT_TOTAL, true, 0),
+            None
+        );
+        assert_eq!(
+            torrent_connection_cap_for_batch(2, SNAPSHOT_TOTAL, true, 1),
+            None
+        );
+        assert_eq!(
+            torrent_connection_cap_for_batch(2, SNAPSHOT_TOTAL, true, 2),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn caps_each_tiny_bucket_in_a_multi_tiny_batch() {
+        let caps: Vec<Option<i32>> = [121_400, 1_048_576, TINY_TORRENT_MAX_BYTES]
+            .into_iter()
+            .map(|total| torrent_connection_cap_for_batch(3, total, true, 64))
+            .collect();
+        assert_eq!(caps, vec![Some(2), Some(2), Some(2)]);
+    }
+}
+
+#[cfg(test)]
 mod runtime_settings_tests {
     use super::*;
 
@@ -7794,5 +8005,61 @@ mod runtime_settings_tests {
         drop(guard);
         drop(client);
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod tls_bundle_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nodestone-tls-bundle-{name}-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn empty_extra_roots_remove_stale_bundle() {
+        let root = temp_dir("empty");
+        let state = root.join("session");
+        fs::create_dir_all(&state).unwrap();
+        let stale = state.join("extra-root-cas.pem");
+        fs::write(&stale, b"stale").unwrap();
+        assert!(prepare_extra_root_bundle(&[], &state).unwrap().is_none());
+        assert!(!stale.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extra_root_files_are_concatenated_in_order() {
+        let root = temp_dir("concat");
+        let first = root.join("first.pem");
+        let second = root.join("second.pem");
+        fs::write(&first, b"first\n").unwrap();
+        fs::write(&second, b"second").unwrap();
+        let state = root.join("session");
+        let bundle = prepare_extra_root_bundle(&[first, second], &state)
+            .unwrap()
+            .expect("bundle path");
+        assert_eq!(bundle, state.join("extra-root-cas.pem"));
+        assert_eq!(fs::read_to_string(&bundle).unwrap(), "first\nsecond\n");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_extra_root_file_is_invalid_argument() {
+        let root = temp_dir("missing");
+        let error = prepare_extra_root_bundle(&[root.join("missing.pem")], &root.join("session"))
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        let _ = fs::remove_dir_all(root);
     }
 }

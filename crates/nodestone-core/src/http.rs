@@ -2515,19 +2515,21 @@ fn load_extra_root_certificates(tls: &TlsConfig) -> Result<Vec<reqwest::Certific
                 path.display()
             ))
         })?;
-        validate_certificate_pem(&bytes).map_err(|message| {
+        let blocks = decode_certificate_pem(&bytes).map_err(|message| {
             invalid_argument(format!(
                 "extra root certificate {} is not valid PEM: {message}",
                 path.display()
             ))
         })?;
-        let certificate = reqwest::Certificate::from_pem(&bytes).map_err(|error| {
-            invalid_argument(format!(
-                "extra root certificate {} could not be parsed: {error}",
-                path.display()
-            ))
-        })?;
-        certificates.push(certificate);
+        for der in blocks {
+            let certificate = reqwest::Certificate::from_der(&der).map_err(|error| {
+                invalid_argument(format!(
+                    "extra root certificate {} could not be parsed: {error}",
+                    path.display()
+                ))
+            })?;
+            certificates.push(certificate);
+        }
     }
     Ok(certificates)
 }
@@ -2662,15 +2664,16 @@ fn windows_module_directory() -> Option<PathBuf> {
     path.parent().map(Path::to_path_buf)
 }
 
-/// Checks that a file contains well-formed PEM certificate blocks. The TLS
+/// Decodes every well-formed PEM certificate block of a file to DER. The TLS
 /// backends only parse the blocks when the client is built and would silently
-/// accept a file with no certificate blocks, so validate up front.
-fn validate_certificate_pem(bytes: &[u8]) -> std::result::Result<(), String> {
+/// accept a file with no certificate blocks, so validate up front. A single
+/// file may carry several certificates (for example a platform trust bundle).
+fn decode_certificate_pem(bytes: &[u8]) -> std::result::Result<Vec<Vec<u8>>, String> {
     use base64::Engine as _;
 
     let text = std::str::from_utf8(bytes)
         .map_err(|_| "certificate file is not valid UTF-8 PEM text".to_string())?;
-    let mut certificates = 0usize;
+    let mut certificates = Vec::new();
     let mut in_block = false;
     let mut body = String::new();
     for raw_line in text.lines() {
@@ -2694,7 +2697,7 @@ fn validate_certificate_pem(bytes: &[u8]) -> std::result::Result<(), String> {
             if der.is_empty() {
                 return Err("empty PEM certificate".to_string());
             }
-            certificates += 1;
+            certificates.push(der);
             in_block = false;
             body.clear();
         } else if line == "-----BEGIN CERTIFICATE-----" {
@@ -2706,10 +2709,10 @@ fn validate_certificate_pem(bytes: &[u8]) -> std::result::Result<(), String> {
     if in_block {
         return Err("unterminated PEM certificate block".to_string());
     }
-    if certificates == 0 {
+    if certificates.is_empty() {
         return Err("no PEM certificate block found".to_string());
     }
-    Ok(())
+    Ok(certificates)
 }
 
 fn effective_port(url: &Url) -> u16 {
@@ -3379,6 +3382,35 @@ mod tests {
             .sources
             .iter()
             .any(|source| source.starts_with("system:")));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn extra_root_certificate_file_may_hold_multiple_certificates() {
+        let dir = temp_dir("multi-root");
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy-ca.pem");
+        let single = fs::read(&fixture).unwrap();
+        let mut bundle = single.clone();
+        if !bundle.ends_with(b"\n") {
+            bundle.push(b'\n');
+        }
+        bundle.extend_from_slice(&single);
+        let bundle_path = dir.join("bundle.pem");
+        fs::write(&bundle_path, bundle).unwrap();
+        let client = HttpClient::with_settings(HttpSettings {
+            proxy: ProxyConfig {
+                mode: ProxyMode::Disabled,
+                ..ProxyConfig::default()
+            },
+            tls: TlsConfig {
+                extra_root_certificates: vec![bundle_path],
+            },
+            ..HttpSettings::default()
+        })
+        .expect("client");
+        let info = client.tls_trust_info();
+        assert_eq!(info.extra_roots, 2);
         let _ = fs::remove_dir_all(dir);
     }
 

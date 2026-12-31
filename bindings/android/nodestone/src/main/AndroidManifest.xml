@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!--
+      The host app declares the foreground-service, notification and wake-lock
+      permissions it wants to use. The library declares only the optional
+      background seeding service and never starts it by itself.
+    -->
+    <application>
+        <service
+            android:name="io.nodestone.sdk.android.NodestoneSeedService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+    </application>
+
+</manifest>

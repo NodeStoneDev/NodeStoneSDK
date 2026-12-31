@@ -240,6 +240,7 @@ Options options = Options.builder()
 * Windows 上还要能加载 `nodestone.dll`、`libtorrent-rasterbar.dll`、`libcrypto-*-x64.dll`、`libssl-*-x64.dll` 及其依赖。
 * `System.loadLibrary` 依赖 `java.library.path`；Windows 上优先用 `-Dnodestone.jni.path` 指定绝对路径。
 * 没有 `javac` 时 CMake 只跳过 Java 类与测试目标，`nodestone_jni` 仍可构建；缺少 JNI 头文件时配置直接失败。
+* Android 不使用本 README 的桌面 jar 产物：由 [bindings/android/README.md](../android/README.md) 的 Gradle 工程输出 `arm64-v8a` AAR（`minSdk 26`），Java 源码与桌面绑定同源，JNI 用 NDK 工具链构建且不链接 `libjvm`，原生库依赖为 `libnodestone.so`、`libtorrent-rasterbar.so` 与 NDK `libc++_shared.so`，全部位于 AAR 的 `jni/arm64-v8a/`。Android 的系统 CA 需通过 `AndroidTrust` 桥接为 PEM 并传入 `tlsExtraRootCertificates`。
 
 ## 11. 本地验证状态
 

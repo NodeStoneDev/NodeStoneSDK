@@ -43,6 +43,7 @@
 #include <boost/system/error_code.hpp>
 
 #include <algorithm>
+#include <type_traits>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -103,6 +104,40 @@ static_assert(NSE_LAYOUT_TRIM_LEVEL == NSE_TRIM_LEVEL,
 
 namespace lt = libtorrent;
 namespace fs = std::filesystem;
+
+namespace {
+// libtorrent-ns added ns_tls_ca_bundle after the published 2.1.3-ns.3 sys
+// payload; only settings_pack values it defines are referenced so the shim
+// still builds against both header sets.
+template <typename T, typename = void>
+struct has_ns_tls_ca_bundle : std::false_type
+{
+};
+
+template <typename T>
+struct has_ns_tls_ca_bundle<T, std::void_t<decltype(T::ns_tls_ca_bundle)>> : std::true_type
+{
+};
+
+template <typename Pack>
+void set_ns_tls_ca_bundle(Pack& pack, std::string const& bundle_path)
+{
+    if constexpr (has_ns_tls_ca_bundle<Pack>::value)
+        pack.set_str(Pack::ns_tls_ca_bundle, bundle_path);
+}
+
+constexpr lt::alert_category_t kDefaultAlertMask =
+    lt::alert_category::error | lt::alert_category::status | lt::alert_category::storage
+    | lt::alert_category::port_mapping;
+constexpr lt::alert_category_t kDiagnosticAlertMask =
+    kDefaultAlertMask | lt::alert_category::peer | lt::alert_category::connect
+    | lt::alert_category::tracker | lt::alert_category::file_progress
+    | lt::alert_category::piece_progress | lt::alert_category::block_progress;
+constexpr int kDefaultAlertQueueSize = 2000;
+constexpr int kDiagnosticAlertQueueSize = 10000;
+constexpr std::size_t kDiagnosticEventLimit = 10000;
+
+} // namespace
 
 // Opaque handles named by nse.h. They live in the global namespace so the
 // Rust side can treat them as plain pointers.
@@ -1360,6 +1395,8 @@ void capture_diagnostic_alerts(nse_session& self, std::vector<lt::alert*> const&
         event += "\",\"message\":\"";
         event += diagnostics_json_escape(raw->message());
         event += "\"}";
+        while (self.diagnostic_events.size() >= kDiagnosticEventLimit)
+            self.diagnostic_events.pop_front();
         self.diagnostic_events.push_back(std::move(event));
     }
 }
@@ -1492,6 +1529,15 @@ int32_t nse_session_create(nse_session_config const* config, nse_session** out_s
         if (!state_dir.empty() && !ensure_directory(state_dir, &err))
             throw_error(NSE_ERR_IO, err);
 
+        std::string const tls_ca_bundle =
+            config->tls_ca_bundle && *config->tls_ca_bundle ? std::string(config->tls_ca_bundle) : std::string();
+        if (!tls_ca_bundle.empty())
+        {
+            std::error_code fs_ec;
+            if (!fs::is_regular_file(fs::u8path(tls_ca_bundle), fs_ec))
+                throw_error(NSE_ERR_INVALID_ARGUMENT, "tls_ca_bundle is not a readable file");
+        }
+
         lt::settings_pack pack;
         pack.set_str(lt::settings_pack::listen_interfaces,
                      "0.0.0.0:" + std::to_string(listen_start) + ",[::]:" + std::to_string(listen_start));
@@ -1500,9 +1546,8 @@ int32_t nse_session_create(nse_session_config const* config, nse_session** out_s
         // If the configured port is taken, let the OS pick one instead of
         // running with no sockets at all.
         pack.set_bool(lt::settings_pack::listen_system_port_fallback, true);
-        pack.set_int(lt::settings_pack::alert_mask,
-                     lt::alert_category::error | lt::alert_category::status | lt::alert_category::storage
-                         | lt::alert_category::port_mapping);
+        pack.set_int(lt::settings_pack::alert_mask, kDefaultAlertMask);
+        pack.set_int(lt::settings_pack::alert_queue_size, kDefaultAlertQueueSize);
         pack.set_bool(lt::settings_pack::enable_dht, config->enable_dht != 0);
         pack.set_bool(lt::settings_pack::enable_lsd, config->enable_lsd != 0);
         apply_nat_traversal(pack, config->nat_traversal);
@@ -1517,6 +1562,8 @@ int32_t nse_session_create(nse_session_config const* config, nse_session** out_s
         pack.set_bool(lt::settings_pack::ns_enable_web_seeds, config->enable_web_seeds != 0);
         pack.set_bool(lt::settings_pack::ns_enable_trackers, config->enable_trackers != 0);
         pack.set_bool(lt::settings_pack::ns_block_upload, config->block_upload != 0);
+        if (!tls_ca_bundle.empty())
+            set_ns_tls_ca_bundle(pack, tls_ca_bundle);
         pack.set_int(lt::settings_pack::download_rate_limit,
                      static_cast<int>(config->download_rate_limit));
         pack.set_int(lt::settings_pack::ns_web_seed_stall_timeout,
@@ -1984,15 +2031,15 @@ int32_t nse_session_set_diagnostics_enabled(nse_session* session, int32_t enable
             session->session->pop_alerts(&pending);
             session->diagnostic_events.clear();
             session->diagnostics_enabled = true;
-            pack.set_int(lt::settings_pack::alert_mask, lt::alert_category::all);
+            pack.set_int(lt::settings_pack::alert_mask, kDiagnosticAlertMask);
+            pack.set_int(lt::settings_pack::alert_queue_size, kDiagnosticAlertQueueSize);
         }
         else
         {
             session->diagnostics_enabled = false;
             session->diagnostic_events.clear();
-            pack.set_int(lt::settings_pack::alert_mask,
-                         lt::alert_category::error | lt::alert_category::status
-                             | lt::alert_category::storage | lt::alert_category::port_mapping);
+            pack.set_int(lt::settings_pack::alert_mask, kDefaultAlertMask);
+            pack.set_int(lt::settings_pack::alert_queue_size, kDefaultAlertQueueSize);
         }
         session->session->apply_settings(pack);
         return NSE_OK;
@@ -2274,6 +2321,8 @@ int32_t nse_session_add_torrent(nse_session* session, nse_add_torrent_params con
         }
 
         atp.save_path = params->save_path;
+        if (params->max_connections > 0)
+            atp.max_connections = params->max_connections;
 
         if (params->resume_data_len > 0)
         {

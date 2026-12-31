@@ -672,9 +672,17 @@ void JNICALL java_log_callback(void* user, const char* log_json) {
     const jint status =
             g_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
     if (status == JNI_EDETACHED) {
-        if (g_vm->AttachCurrentThreadAsDaemon(reinterpret_cast<void**>(&env),
-                                              nullptr) != JNI_OK
-            || env == nullptr) {
+#if defined(__ANDROID__)
+        // The NDK declares JNIEnv** while desktop JDKs declare void**.
+        const jint attached_status =
+                g_vm->AttachCurrentThreadAsDaemon(reinterpret_cast<JNIEnv**>(&env),
+                                                  nullptr);
+#else
+        const jint attached_status =
+                g_vm->AttachCurrentThreadAsDaemon(reinterpret_cast<void**>(&env),
+                                                  nullptr);
+#endif
+        if (attached_status != JNI_OK || env == nullptr) {
             return;
         }
         attached = true;

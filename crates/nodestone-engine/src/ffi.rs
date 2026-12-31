@@ -104,6 +104,7 @@ pub struct NseSessionConfig {
     pub enable_web_seeds: i32,
     pub enable_trackers: i32,
     pub block_upload: i32,
+    pub tls_ca_bundle: *const c_char,
 }
 
 impl Default for NseSessionConfig {
@@ -134,6 +135,7 @@ impl Default for NseSessionConfig {
             enable_web_seeds: 1,
             enable_trackers: 1,
             block_upload: 0,
+            tls_ca_bundle: std::ptr::null(),
         }
     }
 }
@@ -181,6 +183,7 @@ pub struct NseAddTorrentParams {
     pub initial_peer_count: i32,
     pub web_seed_mirror_hosts: *const NseWebSeedMirrorHost,
     pub web_seed_mirror_host_count: i32,
+    pub max_connections: i32,
 }
 
 impl Default for NseAddTorrentParams {
@@ -201,6 +204,7 @@ impl Default for NseAddTorrentParams {
             initial_peer_count: 0,
             web_seed_mirror_hosts: std::ptr::null(),
             web_seed_mirror_host_count: 0,
+            max_connections: -1,
         }
     }
 }
