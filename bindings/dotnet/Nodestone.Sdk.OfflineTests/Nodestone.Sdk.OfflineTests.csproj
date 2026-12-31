@@ -29,13 +29,17 @@
   </ItemGroup>
 
   <!--
-    Optional: set NODESTONE_NATIVE_DIR to a directory containing nodestone.dll and
-    it is copied next to the built exe, which is where the loader looks first.
-    Left undefined, the exe can still find the library through
-    NATIVE_DLL_SEARCH_DIRECTORIES or the system PATH.
+    Optional: set NODESTONE_NATIVE_DIR to a directory containing the native
+    library and it is copied next to the built exe, which is where the loader
+    looks first. Windows uses nodestone.dll; Linux and macOS use
+    libnodestone.so* or libnodestone.dylib. Left undefined, the exe can still
+    find the library through NATIVE_DLL_SEARCH_DIRECTORIES or the loader search
+    path (LD_LIBRARY_PATH / DYLD_LIBRARY_PATH / PATH on Windows).
   -->
   <ItemGroup Condition="'$(NODESTONE_NATIVE_DIR)' != ''">
-    <None Include="$(NODESTONE_NATIVE_DIR)\nodestone.dll" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(NODESTONE_NATIVE_DIR)/nodestone.dll" Condition="Exists('$(NODESTONE_NATIVE_DIR)/nodestone.dll')" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(NODESTONE_NATIVE_DIR)/libnodestone.so*" Condition="'$(OS)' != 'Windows_NT'" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(NODESTONE_NATIVE_DIR)/libnodestone.dylib" Condition="'$(OS)' != 'Windows_NT' and Exists('$(NODESTONE_NATIVE_DIR)/libnodestone.dylib')" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

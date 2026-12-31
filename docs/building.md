@@ -54,7 +54,7 @@ CI 使用同一组开关：`MinSizeRel` 构建类型、共享库、关闭 webtor
 
 0.5 提供三级 libtorrent 功能裁剪，由 `scripts/libtorrent-trim.sh` 统一生成 CMake 开关与预处理器宏：级别 0 不裁剪（本地旧工具链兼容），不追加裁剪开关，libtorrent 前缀不要求 stamp；级别 1 为保守裁剪，关闭 streaming、super-seeding、share-mode；级别 2 为完整裁剪集（发布默认），在级别 1 基础上关闭 logging、mutable-torrents、I2P、mmap 磁盘读写。
 
-重建原生包时用 `NODESTONE_TRIM_LEVEL`（0/1/2，未设置时为 0）选择 libtorrent 裁剪级别；级别 1 与 2 要求前缀写入 `share/nodestone/libtorrent-trim.txt` stamp，预编译平台包在打包时把级别记录到 `build-info.txt`。普通 Cargo 构建使用平台包记录的级别（当前官方平台包为级别 0）；显式设置 `NODESTONE_LIBTORRENT_NS_PREFIX` 时由 `libtorrent-ns-sys` 从该前缀的 stamp 读取级别。`crates/nodestone-engine/build.rs` 会编译并运行布局探针，把 libtorrent 结构布局与裁剪开关指纹写入生成的 `nse_layout.h`；`nse_session_create` 会再次计算指纹，不一致时返回 `NSE_ERR_ABI_MISMATCH`。修改裁剪级别后必须同时重建 libtorrent 与 SDK。CI 和发布工作流的源码构建默认使用级别 2，并通过显式 override 把源构建前缀交给 `libtorrent-ns-sys`；`native.json` 的 `libtorrent_trim` 字段记录级别、标签与宏列表。发布默认关闭 logging、mutable-torrents、I2P 与 mmap 磁盘 I/O；依赖这些能力的下游需要显式使用级别 1 构建。
+重建原生包时用 `NODESTONE_TRIM_LEVEL`（0/1/2，未设置时为 0）选择 libtorrent 裁剪级别；级别 1 与 2 要求前缀写入 `share/nodestone/libtorrent-trim.txt` stamp，预编译平台包在打包时把级别记录到 `native.json` 的 `libtorrent_trim` 字段。普通 Cargo 构建使用平台包记录的级别（0.5.3 官方平台包为级别 2）；显式设置 `NODESTONE_LIBTORRENT_NS_PREFIX` 时由 `libtorrent-ns-sys` 从该前缀的 stamp 读取级别。`crates/nodestone-engine/build.rs` 会编译并运行布局探针，把 libtorrent 结构布局与裁剪开关指纹写入生成的 `nse_layout.h`；`nse_session_create` 会再次计算指纹，不一致时返回 `NSE_ERR_ABI_MISMATCH`。修改裁剪级别后必须同时重建 libtorrent 与 SDK。CI 和发布工作流的源码构建默认使用级别 2，并通过显式 override 把源构建前缀交给 `libtorrent-ns-sys`；`native.json` 的 `libtorrent_trim` 字段记录级别、标签与宏列表。发布默认关闭 logging、mutable-torrents、I2P 与 mmap 磁盘 I/O；依赖这些能力的下游需要显式使用级别 1 构建。
 
 ## 指定原生包
 
@@ -113,7 +113,7 @@ dotnet run --project bindings/dotnet/Nodestone.Sdk.Smoke -c Release --no-build
 dotnet run --project bindings/dotnet/Nodestone.Sdk.SeedingSmoke -c Release --no-build -- bindings/test-fixtures/seeding
 ```
 
-运行冒烟项目前，需要让动态加载器找到 `nodestone` 及其依赖。Windows 可设置 `NODESTONE_NATIVE_DIR=target\debug`，冒烟项目的 csproj 会把 `nodestone.dll` 复制到输出目录；其余依赖库仍要出现在 `PATH` 中。Linux 与 macOS 使用 `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`，或使用运行时的 `NATIVE_DLL_SEARCH_DIRECTORIES`。找不到库会得到 `DllNotFoundException`，缺少导出符号会得到 `EntryPointNotFoundException`；细节与 API 对照见 [bindings/dotnet/README.md](../bindings/dotnet/README.md)。
+运行冒烟项目前，需要让动态加载器找到 `nodestone` 及其依赖。设置 `NODESTONE_NATIVE_DIR` 后，冒烟项目的 csproj 会把该目录下平台对应的原生库（Windows `nodestone.dll`，Linux/macOS `libnodestone.so*` 或 `libnodestone.dylib`）复制到输出目录；其余依赖库仍要出现在加载器搜索路径中：Linux 用 `LD_LIBRARY_PATH`，macOS 用 `DYLD_LIBRARY_PATH`，Windows 用 `PATH`，或使用运行时的 `NATIVE_DLL_SEARCH_DIRECTORIES`。找不到库会得到 `DllNotFoundException`，缺少导出符号会得到 `EntryPointNotFoundException`；细节与 API 对照见 [bindings/dotnet/README.md](../bindings/dotnet/README.md)。
 
 ## Android arm64 AAR
 仅发布 `arm64-v8a` AAR（`minSdk 26`），需 Linux、JDK 17、Gradle 8.9+、Android SDK 35、NDK r28c 与 `aarch64-linux-android` Rust 目标。运行 `scripts/build-android.sh --with-sample` 产出 `build-android/dist/nodestone-sdk-android-<version>-arm64-v8a.aar(.sha256)`：脚本构建静态 OpenSSL 3.6.2、锁定 libtorrent（`ns_tls_ca_bundle` 已包含在固定提交中）、`libnodestone.so` 与 `libnodestone_jni.so`，再由 Gradle 组装 AAR 并由 `verify-android.py` 静态校验 ABI、16KB 对齐、SONAME、`DT_NEEDED`、OpenSSL 符号隐藏与 AAR 内容。交叉编译设置 `NODESTONE_ALLOW_UNVERIFIED_LAYOUT=1`，只关闭布局探针运行期校验，裁剪 stamp 仍校验；x86_64 仅由 CI 仪器测试以 `--jni-only` 使用。CI 的 `android-arm64`、`android-instrumented` 与发布任务及真机验收见 [bindings/android/README.md](../bindings/android/README.md)。
